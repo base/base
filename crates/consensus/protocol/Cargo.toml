@@ -40,15 +40,26 @@ brotli.workspace = true
 miniz_oxide.workspace = true
 alloc-no-stdlib.workspace = true
 
+# Experimental local-devnet aggregates
+isa = { workspace = true, optional = true }
+aggregation = { workspace = true, optional = true }
+lean_sphincs = { workspace = true, optional = true }
+experimental_lean_vm_core = { workspace = true, optional = true }
+
 # optional
+redb = { workspace = true, optional = true }
 spin = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 tracing-subscriber = { workspace = true, features = ["fmt"], optional = true }
 
+[target.'cfg(not(target_os = "zkvm"))'.dependencies]
+rayon = { workspace = true, optional = true }
+
 [dev-dependencies]
 spin.workspace = true
 rstest.workspace = true
+tempfile.workspace = true
 proptest.workspace = true
 criterion.workspace = true
 serde_json.workspace = true
@@ -78,6 +89,8 @@ name = "frame_parse_iai"
 harness = false
 
 [features]
+pq-sidecars = [ "devnet-pq", "dep:redb" ]
+devnet-pq = [ "std", "dep:isa", "dep:rayon", "dep:aggregation", "dep:lean_sphincs", "dep:experimental_lean_vm_core", "base-common-consensus/devnet-pq" ]
 default = [ "std" ]
 test-utils = [
 	"base-common-genesis/test-utils",

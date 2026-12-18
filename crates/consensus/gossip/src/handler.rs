@@ -14,6 +14,33 @@ use tracing::instrument;
 
 use crate::{HandlerEncodeError, Metrics};
 
+/// Authentication is part of the same gossip message as the signed block.
+#[derive(Debug, Clone, Copy)]
+pub enum BlockAuth<'a> {
+    /// No detached frames.
+    None,
+    /// One key and signature per detached frame.
+    Sigs(&'a [u8]),
+}
+
+#[cfg(feature = "devnet-pq")]
+impl<'a> BlockAuth<'a> {
+    /// Compact gossip carries original signatures only. Ordinary messages retain
+    /// their original Snappy encoding for the standard payload decoder.
+    pub fn unpack(raw: &'a [u8], decoded: &'a [u8]) -> Option<(&'a [u8], Self)> {
+        if decoded.starts_with(b"PQB2") {
+            return None;
+        }
+        let Some(rest) = decoded.strip_prefix(b"PQB1") else {
+            return Some((raw, Self::None));
+        };
+        let (size, rest) = rest.split_first_chunk::<4>()?;
+        let (inner, records) = rest.split_at_checked(u32::from_be_bytes(*size) as usize)?;
+        (!inner.is_empty() && base_protocol::PqSidecars::valid_length(records.len()))
+            .then_some((inner, Self::Sigs(records)))
+    }
+}
+
 /// This trait defines the functionality required to process incoming messages
 /// and determine their acceptance within the network.
 ///
@@ -83,12 +110,34 @@ impl Handler for BlockHandler {
             return (MessageAcceptance::Ignore, None);
         }
 
-        match decode(&msg.data) {
+        let (data, auth) = (msg.data.as_slice(), BlockAuth::None);
+        #[cfg(feature = "devnet-pq")]
+        let attachment;
+        #[cfg(feature = "devnet-pq")]
+        let (data, auth) = if self.pq_enabled() && msg.topic == self.blocks_v4_topic.hash() {
+            let Ok(len) = snap::raw::decompress_len(data) else {
+                return (MessageAcceptance::Reject, None);
+            };
+            if len > crate::MAX_GOSSIP_SIZE {
+                return (MessageAcceptance::Reject, None);
+            }
+            let Ok(decoded) = snap::raw::Decoder::new().decompress_vec(data) else {
+                return (MessageAcceptance::Reject, None);
+            };
+            attachment = decoded;
+            let Some(message) = BlockAuth::unpack(data, &attachment) else {
+                return (MessageAcceptance::Reject, None);
+            };
+            message
+        } else {
+            (data, auth)
+        };
+        match decode(data) {
             Ok(envelope) => {
                 tracing::Span::current()
                     .record("block_hash", tracing::field::display(envelope.payload.block_hash()));
                 tracing::Span::current().record("block_number", envelope.payload.block_number());
-                match self.block_valid(&envelope) {
+                match self.block_valid_with_auth(&envelope, auth) {
                     Ok(()) => (MessageAcceptance::Accept, Some(envelope)),
                     Err(err) => {
                         warn!(target: "gossip", ?err, hash = ?envelope.payload_hash, "Received invalid block");
@@ -112,6 +161,12 @@ impl Handler for BlockHandler {
 }
 
 impl BlockHandler {
+    /// Only the experimental local chain extends unsafe block transport.
+    #[cfg(feature = "devnet-pq")]
+    pub const fn pq_enabled(&self) -> bool {
+        self.rollup_config.l2_chain_id.id() == base_protocol::PqBatch::CHAIN
+    }
+
     /// Maximum age of a gossip block, in seconds.
     ///
     /// Also defines the topic retirement grace period: after a replacement fork
@@ -213,6 +268,37 @@ impl BlockHandler {
             hash if hash == self.blocks_v4_topic.hash() => envelope.encode_v4()?,
             hash => return Err(HandlerEncodeError::UnknownTopic(hash)),
         };
+        #[cfg(feature = "devnet-pq")]
+        if self.pq_enabled()
+            && topic.hash() == self.blocks_v4_topic.hash()
+            && self.rollup_config.is_zenith_active(envelope.payload.timestamp())
+        {
+            let ids = envelope
+                .payload
+                .transactions()
+                .iter()
+                .filter_map(|raw| base_protocol::PqBatch::transaction(raw).map(|tx| tx.tx_hash()))
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                let records =
+                    base_protocol::PqSidecars::local(&ids).ok_or(HandlerEncodeError::Sidecars)?;
+                let size = records.iter().map(|bundle| bundle.len()).sum::<usize>();
+                let len = 8 + encoded.len() + size;
+                if !base_protocol::PqSidecars::valid_length(size) || len > crate::MAX_GOSSIP_SIZE {
+                    return Err(HandlerEncodeError::Sidecars);
+                }
+                let mut data = Vec::with_capacity(len);
+                data.extend_from_slice(b"PQB1");
+                data.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+                data.extend_from_slice(&encoded);
+                for record in records {
+                    data.extend_from_slice(&record);
+                }
+                return snap::raw::Encoder::new()
+                    .compress_vec(&data)
+                    .map_err(|_| HandlerEncodeError::Sidecars);
+            }
+        }
         Ok(encoded)
     }
 }
@@ -234,6 +320,21 @@ mod tests {
 
     use super::*;
     use crate::{block_handler, envelope, v2_valid_block, v4_valid_block};
+
+    #[cfg(feature = "devnet-pq")]
+    #[test]
+    fn gossip_auth_is_one_bounded_attachment() {
+        let mut message = b"PQB1\0\0\0\x01x".to_vec();
+        assert!(BlockAuth::unpack(&[], &message).is_none());
+        message.resize(9 + base_protocol::PqSidecars::SIZE, 0);
+        assert!(matches!(BlockAuth::unpack(&[], &message), Some((b"x", BlockAuth::Sigs(_)))));
+        message.pop();
+        assert!(BlockAuth::unpack(&[], &message).is_none());
+        message.push(0);
+        message[3] = b'2';
+        assert!(BlockAuth::unpack(&[], &message).is_none());
+        assert!(matches!(BlockAuth::unpack(b"raw", b"ordinary"), Some((b"raw", BlockAuth::None))));
+    }
 
     #[test]
     fn topics_retire_after_each_forks_gossip_age_window() {

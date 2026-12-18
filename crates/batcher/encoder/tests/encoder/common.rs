@@ -261,11 +261,12 @@ impl EncoderFixture {
         Self::with_channel_timeout(config)
     }
 
-    fn with_rollup_config(config: EncoderConfig, rollup_config: RollupConfig) -> Self {
+    /// Keep the supplied fork schedule, activating Holocene for channel assembly.
+    pub fn with_rollup_config(config: EncoderConfig, rollup_config: RollupConfig) -> Self {
         let rollup_config = RollupConfig {
             upgrades: UpgradeConfig {
                 holocene_time: Some(GENESIS_TIMESTAMP),
-                ..UpgradeConfig::default()
+                ..rollup_config.upgrades
             },
             ..rollup_config
         };

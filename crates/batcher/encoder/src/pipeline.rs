@@ -76,6 +76,11 @@ pub trait BatchPipeline: Send {
     /// Call until [`StepResult::Idle`]. [`StepError`] is fatal.
     fn step(&mut self) -> Result<StepResult, StepError>;
 
+    /// A background encoder needs a wake even when the sources are quiet.
+    fn encoding_pending(&self) -> bool {
+        false
+    }
+
     /// Next L1 transaction, if any. Each call assigns a new [`SubmissionId`].
     fn next_submission(&mut self) -> Option<BatchSubmission>;
 

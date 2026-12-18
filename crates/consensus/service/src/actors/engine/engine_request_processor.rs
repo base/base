@@ -547,6 +547,15 @@ where
     /// is left `false` and will be set by the first gossip `InsertTask` FCU.
     pub async fn bootstrap_validator(&mut self, head: Option<L2BlockInfo>) {
         let Some(head) = head else { return };
+        // An isolated local validator has no gossip to trigger the first FCU. Probe
+        // its own head with unset safe/finalized labels, never assuming EL validity.
+        #[cfg(feature = "devnet-pq")]
+        if self.rollup.l2_chain_id.id() == base_protocol::PqBatch::CHAIN
+            && std::env::var("BASE_DEVNET_L1_ONLY").as_deref() == Ok("1")
+        {
+            self.bootstrap_conductor_follower(Some(head)).await;
+            return;
+        }
         let seed = EngineSyncStateUpdate { unsafe_head: Some(head), ..Default::default() };
         self.engine.seed_state(seed);
         info!(

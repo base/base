@@ -15,6 +15,7 @@ eif*.bin
 /profiling-results/
 # SP1 ELF binaries are built on demand and not committed.
 crates/proof/zk/programs/succinct/elf/range-elf-embedded
+crates/proof/zk/programs/succinct/elf/range-pq-elf
 crates/proof/zk/programs/succinct/elf/aggregation-elf
 crates/proof/zk/programs/succinct/elf/*.bin
 /etc/scripts/local/__pycache__/

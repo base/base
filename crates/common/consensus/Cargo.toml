@@ -25,6 +25,10 @@ alloy-primitives = { workspace = true, features = ["rlp"] }
 alloy-network = { workspace = true, optional = true }
 alloy-rpc-types-eth = { workspace = true, optional = true }
 
+# Devnet proof authentication
+aggregation = { workspace = true, optional = true }
+lean_sphincs = { workspace = true, optional = true }
+
 # misc
 thiserror.workspace = true
 
@@ -57,6 +61,7 @@ arbitrary = { workspace = true, features = ["derive"] }
 alloy-primitives = { workspace = true, features = ["rand", "arbitrary"] }
 
 [features]
+devnet-pq = [ "std", "dep:aggregation", "dep:lean_sphincs" ]
 default = [ "std" ]
 std = [
 	"alloy-consensus/std",

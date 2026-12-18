@@ -42,6 +42,16 @@ impl Batch {
             return Err(BatchDecodingError::EmptyBuffer);
         }
 
+        #[cfg(feature = "devnet-pq")]
+        if r[0] == crate::PqBatch::TAG {
+            let mut decoded = crate::PqBatch::decode_group(r, cfg)?;
+            *r = &[];
+            return decoded
+                .pop_front()
+                .map(Self::Single)
+                .ok_or(BatchDecodingError::InvalidPqAggregate);
+        }
+
         // Read the batch type
         let batch_type = BatchType::try_from(r[0])?;
         r.advance(1);
@@ -50,6 +60,8 @@ impl Batch {
             BatchType::Single => {
                 let single_batch =
                     SingleBatch::decode(r).map_err(BatchDecodingError::AlloyRlpError)?;
+                #[cfg(feature = "devnet-pq")]
+                crate::PqBatch::check_ordinary(&single_batch.transactions, cfg)?;
                 Ok(Self::Single(single_batch))
             }
             BatchType::Span => {
@@ -57,6 +69,10 @@ impl Batch {
                 let span_batch = raw_span_batch
                     .derive(cfg.block_time, cfg.genesis.l2_time, cfg.l2_chain_id.id())
                     .map_err(BatchDecodingError::SpanBatchError)?;
+                #[cfg(feature = "devnet-pq")]
+                for batch in &span_batch.batches {
+                    crate::PqBatch::check_ordinary(&batch.transactions, cfg)?;
+                }
                 Ok(Self::Span(span_batch))
             }
         }

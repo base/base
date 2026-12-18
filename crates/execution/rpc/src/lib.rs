@@ -7,6 +7,11 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(feature = "devnet-pq")]
+mod sidecars;
+#[cfg(feature = "devnet-pq")]
+pub use sidecars::{PqSidecarAdminServer, PqSidecarApiServer, PqSidecarRpc};
+
 pub mod config;
 pub mod debug;
 pub mod engine;

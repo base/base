@@ -26,6 +26,12 @@ impl BaseEvmEnvBuilder {
     ) -> Version {
         let mut version = Version::new(spec.into());
         version.chain_id = chain_spec.chain().id();
+        #[cfg(feature = "devnet-pq")]
+        if version.chain_id == base_common_consensus::PqAuth::CHAIN
+            && spec.upgrade() == base_common_evm2::BaseUpgrade::Zenith
+        {
+            version.features.insert(evm2::EvmFeatures::FRAME_PROOF_PLACEHOLDERS);
+        }
         if chain_spec.is_feature_active_at_timestamp(BaseFeature::TransactionGasLimitCap, timestamp)
         {
             version.tx_gas_limit_cap = MAX_TX_GAS_LIMIT_OSAKA;

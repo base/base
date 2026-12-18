@@ -109,6 +109,7 @@ name = "provider"
 harness = false
 
 [features]
+devnet-pq = [ "base-execution-rpc/devnet-pq" ]
 default = [ "reth-codec" ]
 asm-keccak = [
 	"alloy-primitives/asm-keccak",

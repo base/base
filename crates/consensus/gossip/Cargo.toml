@@ -66,6 +66,7 @@ base-common-consensus = { workspace = true, features = ["arbitrary", "k256"] }
 alloy-consensus = { workspace = true, features = ["arbitrary", "k256", "std"] }
 
 [features]
+devnet-pq = [ "base-protocol/pq-sidecars" ]
 default = []
 metrics = [
 	"base-consensus-disc/metrics",

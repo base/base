@@ -18,6 +18,11 @@ mod reth_compat;
 #[cfg(feature = "reth")]
 pub use reth_compat::{BaseBlockBody, BasePrimitives, CompactTxDeposit, DepositReceiptExt};
 
+#[cfg(feature = "devnet-pq")]
+mod pq;
+#[cfg(feature = "devnet-pq")]
+pub use pq::PqAuth;
+
 mod receipts;
 pub use receipts::{
     BaseReceipt, BaseReceiptEnvelope, BaseTxReceipt, DepositReceipt, DepositReceiptWithBloom,

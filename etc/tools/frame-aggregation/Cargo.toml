@@ -1,0 +1,28 @@
+[package]
+name = "base-frame-aggregation"
+description = "Offline leanSPHINCS frame aggregation experiment"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# leanVM
+isa.workspace = true
+aggregation.workspace = true
+lean_sphincs.workspace = true
+stable_lean_vm_core.workspace = true
+
+# Compression
+base-comp = { workspace = true, features = ["std"] }
+
+# Frame codec
+serde_json.workspace = true
+alloy-primitives.workspace = true
+alloy-eips = { workspace = true, features = ["std"] }
+alloy-consensus = { workspace = true, features = ["serde", "std"] }

@@ -10,6 +10,16 @@
 
 extern crate alloc;
 
+#[cfg(feature = "devnet-pq")]
+mod pq;
+#[cfg(feature = "devnet-pq")]
+pub use pq::PqBatch;
+
+#[cfg(feature = "pq-sidecars")]
+mod sidecars;
+#[cfg(feature = "pq-sidecars")]
+pub use sidecars::{PqSidecars, VerifiedSidecar};
+
 mod batch;
 pub use batch::{
     Batch, BatchDecodingError, BatchDropReason, BatchEncodingError, BatchReader, BatchReaderError,

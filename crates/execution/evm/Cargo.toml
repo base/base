@@ -70,6 +70,7 @@ name = "block_execution_iai"
 harness = false
 
 [features]
+devnet-pq = [ "base-common-evm2/devnet-pq" ]
 default = [ "metrics", "std" ]
 metrics = [ "base-common-evm/metrics", "reth-evm/metrics" ]
 std = [

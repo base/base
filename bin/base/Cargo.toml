@@ -71,11 +71,13 @@ tokio = { workspace = true, features = ["net", "time", "macros", "process", "rt-
 default = [
 	"asm-keccak",
 	"batcher",
+	"devnet-pq",
 	"jemalloc",
 	"keccak-cache-global",
 	"reth-commands",
 ]
 batcher = [ "dep:base-batcher-cli" ]
+devnet-pq = [ "batcher", "base-consensus-node/devnet-pq", "base-node-core/devnet-pq" ]
 reth-commands = []
 asm-keccak = [ "base-execution-cli/asm-keccak" ]
 keccak-cache-global = [

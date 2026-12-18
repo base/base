@@ -30,6 +30,20 @@ build-range-elf:
         --workspace-directory {{ _repo_root }} \
         --output-directory {{ _succinct_dir }}/elf
 
+# Build the isolated devnet guest without replacing the production range ELF.
+build-pq-range-elf:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "{{ _succinct_dir }}/elf"
+    cd "{{ _succinct_dir }}/range/ethereum"
+    # leanVM and evm2 use APIs not yet stable in the pinned SP1 rustc.
+    {{ _cargo_prove }} prove build \
+        --elf-name range-pq-elf --features devnet-pq \
+        --rustflags='-Zcrate-attr=feature(isolate_most_least_significant_one),-Zcrate-attr=feature(drop_guard)' \
+        --ignore-rust-version --tag {{ _sp1_tag }} --docker \
+        --workspace-directory {{ _repo_root }} \
+        --output-directory {{ _succinct_dir }}/elf
+
 # Build the aggregation program ELF (reproducible docker build)
 build-agg-elf:
     #!/usr/bin/env bash
@@ -50,7 +64,7 @@ clean-elfs:
     set -euo pipefail
     shopt -s nullglob
     here="{{ _succinct_dir }}"
-    rm -f "$here/elf/range-elf-embedded" "$here/elf/aggregation-elf" "$here/elf"/*.bin
+    rm -f "$here/elf/range-elf-embedded" "$here/elf/range-pq-elf" "$here/elf/aggregation-elf" "$here/elf"/*.bin
 
 # Print range and aggregation verification key hashes as a markdown table.
 vkeys mode="":

@@ -35,6 +35,9 @@ pub enum PublishError {
 /// occurring when converting Base data structures to network format.
 #[derive(Debug, Error)]
 pub enum HandlerEncodeError {
+    /// A compact block cannot be propagated without all detached signatures.
+    #[error("PQ signatures unavailable or oversized")]
+    Sidecars,
     /// Failed to encode the Base payload envelope.
     ///
     /// This error indicates issues with serializing the Base network payload

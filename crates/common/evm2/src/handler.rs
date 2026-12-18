@@ -135,6 +135,15 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
     ) -> HandlerResult<()> {
         MeteredGas::clear();
         let tx = envelope.frame_transaction().expect("frame handler requires a frame payload");
+        // EVM2's empty-proof mode also covers secp256k1. Never allow it to act
+        // as authentication without an exact, independently verified PQ claim.
+        #[cfg(feature = "devnet-pq")]
+        if host.version().chain_id == base_common_consensus::PqAuth::CHAIN
+            && host.feature(EvmFeatures::FRAME_PROOF_PLACEHOLDERS)
+            && !base_common_consensus::PqAuth::permits(tx)
+        {
+            return Err(FrameTransactionError::ProofFrameFailed.into());
+        }
         if !tx.blob_versioned_hashes.is_empty() {
             return Err(HandlerError::TooManyBlobs {
                 have: tx.blob_versioned_hashes.len(),

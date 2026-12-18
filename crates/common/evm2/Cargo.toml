@@ -38,6 +38,7 @@ lean_sphincs.workspace = true
 base-common-flz.workspace = true
 
 [features]
+devnet-pq = [ "base-common-consensus/devnet-pq" ]
 default = [ "blst", "c-kzg", "portable", "secp256k1", "std" ]
 std = [
 	"alloy-consensus/std",

@@ -49,6 +49,10 @@ pub enum BatchDecodingError {
     /// Error decoding a span batch
     #[error("Error decoding a span batch: {0}")]
     SpanBatchError(#[from] SpanBatchError),
+    /// Invalid proof or ineligible local-devnet aggregate.
+    #[cfg(feature = "devnet-pq")]
+    #[error("Invalid devnet PQ aggregate")]
+    InvalidPqAggregate,
     /// Invalid batch type
     #[error("Invalid batch type: {0}")]
     InvalidBatchType(u8),

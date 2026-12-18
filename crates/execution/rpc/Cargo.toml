@@ -110,6 +110,7 @@ name = "insertion"
 harness = false
 
 [features]
+devnet-pq = [ "base-protocol/pq-sidecars", "base-execution-evm/devnet-pq" ]
 default = [ "metrics" ]
 client = [ "dep:base-execution-rpc-client" ]
 metrics = [

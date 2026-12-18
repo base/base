@@ -108,6 +108,7 @@ base-common-consensus = { workspace = true, features = ["arbitrary", "k256"] }
 alloy-rpc-types-engine = { workspace = true, features = ["arbitrary", "std"] }
 
 [features]
+devnet-pq = [ "base-protocol/devnet-pq", "base-consensus-gossip/devnet-pq" ]
 default = []
 metrics = [
 	"base-consensus-derive/metrics",

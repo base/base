@@ -59,6 +59,9 @@ pub struct BatchReader {
     /// Whether brotli channels are accepted. Must reflect the L1-origin activation state, not
     /// the L2 batch timestamp — those can legitimately lag the activation boundary.
     pub brotli_supported: bool,
+    /// Only filled after the complete channel group has been authenticated.
+    #[cfg(feature = "devnet-pq")]
+    verified: alloc::collections::VecDeque<crate::SingleBatch>,
 }
 
 impl BatchReader {
@@ -84,6 +87,8 @@ impl BatchReader {
             max_rlp_bytes_per_channel,
             brotli_used: false,
             brotli_supported,
+            #[cfg(feature = "devnet-pq")]
+            verified: Default::default(),
         }
     }
 
@@ -155,6 +160,10 @@ impl BatchReader {
         // Ensure the data is decompressed.
         self.decompress()?;
 
+        #[cfg(feature = "devnet-pq")]
+        if let Some(batch) = self.verified.pop_front() {
+            return Ok(Some(Batch::Single(batch)));
+        }
         if self.cursor >= self.decompressed.len() {
             return Ok(None);
         }
@@ -162,6 +171,16 @@ impl BatchReader {
         // Decompress and RLP decode the batch data, before finally decoding the batch itself.
         let decompressed_reader = &mut self.decompressed.as_slice()[self.cursor..].as_ref();
         let bytes = Bytes::decode(decompressed_reader)?;
+        #[cfg(feature = "devnet-pq")]
+        if bytes.first() == Some(&crate::PqBatch::GROUP) {
+            // A grouped entry seals the channel. Never accept a partial group or trailing entry.
+            if !decompressed_reader.is_empty() {
+                return Err(BatchDecodingError::InvalidPqAggregate.into());
+            }
+            self.verified = crate::PqBatch::decode_group(&bytes, cfg)?;
+            self.cursor = self.decompressed.len();
+            return Ok(self.verified.pop_front().map(Batch::Single));
+        }
         let batch = Batch::decode(&mut bytes.as_ref(), cfg)?;
 
         // Advance the cursor on the reader.

@@ -191,6 +191,9 @@ where
                     debug!(l1_head = %head, "L1 head advanced via source");
                 }
 
+                // A pending proof can finish without a new L1 or L2 block.
+                _ = self.runtime.sleep(Duration::from_millis(5)), if self.pipeline.encoding_pending() => {}
+
                 // Yield once, so other tasks run and the arms above get another look, then
                 // continue encoding.
                 () = tokio::task::yield_now(), if encoding_left => {}

@@ -50,6 +50,56 @@ where
         self.inner.eth_api.send_raw_transaction_sync_timeout()
     }
 
+    #[cfg(feature = "devnet-pq")]
+    async fn send_raw_transaction(&self, tx: Bytes) -> Result<B256, Self::Error> {
+        let detached = base_protocol::PqSidecars::is_transport(&tx);
+        let mut staged = None;
+        let canonical = if detached && self.sequencer_client().is_none() {
+            let input = tx.clone();
+            let verified =
+                tokio::task::spawn_blocking(move || base_protocol::PqSidecars::verify_transport(&input))
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or(EthApiError::InvalidTransactionSignature)?;
+            let was_present = base_protocol::PqSidecars::stage_local(&verified)
+                .ok_or(EthApiError::InvalidTransactionSignature)?;
+            let canonical = verified.canonical().clone();
+            staged = Some((verified, was_present));
+            canonical
+        } else if detached && let Some(client) = self.sequencer_client() {
+            return Ok(client.forward_raw_transaction(&tx).await?);
+        } else {
+            tx
+        };
+        let pooled = match self.recover_raw_pool_transaction(&canonical) {
+            Ok(pooled) => pooled,
+            Err(err) => {
+                if let Some((verified, false)) = staged {
+                    base_protocol::PqSidecars::unstage_local(verified.tx_hash());
+                }
+                return Err(err);
+            }
+        };
+        match self
+            .send_pool_transaction(TransactionOrigin::Local, WithEncoded::new(canonical, pooled))
+            .await
+        {
+            Ok(hash) => {
+                if let Some((verified, _)) = staged {
+                    let _ = base_protocol::PqSidecars::commit_local(&verified);
+                }
+                Ok(hash)
+            }
+            Err(err) => {
+                if let Some((verified, false)) = staged {
+                    base_protocol::PqSidecars::unstage_local(verified.tx_hash());
+                }
+                Err(err)
+            }
+        }
+    }
+
     // Reth decodes and recovers raw RPC transactions into the pool's concrete transaction type
     // before invoking this hook. The original bytes remain available for broadcasting and
     // sequencer forwarding. `eth_sendRawTransaction` supplies a `Local` origin, so preserving

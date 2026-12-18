@@ -450,9 +450,15 @@ impl BootInfo {
         let l2_schedule_timestamp = rollup_config.l2_block_timestamp(schedule_l2_block_number);
         let l2_claim_timestamp = rollup_config.l2_block_timestamp(l2_claim_block);
 
-        // Zenith is not contract-backed, so reject it when active within the proven range and remove
-        // it when it only activates after the claimed block.
+        // The experimental guest only supports the local co-activation with Everest.
+        // Commit to that choice separately from the contract-backed schedule below.
         match rollup_config.upgrades.base.zenith {
+            #[cfg(feature = "devnet-pq")]
+            Some(time)
+                if chain_id == base_common_consensus::PqAuth::CHAIN
+                    && rollup_config.l2_chain_id.id() == chain_id
+                    && rollup_config.upgrades.base.everest == Some(time)
+                    && time <= l2_schedule_timestamp => {}
             Some(zenith_time) if zenith_time <= l2_claim_timestamp => {
                 return Err(OracleProviderError::UncommittedZenithUpgrade);
             }
@@ -461,6 +467,15 @@ impl BootInfo {
         }
 
         let schedule_id = ScheduleId::pin(&mut rollup_config, l2_schedule_timestamp);
+
+        #[cfg(feature = "devnet-pq")]
+        let schedule_id = rollup_config.upgrades.base.zenith.map_or(schedule_id, |time| {
+            let mut hash = alloy_primitives::Keccak256::new();
+            hash.update(b"base-devnet-pq-0x7b");
+            hash.update(schedule_id);
+            hash.update(time.to_be_bytes());
+            hash.finalize()
+        });
 
         // Only a pinned Beryl schedule requires its trusted built-in admin.
         if activation_admin_address.is_none() && rollup_config.upgrades.base.beryl.is_some() {
@@ -867,6 +882,27 @@ mod tests {
             err,
             OracleProviderError::L2ClaimBeforeGenesis { claim_block: 100, genesis_block: 101 }
         ));
+    }
+
+    #[cfg(feature = "devnet-pq")]
+    #[tokio::test]
+    async fn devnet_zenith_is_bound_to_the_schedule() {
+        let mut cfg = BaseChainConfig::MAINNET.rollup_config();
+        let time = cfg.genesis.l2_time;
+        cfg.upgrades.base.everest = Some(time);
+        cfg.upgrades.base.zenith = None;
+        let mut oracle = MockOracle::new();
+        oracle.insert(L1_HEAD_KEY, B256::repeat_byte(0x11).to_vec());
+        oracle.insert(L2_OUTPUT_ROOT_KEY, B256::repeat_byte(0x22).to_vec());
+        oracle.insert(L2_CLAIM_KEY, B256::repeat_byte(0x33).to_vec());
+        oracle.insert(L2_CLAIM_BLOCK_NUMBER_KEY, 100u64.to_be_bytes().to_vec());
+        oracle.insert_rollup_config(DEVNET_CHAIN_ID, &cfg);
+        let ordinary = BootInfo::load(&oracle).await.unwrap();
+        cfg.upgrades.base.zenith = Some(time);
+        oracle.insert_rollup_config(DEVNET_CHAIN_ID, &cfg);
+        let compact = BootInfo::load(&oracle).await.unwrap();
+        assert_ne!(ordinary.schedule_id, compact.schedule_id);
+        assert_eq!(compact.rollup_config.upgrades.base.zenith, Some(time));
     }
 
     #[tokio::test]

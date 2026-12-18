@@ -45,10 +45,12 @@ tracing.workspace = true
 reqwest = { workspace = true, default-features = true, features = ["json"] }
 
 [dev-dependencies]
+rkyv.workspace = true
 tower.workspace = true
 alloy-json-rpc.workspace = true
 alloy-rpc-client.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

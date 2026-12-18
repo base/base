@@ -2,6 +2,7 @@
 
 use std::{future::Future, sync::Arc, task::Poll, time::Duration};
 
+use alloy_primitives::{B256, Bytes};
 use alloy_provider::{Provider, ProviderBuilder, ProviderLayer, RootProvider};
 use backon::Retryable;
 use base_balance_monitor::BalanceMonitorLayer;
@@ -544,8 +545,40 @@ impl BatcherService {
             safe_l2,
             self.config.poll_interval,
         );
-        let encoder =
+        let mut encoder =
             BatchEncoder::new(Arc::clone(&rollup_config), self.config.encoder_config.clone())?;
+        let runtime_handle = tokio::runtime::Handle::current();
+        let timeout = self.config.network_timeout;
+        encoder.set_sidecar_source(Arc::new(move |hashes| {
+            // Called only on the dedicated channel worker, never inside the async driver.
+            runtime_handle.block_on(async {
+                let requests = stream::iter(hashes)
+                    .map(|hash| {
+                        let provider = &l2_provider;
+                        async move {
+                            let request =
+                                provider.client().request::<_, Option<Vec<(B256, Bytes)>>>(
+                                    "eth_getPqSidecarsByBlockHash",
+                                    (hash,),
+                                );
+                            match tokio::time::timeout(timeout, request).await {
+                                Ok(Ok(Some(records))) => Some(records),
+                                _ => {
+                                    warn!(block_hash = %hash, "PQ sidecars unavailable");
+                                    None
+                                }
+                            }
+                        }
+                    })
+                    .buffered(32);
+                futures::pin_mut!(requests);
+                let mut records = Vec::new();
+                while let Some(block) = requests.next().await {
+                    records.extend(block?);
+                }
+                Some(records)
+            })
+        }));
 
         let throttle = DaThrottle::new(self.config.throttle_controller());
 

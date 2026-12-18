@@ -18,7 +18,6 @@ tracing = { workspace = true, features = ["std"] }
 base-comp = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 alloy-eips = { workspace = true, features = ["std"] }
-base-protocol = { workspace = true, features = ["std"] }
 derive_more = { workspace = true, features = ["debug"] }
 base-common-flz = { workspace = true, features = ["std"] }
 base-common-blobs = { workspace = true, features = ["std"] }
@@ -26,9 +25,11 @@ alloy-primitives = { workspace = true, features = ["std"] }
 rand = { workspace = true, features = ["std", "small_rng"] }
 base-common-genesis = { workspace = true, features = ["std"] }
 base-common-consensus = { workspace = true, features = ["std"] }
+base-protocol = { workspace = true, features = ["std", "devnet-pq"] }
 clap = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
+lean_sphincs.workspace = true
 rstest.workspace = true
 serde_json.workspace = true
 base-common-rpc-types.workspace = true

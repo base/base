@@ -48,6 +48,7 @@ getrandom = { version = "0.2", features = ["custom"] }
 alloy-rpc-types-engine.workspace = true
 
 [features]
+devnet-pq = [ "base-protocol/devnet-pq", "base-common-evm2/devnet-pq" ]
 std = [
 	"alloy-consensus/std",
 	"alloy-eips/std",

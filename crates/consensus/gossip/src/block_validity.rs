@@ -12,7 +12,7 @@ use base_common_rpc_types_engine::{
 use base_protocol::{BaseTimeScheduleError, BaseTimeUpdateTx};
 use libp2p::gossipsub::MessageAcceptance;
 
-use super::BlockHandler;
+use super::{BlockAuth, BlockHandler};
 use crate::Metrics;
 
 /// Error that can occur when validating a block.
@@ -117,6 +117,15 @@ impl BlockHandler {
         &mut self,
         envelope: &NetworkPayloadEnvelope,
     ) -> Result<(), BlockInvalidError> {
+        self.block_valid_with_auth(envelope, BlockAuth::None)
+    }
+
+    /// Check attachments after authenticating the block, but before recording it as seen.
+    pub fn block_valid_with_auth(
+        &mut self,
+        envelope: &NetworkPayloadEnvelope,
+        auth: BlockAuth<'_>,
+    ) -> Result<(), BlockInvalidError> {
         // Record total validation attempts
         Metrics::block_validation_total().increment(1);
 
@@ -131,7 +140,7 @@ impl BlockHandler {
 
         let validation_result =
             base_metrics::time!(Metrics::block_validation_duration_seconds(), {
-                self.validate_block_internal(envelope)
+                self.validate_block_internal(envelope, auth)
             });
 
         // Record success/failure metrics
@@ -168,6 +177,7 @@ impl BlockHandler {
     fn validate_block_internal(
         &mut self,
         envelope: &NetworkPayloadEnvelope,
+        auth: BlockAuth<'_>,
     ) -> Result<(), BlockInvalidError> {
         let current_timestamp =
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
@@ -244,6 +254,31 @@ impl BlockHandler {
                     block_hash: envelope.payload.block_hash(),
                 });
             }
+        }
+
+        #[cfg(feature = "devnet-pq")]
+        if self.pq_enabled() && self.rollup_config.is_zenith_active(envelope.payload.timestamp()) {
+            let txs = envelope
+                .payload
+                .transactions()
+                .iter()
+                .filter_map(|raw| base_protocol::PqBatch::transaction(raw))
+                .collect::<Vec<_>>();
+            let valid = match auth {
+                BlockAuth::None => txs.is_empty(),
+                BlockAuth::Sigs(records) => {
+                    !txs.is_empty() && base_protocol::PqSidecars::receive(&txs, records).is_some()
+                }
+            };
+            if !valid {
+                return Err(BlockInvalidError::Signature);
+            }
+        } else if !matches!(auth, BlockAuth::None) {
+            return Err(BlockInvalidError::Signature);
+        }
+        #[cfg(not(feature = "devnet-pq"))]
+        if !matches!(auth, BlockAuth::None) {
+            return Err(BlockInvalidError::Signature);
         }
 
         self.seen_hashes

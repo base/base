@@ -60,6 +60,7 @@ tokio = { workspace = true, features = ["full"] }
 alloy-eips = { workspace = true, features = ["kzg"] }
 
 [features]
+devnet-pq = [ "base-proof-executor/devnet-pq" ]
 std = [
 	"alloy-consensus/std",
 	"alloy-eips/kzg",

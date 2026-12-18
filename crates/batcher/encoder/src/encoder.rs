@@ -17,9 +17,10 @@ use crate::{
 
 /// The batcher encoding pipeline state machine.
 ///
-/// Transforms L2 blocks into calldata or blob L1 submissions. No async, no I/O.
+/// Transforms L2 blocks into calldata or blob L1 submissions. PQ channels delegate witness reads and proving to a worker.
 /// The caller drives the encoder synchronously via the [`BatchPipeline`] trait.
 pub struct BatchEncoder {
+    sidecars: Option<crate::SidecarSource>,
     /// The rollup configuration.
     rollup_config: Arc<RollupConfig>,
     /// Encoder-specific configuration.
@@ -76,6 +77,7 @@ impl BatchEncoder {
         Ok(Self {
             rollup_config,
             config,
+            sidecars: None,
             l1_head: 0,
             blocks: VecDeque::new(),
             block_cursor: 0,
@@ -89,6 +91,11 @@ impl BatchEncoder {
         })
     }
 
+    /// Fetch detached signatures by block hash only when a PQ group closes.
+    pub fn set_sidecar_source(&mut self, source: crate::SidecarSource) {
+        self.sidecars = Some(source);
+    }
+
     /// Steps until idle, flushes the writable channel, and drains all ready submissions.
     ///
     /// # Errors
@@ -98,6 +105,7 @@ impl BatchEncoder {
     pub fn encode_and_drain(&mut self) -> Result<Vec<BatchSubmission>, StepError> {
         loop {
             match self.step()? {
+                StepResult::Idle if self.encoding_pending() => self.flush_channels()?,
                 StepResult::Idle => break,
                 StepResult::BlockEncoded | StepResult::ChannelClosed => {}
             }
@@ -113,21 +121,36 @@ impl BatchEncoder {
         Ok(submissions)
     }
 
-    /// Close the writable channel.
-    fn close_current_channel(&mut self, close_reason: ChannelCloseReason) -> Result<(), StepError> {
-        let Some(channel) = self.channels.back_mut().filter(|channel| channel.is_open()) else {
-            return Ok(());
+    /// Maximum number of channels concurrently fetching sidecars or proving.
+    const MAX_PROVING_CHANNELS: usize = 2;
+
+    fn proving_channels(&self) -> usize {
+        self.channels.iter().filter(|channel| channel.proving()).count()
+    }
+
+    /// Finalize the oldest proving channel once its worker completes, preserving FIFO order.
+    fn finish_proving_channel(&mut self) -> Result<bool, StepError> {
+        let Some(idx) = self.channels.iter().position(Channel::proving) else {
+            return Ok(false);
         };
+        let Some(reason) = self.channels[idx].finish_proof(false)? else {
+            return Ok(false);
+        };
+        self.finalize_channel_at(idx, reason)?;
+        Ok(true)
+    }
 
-        if channel.is_empty() {
-            return Ok(());
-        }
-
-        let input_bytes = channel.input_bytes();
+    fn finalize_channel_at(
+        &mut self,
+        idx: usize,
+        close_reason: ChannelCloseReason,
+    ) -> Result<(), StepError> {
+        let channel = &mut self.channels[idx];
         let opened_l1_block = channel.opened_l1_block();
         let blocks_added = channel.blocks_added();
         let channel_id = channel.id();
         channel.close()?;
+        let input_bytes = channel.input_bytes();
 
         let frames_emitted = channel.frame_count();
         let duration_blocks = self.l1_head.saturating_sub(opened_l1_block);
@@ -159,6 +182,22 @@ impl BatchEncoder {
         Ok(())
     }
 
+    /// Close the writable channel.
+    fn close_current_channel(&mut self, close_reason: ChannelCloseReason) -> Result<(), StepError> {
+        let Some(idx) = self.channels.len().checked_sub(1) else {
+            return Ok(());
+        };
+        if !self.channels[idx].is_accepting() || self.channels[idx].is_empty() {
+            return Ok(());
+        }
+
+        if close_reason != ChannelCloseReason::Flush && self.channels[idx].start_proof(close_reason)?
+        {
+            return Ok(());
+        }
+        self.finalize_channel_at(idx, close_reason)
+    }
+
     /// Store a fatal encoding error so the next [`BatchPipeline::step`] reports it.
     fn defer_step_error(&mut self, error: StepError, operation: &'static str) {
         warn!(
@@ -184,7 +223,7 @@ impl BatchEncoder {
     fn open_new_channel(&mut self, block_start: usize) {
         let mut id = ChannelId::default();
         self.rng.fill_bytes(&mut id);
-        let channel = Channel::new(
+        let mut channel = Channel::new(
             id,
             Arc::clone(&self.rollup_config),
             &self.config,
@@ -199,6 +238,9 @@ impl BatchEncoder {
             "opened new channel"
         );
         BatcherMetrics::channel_opened_total().increment(1);
+        if let Some(source) = &self.sidecars {
+            channel.set_sidecar_source(Arc::clone(source));
+        }
         self.channels.push_back(channel);
     }
 
@@ -211,7 +253,7 @@ impl BatchEncoder {
         let should_close = self
             .channels
             .back()
-            .is_some_and(|channel| channel.is_open() && channel.deadline_due(self.l1_head));
+            .is_some_and(|channel| channel.is_accepting() && channel.deadline_due(self.l1_head));
 
         if should_close {
             debug!(l1_head = %self.l1_head, "channel timed out, closing");
@@ -420,6 +462,14 @@ impl BatchEncoder {
 
     /// Closes the writable tail and makes retained partial channel output eligible for framing.
     fn flush_channels(&mut self) -> Result<(), StepError> {
+        for idx in 0..self.channels.len() {
+            if self.channels[idx].proving() {
+                let reason = self.channels[idx]
+                    .finish_proof(true)?
+                    .unwrap_or(ChannelCloseReason::Flush);
+                self.finalize_channel_at(idx, reason)?;
+            }
+        }
         self.close_current_channel(ChannelCloseReason::Flush)?;
         for channel in &mut self.channels {
             channel.release_at(self.l1_head);
@@ -450,12 +500,19 @@ impl BatchPipeline for BatchEncoder {
         Ok(())
     }
 
+    fn encoding_pending(&self) -> bool {
+        self.channels.iter().any(Channel::proving)
+    }
+
     fn step(&mut self) -> Result<StepResult, StepError> {
-        // One transition: deferred error, timeout close, or one queued block.
+        // One transition: deferred error, completed proof, timeout close, or one queued block.
         if let Some(error) = self.deferred_step_error.take() {
             return Err(error);
         }
 
+        if self.finish_proving_channel()? {
+            return Ok(StepResult::ChannelClosed);
+        }
         if self.check_channel_timeout()? {
             return Ok(StepResult::ChannelClosed);
         }
@@ -471,12 +528,19 @@ impl BatchPipeline for BatchEncoder {
         let single_batch = BatchComposer::block_to_single_batch(buffered.block())
             .map_err(|source| StepError::CompositionFailed { cursor: self.block_cursor, source })?;
 
-        if !self.channels.back().is_some_and(Channel::is_open) {
+        if !self.channels.back().is_some_and(Channel::is_accepting) {
+            if self.proving_channels() >= Self::MAX_PROVING_CHANNELS {
+                return Ok(StepResult::Idle);
+            }
             self.open_new_channel(self.block_cursor);
         }
 
         let channel = self.channels.back_mut().expect("channel exists after open_new_channel");
-        let outcome = channel.add_batch(&single_batch, block_da_backlog_bytes)?;
+        let outcome = channel.add_batch(
+            &single_batch,
+            || self.blocks[self.block_cursor].block().header.hash_slow(),
+            block_da_backlog_bytes,
+        )?;
 
         match outcome {
             accepted @ (ChannelAddOutcome::Accepted | ChannelAddOutcome::TargetReached) => {

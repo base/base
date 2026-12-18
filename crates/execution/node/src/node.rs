@@ -21,6 +21,8 @@ use base_execution_payload_builder::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, PayloadPrimitives, RejectionCache,
     config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig, ResourceMeteringConfig},
 };
+#[cfg(feature = "devnet-pq")]
+use base_execution_rpc::{PqSidecarAdminServer, PqSidecarApiServer, PqSidecarRpc};
 use base_execution_rpc::{
     config::{BaseEthConfigApiServer, BaseEthConfigHandler},
     eth::BaseEthApiBuilder,
@@ -536,6 +538,14 @@ where
         ctx: reth_node_api::AddOnsContext<'_, N>,
     ) -> eyre::Result<Self::Handle> {
         let Self { rpc_add_ons, da_config, gas_limit_config } = self;
+        #[cfg(feature = "devnet-pq")]
+        let sidecars = if ctx.config.chain.chain().id() == base_protocol::PqBatch::CHAIN {
+            base_protocol::PqSidecars::init(ctx.config.datadir().data_dir())?;
+            ctx.node.task_executor().spawn_task(PqSidecarRpc::prune(ctx.node.provider().clone()));
+            Some(PqSidecarRpc(ctx.node.provider().clone()))
+        } else {
+            None
+        };
         let eth_config =
             BaseEthConfigHandler::new(ctx.node.provider().clone(), ctx.node.evm_config().clone());
 
@@ -559,6 +569,17 @@ where
                     container;
 
                 modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
+                #[cfg(feature = "devnet-pq")]
+                if let Some(sidecars) = sidecars {
+                    modules.merge_if_module_configured(
+                        RethRpcModule::Admin,
+                        PqSidecarAdminServer::into_rpc(sidecars.clone()),
+                    )?;
+                    modules.merge_if_module_configured(
+                        RethRpcModule::Eth,
+                        PqSidecarApiServer::into_rpc(sidecars),
+                    )?;
+                }
 
                 debug!(target: "reth::cli", "Installing debug payload witness rpc endpoint");
                 modules.merge_if_module_configured(RethRpcModule::Debug, debug_ext.into_rpc())?;

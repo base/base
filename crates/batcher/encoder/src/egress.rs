@@ -331,7 +331,7 @@ mod tests {
             timestamp: 0,
             transactions: vec![Bytes::from(transaction)],
         };
-        let outcome = channel.add_batch(&batch, transaction_len as u64).unwrap();
+        let outcome = channel.add_batch(&batch, Default::default, transaction_len as u64).unwrap();
         assert_eq!(outcome, ChannelAddOutcome::Accepted);
     }
 

@@ -1,13 +1,21 @@
 //! One derivation channel and its admission / close types.
 
-use std::{collections::VecDeque, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::VecDeque,
+    num::NonZeroUsize,
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
 
-use alloy_primitives::Bytes;
+use alloy_primitives::{B256, Bytes};
 use alloy_rlp::Encodable;
+use base_common_consensus::PqAuth;
 use base_common_genesis::RollupConfig;
 use base_comp::CompressionStream;
 use base_protocol::{
-    BLOB_DERIVATION_PREFIX_SIZE, BLOB_MAX_DATA_SIZE, BatchType, ChannelId, Frame, SingleBatch,
+    BLOB_DERIVATION_PREFIX_SIZE, BLOB_MAX_DATA_SIZE, BatchType, ChannelId, Frame, PqBatch,
+    SingleBatch,
 };
 
 use crate::{BatcherMetrics, CompressionError, EncoderConfig, EncoderConfigError};
@@ -26,6 +34,9 @@ pub enum ChannelAddOutcome {
 /// Hard derivation limit preventing one batch from joining a channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ChannelLimit {
+    /// Adding another whole block would exceed the aggregate verification bound.
+    #[error("too many compact claims or blocks for one aggregate")]
+    Aggregate,
     /// Uncompressed channel RLP bytes exceed the fork-specific decoder limit.
     #[error("channel RLP requires {required} bytes, maximum is {maximum}")]
     RlpBytes {
@@ -80,6 +91,9 @@ impl ChannelCloseReason {
 /// Error returned by a channel state transition.
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelError {
+    /// A detached claim must not be published without an aggregate.
+    #[error("missing witness or invalid PQ aggregate")]
+    PqAggregate,
     /// Compression failed.
     #[error(transparent)]
     Compression(#[from] CompressionError),
@@ -105,6 +119,17 @@ pub enum ChannelError {
     /// A terminal frame was requested before the closed channel tail was complete.
     #[error("terminal frame does not consume the complete closed channel tail")]
     InvalidTerminalTransition,
+}
+
+/// Fetch ordered sidecars for the requested PQ-bearing block hashes on the proof worker.
+pub type SidecarSource = Arc<dyn Fn(Vec<B256>) -> Option<Vec<(B256, Bytes)>> + Send + Sync>;
+
+/// In-flight proof for a frozen channel suffix. Dropping the receiver discards stale results.
+#[derive(Debug)]
+pub struct ChannelProof {
+    reason: ChannelCloseReason,
+    started: Instant,
+    result: mpsc::Receiver<Option<Vec<u8>>>,
 }
 
 /// One encoding channel, from first batch until the safe head covers it.
@@ -134,6 +159,16 @@ pub struct Channel {
     /// Reused buffer for one encoded `SingleBatch` wire value.
     #[debug(skip)]
     candidate_scratch: Vec<u8>,
+    /// Ordered suffix starting at the first detached transaction.
+    #[debug(skip)]
+    group: Vec<SingleBatch>,
+    #[debug(skip)]
+    sidecars: Option<SidecarSource>,
+    hashes: Vec<B256>,
+    claims: usize,
+    group_bytes: usize,
+    #[debug(skip)]
+    proving: Option<ChannelProof>,
     /// Index of the first buffered L2 block encoded into the channel.
     block_start: usize,
     /// Number of buffered L2 blocks encoded into the channel.
@@ -187,6 +222,12 @@ impl Channel {
             compressed_size_target: config.compressed_size_target,
             input_bytes: 0,
             candidate_scratch: Vec::new(),
+            group: Vec::new(),
+            claims: 0,
+            hashes: Vec::new(),
+            sidecars: None,
+            group_bytes: 0,
+            proving: None,
             block_start,
             blocks_added: 0,
             da_backlog_bytes: 0,
@@ -290,10 +331,16 @@ impl Channel {
         self.next_frame_number
     }
 
+    /// Use the sequencer RPC (or an injected test source) for detached signatures.
+    pub fn set_sidecar_source(&mut self, source: SidecarSource) {
+        self.sidecars = Some(source);
+    }
+
     /// Append `batch` if hard limits hold; otherwise reject without mutating the stream.
     pub fn add_batch(
         &mut self,
         batch: &SingleBatch,
+        block_hash: impl FnOnce() -> B256,
         da_backlog_bytes: u64,
     ) -> Result<ChannelAddOutcome, ChannelError> {
         let max_channel_bytes = self.rollup_config.max_rlp_bytes_per_channel(batch.timestamp);
@@ -302,15 +349,29 @@ impl Channel {
             return Err(ChannelError::Closed);
         };
 
-        // Wire form of one Single batch: RLP string header, type byte, payload.
-        self.candidate_scratch.clear();
-        batch.rlp_header().encode(&mut self.candidate_scratch);
-        self.candidate_scratch.push(BatchType::Single as u8);
-        batch.encode(&mut self.candidate_scratch);
-
-        // Reject on the cumulative RLP limit first. Every projection below then
-        // starts from an input size the protocol bounds well inside memory.
-        let next_input_bytes = self.input_bytes.saturating_add(self.candidate_scratch.len() as u64);
+        // Reserve the largest possible proof once, without committing any suffix bytes.
+        let claims = {
+            if self.proving.is_some() {
+                return Err(ChannelError::Closed);
+            }
+            let txs = PqBatch::transactions(batch, &self.rollup_config)
+                .map_err(|_| ChannelError::PqAggregate)?;
+            let count = PqBatch::count(&txs);
+            if self.claims + count > PqAuth::MAX || self.group.len() == PqBatch::MAX_BLOCKS {
+                return Ok(ChannelAddOutcome::Rejected(ChannelLimit::Aggregate));
+            }
+            self.claims + count
+        };
+        let header = batch.rlp_header();
+        let wire_len = header.length() + header.payload_length;
+        let next_input_bytes = self.input_bytes.saturating_add(wire_len as u64);
+        let next_input_bytes = if claims > 0 {
+            self.input_bytes.saturating_add(
+                (self.group_bytes + header.payload_length - 1 + PqBatch::MAX_OVERHEAD) as u64,
+            )
+        } else {
+            next_input_bytes
+        };
         if next_input_bytes > max_channel_bytes {
             return Ok(ChannelAddOutcome::Rejected(ChannelLimit::RlpBytes {
                 required: next_input_bytes,
@@ -347,6 +408,34 @@ impl Channel {
             }));
         }
 
+        if claims > 0 {
+            let target = Self::TARGET_CLAIMS;
+            self.group_bytes += header.payload_length - 1;
+            self.group.push(batch.clone());
+            if self.claims != claims {
+                self.hashes.push(block_hash());
+            }
+            self.claims = claims;
+            self.blocks_added += 1;
+            self.da_backlog_bytes += da_backlog_bytes;
+            return Ok(
+                if claims >= target
+                    || self.group.len() == PqBatch::MAX_BLOCKS
+                    || self
+                        .compressed_size_target
+                        .is_some_and(|target| compressor.output_size() + self.group_bytes >= target)
+                {
+                    ChannelAddOutcome::TargetReached
+                } else {
+                    ChannelAddOutcome::Accepted
+                },
+            );
+        }
+
+        self.candidate_scratch.clear();
+        header.encode(&mut self.candidate_scratch);
+        self.candidate_scratch.push(BatchType::Single as u8);
+        batch.encode(&mut self.candidate_scratch);
         // Commit once. Newly stable bytes go into the FIFO.
         let output = compressor.append(&self.candidate_scratch)?;
         let total_output = compressor.output_size();
@@ -363,8 +452,86 @@ impl Channel {
         }
     }
 
+    /// Whether the channel tail is frozen pending a proof.
+    pub const fn proving(&self) -> bool {
+        self.proving.is_some()
+    }
+
+    /// Soft target of detached PQ claims per channel before starting aggregate proving.
+    pub const TARGET_CLAIMS: usize = 2048;
+
+    /// Whether the channel is open and still accepting new batches.
+    pub const fn is_accepting(&self) -> bool {
+        self.compressor.is_some() && self.proving.is_none()
+    }
+
+    /// Freeze the suffix and move the witness reads and proving off the driver thread.
+    /// The result belongs to this channel only: reset/reorg drops its receiver.
+    pub fn start_proof(&mut self, reason: ChannelCloseReason) -> Result<bool, ChannelError> {
+        if self.group.is_empty() {
+            return Ok(false);
+        }
+        let batches = std::mem::take(&mut self.group);
+        let source = self.sidecars.take();
+        let hashes = std::mem::take(&mut self.hashes);
+        let count = self.claims;
+        let cfg = Arc::clone(&self.rollup_config);
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("pq-channel".into())
+            .spawn(move || {
+                let result = source.and_then(|fetch| fetch(hashes)).and_then(|records| {
+                    let transactions = records.len();
+                    if transactions > count {
+                        return None;
+                    }
+                    let mut records =
+                        records.into_iter().collect::<std::collections::HashMap<_, _>>();
+                    if records.len() != transactions {
+                        return None;
+                    }
+                    let mut out = Vec::new();
+                    PqBatch::encode_with(&batches, &cfg, &mut out, |hash| {
+                        records.remove(&hash).map(|bytes| bytes.to_vec())
+                    })
+                    .ok()?;
+                    records.is_empty().then_some(out)
+                });
+                let _ = tx.send(result);
+            })
+            .map_err(|_| ChannelError::PqAggregate)?;
+        self.proving = Some(ChannelProof { reason, started: Instant::now(), result: rx });
+        Ok(true)
+    }
+
+    /// Commit the authenticated suffix once. Only explicit flush waits for the worker.
+    pub fn finish_proof(&mut self, wait: bool) -> Result<Option<ChannelCloseReason>, ChannelError> {
+        const TIMEOUT: Duration = Duration::from_secs(180);
+        let Some(job) = &self.proving else { return Ok(None) };
+        let remaining =
+            TIMEOUT.checked_sub(job.started.elapsed()).ok_or(ChannelError::PqAggregate)?;
+        let entry = if wait {
+            job.result.recv_timeout(remaining).map_err(|_| ChannelError::PqAggregate)?
+        } else {
+            match job.result.try_recv() {
+                Ok(entry) => entry,
+                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(ChannelError::PqAggregate),
+            }
+        }
+        .ok_or(ChannelError::PqAggregate)?;
+        let reason = job.reason;
+        let output = self.compressor.as_mut().ok_or(ChannelError::Closed)?.append(&entry)?;
+        self.push_output(output);
+        self.input_bytes += entry.len() as u64;
+        self.proving = None;
+        Ok(Some(reason))
+    }
+
     /// Stop accepting batches and finish the compressor.
     pub fn close(&mut self) -> Result<(), ChannelError> {
+        self.start_proof(ChannelCloseReason::Flush)?;
+        self.finish_proof(true)?;
         let Some(compressor) = self.compressor.take() else {
             return Ok(());
         };
@@ -553,7 +720,7 @@ mod tests {
         channel.input_bytes = maximum - 100_000;
 
         let ChannelAddOutcome::Rejected(ChannelLimit::AssembledBytes { maximum: limit, .. }) =
-            channel.add_batch(&batch(1), 1).unwrap()
+            channel.add_batch(&batch(1), Default::default, 1).unwrap()
         else {
             panic!("the batch must be rejected on the assembled size limit");
         };
@@ -583,7 +750,7 @@ mod tests {
         let mut last_batch_start;
         loop {
             let batch = transfer_batch(&mut state, block_len);
-            let outcome = channel.add_batch(&batch, 1).unwrap();
+            let outcome = channel.add_batch(&batch, Default::default, 1).unwrap();
             last_batch_start = input.len();
             batch.rlp_header().encode(&mut input);
             input.push(BatchType::Single as u8);

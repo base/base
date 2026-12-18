@@ -59,7 +59,7 @@ mod event;
 pub use event::Event;
 
 mod handler;
-pub use handler::{BlockHandler, Handler};
+pub use handler::{BlockAuth, BlockHandler, Handler};
 
 mod driver;
 #[cfg(test)]
