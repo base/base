@@ -6,8 +6,7 @@
 #[path = "../../../txpool/benches/support/pool.rs"]
 mod pool;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
