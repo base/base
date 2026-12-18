@@ -15,7 +15,7 @@ use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
     L1Block, TxBaseSimulation, TxBaseSimulationMode,
 };
-use base_common_genesis::BaseUpgrade;
+use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_common_l1_fees::L1FeeParams;
 use evm2::{
     Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError,
@@ -53,81 +53,114 @@ fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
 
 #[test]
 fn executes_block_of_deposit_then_standard_tx() {
-    let spec = BaseSpecId::new(BaseUpgrade::Ecotone);
-    let mut db = InMemoryDB::default();
-    db.insert_account_info(
-        &SENDER,
-        evm2::AccountInfo { balance: U256::from(10u128.pow(18)), nonce: 0, ..Default::default() },
-    );
-    let block = BlockEnv::<BaseEvmTypes> {
-        beneficiary: COINBASE,
-        basefee: U256::from(500),
-        ext: L1FeeParams {
-            l1_base_fee: U256::from(1_000_000_000u64),
-            l1_base_fee_scalar: U256::from(1_000u64),
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        let spec = BaseSpecId::new(upgrade);
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            evm2::AccountInfo {
+                balance: U256::from(10u128.pow(18)),
+                nonce: 0,
+                ..Default::default()
+            },
+        );
+        let block = BlockEnv::<BaseEvmTypes> {
+            beneficiary: COINBASE,
+            basefee: U256::from(500),
+            gas_limit: U256::from(1_000_000u64),
+            ext: L1FeeParams {
+                l1_base_fee: U256::from(1_000_000_000u64),
+                l1_fee_overhead: Some(U256::from(188u64)),
+                l1_base_fee_scalar: U256::from(1_000u64),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    let evm =
-        Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
-            .with_ext(preloaded_l1_fee_params(&block));
-    let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
+        };
+        let evm = Evm::new(
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            Precompiles::base(spec.into()),
+        )
+        .with_ext(preloaded_l1_fee_params(&block));
+        let mut executor = BaseBlockExecutor::new(evm, BaseBlockExecutionCtx::default());
 
-    // A deposit that mints to the sender, then a standard EIP-1559 transfer from the same sender.
-    let deposit = TxDeposit {
-        from: SENDER,
-        to: TxKind::Call(TARGET),
-        mint: 1_000,
-        gas_limit: 100_000,
-        ..Default::default()
-    };
-    executor
-        .execute_transaction(&Recovered::new_unchecked(BaseTxEnvelope::Deposit(deposit), SENDER))
-        .expect("deposit executes");
+        // A deposit that mints to the sender, then a standard EIP-1559 transfer from the same sender.
+        let deposit = TxDeposit {
+            from: SENDER,
+            to: TxKind::Call(TARGET),
+            mint: 1_000,
+            gas_limit: 100_000,
+            ..Default::default()
+        };
+        executor
+            .execute_transaction(&Recovered::new_unchecked(
+                BaseTxEnvelope::Deposit(deposit),
+                SENDER,
+            ))
+            .unwrap_or_else(|e| panic!("deposit executes at {upgrade:?}: {e}"));
 
-    let standard = TxEnvelope::Eip1559(TxEip1559 {
-        chain_id: 1,
-        nonce: 1,
-        gas_limit: 100_000,
-        max_fee_per_gas: 1_000,
-        max_priority_fee_per_gas: 100,
-        to: TxKind::Call(TARGET),
-        value: U256::from(10),
-        input: Bytes::new(),
-        access_list: Default::default(),
-    });
-    let enveloped = Bytes::from(vec![0x02u8; 120]);
-    executor
-        .execute_transaction(&Recovered::new_unchecked(
-            BaseTxEnvelope::standard(standard, enveloped),
-            SENDER,
-        ))
-        .expect("standard tx executes");
+        let standard = TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce: 1,
+            gas_limit: 100_000,
+            max_fee_per_gas: 1_000,
+            max_priority_fee_per_gas: 100,
+            to: TxKind::Call(TARGET),
+            value: U256::from(10),
+            input: Bytes::new(),
+            access_list: Default::default(),
+        });
+        let enveloped = Bytes::from(vec![0x02u8; 120]);
+        executor
+            .execute_transaction(&Recovered::new_unchecked(
+                BaseTxEnvelope::standard(standard, enveloped),
+                SENDER,
+            ))
+            .unwrap_or_else(|e| panic!("standard tx executes at {upgrade:?}: {e}"));
 
-    let (mut evm, result, _block_state) = executor.finish();
+        let (mut evm, result, _block_state) = executor.finish();
 
-    // Two receipts, in order, of the expected variants.
-    assert_eq!(result.receipts.len(), 2);
-    match &result.receipts[0] {
-        BaseReceipt::Deposit(r) => {
-            assert!(r.inner.status.coerce_status(), "deposit succeeded");
-            // Pre-execution sender nonce (0), and Canyon-gated receipt version (Ecotone > Canyon).
-            assert_eq!(r.deposit_nonce, Some(0));
-            assert_eq!(r.deposit_receipt_version, Some(1));
+        // Two receipts, in order, of the expected variants.
+        assert_eq!(result.receipts.len(), 2, "{upgrade:?}");
+        match &result.receipts[0] {
+            BaseReceipt::Deposit(r) => {
+                assert!(r.inner.status.coerce_status(), "deposit succeeded at {upgrade:?}");
+                // Pre-execution sender nonce from Regolith; receipt version from Canyon.
+                let expected_nonce = (upgrade >= BaseUpgrade::Regolith).then_some(0);
+                let expected_version = (upgrade >= BaseUpgrade::Canyon).then_some(1);
+                assert_eq!(r.deposit_nonce, expected_nonce, "deposit_nonce at {upgrade:?}");
+                assert_eq!(
+                    r.deposit_receipt_version, expected_version,
+                    "deposit_receipt_version at {upgrade:?}"
+                );
+            }
+            other => panic!("expected deposit receipt at {upgrade:?}, got {other:?}"),
         }
-        other => panic!("expected deposit receipt, got {other:?}"),
+        assert!(
+            matches!(result.receipts[1], BaseReceipt::Eip1559(_)),
+            "second receipt is EIP-1559 at {upgrade:?}"
+        );
+
+        // Pin exact per-receipt cumulative gas and block gas used across every upgrade:
+        // deposit uses 21,000; standard EOA transfer uses 21,000 pre-Everest and its full
+        // 100,000 gas limit under GasLimitBilling (Everest+).
+        let expected_standard_gas =
+            if upgrade.is_feature_enabled(BaseFeature::GasLimitBilling) { 100_000 } else { 21_000 };
+        assert_eq!(cumulative_gas(&result.receipts[0]), 21_000, "deposit gas at {upgrade:?}");
+        assert_eq!(
+            cumulative_gas(&result.receipts[1]),
+            21_000 + expected_standard_gas,
+            "cumulative gas at {upgrade:?}"
+        );
+        assert_eq!(result.gas_used, 21_000 + expected_standard_gas, "block gas at {upgrade:?}");
+
+        // Both transactions bumped the sender nonce (deposit → 1, standard → 2).
+        assert_eq!(nonce(&mut evm, SENDER), 2, "{upgrade:?}");
+        // The standard transaction's L1 data fee was collected into the vault (the deposit is exempt).
+        assert!(balance(&mut evm, Predeploys::L1_FEE_VAULT) > U256::ZERO, "{upgrade:?}");
     }
-    assert!(matches!(result.receipts[1], BaseReceipt::Eip1559(_)), "second receipt is EIP-1559");
-
-    // Cumulative gas is monotonic and the block gas equals the last receipt's cumulative gas.
-    assert!(cumulative_gas(&result.receipts[0]) < cumulative_gas(&result.receipts[1]));
-    assert_eq!(result.gas_used, cumulative_gas(&result.receipts[1]));
-
-    // Both transactions bumped the sender nonce (deposit → 1, standard → 2).
-    assert_eq!(nonce(&mut evm, SENDER), 2);
-    // The standard transaction's L1 data fee was collected into the vault (the deposit is exempt).
-    assert!(balance(&mut evm, Predeploys::L1_FEE_VAULT) > U256::ZERO);
 }
 
 /// Builds an executor over a block whose gas limit is `block_gas_limit`, with `SENDER` funded.
