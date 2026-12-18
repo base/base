@@ -142,7 +142,8 @@ async fn transfer(
 }
 
 /// A Base transaction from `signer` on chain `chain_id`, at position `nonce_sequence` of nonce
-/// key `nonce_key`, valid until `valid_before` ms (zero for no bound).
+/// key `nonce_key`, valid until `valid_before` ms (zero for no bound), with a max priority fee of
+/// one gwei per gas.
 fn base_tx(
     signer: &PrivateKeySigner,
     chain_id: u64,
@@ -150,13 +151,25 @@ fn base_tx(
     nonce_sequence: u64,
     valid_before: u64,
 ) -> eyre::Result<Recovered<BaseTxEnvelope>> {
+    base_tx_tipping(signer, chain_id, nonce_key, nonce_sequence, valid_before, 1)
+}
+
+/// [`base_tx`] with a max priority fee of `max_priority_fee_per_gas_gwei` gwei per gas.
+fn base_tx_tipping(
+    signer: &PrivateKeySigner,
+    chain_id: u64,
+    nonce_key: U256,
+    nonce_sequence: u64,
+    valid_before: u64,
+    max_priority_fee_per_gas_gwei: u128,
+) -> eyre::Result<Recovered<BaseTxEnvelope>> {
     let tx = TxBase {
         chain_id,
         nonce_key,
         nonce_sequence,
         valid_before,
         max_fee_per_gas: 10 * GWEI,
-        max_priority_fee_per_gas: GWEI,
+        max_priority_fee_per_gas: max_priority_fee_per_gas_gwei * GWEI,
         gas_limit: 200_000,
         calls: vec![vec![Call { to: Address::random(), value: U256::from(1), data: Bytes::new() }]],
         ..TxBase::default()
@@ -1315,6 +1328,61 @@ async fn once_on_nonce_channels_of_one_sender_fill_blocks_independently() -> eyr
     assert!(position(both[0]) < position(gapped), "a channel joins in nonce order");
     assert_eq!(next_nonce(A).await?, U256::from(3));
     assert_eq!(next_nonce(B).await?, U256::from(2));
+    assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
+    Ok(())
+}
+
+/// The nonce channel counterpart of a lane whose first condition a block falsifies then
+/// restores: a better-paying write falsifies the channel head's condition, so it is reparked
+/// and its channel successor waits behind it; a later write of the same block wakes it, and the
+/// channel resumes right after that write, in sequence order, each executed once. The channel
+/// advances by two while the sender's account nonce does not move.
+#[tokio::test]
+async fn once_on_a_channel_whose_head_a_block_falsifies_then_restores_resumes_in_order()
+-> eyre::Result<()> {
+    const CHANNEL: u64 = 1;
+    let node = node_config_with_chain_spec(chain_spec_with_upgrade(BaseUpgrade::Everest));
+    let (instance, _, _) =
+        instance_with(MempoolFlag::On, node, ReplicaApiExtensionConfig::default()).await?;
+    let driver = instance.driver().await?;
+    let provider = driver.provider();
+    let chain_id = provider.get_chain_id().await?;
+    let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let (sender, target) = (&accounts[1], &accounts[2]);
+    let address = sender.address();
+    let funds = provider.get_balance(target.address()).await?;
+    let at_most = ValidityPredicate::Balance {
+        address: target.address(),
+        op: ValidityOperator::LessThanOrEqual,
+        value: funds,
+    };
+    let expiry = validity_expiry(provider.get_block_number().await?);
+    let nonce = provider.get_transaction_count(address).latest().await?;
+    let channel_nonce = || async move {
+        let count: U256 = provider
+            .raw_request("eth_getTransactionCount".into(), (address, "latest", U256::from(CHANNEL)))
+            .await?;
+        eyre::Ok(count)
+    };
+    let head = base_tx_tipping(sender, chain_id, U256::from(CHANNEL), 0, 0, 5)?;
+    let next = base_tx_tipping(sender, chain_id, U256::from(CHANNEL), 1, 0, 5)?;
+    let falsify = transfer(&driver, &accounts[0], 10, target.address(), 1).await;
+    // The target spends value and gas, falling back below what it held when the channel was sent.
+    let restore = transfer(&driver, target, 3, Address::random(), 1).await;
+    let hashes = submit(
+        &driver,
+        vec![
+            (&head, vec![at_most, expiry]),
+            (&next, Vec::new()),
+            (&falsify, Vec::new()),
+            (&restore, Vec::new()),
+        ],
+    )
+    .await?;
+
+    let block = driver.build_new_block().await?;
+    assert_eq!(included(&block, &hashes), [hashes[2], hashes[3], hashes[0], hashes[1]]);
+    assert_eq!(channel_nonce().await?, U256::from(2));
     assert_eq!(provider.get_transaction_count(address).latest().await?, nonce);
     Ok(())
 }

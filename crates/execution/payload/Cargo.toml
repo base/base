@@ -85,6 +85,11 @@ criterion.workspace = true
 tempfile.workspace = true
 iai-callgrind.workspace = true
 
+proptest.workspace = true
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+base-common-l1-fees.workspace = true
+
 [[bench]]
 name = "resource_metering"
 harness = false

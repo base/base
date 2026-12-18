@@ -29,6 +29,16 @@ parking_lot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true, features = ["std"] }
 
+[dev-dependencies]
+proptest.workspace = true
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+base-common-genesis.workspace = true
+base-common-l1-fees.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+serde_json = { workspace = true, features = ["std"] }
+alloy-consensus = { workspace = true, features = ["k256"] }
+
 [features]
 default = [ "metrics" ]
 metrics = [
