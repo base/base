@@ -367,6 +367,10 @@ struct SidecarUsage {
     /// Each sender's live transactions, so a change in the sender's backing
     /// reaches them without scanning the pool.
     sender_hashes: HashMap<Address, HashSet<TxHash>>,
+    /// How many of each sender's live transactions declare a coinbase tip.
+    /// Only their flags depend on the sender's balance and the base fee, so
+    /// senders without one are never re-derived.
+    tipping: HashMap<Address, usize>,
     /// The backing last applied to each sender's transactions.
     applied_backing: HashMap<Address, bool>,
     /// Senders whose applied backing changed since
@@ -383,6 +387,9 @@ impl SidecarUsage {
         *self.sender_costs.entry(sender).or_default() +=
             U512::from(*transaction.transaction.cost());
         self.sender_hashes.entry(sender).or_default().insert(*transaction.hash());
+        if transaction.transaction.coinbase_tip().is_some() {
+            *self.tipping.entry(sender).or_default() += 1;
+        }
     }
 
     fn remove<T: BasePooledTx>(&mut self, transaction: &ValidPoolTransaction<T>) {
@@ -393,6 +400,14 @@ impl SidecarUsage {
         }
         if let Some(hashes) = self.sender_hashes.get_mut(&sender) {
             hashes.remove(transaction.hash());
+        }
+        if transaction.transaction.coinbase_tip().is_some()
+            && let Some(count) = self.tipping.get_mut(&sender)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.tipping.remove(&sender);
+            }
         }
         if let Some(count) = self.per_sender.get_mut(&sender) {
             *count -= 1;
@@ -1488,7 +1503,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Sets the pending block's base fee and moves the candidates whose
     /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none.
     /// The gas a self-paid sender pays before its coinbase tip follows the base
-    /// fee, so every sender's tips are re-derived (`refresh_tip_backing`).
+    /// fee, so the tips of every sender declaring one are re-derived
+    /// (`refresh_tip_backing`).
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
         let previous = std::mem::replace(&mut self.base_fee, base_fee);
         if previous == base_fee {
@@ -1501,7 +1517,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 self.eviction_order.insert(key, to);
             }
         }
-        let senders: Vec<_> = self.usage.per_sender.keys().copied().collect();
+        let senders: Vec<_> = self.usage.tipping.keys().copied().collect();
         for sender in senders {
             self.refresh_tip_backing(sender);
         }
@@ -2680,7 +2696,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// to the base fee, so [`Self::best_transactions`] never has to walk the
     /// pool for it.
     fn refresh_tip_backing(&mut self, sender: Address) {
-        if !self.usage.per_sender.contains_key(&sender) {
+        if !self.usage.tipping.contains_key(&sender) {
+            // Neither flag affects a transaction without a coinbase tip. The
+            // sender's next tip is then a backing change: a run in front of a
+            // lane in another store bids by its tips.
+            self.usage.applied_backing.remove(&sender);
             return;
         }
         let backed = self.usage.tip_backed(&sender);
@@ -4601,6 +4621,41 @@ mod tests {
 
         assert_eq!(evicted_hashes(&mut pool), vec![priority_hash]);
         assert!(pool.contains(&coinbase_hash));
+    }
+
+    #[test]
+    fn only_a_sender_declaring_a_coinbase_tip_is_re_derived() {
+        let mut pool = capped_pool(2);
+        let tipper = signer();
+        pool.insert_validated(
+            valid_pool_transaction(signed_nonce_free_tx(&tipper, 1, 10, 1_000)),
+            0,
+        )
+        .unwrap();
+        pool.apply_balance_updates([(tipper.address(), U256::MAX)]);
+        pool.set_base_fee(10);
+        assert!(pool.usage.tipping.is_empty());
+        assert!(pool.take_backing_changes().is_empty(), "no tip depends on the balance");
+
+        let coinbase = valid_pool_transaction(signed_coinbase_tip_tx(
+            &tipper,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            5_000_000,
+            0,
+            1_000,
+        ));
+        let coinbase_hash = *coinbase.hash();
+        pool.insert_validated(coinbase, 0).unwrap();
+        assert_eq!(pool.usage.tipping.get(&tipper.address()), Some(&1));
+        assert_eq!(
+            pool.take_backing_changes(),
+            HashSet::from_iter([tipper.address()]),
+            "the sender's first tip is a backing change"
+        );
+
+        pool.remove_transactions(&[coinbase_hash]);
+        assert!(pool.usage.tipping.is_empty());
     }
 
     #[test]
