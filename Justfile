@@ -200,7 +200,7 @@ watch-test: build::contracts
 watch-check:
     cargo watch -x "fmt --all -- --check" -x "clippy --all-features --all-targets -- -D warnings" -x test
 
-# Runs all benchmarks (excludes b20_zk_proving, which requires a live local L2/rollup/prover-service stack)
+# Runs all benchmarks
 benches:
     @just bench-proof-mpt
     @just bench-protocol
@@ -237,10 +237,6 @@ bench-execution-trie-witness-reads:
 # Runs execution trie deep history read benchmarks
 bench-execution-trie-deep-history-reads:
     cargo bench -p base-execution-trie --bench deep_history_reads
-
-# Runs the B-20 ZK proving system benchmark (requires a live local L2/rollup/prover-service stack)
-bench-b20-zk-proving:
-    cargo bench -p base-system-tests --bench b20_zk_proving
 
 # Run basectl TUI dashboard
 basectl *args:
