@@ -49,6 +49,10 @@ services:
   base-rpc:
     profiles: !reset []
 
+  prometheus:
+    volumes: !override
+      - ../scripts/devnet/prometheus.anvil-l1.yml:/etc/prometheus/prometheus.yml:ro
+
   # The proof host needs historical trie data and debug_executePayload. Keep that
   # workload on the same proofs-history + follow-mode pair used in production.
   base-proofs:
