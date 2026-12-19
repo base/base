@@ -2451,10 +2451,11 @@ impl ChallengerE2e {
         };
         error.wrap_err(format!(
             "challenger counters at timeout: invalid={} validation_errors={} \
-             nullify_submitted={} nullify_reverted={} challenge_submitted={} \
-             challenge_reverted={} pending_proofs={}",
+             structural_validation_errors={} nullify_submitted={} nullify_reverted={} \
+             challenge_submitted={} challenge_reverted={} pending_proofs={}",
             scrape.sum("base_challenger_games_invalid_total"),
             scrape.sum("base_challenger_validation_errors_total"),
+            scrape.sum("base_challenger_structural_validation_errors_total"),
             scrape.sum("base_challenger_nullify_tx_submitted_total"),
             scrape.label_sum("base_challenger_nullify_tx_outcome_total", "reverted"),
             scrape.sum("base_challenger_challenge_tx_submitted_total"),

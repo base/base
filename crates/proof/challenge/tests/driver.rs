@@ -384,13 +384,19 @@ impl Layer<Registry> for CaptureWarns {
 #[tokio::test]
 async fn test_step_unaligned_and_mismatched_claim_games_are_not_cached_valid() {
     let (l2, factory, root_15, root_20) = finalized_game_mocks(Some(20));
-    for state in [
-        MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state_with_claim(14, root_20) },
-        MockGameState {
-            tee_prover: DEFAULT_TEE_PROVER,
-            intermediate_output_roots: vec![root_15, root_20],
-            ..game_state_with_claim(20, BOGUS_ROOT)
-        },
+    for (state, expected_last_header) in [
+        (
+            MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state_with_claim(14, root_20) },
+            BlockNumberOrTag::Finalized,
+        ),
+        (
+            MockGameState {
+                tee_prover: DEFAULT_TEE_PROVER,
+                intermediate_output_roots: vec![root_15, root_20],
+                ..game_state_with_claim(20, BOGUS_ROOT)
+            },
+            BlockNumberOrTag::Number(20),
+        ),
     ] {
         l2.header_requests.lock().unwrap().clear();
         let warns = Arc::new(Mutex::new(Vec::new()));
@@ -407,16 +413,43 @@ async fn test_step_unaligned_and_mismatched_claim_games_are_not_cached_valid() {
 
         assert!(!driver.valid_games.contains(&addr(0)));
         assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
-        assert_eq!(
-            l2.header_requests.lock().unwrap().last(),
-            Some(&BlockNumberOrTag::Finalized),
-            "structural errors must short-circuit before L2 checkpoint RPCs",
-        );
+        assert_eq!(l2.header_requests.lock().unwrap().last(), Some(&expected_last_header));
         let warns = warns.lock().unwrap();
         assert_eq!(warns.len(), 1, "expected one candidate failure warning, got {warns:?}");
         assert_eq!(warns[0].fields["message"], "failed to process candidate");
         assert_eq!(warns[0].fields["game"], addr(0).to_string());
     }
+}
+
+/// A game whose final intermediate root is wrong is still disputed even when `root_claim` remains
+/// canonical (matching how `challenger-e2e` / `Checkpoint::patch` corrupts CWIA roots on Anvil).
+#[tokio::test]
+async fn test_step_disputes_invalid_final_root_when_claimed_root_is_canonical() {
+    let (l2, factory, root_15, root_20) = finalized_game_mocks(Some(20));
+    let verifier = single_game_verifier(MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state_with_claim(20, root_20)
+    });
+    let zk = succeeded_zk_prover();
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    assert!(!driver.valid_games.contains(&addr(0)));
+    assert_zk_requests(&zk, 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }
 
 /// A valid game is revalidated every poll until its L2 block is finalized, then skipped.
