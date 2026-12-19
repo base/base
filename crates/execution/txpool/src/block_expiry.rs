@@ -57,6 +57,12 @@ impl BlockExpiryIndex {
         expired
     }
 
+    /// Returns whether `last_valid_block` has been reached by `canonical_head`.
+    #[must_use]
+    pub const fn is_expired(&self, last_valid_block: u64, canonical_head: u64) -> bool {
+        last_valid_block <= canonical_head
+    }
+
     /// Returns the number of tracked transactions.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -144,5 +150,17 @@ mod tests {
         assert!(index.drain_expired(u64::MAX - 1).is_empty());
         assert_eq!(index.drain_expired(u64::MAX), vec![hash(1)]);
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn drain_does_not_mark_bounds_above_a_lower_tip_expired() {
+        let mut index = BlockExpiryIndex::new();
+        index.insert(hash(1), 10);
+        assert_eq!(index.drain_expired(10), vec![hash(1)]);
+
+        // After a reorg lowers the canonical tip below the drained block, a bound above the
+        // new tip can still be included in a future block.
+        assert!(!index.is_expired(8, 5));
+        assert!(index.is_expired(5, 5));
     }
 }
