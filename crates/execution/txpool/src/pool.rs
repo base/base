@@ -53,7 +53,7 @@ use crate::{
     DormancyBuild, DormancyWake, DormancyWakes, FeeCaps, GuardLimits, GuardMetrics,
     InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard, OfferRoots,
     ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
-    PredicateContext, StateDiffInvalidation, UnixMillis, ValidityPoolFullReason,
+    PredicateContext, SealedBuild, StateDiffInvalidation, UnixMillis, ValidityPoolFullReason,
     ValidityPoolLimits, ValidityPoolMetrics, ValidityPredicateEvaluation, WokenOffer, WokenRun,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
@@ -103,6 +103,9 @@ pub const WOKEN_OFFER_MIN: usize = 4_096;
 
 /// Transactions one hold of a lane store's write lock removes, a few milliseconds of work.
 pub const REMOVAL_CHUNK: usize = 1_024;
+
+/// Parks or restored eligibilities a build's end applies under one hold of the validity store.
+pub const BUILD_END_CHUNK: usize = 4_096;
 
 /// How long a build waits for the previous build's seal to apply before it starts.
 pub const DORMANCY_SEAL_WAIT: Duration = Duration::from_millis(150);
@@ -2922,49 +2925,65 @@ where
         *self.build_stale.lock() = BuildStale { cleared };
         let (pool, sealing) = (Arc::clone(&self.validity.pool), Arc::clone(&self.sealing));
         let stale = Arc::clone(&self.build_stale);
-        Some(DormancyBuild::new(build, generation, move |sealed| match sealed {
-            // Applying a seal can demote many classifications, so it runs after the payload is
-            // ready rather than before; the next build, and canonical updates, wait for it.
-            Some(sealed) => {
-                sealing.store(true, AtomicOrdering::Release);
-                let (seal, done) = (Arc::clone(&pool), Arc::clone(&sealing));
-                let cleared = std::mem::take(&mut stale.lock().cleared);
-                let applied =
-                    std::thread::Builder::new().name("validity-seal".into()).spawn(move || {
-                        let sealed = seal.write().seal_build(build, sealed);
-                        // A build that closed a gate parks what it found failing, which can be
-                        // tens of thousands: they are made dormant in chunks, so readers of the
-                        // pool wait for one chunk at a time. No build starts until the seal is done.
-                        if let Some((tip, mut parks)) = sealed {
-                            while !parks.is_empty() {
-                                let rest =
-                                    parks.split_off(parks.len().min(VALIDITY_WRITE_CHUNK * 16));
-                                seal.write().park_sealed(tip, parks);
-                                parks = rest;
-                            }
-                        }
-                        let mut validity = seal.write();
-                        validity.restore_eligibility(cleared);
-                        validity.end_seal();
-                        drop(validity);
-                        done.store(false, AtomicOrdering::Release);
-                    });
-                if let Err(error) = applied {
-                    // The seal moved into the failed spawn, so the build is abandoned instead and
-                    // the index keeps its tip; the eligibility it cleared stays cleared, so those
-                    // transactions are evaluated in later builds until reclassified.
-                    warn!(error = %error, "failed to spawn the validity seal thread");
-                    pool.write().abandon_build(build);
-                    sealing.store(false, AtomicOrdering::Release);
-                }
-            }
-            None => {
-                let cleared = std::mem::take(&mut stale.lock().cleared);
-                let mut validity = pool.write();
-                validity.abandon_build(build);
-                validity.restore_eligibility(cleared);
+        Some(DormancyBuild::new(build, generation, move |sealed| {
+            // Ending a build can demote many classifications and restore what it cleared, so it
+            // applies on its own thread after the payload is ready; the next build and canonical
+            // updates wait for it, and the index stays taken until it is done.
+            sealing.store(true, AtomicOrdering::Release);
+            let cleared = std::mem::take(&mut stale.lock().cleared);
+            let end = BuildEnd { pool: Arc::clone(&pool), sealing, build };
+            let applied = std::thread::Builder::new()
+                .name("validity-seal".into())
+                .spawn(move || end.apply(sealed, cleared));
+            if let Err(error) = applied {
+                // The end moved into the failed spawn and was dropped unapplied: the build is
+                // abandoned and the index keeps its tip; the eligibility it cleared stays
+                // cleared, so those transactions are evaluated in later builds until reclassified.
+                warn!(error = %error, "failed to spawn the validity seal thread");
             }
         }))
+    }
+}
+
+/// The end of an owning build, sealed or abandoned, applied off the build's thread. Dropping it,
+/// once applied or because applying panicked or never started, releases the index: the seal ends
+/// and an unsealed build is abandoned, so a failure costs one build its dormancy, not every later
+/// one.
+struct BuildEnd<T: BasePooledTx> {
+    pool: Arc<RwLock<TwoDNoncePool<T>>>,
+    sealing: Arc<AtomicBool>,
+    build: u64,
+}
+
+impl<T: BasePooledTx> BuildEnd<T> {
+    /// Seals the build with `sealed`, making its parks dormant, or leaves it to be abandoned,
+    /// then restores the eligibility it cleared. Parks and restores apply in chunks, so readers
+    /// of the pool wait for one chunk at a time; no build takes the index in between.
+    fn apply(self, sealed: Option<SealedBuild>, mut cleared: Vec<(TxHash, u64)>) {
+        // Bound first, so the write guard is released before the parks take it again.
+        let parks = sealed.and_then(|sealed| self.pool.write().seal_build(self.build, sealed));
+        if let Some((tip, mut parks)) = parks {
+            while !parks.is_empty() {
+                let rest = parks.split_off(parks.len().min(BUILD_END_CHUNK));
+                self.pool.write().park_sealed(tip, parks);
+                parks = rest;
+            }
+        }
+        while !cleared.is_empty() {
+            let rest = cleared.split_off(cleared.len().min(BUILD_END_CHUNK));
+            self.pool.write().restore_eligibility(cleared);
+            cleared = rest;
+        }
+    }
+}
+
+impl<T: BasePooledTx> Drop for BuildEnd<T> {
+    fn drop(&mut self) {
+        let mut validity = self.pool.write();
+        validity.end_seal();
+        validity.abandon_build(self.build);
+        drop(validity);
+        self.sealing.store(false, AtomicOrdering::Release);
     }
 }
 
@@ -10867,6 +10886,7 @@ mod tests {
                 assert!(!eligible(written), "demoted on the new tip");
             } else {
                 drop(build);
+                pool.await_seal();
                 assert!(eligible(written), "the tip did not move");
             }
             assert!(eligible(other));
@@ -10963,6 +10983,7 @@ mod tests {
             assert!(!is_eligible(&pool, &root), "cleared by the write");
             add(&pool, gated(signed_1559(&signer, 1), slot_is_zero())).await;
             drop(build);
+            pool.await_seal();
             assert!(is_eligible(&pool, &root), "restored");
 
             let build = begin(&pool, 2);
@@ -10991,6 +11012,35 @@ mod tests {
             let validity = pool.validity.pool.read();
             assert!(validity.is_pending_root(&readmitted), "the readmission was woken");
             assert!(!validity.is_pending_root(&first), "the first admission was not");
+        }
+
+        /// A build end that panics while applying still releases the index, so the next build
+        /// neither waits for it nor loses dormancy.
+        #[tokio::test]
+        async fn a_panicking_build_end_still_releases_the_index() {
+            let (pool, _client) = build_integration_pool();
+            seal(&pool, 1, &[]);
+            let build = begin(&pool, 2);
+            let id = build.id();
+            // Keeps the index taken without ending the build, as a seal thread would.
+            std::mem::forget(build);
+            pool.sealing.store(true, AtomicOrdering::Release);
+            let end = BuildEnd {
+                pool: Arc::clone(&pool.validity.pool),
+                sealing: Arc::clone(&pool.sealing),
+                build: id,
+            };
+            let applied = std::thread::spawn(move || {
+                let _end = end;
+                panic!("injected seal failure");
+            })
+            .join();
+            assert!(applied.is_err(), "the end panicked");
+            assert!(!pool.sealing.load(AtomicOrdering::Acquire));
+            assert!(!pool.validity.pool.read().is_building());
+            let started = Instant::now();
+            let _next = begin(&pool, 2);
+            assert!(started.elapsed() < DORMANCY_SEAL_WAIT, "the next build did not wait");
         }
 
         #[tokio::test]
