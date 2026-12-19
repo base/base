@@ -12,6 +12,7 @@ use revm::{
     Inspector,
     interpreter::{
         CallInputs, CallOutcome, CreateInputs, CreateOutcome, Interpreter, InterpreterTypes,
+        interpreter_types::LoopControl,
     },
 };
 
@@ -118,14 +119,14 @@ impl DeadlineInspector {
 impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeadlineInspector {
     #[inline]
     fn initialize_interp(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        if self.interrupted {
+        if self.interrupted && interp.bytecode.action().is_none() {
             interp.halt_oog();
         }
     }
 
     #[inline]
     fn step(&mut self, interp: &mut Interpreter<INTR>, _context: &mut CTX) {
-        if self.interrupted {
+        if self.interrupted && interp.bytecode.action().is_none() {
             interp.halt_oog();
             return;
         }
@@ -137,7 +138,7 @@ impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for DeadlineInspector {
             return;
         }
         self.steps_until_check = self.check_interval_steps - 1;
-        if self.should_interrupt() {
+        if self.should_interrupt() && interp.bytecode.action().is_none() {
             interp.halt_oog();
         }
     }

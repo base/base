@@ -60,8 +60,8 @@ fn deadline_inspector_benches(c: &mut Criterion) {
             Context::mainnet().with_db(db.clone()).build_mainnet_with_inspector(&mut inspector);
         b.iter(|| {
             evm.inspector.disarm();
-            let result = evm.inspect_one_tx(tx.clone()).expect("evm executes");
-            black_box(result.is_success())
+            let result = evm.inspect_tx(tx.clone()).expect("evm executes");
+            black_box(result.result.is_success())
         });
     });
 
@@ -73,8 +73,8 @@ fn deadline_inspector_benches(c: &mut Criterion) {
             let limits = LookaheadLimits::with_deadline(Duration::from_secs(60), true);
             b.iter(|| {
                 evm.inspector.arm(limits);
-                let result = evm.inspect_one_tx(tx.clone()).expect("evm executes");
-                black_box(result.is_success())
+                let result = evm.inspect_tx(tx.clone()).expect("evm executes");
+                black_box(result.result.is_success())
             });
         });
     }
