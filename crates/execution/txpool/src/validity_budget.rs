@@ -153,7 +153,7 @@ impl ValidityBudget {
 
     /// The per-build wake-work allowance: constant `MAX_WAKE_WORK`, capped at
     /// this budget's cutoff so a shorter configured cutoff also shortens wakes.
-    fn wake_work_limit(&self) -> Duration {
+    const fn wake_work_limit(&self) -> Duration {
         if self.cutoff.as_nanos() < MAX_WAKE_WORK.as_nanos() { self.cutoff } else { MAX_WAKE_WORK }
     }
 
@@ -263,30 +263,16 @@ impl ValidityBudget {
     }
 }
 
-/// Number of iterator steps between wall-clock checks of cumulative work.
-pub(crate) const ITERATOR_WORK_CHECK_INTERVAL: u32 = 64;
-
 /// Measures elapsed iterator work in bounded chunks for one iterator call.
 #[derive(Debug)]
 pub(crate) struct ValidityWorkTimer {
     last_check: Instant,
     last_spent: Duration,
-    steps: u32,
 }
 
 impl ValidityWorkTimer {
     pub(crate) fn new(budget: &ValidityBudget) -> Self {
-        Self { last_check: Instant::now(), last_spent: budget.spent(), steps: 0 }
-    }
-
-    /// Charges elapsed work every [`ITERATOR_WORK_CHECK_INTERVAL`] steps and reports
-    /// whether the budget is still available.
-    pub(crate) fn step(&mut self, budget: &ValidityBudget) -> bool {
-        self.steps = self.steps.wrapping_add(1);
-        if self.steps.is_multiple_of(ITERATOR_WORK_CHECK_INTERVAL) {
-            self.charge(budget);
-        }
-        !budget.is_exhausted()
+        Self { last_check: Instant::now(), last_spent: budget.spent() }
     }
 
     /// Charges the work elapsed since the previous charge, excluding work another

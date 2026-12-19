@@ -2845,9 +2845,7 @@ where
                     return None;
                 }
             }
-            let Some((priority, best_index)) = self.candidates.pop() else {
-                return None;
-            };
+            let (priority, best_index) = self.candidates.pop()?;
             let lane = &mut self.lanes[best_index];
             let Some(current) = lane.current() else { continue };
             if lane.invalidated || lane.held || current.hash() != priority.hash() {
@@ -2932,7 +2930,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        BaseOrdering, BasePooledTransaction, LimitClass, ValidityOperator, ValidityPredicate,
+        BaseOrdering, BasePooledTransaction, LimitClass, MAX_CANDIDATE_POPS, ValidityOperator,
+        ValidityPredicate,
         best::{MergeBestTransactions, MergeSource},
     };
 

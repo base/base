@@ -2075,23 +2075,19 @@ where
         } else {
             let start = Instant::now();
             let mut snapshot = self.validity.pool.try_read_for(validity_budget.lock_acquire_cap());
+            validity_budget.charge_work(start.elapsed());
             if snapshot.is_none() {
-                validity_budget.charge_work(start.elapsed());
                 let remaining = validity_budget.cutoff().saturating_sub(validity_budget.spent());
                 if !validity_budget.is_exhausted() && !remaining.is_zero() {
                     let retry = Instant::now();
                     snapshot = self.validity.pool.try_read_for(remaining);
                     validity_budget.charge_work(retry.elapsed());
-                    if snapshot.is_none() {
-                        // The build spent its full validity cutoff waiting for the snapshot, so
-                        // validity selection stops for a budget reason rather than a silent drop.
-                        validity_budget.exhaust();
-                    }
-                } else {
+                }
+                if snapshot.is_none() {
+                    // The build spent its validity budget waiting for the snapshot, so validity
+                    // selection stops for a budget reason rather than a silent drop.
                     validity_budget.exhaust();
                 }
-            } else {
-                validity_budget.charge_work(start.elapsed());
             }
             if snapshot.is_none() {
                 ValidityPoolMetrics::lock_timeouts("snapshot").increment(1);

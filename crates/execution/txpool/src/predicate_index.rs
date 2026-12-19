@@ -336,21 +336,30 @@ impl<T> ParkedPredicateIndex<T> {
                     self.wake_changed_storage_slots(
                         &mut effects,
                         *address,
-                        slots.iter().filter_map(|slot| {
-                            let value = account.storage.get(slot)?;
-                            (!destroyed && value.is_changed())
-                                .then(|| (*slot, value.original_value(), value.present_value()))
-                        }),
+                        slots
+                            .iter()
+                            .filter_map(|slot| {
+                                account.storage.get(slot).map(|value| (*slot, value))
+                            })
+                            .filter(|(_, value)| !destroyed && value.is_changed())
+                            .map(|(slot, value)| {
+                                (slot, value.original_value(), value.present_value())
+                            }),
                         budget,
                     )
                 } else {
                     self.wake_changed_storage_slots(
                         &mut effects,
                         *address,
-                        account.storage.iter().filter_map(|(slot, value)| {
-                            (slots.contains(slot) && !destroyed && value.is_changed())
-                                .then(|| (*slot, value.original_value(), value.present_value()))
-                        }),
+                        account
+                            .storage
+                            .iter()
+                            .filter(|(slot, value)| {
+                                slots.contains(*slot) && !destroyed && value.is_changed()
+                            })
+                            .map(|(slot, value)| {
+                                (*slot, value.original_value(), value.present_value())
+                            }),
                         budget,
                     )
                 };
@@ -410,23 +419,28 @@ impl<T> ParkedPredicateIndex<T> {
                     self.wake_changed_storage_slots(
                         &mut effects,
                         *address,
-                        slots.iter().filter_map(|slot| {
-                            let value = transition.storage.get(slot)?;
-                            value.is_changed().then(|| {
-                                (*slot, value.previous_or_original_value, value.present_value)
+                        slots
+                            .iter()
+                            .filter_map(|slot| {
+                                transition.storage.get(slot).map(|value| (*slot, value))
                             })
-                        }),
+                            .filter(|(_, value)| value.is_changed())
+                            .map(|(slot, value)| {
+                                (slot, value.previous_or_original_value, value.present_value)
+                            }),
                         budget,
                     )
                 } else {
                     self.wake_changed_storage_slots(
                         &mut effects,
                         *address,
-                        transition.storage.iter().filter_map(|(slot, value)| {
-                            (slots.contains(slot) && value.is_changed()).then(|| {
+                        transition
+                            .storage
+                            .iter()
+                            .filter(|(slot, value)| slots.contains(*slot) && value.is_changed())
+                            .map(|(slot, value)| {
                                 (*slot, value.previous_or_original_value, value.present_value)
-                            })
-                        }),
+                            }),
                         budget,
                     )
                 };
@@ -1031,7 +1045,7 @@ mod tests {
         index.park(hash, (), predicate.clone());
         index.park(B256::with_last_byte(3), (), predicate);
         let mut account = Account::default();
-        account.storage.insert(U256::ONE, EvmStorageSlot::new(U256::from(10), U256::from(1)));
+        account.storage.insert(U256::ONE, EvmStorageSlot::new(U256::from(10), Default::default()));
         let budget = ValidityBudget::new(Duration::from_secs(60));
         // Account and slot keys plus the bucket's mask charge exhaust a tiny cap.
         assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 2));
