@@ -24,8 +24,10 @@ use base_txpool_rpc::{
 use eyre::{Result, WrapErr};
 use jsonrpsee::{
     RpcModule,
+    core::TEN_MB_SIZE_BYTES,
     server::{ServerBuilder, ServerHandle},
 };
+use reth_rpc_layer::DecompressionLayer;
 use tokio::{
     sync::{Barrier, Notify, Semaphore, mpsc},
     time::timeout,
@@ -57,7 +59,14 @@ impl MockBuilder {
         release: Option<Arc<Notify>>,
         gate: Option<Arc<Semaphore>>,
     ) -> Result<Self> {
-        let server = ServerBuilder::default().build("127.0.0.1:0").await?;
+        // Request decompression as a Base node serves it, so forwarded zstd bodies decode.
+        let server = ServerBuilder::default()
+            .set_http_middleware(
+                tower::ServiceBuilder::new()
+                    .layer(DecompressionLayer::new(&["zstd"], TEN_MB_SIZE_BYTES as usize)),
+            )
+            .build("127.0.0.1:0")
+            .await?;
         let address = server.local_addr()?;
         let mut module = RpcModule::new((received, entered, release, gate));
         module.register_async_method(

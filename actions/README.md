@@ -41,9 +41,8 @@ actions/
 └── harness/        base-action-harness crate
     src/
     ├── lib.rs                  public API (re-exports)
-    ├── action.rs               Action trait
     ├── harness.rs              ActionTestHarness
-    ├── matrix.rs               ForkMatrix (upgrade combinations)
+    ├── derivation_env.rs       DerivationEnv (standard sequencer + verifier setup)
     ├── test_rollup_config.rs   TestRollupConfigBuilder
     ├── engine.rs               ActionEngineClient
     ├── l1/
@@ -72,22 +71,6 @@ actor's source file.
 
 
 ## How actors work
-
-The simplest actors implement the `Action` trait:
-
-```rust
-pub trait Action {
-    type Output;
-    type Error: core::fmt::Debug;
-    fn act(&mut self) -> Result<Self::Output, Self::Error>;
-}
-```
-
-`act()` performs one discrete step and returns a typed result. Tests can call
-`act()` directly for actors that implement the trait, or call more descriptive
-methods such as `L1Miner::mine_block()` and `Batcher::advance()`. The trait
-exists so a test harness can drive a heterogeneous list of simple actors
-uniformly when that is useful.
 
 Actors are plain Rust structs. They own their state, and tests drive their
 public methods directly. Simple actors mutate each other through explicit
@@ -179,36 +162,33 @@ test can read the tx manager's queues right after.
 
 ## Writing a test
 
+Most derivation tests use one sequencer and one verifier. `DerivationEnv`
+builds that topology on an `ActionTestHarness` and exposes each actor as a
+public field. `env.submit_l2_blocks` batches blocks into a new L1 block the
+verifier sees, and `env.create_batcher()` returns a batcher for tests that
+control individual frames. Tests with another topology build their actors from
+`env.harness`, or from an `ActionTestHarness` directly.
+
 ```rust
-use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
-};
+use base_action_harness::{BatcherConfig, DerivationEnv, TestRollupConfigBuilder};
 
 #[tokio::test]
 async fn example_action_test() {
-    let batcher_cfg = BatcherConfig::default();
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .all_forks_active()
         .with_cobalt_at(0)
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg);
 
-    // Build real L2 blocks and batch them into one L1 block.
-    let mut sequencer = h.create_l2_sequencer(SharedL1Chain::from_blocks(h.l1.chain().to_vec()));
-    let blocks = sequencer.build_next_blocks_with_single_transactions(3).await;
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-    let batcher = Batcher::new(ActionL2Source::from_blocks(blocks), &h.rollup_config, batcher_cfg);
-    batcher.advance(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
+    // Build real L2 blocks and batch them into one L1 block the verifier sees.
+    let blocks = env.sequencer.build_next_blocks_with_single_transactions(3).await;
+    env.submit_l2_blocks(blocks).await;
 
     // Derivation reads them back.
-    node.initialize().await;
-    assert_eq!(node.run_until_idle().await, 3);
-    assert_eq!(node.l2_safe_number(), 3);
+    env.verifier.initialize().await;
+    assert_eq!(env.verifier.run_until_idle().await, 3);
+    assert_eq!(env.verifier.l2_safe_number(), 3);
 }
 ```
 

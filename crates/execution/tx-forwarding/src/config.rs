@@ -54,6 +54,12 @@ pub struct TxForwardingConfig {
     /// Per-destination queue capacity. [`None`] uses
     /// [`DEFAULT_QUEUE_CAPACITY_BATCHES`] batches.
     pub queue_capacity: Option<usize>,
+    /// Zstd-compress forwarded request bodies at
+    /// [`FORWARDING_ZSTD_LEVEL`](crate::FORWARDING_ZSTD_LEVEL).
+    ///
+    /// Every destination must decode zstd requests, which Base nodes from this release on do by
+    /// default. Opt-in until every builder runs such a release; to be removed in a later release.
+    pub zstd: bool,
 }
 
 impl Default for TxForwardingConfig {
@@ -68,6 +74,7 @@ impl Default for TxForwardingConfig {
             max_rps: DEFAULT_MAX_RPS,
             fifo_percent: DEFAULT_FIFO_PERCENT,
             queue_capacity: None,
+            zstd: false,
         }
     }
 }
@@ -120,6 +127,12 @@ impl TxForwardingConfig {
         self
     }
 
+    /// Sets whether forwarded request bodies are zstd-compressed; see [`Self::zstd`].
+    pub const fn with_zstd(mut self, zstd: bool) -> Self {
+        self.zstd = zstd;
+        self
+    }
+
     /// Builds the per-destination reader configuration.
     pub(crate) fn reader_config(&self) -> ReaderConfig {
         let channel_capacity = self
@@ -145,6 +158,7 @@ impl TxForwardingConfig {
         ForwarderConfig {
             max_batch_size: self.max_batch_size,
             max_rps: self.max_rps,
+            zstd: self.zstd,
             ..Default::default()
         }
     }

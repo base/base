@@ -1,8 +1,11 @@
 //! Precompile entry point for the Base transaction context.
 
+#[cfg(feature = "revm")]
 use alloy_evm::precompiles::PrecompilesMap;
+#[cfg(feature = "revm")]
 use base_common_genesis::BaseUpgrade;
 
+#[cfg(feature = "revm")]
 use crate::{TxContextStorage, UpgradeGatedStorageFeatures, macros::base_precompile};
 
 /// Entry point for the Base transaction context precompile.
@@ -18,7 +21,10 @@ pub struct TxContext;
 impl TxContext {
     /// Precompile identifier reported to the execution engine.
     pub const ID: &'static str = "TxContext";
+}
 
+#[cfg(feature = "revm")]
+impl TxContext {
     /// Installs the `TxContext` precompile, gated to the storage features
     /// active at `upgrade`.
     pub fn install(precompiles: &mut PrecompilesMap, upgrade: BaseUpgrade) {
@@ -32,7 +38,7 @@ impl TxContext {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "revm"))]
 mod tests {
     use alloy_evm::precompiles::PrecompilesMap;
     use base_common_genesis::BaseUpgrade;

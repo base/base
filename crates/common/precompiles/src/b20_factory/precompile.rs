@@ -1,8 +1,11 @@
 //! Precompile entry point for the `B20Factory`.
 
+#[cfg(feature = "revm")]
 use alloy_evm::precompiles::{DynPrecompile, PrecompilesMap};
+#[cfg(feature = "revm")]
 use base_common_genesis::BaseUpgrade;
 
+#[cfg(feature = "revm")]
 use crate::{
     B20FactoryStorage, PrecompileCallObserver, UpgradeGatedStorageFeatures, macros::base_precompile,
 };
@@ -14,7 +17,10 @@ pub struct B20Factory;
 impl B20Factory {
     /// Precompile identifier reported to the execution engine.
     pub const ID: &'static str = "B20Factory";
+}
 
+#[cfg(feature = "revm")]
+impl B20Factory {
     /// Installs the `B20Factory` precompile with an observer, gated to the version active
     /// at `upgrade`.
     pub fn install_with_observer<O>(

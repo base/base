@@ -145,12 +145,6 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     #[tracing::instrument(name = "challenger.step", skip_all)]
     pub async fn step(&mut self) -> eyre::Result<()> {
         self.proof_manager.poll_pending_proofs(&self.submitter).await;
-        if let Some(bond_manager) = &mut self.bond_manager
-            && let Err(e) =
-                bond_manager.discover_claimable_games(&*self.verifier_client, &self.submitter).await
-        {
-            warn!(error = %e, "bond discovery scan failed");
-        }
         self.anchor_updater.poll(&*self.verifier_client, &self.submitter).await;
 
         let candidates = self.scanner.scan().await?;
@@ -178,6 +172,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
                 warn!(error = %e, game_index = index, "failed to process candidate");
             }
+        }
+
+        if let Some(bond_manager) = &mut self.bond_manager
+            && self.proof_manager.pending_proofs_len() == 0
+            && let Err(e) =
+                bond_manager.discover_claimable_games(&*self.verifier_client, &self.submitter).await
+        {
+            warn!(error = %e, "bond discovery scan failed");
         }
 
         Ok(())

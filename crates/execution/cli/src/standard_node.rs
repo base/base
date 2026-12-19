@@ -413,6 +413,13 @@ pub struct RpcStandardNodeArgs {
     )]
     pub tx_forwarding_queue_capacity: Option<usize>,
 
+    /// Zstd-compress forwarded requests (level 1, one reused context per thread).
+    ///
+    /// Every builder must decode zstd requests, which Base nodes from this release on do by
+    /// default (`--http.decompression zstd`). Enable it only once all builders are upgraded.
+    #[arg(long = "tx-forwarding-zstd", requires = "enable_tx_forwarding")]
+    pub tx_forwarding_zstd: bool,
+
     /// Deprecated and ignored: forwarding batches always use `base_insertValidatedTransactions`.
     /// Kept so older deployment configurations remain accepted.
     #[arg(long = "tx-forwarding-batched-insert", requires = "enable_tx_forwarding", hide = true)]
@@ -551,6 +558,7 @@ impl From<&StandardNodeArgs> for TxForwardingConfig {
             .with_max_rps(args.rpc.tx_forwarding_max_rps)
             .with_fifo_percent(args.rpc.tx_forwarding_fifo_percent)
             .with_queue_capacity(args.rpc.tx_forwarding_queue_capacity)
+            .with_zstd(args.rpc.tx_forwarding_zstd)
     }
 }
 
@@ -975,6 +983,7 @@ mod tests {
             tx_forwarding_max_rps: DEFAULT_MAX_RPS,
             tx_forwarding_fifo_percent: DEFAULT_FIFO_PERCENT,
             tx_forwarding_queue_capacity: None,
+            tx_forwarding_zstd: false,
             tx_forwarding_batched_insert: false,
             payer_enabled: false,
             payer_url: None,
@@ -1183,6 +1192,7 @@ mod tests {
                 "35",
                 "--tx-forwarding-queue-capacity",
                 "64",
+                "--tx-forwarding-zstd",
             ])
             .args,
         );
@@ -1191,6 +1201,8 @@ mod tests {
         assert_eq!(defaults.queue_capacity, None);
         assert_eq!(configured.fifo_percent, 35);
         assert_eq!(configured.queue_capacity, Some(64));
+        assert!(!defaults.zstd);
+        assert!(configured.zstd);
     }
 
     #[test]

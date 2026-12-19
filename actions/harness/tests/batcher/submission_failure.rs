@@ -1,43 +1,32 @@
 //! Action tests for a batcher whose L1 submission fails.
 
 use base_action_harness::{
-    ActionL2Source, ActionTestHarness, Batcher, BatcherConfig, L1MinerConfig, SharedL1Chain,
-    TestRollupConfigBuilder,
+    ActionL2Source, Batcher, BatcherConfig, DerivationEnv, TestRollupConfigBuilder,
 };
-use base_batcher_encoder::{DaType, EncoderConfig};
 
 /// Failed submissions are retried until one goes through, and derivation reads the block
 /// from the one that did.
 #[tokio::test]
 async fn failed_submissions_are_retried_until_one_lands() {
-    let batcher_cfg = BatcherConfig {
-        encoder: EncoderConfig { da_type: DaType::Calldata, ..EncoderConfig::default() },
-        ..BatcherConfig::default()
-    };
+    let batcher_cfg = BatcherConfig::calldata();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg)
         .all_forks_active()
         .with_cobalt_at(0)
         .build();
-    let mut h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
+    let mut env = DerivationEnv::new(rollup_cfg, batcher_cfg.clone());
 
-    let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
-    let mut sequencer = h.create_l2_sequencer(l1_chain);
-    let block = sequencer.build_next_block_with_single_transaction().await;
+    let block = env.sequencer.build_next_block_with_single_transaction().await;
 
-    let (mut node, chain) = h.create_test_rollup_node_from_sequencer(
-        &mut sequencer,
-        SharedL1Chain::from_blocks(h.l1.chain().to_vec()),
-    );
-
-    let batcher = Batcher::new(ActionL2Source::from_blocks([block]), &h.rollup_config, batcher_cfg);
+    let batcher =
+        Batcher::new(ActionL2Source::from_blocks([block]), &env.harness.rollup_config, batcher_cfg);
     batcher.fail_next_n_submissions(3);
     batcher.encode_only().await;
     assert_eq!(batcher.pending_count(), 1, "the frame is resubmitted after every failure");
 
-    batcher.mine_pending(&mut h.l1).await;
-    chain.push(h.l1.tip().clone());
+    batcher.mine_pending(&mut env.harness.l1).await;
+    env.chain.push(env.harness.l1.tip().clone());
 
-    node.initialize().await;
-    assert_eq!(node.run_until_idle().await, 1, "the retry derives the block");
-    assert_eq!(node.l2_safe_number(), 1);
+    env.verifier.initialize().await;
+    assert_eq!(env.verifier.run_until_idle().await, 1, "the retry derives the block");
+    assert_eq!(env.verifier.l2_safe_number(), 1);
 }

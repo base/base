@@ -48,6 +48,9 @@ pub enum TxBaseSimulationRequestError {
     /// The top-level `to` is a contract creation, which Base transaction calls cannot do.
     #[error("a Base transaction call cannot create a contract")]
     ContractCreation,
+    /// `chainId` is set and is not the node's chain ID.
+    #[error("`chainId` is not the node's chain ID")]
+    ChainIdMismatch,
     /// The transaction fails the structural rules pool admission enforces.
     #[error(transparent)]
     Structural(#[from] TxBaseStructuralError),
@@ -85,7 +88,7 @@ impl TxBaseNonce {
 }
 
 impl BaseTransactionRequest {
-    /// Builds an unsigned Base transaction simulation transaction.
+    /// Builds an unsigned Base transaction simulation transaction for the chain `chain_id`.
     ///
     /// The simulation runs with the request's `gas`, clamped to `gas_limit_cap`, or with
     /// `gas_limit_cap` when `gas` is omitted.
@@ -100,6 +103,9 @@ impl BaseTransactionRequest {
     ) -> Result<BaseRevm<TxEnv>, TxBaseSimulationRequestError> {
         let aa = self.as_base_tx().ok_or(TxBaseSimulationRequestError::NotTxBase)?;
         let req = self.as_ref();
+        if req.chain_id.is_some_and(|id| id != chain_id) {
+            return Err(TxBaseSimulationRequestError::ChainIdMismatch);
+        }
 
         let account = match (aa.sender, req.from) {
             (Some(sender), Some(from)) if sender != from => {
@@ -345,6 +351,27 @@ mod tests {
             request.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
             Some(TxBaseSimulationRequestError::SenderFromMismatch)
         );
+    }
+
+    /// A request for another chain is rejected, as pool admission rejects the
+    /// transaction. The node's own chain ID, or none, simulates for the node's chain.
+    #[test]
+    fn chain_id_must_be_the_node_chain_id() {
+        let request = |chain_id: Option<u64>| {
+            let mut request = serde_json::from_value::<BaseTransactionRequest>(
+                json!({ "from": FROM, "calls": [] }),
+            )
+            .unwrap();
+            request.as_mut().chain_id = chain_id;
+            request.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP)
+        };
+        assert_eq!(
+            request(Some(CHAIN_ID + 1)).err(),
+            Some(TxBaseSimulationRequestError::ChainIdMismatch)
+        );
+        for chain_id in [Some(CHAIN_ID), None] {
+            assert_eq!(signed(&request(chain_id).unwrap()).tx().chain_id, CHAIN_ID);
+        }
     }
 
     /// A standard request's top-level `to` / `value` / `data` is one call.

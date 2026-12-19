@@ -10,12 +10,13 @@ use std::{
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes};
 use base_challenger::{
-    AnchorUpdater, ChallengeSubmitter, ChallengerProofAdapter, DisputeProofManager, Driver,
-    DriverComponents, GameScanner, OutputValidator,
+    AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
+    DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
     test_utils::{
         DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier, MockDisputeGameFactory,
-        MockGameState, MockL1, MockL2Provider, MockZkProofProvider, MockZkProofState, addr,
-        build_test_header_and_account, factory_game, mock_anchor_registry,
+        MockGameState, MockL1, MockL2Provider, MockZkProofProvider, MockZkProofState,
+        TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, factory_game,
+        mock_anchor_registry, mock_state,
     },
 };
 use base_proof_contracts::{
@@ -30,6 +31,7 @@ use base_prover_service_protocol::{
     ProofRequestKind, ProofResult as ApiProofResult, ProofStatus, TeeKind, TeeProofResult,
     ZkBackend, ZkProofRequest, ZkVm,
 };
+use base_runtime::TokioRuntime;
 use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
@@ -1170,4 +1172,70 @@ async fn test_step_zk_invalid_proof_ignores_game_without_reproving_or_resubmitti
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
     assert_zk_requests(&zk, 1);
     assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+}
+
+#[tokio::test]
+async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_per_step() {
+    let claim_addr = Address::repeat_byte(0xAA);
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let mut resolvable = mock_state(GameStatus::InProgress, claim_addr, 100);
+    resolvable.bond_recipient = Address::repeat_byte(0xDD);
+    resolvable.game_over = true;
+    verifier.update_game(addr(1), resolvable.clone());
+    verifier.update_game(addr(2), resolvable);
+    let bond_factory =
+        Arc::new(MockDisputeGameFactory::new(vec![factory_game(1, 0), factory_game(2, 0)]));
+    let zk = default_zk_prover();
+    let tx = MockTxManager::with_responses(vec![
+        Ok(MockTxManager::receipt_with_status(true, DEFAULT_TX_HASH)),
+        Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
+        Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x02))),
+    ]);
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        Arc::clone(&l2),
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+    driver.bond_manager = Some(BondManager::new(
+        BondManagerConfig {
+            claim_addresses: vec![claim_addr],
+            l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+            lookback: 1000,
+            discovery_interval: TEST_DISCOVERY_INTERVAL,
+            metrics_enabled: false,
+        },
+        bond_factory,
+        l2 as Arc<dyn base_proof_rpc::L2Provider>,
+        TokioRuntime::new(),
+    ));
+
+    // Step 1 discovers invalid game addr(0) and initiates a ZK proof; bond claiming must yield.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
+
+    // Step 2 still has the pending proof; bond claiming stays skipped.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
+
+    // Complete the dispute proof and clear the invalid game from the factory.
+    complete_zk_proof(&zk);
+    factory.games.lock().unwrap().clear();
+
+    // Step 3 submits the dispute (dropping pending proofs to 0) and advances at most one bond tx.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    let calls = tx.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].to, Some(addr(0)));
+    assert_eq!(calls[1].to, Some(addr(1)));
+
+    // Step 4 drains the second queued bond tx.
+    driver.step().await.unwrap();
+    let calls = tx.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].to, Some(addr(2)));
 }

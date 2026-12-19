@@ -15,6 +15,9 @@ pub use cache::MeteredCache;
 mod error;
 pub use error::{RpcError, RpcResult};
 
+mod transport;
+pub use transport::RedactingTransport;
+
 mod traits;
 pub use traits::{L1Provider, L2Provider, RollupProvider};
 

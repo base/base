@@ -21,15 +21,7 @@ RC and final releases apply the same version tag to every image. Published image
 
 `Dockerfile.devnet` builds a utility image containing genesis generation tools (`eth-genesis-state-generator`, `eth2-val-tools`, `op-deployer`) and setup scripts. This image bootstraps L1 and L2 chain configurations for local development.
 
-`Dockerfile.op-batcher` builds Go op-batcher from the `base/optimism` tag
-`op-batcher/v1.16.5-basetx.2` at commit
-[`9b04c800`](https://github.com/base/optimism/commit/9b04c8002b4b73dc33dbf5926065c83be7e4be62):
-`op-batcher/v1.16.5`, the Base mainnet infrastructure source pin, plus support for
-the Base transaction type `0x79`. It rejects span batch mode, so it only posts
-singular batches. The `devnet` and `tx-observability`
-Bake groups build it as `op-batcher:local`; it runs as the canonical batcher.
-The Rust `base batcher` (the `base batcher` subcommand of `base:local`) runs
-alongside it in shadow mode; no separate Rust batcher image is needed.
+The devnet uses the `base batcher` subcommand of `base:local`.
 
 The setup image uses the interface-versioned tag `devnet-setup:local-v2`. System
 tests automatically build it when absent, so a cached legacy `devnet-setup:local`
@@ -71,54 +63,19 @@ using the order from `cargo run --quiet -p base-upgrade-signal --bin contract_up
 The `docker-compose.yml` orchestrates a complete local devnet environment with both L1 and L2 chains. It spins up:
 
 - An L1 execution client (Reth) and consensus client (Lighthouse) with a validator
-- Unified Base sequencer and validator/RPC nodes on L2
-- The canonical Go `op-batcher` (`op-batcher` service) submitting L2 data to L1
-- The Rust `base batcher` (`base-batcher` service) running in **shadow mode**
-- A shadow validator (`base-shadow-validator` service) deriving its chain from the shadow DA
+- One Base sequencer (`base-builder`) and one validator (`base-client`) by default
+- The Rust `base-batcher` submitting L2 data to L1
 
 All services read configuration from `devnet-env` in this directory. The devnet stores chain data in `.devnet/` which is created on first run.
 
-### Batcher topology (canonical + shadow)
+### Batcher topology
 
-The devnet runs two batchers at once by default, mirroring our internal zeronet
-infrastructure:
-
-- **Canonical DA — `op-batcher`.** The Go op-batcher posts to the chain's real
-  batch inbox from `BATCHER_ADDR`. `base-client` and `base-rpc` derive from it,
-  so this is the chain of record. Single-sequencer and HA devnets explicitly use
-  SingularBatch (`--batch-type=0`, Base's SingleBatch format), blob DA, and
-  Brotli compression, retaining local low-latency submission settings rather than
-  mainnet's runtime config. `--txmgr.cell-proof-time=0` enables Fusaka cell
-  proofs from genesis for the local L1 (chain ID 1337), which this version does
-  not auto-detect.
-- **Shadow DA — `base-batcher`.** The Rust `base batcher` runs in shadow mode
-  (`--shadow.enabled`), posting to `SHADOW_BATCH_INBOX_ADDRESS` from
-  `SHADOW_BATCHER_ADDR` — a distinct, funded dev account, so its L1 nonces never
-  collide with the op-batcher's. It reads the blocks to submit through
-  `--sequencer-urls`: the consensus RPC of `base-builder`, which forwards the
-  block reads to its execution client, or the three conductors in the HA
-  devnet, among which it finds the leader. It follows the shadow validator's
-  derivation through `--shadow.validator-rollup-rpc`, checks through
-  `--shadow.inbox` that the batch inbox of the validator's rollup config is
-  `SHADOW_BATCH_INBOX_ADDRESS`, and compares the validator's blocks with the
-  leader sequencer's through `--shadow.validator-l2-rpc`. It runs with
-  `--no-throttle`, which shadow mode requires.
-- **Shadow validator — `base-shadow-validator`.** A validator-mode `rpc` node
-  that overrides the batch inbox and batcher sender
-  (`--l1.dangerously-override-da-batch-inbox`,
-  `--l1.dangerously-override-da-batcher-sender`) to derive its safe chain from the
-  shadow DA instead of the canonical inbox.
-
-Compare the two derived chains for batcher parity with
-`etc/scripts/devnet/compare-heads.sh` (point its `CLIENT` endpoint at the shadow
-validator's HTTP RPC, `L2_SHADOW_HTTP_PORT`). Prometheus scrapes both batchers
-under the `batcher` job (`op-batcher:6060`, `base-batcher:6061`) and the shadow
-validator under `l2_shadow_validator`. The Anvil variant inherits all three
-services.
-
-**Base transaction note:** both batchers support the Base transaction type
-`0x79`, so the canonical chain and the shadow validator both derive past blocks
-containing one.
+`base-batcher` reads L2 blocks from the builder's consensus RPC or discovers the
+leader through the three conductors in HA mode. It posts Brotli-compressed
+SingleBatch data in blobs from `BATCHER_ADDR` to the rollup inbox. `base-client`
+derives from this inbox. Compare the builder and validator heads
+with `etc/scripts/devnet/compare-heads.sh`. Prometheus scrapes `base-batcher:6060`
+under the `batcher` job.
 
 `docker-compose.prover.yml` is a separate standalone stack that runs the prover
 trio (Postgres, `base-prover-service`, `base-prover-zk-host`) against
@@ -132,8 +89,8 @@ see the `just prover` recipes and
 The easiest way to interact with Docker is through the Justfile recipes:
 
 ```bash
-just devnet up-single # Start a fresh single-sequencer devnet (stops existing, clears data, rebuilds)
-just devnet up     # Same, with a 3-node HA conductor cluster
+just devnet up     # Start a fresh single-sequencer devnet (stops existing, clears data, rebuilds)
+just devnet up-ha  # Same, with a 3-node HA conductor cluster
 just devnet down   # Stop devnet and remove data
 just devnet logs   # Stream logs from all containers
 just devnet status # Check block numbers and sync status
@@ -205,9 +162,10 @@ of the forwarding path:
 - mempool node: `--enable-tx-forwarding` and a `--builder-rpc-urls` endpoint
   targeting the builder, with no `--rpc.forwarding-endpoint`
 
-In the default devnet, `base-rpc` is the mempool node: it admits validity
+In the HA devnet, `base-rpc` is the mempool node: it admits validity
 transactions to its own pool on `L2_BASE_RPC_HTTP_PORT` and forwards them to the
-builders. `base-client` matches a public RPC node: with `--rpc.forwarding-endpoint`
+builders. Plain `just devnet up` skips this extra node. In both modes,
+`base-client` matches a public RPC node: with `--rpc.forwarding-endpoint`
 it proxies submissions, including `base_sendRawTransactionValidity`, and
 `base_transactionStatus` to the builder without holding them locally. The default
 devnet compose files include these flags and schedule Cobalt at block 22 and
@@ -227,7 +185,7 @@ block 100:
 just devnet up everest
 ```
 
-Both `just devnet up everest` and `just devnet up-single everest` build the L1
+Both `just devnet up everest` and `just devnet up-ha everest` build the L1
 protocol contracts and L2 predeploys from [`base/contracts` v8.5.0-rc.1
 (`b9b76d97`)](https://github.com/base/contracts/tree/b9b76d97dca3c420098f597ebc65bee4f28001b7).
 The `everest` setup image runs that release's `SystemDeploy` and `L2Genesis`

@@ -18,11 +18,8 @@ const WITHDRAWAL_GAS_LIMIT: u64 = 100_000;
 
 /// Call the harness `MessagePasser` stub so its storage root (and Isthmus
 /// `withdrawals_root`) can change.
-fn withdrawal_tx(sequencer: &L2Sequencer, chain_id: u64) -> base_common_consensus::BaseTxEnvelope {
-    let account = sequencer.test_account();
-    let mut account = account.lock().expect("test account lock");
-    account.create_tx(
-        chain_id,
+fn withdrawal_tx(sequencer: &L2Sequencer) -> base_common_consensus::BaseTxEnvelope {
+    sequencer.create_tx(
         TxKind::Call(Predeploys::L2_TO_L1_MESSAGE_PASSER),
         Bytes::new(),
         U256::from(WITHDRAWAL_VALUE),
@@ -68,7 +65,6 @@ fn assert_isthmus_withdrawals_root(
 async fn withdrawals_root_empty_before_isthmus() {
     let batcher_cfg = BatcherConfig::default();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg).through_holocene().build();
-    let chain_id = rollup_cfg.l2_chain_id.id();
     let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
     let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
     let mut sequencer = h.create_l2_sequencer(l1_chain);
@@ -77,9 +73,8 @@ async fn withdrawals_root_empty_before_isthmus() {
     assert_pre_isthmus_withdrawals_root(empty.header.number, empty.header.withdrawals_root);
     assert!(empty.header.requests_hash.is_none(), "pre-Isthmus blocks must not set requests_hash");
 
-    let with_withdrawal = sequencer
-        .build_next_block_with_transactions(vec![withdrawal_tx(&sequencer, chain_id)])
-        .await;
+    let with_withdrawal =
+        sequencer.build_next_block_with_transactions(vec![withdrawal_tx(&sequencer)]).await;
     assert_pre_isthmus_withdrawals_root(
         with_withdrawal.header.number,
         with_withdrawal.header.withdrawals_root,
@@ -92,7 +87,6 @@ async fn withdrawals_root_empty_before_isthmus() {
 async fn withdrawals_root_matches_message_passer_at_isthmus_genesis() {
     let batcher_cfg = BatcherConfig::default();
     let rollup_cfg = TestRollupConfigBuilder::base_mainnet(&batcher_cfg).through_isthmus().build();
-    let chain_id = rollup_cfg.l2_chain_id.id();
     let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
     let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
     let mut sequencer = h.create_l2_sequencer(l1_chain);
@@ -111,9 +105,8 @@ async fn withdrawals_root_matches_message_passer_at_isthmus_genesis() {
     );
 
     let before_withdrawal = empty.header.withdrawals_root.expect("isthmus root present");
-    let with_withdrawal = sequencer
-        .build_next_block_with_transactions(vec![withdrawal_tx(&sequencer, chain_id)])
-        .await;
+    let with_withdrawal =
+        sequencer.build_next_block_with_transactions(vec![withdrawal_tx(&sequencer)]).await;
     assert_user_tx_succeeded(&sequencer, with_withdrawal.header.number);
     assert_isthmus_withdrawals_root(
         &sequencer,
@@ -192,7 +185,6 @@ async fn run_transition_case(isthmus_time: u64, case: TransitionCase) {
         .through_holocene()
         .with_isthmus_at(isthmus_time)
         .build();
-    let chain_id = rollup_cfg.l2_chain_id.id();
     let h = ActionTestHarness::new(L1MinerConfig::default(), rollup_cfg);
     let l1_chain = SharedL1Chain::from_blocks(h.l1.chain().to_vec());
     let mut sequencer = h.create_l2_sequencer(l1_chain);
@@ -201,9 +193,7 @@ async fn run_transition_case(isthmus_time: u64, case: TransitionCase) {
     for block_number in 1..=case.total_blocks {
         let include_withdrawal = case.withdrawal_tx && case.withdrawal_block == block_number;
         let block = if include_withdrawal {
-            sequencer
-                .build_next_block_with_transactions(vec![withdrawal_tx(&sequencer, chain_id)])
-                .await
+            sequencer.build_next_block_with_transactions(vec![withdrawal_tx(&sequencer)]).await
         } else {
             sequencer.build_empty_block().await
         };

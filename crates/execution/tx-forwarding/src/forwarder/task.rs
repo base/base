@@ -15,14 +15,17 @@ use jsonrpsee::{
         params::{ArrayParams, BatchRequestBuilder},
         traits::ToRpcParams,
     },
-    http_client::HttpClient,
     types::{ErrorObject, ErrorObjectOwned},
 };
 use serde_json::{Map, json, value::RawValue};
 use tokio::{sync::mpsc, time};
 use tracing::{debug, error, info, trace};
 
-use super::{config::ForwarderConfig, metrics::ForwarderMetrics, request::ForwardRequest};
+use super::{
+    config::{ForwarderConfig, ForwardingClient},
+    metrics::ForwarderMetrics,
+    request::ForwardRequest,
+};
 
 /// Builder method that inserts a whole batch of validated transactions in one call.
 const INSERT_BATCH_METHOD: &str = "base_insertValidatedTransactions";
@@ -111,7 +114,7 @@ pub(crate) struct DestinationForwarder<R> {
     builder_url: url::Url,
     /// Pre-computed URL label shared cheaply across metric emissions.
     url_label: Arc<str>,
-    client: HttpClient,
+    client: ForwardingClient,
     receiver: mpsc::Receiver<R>,
     config: Arc<ForwarderConfig>,
     limiter: RateLimiter,
@@ -125,7 +128,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     /// Creates a new forwarder for a single builder endpoint.
     pub(crate) fn new(
         builder_url: url::Url,
-        client: HttpClient,
+        client: ForwardingClient,
         receiver: mpsc::Receiver<R>,
         config: Arc<ForwarderConfig>,
     ) -> Self {
@@ -525,11 +528,14 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{NoExtensions, ValidatedTransaction};
-    use jsonrpsee::{
-        RpcModule, core::TEN_MB_SIZE_BYTES, http_client::HttpClientBuilder, server::Server,
-    };
+    use jsonrpsee::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
+    use reth_rpc_layer::DecompressionLayer;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
+    use tower::{
+        ServiceBuilder,
+        layer::util::{Identity, Stack},
+    };
 
     use super::{
         super::{config::UNLIMITED_BATCH_BUFFER_LIMIT, request::InsertValidatedTransaction},
@@ -604,6 +610,7 @@ mod tests {
             retry_backoff: Duration::ZERO,
             request_timeout: Duration::from_secs(1),
             batched_insert: false,
+            zstd: false,
         })
     }
 
@@ -618,6 +625,11 @@ mod tests {
     /// Records `(method, params)` for every call, in arrival order.
     type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
+    /// Request decompression as a Base node serves it, so forwarded zstd bodies decode.
+    fn decompression() -> ServiceBuilder<Stack<DecompressionLayer, Identity>> {
+        ServiceBuilder::new().layer(DecompressionLayer::new(&["zstd"], TEN_MB_SIZE_BYTES as usize))
+    }
+
     async fn rpc_server() -> (url::Url, Calls, jsonrpsee::server::ServerHandle) {
         let received: Calls = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
@@ -630,7 +642,11 @@ mod tests {
                 })
                 .unwrap();
         }
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let server = Server::builder()
+            .set_http_middleware(decompression())
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let address = server.local_addr().unwrap();
         let handle = server.start(module);
         (url::Url::parse(&format!("http://{address}")).unwrap(), received, handle)
@@ -665,7 +681,11 @@ mod tests {
                 )
             })
             .unwrap();
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let server = Server::builder()
+            .set_http_middleware(decompression())
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let address = server.local_addr().unwrap();
         let handle = server.start(module);
         (url::Url::parse(&format!("http://{address}")).unwrap(), received, handle)
@@ -698,7 +718,7 @@ mod tests {
         receiver: mpsc::Receiver<R>,
         config: Arc<ForwarderConfig>,
     ) -> DestinationForwarder<R> {
-        let client = HttpClientBuilder::default().build(url.as_str()).unwrap();
+        let client = config.client(&url).unwrap();
         DestinationForwarder::new(url, client, receiver, config)
     }
 
@@ -1057,7 +1077,11 @@ mod tests {
                 Err(ErrorObjectOwned::owned(-32603, message, None::<()>))
             })
             .unwrap();
-        let server = Server::builder().build(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let server = Server::builder()
+            .set_http_middleware(decompression())
+            .build(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
         let address = server.local_addr().unwrap();
         (url::Url::parse(&format!("http://{address}")).unwrap(), server.start(module))
     }

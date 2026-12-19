@@ -15,7 +15,8 @@ use alloy_signer::SignerSync;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
-    BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES, TransactionValidity,
+    BuilderApiImpl, BuilderApiServer, CanonicalBuilderHead, DEFAULT_MAX_VALIDITY_PREDICATES,
+    TransactionValidity,
 };
 use base_node_runner::{BaseNodeExtension, NodeHooks, test_utils::TestHarness};
 use base_observability_events::TransactionEventCapture;
@@ -47,7 +48,8 @@ impl BaseNodeExtension for BuilderRpcExtension {
                 true,
                 DEFAULT_MAX_VALIDITY_PREDICATES,
             )
-            .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps);
+            .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
+            .with_builder_head(Arc::new(CanonicalBuilderHead::new(ctx.provider().clone())));
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())
         })

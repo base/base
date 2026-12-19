@@ -149,7 +149,7 @@ mod urls;
 pub use urls::SystemTestUrls;
 
 mod zk_dry_run;
-pub use zk_dry_run::{ZkDryRun, ZkDryRunConfig, ZkDryRunProgress};
+pub use zk_dry_run::{ZkDryRun, ZkDryRunConfig};
 
 mod zk_host;
 pub use zk_host::InProcessZkHost;

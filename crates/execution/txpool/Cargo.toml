@@ -4,7 +4,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 description = "Base Transaction Pool"
 
@@ -20,6 +19,7 @@ alloy-primitives = { workspace = true, features = ["k256", "map-foldhash", "map-
 
 # reth
 reth-evm.workspace = true
+reth-errors.workspace = true
 reth-node-api.workspace = true
 reth-provider.workspace = true
 reth-chainspec.workspace = true
@@ -66,6 +66,7 @@ jsonrpsee = { workspace = true, features = ["http-client", "server", "macros"] }
 rstest.workspace = true
 criterion.workspace = true
 iai-callgrind.workspace = true
+mockall.workspace = true
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
 reth-tasks.workspace = true
