@@ -193,6 +193,8 @@ where
     /// with its lane only once it is the best candidate, so a wake costs a priority per root, not
     /// its lane, and buckets the block can no longer fit are dropped whole.
     woken: Vec<BinaryHeap<(BestTransactionPriority<O::PriorityValue>, usize)>>,
+    /// The bucket [`Self::best_woken_bucket`] last found, until a heap changes.
+    woken_best: Option<Option<usize>>,
     woken_roots: Vec<Arc<ValidPoolTransaction<T>>>,
     /// Roots offered so far, so a root woken twice is offered once; for transactions without a
     /// [`crate::ValidityClassification`], which records it instead.
@@ -245,6 +247,7 @@ where
             wake: None,
             run: None,
             woken: (0..GAS_BUCKETS.len()).map(|_| BinaryHeap::new()).collect(),
+            woken_best: None,
             woken_roots: Vec::new(),
             woken_seen: HashSet::default(),
             build: 0,
@@ -307,6 +310,7 @@ where
             by_bucket[bucket].push((priority, self.woken_roots.len()));
             self.woken_roots.push(root);
         }
+        self.woken_best = None;
         for (heap, added) in self.woken.iter_mut().zip(by_bucket) {
             if heap.is_empty() {
                 *heap = BinaryHeap::from(added);
@@ -323,6 +327,7 @@ where
         else {
             return;
         };
+        self.woken_best = None;
         let root = Arc::clone(&self.woken_roots[index]);
         let lane = BestTransactionLane::for_transaction(&root);
         if self.inject(Arc::clone(&root), Vec::new())
@@ -338,6 +343,13 @@ where
     fn best_woken_bucket(&mut self) -> Option<usize> {
         let gas_left =
             self.gas_left.as_ref().map_or(u64::MAX, |gas| gas.load(AtomicOrdering::Relaxed));
+        // The cached best stands until a heap changes or the block can no longer fit it; buckets
+        // that stopped fitting are dropped on the next full scan.
+        if let Some(best) = self.woken_best
+            && best.is_none_or(|bucket| GAS_BUCKETS[bucket] <= gas_left)
+        {
+            return best;
+        }
         let mut best: Option<usize> = None;
         for bucket in 0..self.woken.len() {
             if self.woken[bucket].is_empty() {
@@ -355,6 +367,7 @@ where
                 best = Some(bucket);
             }
         }
+        self.woken_best = Some(best);
         best
     }
 
@@ -670,6 +683,7 @@ where
         }
         // Woken dormant transactions are unclassified.
         self.woken.iter_mut().for_each(BinaryHeap::clear);
+        self.woken_best = None;
     }
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {

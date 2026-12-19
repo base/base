@@ -37,7 +37,7 @@ use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{HashMap, HashSet},
 };
-use imbl::OrdMap;
+use imbl::{OrdMap, ordmap::ConsumingIter, shared_ptr::DefaultSharedPtr};
 use reth_transaction_pool::{
     BestTransactions, Priority, TransactionOrdering, ValidPoolTransaction,
     error::InvalidPoolTransactionError,
@@ -357,10 +357,8 @@ impl<T: BasePooledTx> ReadyIndex<T> {
         skip_unknown: Option<Arc<AtomicBool>>,
     ) -> ReadyIndexBest<T> {
         let mut best = ReadyIndexBest {
-            uncapped: self.uncapped.clone(),
-            capped: self.capped.clone(),
-            uncapped_below: vec![None; SLOTS],
-            capped_below: vec![None; SLOTS],
+            uncapped: self.uncapped.iter().cloned().map(IntoIterator::into_iter).collect(),
+            capped: self.capped.iter().cloned().map(IntoIterator::into_iter).collect(),
             heads: BinaryHeap::new(),
             taken: BinaryHeap::new(),
             runs: Vec::new(),
@@ -442,13 +440,10 @@ impl<T: BasePooledTx> Walk<T> {
 /// the full-snapshot iterator it replaces: each lane in nonce order, a held lane waits for its
 /// release, and an invalidated lane yields nothing more. Lanes whose head the block's remaining
 /// gas cannot fit are left out, as the block would reject them.
-#[derive(Debug)]
 pub struct ReadyIndexBest<T: BasePooledTx> {
-    uncapped: Vec<Uncapped<T>>,
-    capped: Vec<Capped<T>>,
-    /// Exclusive upper ends of the keys still to visit in each map.
-    uncapped_below: Vec<Option<UncappedKey>>,
-    capped_below: Vec<Option<CappedKey>>,
+    /// Each map of the snapshot, walked from its best key down.
+    uncapped: Vec<ConsumingIter<UncappedKey, Arc<ReadyRun<T>>, DefaultSharedPtr>>,
+    capped: Vec<ConsumingIter<CappedKey, Arc<ReadyRun<T>>, DefaultSharedPtr>>,
     /// The next head of every map that has one.
     heads: BinaryHeap<MapHead<T>>,
     /// Members taken from the maps or released from a lane, by their real priority.
@@ -464,6 +459,17 @@ pub struct ReadyIndexBest<T: BasePooledTx> {
     gas_left: Option<Arc<AtomicU64>>,
     /// Set once the build evaluates no more predicates.
     skip_unknown: Option<Arc<AtomicBool>>,
+}
+
+impl<T: BasePooledTx> std::fmt::Debug for ReadyIndexBest<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadyIndexBest")
+            .field("heads", &self.heads.len())
+            .field("taken", &self.taken.len())
+            .field("runs", &self.runs.len())
+            .field("base_fee", &self.base_fee)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: BasePooledTx> ReadyIndexBest<T> {
@@ -494,31 +500,23 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
 
     /// Loads the next head of one map into `heads`.
     fn load(&mut self, tier: Tier, bucket: usize) {
+        let skip_unknown = self.skips_unknown();
+        // An unclassified map is left out once the build evaluates no more predicates.
+        if skip_unknown && is_unknown(bucket) {
+            return;
+        }
+        // In an eligible map, a head whose eligibility the build cleared is left out then too.
+        let skipped = |run: &Arc<ReadyRun<T>>| skip_unknown && !is_eligible(&run.head);
         match tier {
             Tier::Uncapped => {
-                let map = &self.uncapped[bucket];
-                let next = self.uncapped_below[bucket]
-                    .as_ref()
-                    .map_or_else(
-                        || map.iter().next_back(),
-                        |below| map.range(..below.clone()).next_back(),
-                    )
-                    .map(|(key, run)| (key.clone(), Arc::clone(run)));
+                let next = self.uncapped[bucket].by_ref().rev().find(|(_, run)| !skipped(run));
                 if let Some((key, run)) = next {
                     let bound = Self::uncapped_bound(&key);
-                    self.uncapped_below[bucket] = Some(key);
                     self.heads.push(MapHead { bound, tier, bucket, run });
                 }
             }
             Tier::Capped => {
-                let map = &self.capped[bucket];
-                let next = self.capped_below[bucket]
-                    .as_ref()
-                    .map_or_else(
-                        || map.iter().next_back(),
-                        |below| map.range(..below.clone()).next_back(),
-                    )
-                    .map(|(key, run)| (key.clone(), Arc::clone(run)));
+                let next = self.capped[bucket].by_ref().rev().find(|(_, run)| !skipped(run));
                 match next {
                     // A fee cap below the base fee cannot pay it, and every key left in the map
                     // is lower, so the rest of the map is underpriced: the merge rejects those
@@ -526,7 +524,6 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
                     Some((key, _)) if key.max_fee < u128::from(self.base_fee) => {}
                     Some((key, run)) => {
                         let bound = self.capped_bound(&key);
-                        self.capped_below[bucket] = Some(key);
                         self.heads.push(MapHead { bound, tier, bucket, run });
                     }
                     None => {}
