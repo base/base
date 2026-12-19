@@ -1,0 +1,21 @@
+[package]
+name = "base-execution-lookahead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pipelined lookahead execution types, policies, and runtime primitives for the Base payload builder."
+
+[lints]
+workspace = true
+
+[dependencies]
+# misc
+thiserror.workspace = true
+
+# ethereum
+alloy-primitives.workspace = true
+
+[dev-dependencies]
+mockall.workspace = true
