@@ -23,7 +23,7 @@ use alloy_primitives::{
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{FeeCheck, IntrinsicGas};
 use futures::StreamExt;
-use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
@@ -42,7 +42,10 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 use tokio::{
     spawn,
-    sync::mpsc::{self, error::TrySendError},
+    sync::{
+        Notify,
+        mpsc::{self, error::TrySendError},
+    },
 };
 use tracing::{debug, warn};
 
@@ -267,6 +270,9 @@ pub struct BaseTransactionPool<
     /// it before `protocol_admission_lock` and holds it through eviction.
     /// Sidecar admissions skip it.
     protocol_fee_update_lock: Arc<Mutex<()>>,
+    /// Wakes async validity admissions waiting for `protocol_fee_update_lock`
+    /// instead of parking their tokio worker while maintenance holds it.
+    protocol_fee_update_released: Arc<Notify>,
     /// Guard records the rolling reconcile sweep has yet to check, refilled
     /// from the guard once drained.
     reconcile_backlog: Arc<Mutex<Vec<TxHash>>>,
@@ -317,6 +323,7 @@ where
             block_expiry: Arc::clone(&self.block_expiry),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             protocol_fee_update_lock: Arc::clone(&self.protocol_fee_update_lock),
+            protocol_fee_update_released: Arc::clone(&self.protocol_fee_update_released),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             validity_base_fee: Arc::clone(&self.validity_base_fee),
             #[cfg(test)]
@@ -376,6 +383,7 @@ where
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             protocol_fee_update_lock: Arc::new(Mutex::new(())),
+            protocol_fee_update_released: Arc::new(Notify::new()),
             reconcile_backlog: Arc::default(),
             validity_base_fee: Arc::new(AtomicU64::new(initial_base_fee)),
             #[cfg(test)]
@@ -490,6 +498,7 @@ where
             self.sync_base_fee(base_fee);
             self.validity_base_fee.store(base_fee, Ordering::Release);
         }
+        self.protocol_fee_update_released.notify_waiters();
         self
     }
 
@@ -1538,6 +1547,20 @@ where
         Ok(())
     }
 
+    /// Acquires the fee-update lock without parking a tokio worker while
+    /// maintenance holds it for reth's fee update and lane re-anchoring.
+    async fn lock_protocol_fee_update(&self) -> MutexGuard<'_, ()> {
+        loop {
+            let released = self.protocol_fee_update_released.notified();
+            tokio::pin!(released);
+            let _ = released.as_mut().enable();
+            if let Some(guard) = self.protocol_fee_update_lock.try_lock() {
+                return guard;
+            }
+            released.as_mut().await;
+        }
+    }
+
     async fn add_lane_transaction(
         &self,
         store: PoolStore,
@@ -1557,7 +1580,25 @@ where
             }
         };
         let validated = self.validator().validate_transaction(origin, transaction).await;
-        self.add_validated_lane_transaction(store, validated, origin, balance_epoch)
+        if store != PoolStore::Validity {
+            return self.add_validated_lane_transaction_guarded(
+                store,
+                validated,
+                origin,
+                balance_epoch,
+                None,
+            );
+        }
+        let fee_guard = self.lock_protocol_fee_update().await;
+        let result = self.add_validated_lane_transaction_guarded(
+            store,
+            validated,
+            origin,
+            balance_epoch,
+            Some(fee_guard),
+        );
+        self.protocol_fee_update_released.notify_waiters();
+        result
     }
 
     /// Where a lane transaction entering `store` anchors its lane. Sidecar
@@ -1719,13 +1760,6 @@ where
     where
         Client: StateProviderFactory,
     {
-        // Capture the block-expiry bound before `validated` is consumed by the
-        // match below, mirroring the protocol admission path. A transaction
-        // carrying block-number validity predicates must be recorded in the
-        // block-expiry index so it is evicted once its last valid block passes;
-        // a finite 2D-nonce-channel transaction has no time-based expiry, so
-        // without this it would linger indefinitely.
-        let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
         #[cfg(test)]
         if store == PoolStore::Validity {
             self.fee_check_pause.wait_if_armed();
@@ -1735,6 +1769,39 @@ where
         // admissions do not read the protocol fee snapshot and skip it.
         let fee_guard =
             (store == PoolStore::Validity).then(|| self.protocol_fee_update_lock.lock());
+        let result = self.add_validated_lane_transaction_guarded(
+            store,
+            validated,
+            origin,
+            balance_epoch,
+            fee_guard,
+        );
+        if store == PoolStore::Validity {
+            self.protocol_fee_update_released.notify_waiters();
+        }
+        result
+    }
+
+    /// Inserts a validated lane transaction while the caller holds the fee lock
+    /// for validity admissions.
+    fn add_validated_lane_transaction_guarded(
+        &self,
+        store: PoolStore,
+        validated: TransactionValidationOutcome<T>,
+        origin: TransactionOrigin,
+        balance_epoch: u64,
+        fee_guard: Option<MutexGuard<'_, ()>>,
+    ) -> PoolResult<AddedTransactionOutcome>
+    where
+        Client: StateProviderFactory,
+    {
+        // Capture the block-expiry bound before `validated` is consumed by the
+        // match below, mirroring the protocol admission path. A transaction
+        // carrying block-number validity predicates must be recorded in the
+        // block-expiry index so it is evicted once its last valid block passes;
+        // a finite 2D-nonce-channel transaction has no time-based expiry, so
+        // without this it would linger indefinitely.
+        let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
         let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
@@ -1966,6 +2033,9 @@ where
                 };
                 let mut evicted = pool.evict_over_capacity();
                 drop(fee_guard);
+                if store == PoolStore::Validity {
+                    self.protocol_fee_update_released.notify_waiters();
+                }
                 for transaction in &evicted {
                     guard.release(transaction.hash());
                 }
@@ -3176,6 +3246,7 @@ where
             self.reanchor_validity_lanes_for_pending_base_fee();
         }
         drop(fee_guard);
+        self.protocol_fee_update_released.notify_waiters();
     }
 
     fn on_canonical_state_change(
@@ -3327,6 +3398,7 @@ where
             now_ms
         };
         drop(fee_guard);
+        self.protocol_fee_update_released.notify_waiters();
         self.expire_due(UnixMillis::from_millis(now_ms));
         self.expire_by_block(block_number);
         self.reconcile_guard();
@@ -8379,6 +8451,37 @@ mod tests {
         let maintenance = std::thread::spawn(move || update(updating));
         pool.fee_update_pause.wait_until_reached();
         maintenance
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn async_fee_update_wait_does_not_block_tokio_worker() {
+        let (pool, _client) = build_integration_pool();
+        let maintenance = spawn_paused_fee_update(&pool, |pool| {
+            pool.set_block_info(BlockInfo { pending_basefee: 2_000, ..pool.block_info() });
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let release_pool = pool.clone();
+        let watchdog = std::thread::spawn(move || {
+            if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                release_pool.fee_update_pause.release();
+            }
+        });
+        let waiting_pool = pool.clone();
+        let waiter = tokio::spawn(async move {
+            let _fee_guard = waiting_pool.lock_protocol_fee_update().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "maintenance must still hold the fee lock");
+        let progress = tokio::time::timeout(Duration::from_secs(1), tokio::spawn(async { 7_u8 }))
+            .await
+            .expect("a one-worker runtime must progress while admission awaits the fee lock")
+            .unwrap();
+        assert_eq!(progress, 7);
+        pool.fee_update_pause.release();
+        let _ = done_tx.send(());
+        waiter.await.unwrap();
+        watchdog.join().unwrap();
+        maintenance.join().unwrap();
     }
 
     /// Starts `update` paused after reth adopts its new fee and runs a
