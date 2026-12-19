@@ -74,6 +74,9 @@ pub type PendingOffer<T, P> = (Vec<Arc<ValidPoolTransaction<T>>>, Option<WokenOf
 /// in about a millisecond.
 pub const WOKEN_OFFER_MIN: usize = 4_096;
 
+/// Transactions one hold of a lane store's write lock removes, about 15 ms of work.
+pub const REMOVAL_CHUNK: usize = 4_096;
+
 /// How long a build waits for the previous build's seal to apply before it starts.
 pub const DORMANCY_SEAL_WAIT: Duration = Duration::from_millis(150);
 
@@ -894,11 +897,12 @@ where
             pruned.removed.append(&mut pruned.lanes.discarded);
             return pruned.removed;
         }
-        // Expiry can remove thousands at once. Each transaction's removal, with its descendants,
-        // is atomic, so the store is released between chunks: a build reading it on every commit
-        // waits for one chunk, not for the whole sweep.
+        // Expiry can remove tens of thousands at once. Each transaction's removal, with its
+        // descendants, is atomic, so the store is released between chunks: a build reading it on
+        // every commit waits for one chunk, not for the whole sweep. Chunks are large, since each
+        // release wakes every thread parked on the lock.
         let mut removed = Vec::new();
-        for chunk in hashes.chunks(VALIDITY_WRITE_CHUNK) {
+        for chunk in hashes.chunks(REMOVAL_CHUNK) {
             let mut pool = store.pool.write();
             let chunk_removed = if mode == RemoveMode::WithDescendants {
                 pool.remove_transactions_and_descendants(chunk)
