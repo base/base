@@ -399,6 +399,18 @@ impl BaseChainSpec {
         hardforks
     }
 
+    /// The runtime hardfork schedule with the base fee and blob parameters, and an empty genesis:
+    /// enough to answer fee schedule queries without cloning the genesis allocation.
+    fn runtime_fee_schedule(&self) -> ChainSpec {
+        ChainSpec {
+            chain: self.inner.chain,
+            hardforks: self.runtime_hardforks(),
+            base_fee_params: self.inner.base_fee_params.clone(),
+            blob_params: self.inner.blob_params.clone(),
+            ..Default::default()
+        }
+    }
+
     /// Returns the inner chain spec with runtime hardfork overrides materialized.
     pub fn runtime_chain_spec(&self) -> ChainSpec {
         let mut inner = self.inner.clone();
@@ -646,12 +658,14 @@ impl EthChainSpec for BaseChainSpec {
         self.inner.chain()
     }
 
+    // Both read a schedule-only runtime spec: materializing the full runtime `ChainSpec` would
+    // clone the genesis allocation on every payload build.
     fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
-        self.runtime_chain_spec().base_fee_params_at_timestamp(timestamp)
+        self.runtime_fee_schedule().base_fee_params_at_timestamp(timestamp)
     }
 
     fn blob_params_at_timestamp(&self, timestamp: u64) -> Option<BlobParams> {
-        self.runtime_chain_spec().blob_params_at_timestamp(timestamp)
+        self.runtime_fee_schedule().blob_params_at_timestamp(timestamp)
     }
 
     fn deposit_contract(&self) -> Option<&DepositContract> {
@@ -2018,5 +2032,33 @@ mod tests {
         );
         RuntimeUpgradeRegistry::clear_chain(chain_id);
         assert!(spec.denim_timestamp_schedule().unwrap().is_none());
+    }
+
+    /// The fee schedule answers what the full runtime chain spec does, at every fork boundary.
+    #[test]
+    fn fee_schedule_matches_the_runtime_chain_spec() {
+        let spec = BaseChainSpecBuilder::base_mainnet().build();
+        let runtime = spec.runtime_chain_spec();
+        let boundaries: Vec<u64> = runtime
+            .forks_iter()
+            .filter_map(|(_, condition)| match condition {
+                ForkCondition::Timestamp(timestamp) => Some(timestamp),
+                _ => None,
+            })
+            .flat_map(|at| [at.saturating_sub(1), at, at.saturating_add(1)])
+            .chain([0, u64::MAX])
+            .collect();
+        for timestamp in boundaries {
+            assert_eq!(
+                spec.base_fee_params_at_timestamp(timestamp),
+                runtime.base_fee_params_at_timestamp(timestamp),
+                "base fee params at {timestamp}"
+            );
+            assert_eq!(
+                spec.blob_params_at_timestamp(timestamp),
+                runtime.blob_params_at_timestamp(timestamp),
+                "blob params at {timestamp}"
+            );
+        }
     }
 }

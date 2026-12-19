@@ -56,6 +56,20 @@ impl ValidityBounds {
         self.max
     }
 
+    /// Returns the excluded values.
+    pub fn excluded(&self) -> &[U256] {
+        &self.excluded
+    }
+
+    /// Whether any comparison constrains the value.
+    pub const fn has_bounds(&self) -> bool {
+        self.min.is_some()
+            || self.max.is_some()
+            || !self.excluded.is_empty()
+            || self.below_zero
+            || self.above_max
+    }
+
     /// Returns the first failed normalized comparison, without materializing predicates.
     ///
     /// Impossible strict endpoints precede the lower bound, upper bound, and exclusions.
@@ -220,7 +234,7 @@ impl ValidityConditions {
     }
 
     /// State predicates in balance, nonce, then storage order.
-    pub fn state_predicates(&self) -> impl Iterator<Item = &ValidityPredicate> {
+    pub fn state_predicates(&self) -> impl Iterator<Item = &ValidityPredicate> + Clone {
         self.balance.iter().chain(&self.nonce).chain(&self.storage)
     }
 
