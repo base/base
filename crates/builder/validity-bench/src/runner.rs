@@ -20,6 +20,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use reth_node_metrics::recorder::try_install_prometheus_recorder_with_builder;
+use reth_storage_api::StateProviderFactory as _;
 use reth_transaction_pool::TransactionPool;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -27,10 +28,14 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     BenchArgs, BenchGenesis, BenchNode, BuildRecord, Churn, DENIM_SLOT_MILLIS, FundedAccounts,
-    GateFlipper, GateKind, InjectPath, InsertOutcome, KeyRole, LoadReport, MachineInfo, Occupancy,
-    OrdinaryTraffic, Percentiles, PhaseReport, PoolInserter, ProcessSample, RpcSubmitter,
-    RssSampler, SeedStream, SetupReport, Summary, TxClass, ValidityIngress, ValidityTx, Workload,
+    GateFlipper, GateKind, InjectPath, InsertOutcome, KeyRole, LoadReport, MachineInfo,
+    NonceReader, Occupancy, OrdinaryTraffic, Percentiles, PhaseReport, PoolInserter, ProcessSample,
+    RpcSubmitter, RssSampler, SeedStream, SetupReport, Summary, TxClass, ValidityIngress,
+    ValidityTx, Workload,
 };
+
+/// Worker threads of the runtime churn runs on.
+pub const CHURN_WORKERS: usize = 4;
 
 /// Default log filter: benchmark progress plus node warnings.
 pub const DEFAULT_LOG_FILTER: &str = "warn,base_validity_bench=info";
@@ -257,6 +262,14 @@ impl ValidityBench {
                 Ok(tokio::spawn(task.run(pool.clone(), rpc, cancel.clone())))
             })
             .transpose()?;
+        // Churn runs on a runtime of its own: a slot's inserts and signing keep its workers busy
+        // for hundreds of milliseconds, which must not delay the driver standing in for the
+        // consensus client.
+        let churn_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(CHURN_WORKERS)
+            .thread_name("bench-churn")
+            .enable_all()
+            .build()?;
         let churn = (aborted.is_none() && Churn::enabled(&args.churn)).then(|| {
             let task = Churn {
                 workload: Arc::clone(&workload),
@@ -269,9 +282,23 @@ impl ValidityBench {
                 head: Arc::clone(&head),
                 hashes: Arc::clone(&validity_hashes),
                 live: Arc::clone(&live),
+                nonces: args.churn.topup_recycle.then(|| {
+                    let provider = node.launched.handle.node.provider.clone();
+                    NonceReader(Arc::new(move |address| {
+                        provider
+                            .latest()
+                            .ok()
+                            .and_then(|state| state.account_nonce(&address).ok().flatten())
+                            .unwrap_or_default()
+                    }))
+                }),
             };
             let occupancy = occupancy.clone();
-            tokio::spawn(task.run(pool.clone(), move || occupancy().validity, cancel.clone()))
+            churn_runtime.spawn(task.run(
+                pool.clone(),
+                move || occupancy().validity,
+                cancel.clone(),
+            ))
         });
 
         let mut flipper =
@@ -348,6 +375,7 @@ impl ValidityBench {
             Some(task) => Some(task.await?),
             None => None,
         };
+        churn_runtime.shutdown_background();
 
         let metrics = prometheus.handle().render();
         let process_end = ProcessSample::now();

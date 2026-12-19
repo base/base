@@ -211,6 +211,11 @@ pub struct ChurnArgs {
     /// Funded senders reserved for churn inserts. Defaults to enough for every slot.
     #[arg(long = "churn-senders")]
     pub senders: Option<usize>,
+    /// Top up with senders of the initial load whose transaction left the pool (expired,
+    /// removed, or included), at their current nonce, instead of fresh senders. Runs longer than
+    /// the validity deadline then hold their occupancy with funded senders sized for one load.
+    #[arg(long = "churn-topup-recycle", default_value_t = false)]
+    pub topup_recycle: bool,
 }
 
 /// Output and data-directory knobs.
@@ -397,8 +402,12 @@ impl BenchArgs {
     /// Funded senders reserved for churn inserts.
     pub fn churn_senders(&self) -> usize {
         self.churn.senders.unwrap_or_else(|| {
-            let per_slot = self.churn.insert_per_slot
-                + self.churn.target_occupancy.map_or(0, |_| self.churn.max_topup_per_slot);
+            let topup = self
+                .churn
+                .target_occupancy
+                .filter(|_| !self.churn.topup_recycle)
+                .map_or(0, |_| self.churn.max_topup_per_slot);
+            let per_slot = self.churn.insert_per_slot + topup;
             per_slot.saturating_mul(self.total_builds() as usize)
         })
     }
