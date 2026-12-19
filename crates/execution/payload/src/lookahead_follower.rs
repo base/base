@@ -160,16 +160,17 @@ where
         self.stopped
     }
 
-    /// Compares the follower's cumulative block gas against the scout's gas for the last committed
-    /// transaction. Records [`LookaheadFollowerDivergence::GasMismatch`] when they differ.
+    /// Compares the follower's cumulative gas from pool candidates only (excluding pre-execution
+    /// and sequencer transactions) against the scout's gas for the last committed transaction.
+    /// Records [`LookaheadFollowerDivergence::GasMismatch`] when they differ.
     pub fn check_gas_parity(
         &mut self,
-        follower_cumulative_gas: u64,
+        follower_pool_gas: u64,
     ) -> Option<LookaheadFollowerDivergence> {
-        if follower_cumulative_gas != self.stats.last_committed_scout_gas {
+        if follower_pool_gas != self.stats.last_committed_scout_gas {
             warn!(
                 target: "payload_builder",
-                follower_gas = follower_cumulative_gas,
+                follower_gas = follower_pool_gas,
                 scout_gas = self.stats.last_committed_scout_gas,
                 committed = self.stats.committed,
                 "lookahead follower cumulative gas diverged from scout"
@@ -242,10 +243,19 @@ where
     type Transaction = Arc<ValidPoolTransaction<T>>;
 
     fn next(&mut self, _ctx: ()) -> Option<Self::Transaction> {
-        if self.stopped || self.check_cancel_or_stuck(false) {
+        if self.stopped {
+            return None;
+        }
+        if self.cancel.is_cancelled() {
+            self.stop_with(LookaheadFollowerStop::Cancelled);
+            return None;
+        }
+        if self.cancel.is_finalization_requested() {
+            self.stop_with(LookaheadFollowerStop::SealRequested);
             return None;
         }
 
+        // Drain already-accepted items before checking whether the scout is stuck on a later tx.
         match self.rx.try_recv() {
             Ok(item) => return Some(self.record_received(item)),
             Err(TryRecvError::Disconnected) => {
@@ -253,6 +263,10 @@ where
                 return None;
             }
             Err(TryRecvError::Empty) => {}
+        }
+
+        if self.check_cancel_or_stuck(false) {
+            return None;
         }
 
         let wait_start = Instant::now();
