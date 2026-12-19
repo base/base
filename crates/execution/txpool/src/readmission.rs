@@ -10,7 +10,7 @@
 //! to canonical block hashes, not block numbers alone.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Bound,
     time::{Duration, Instant},
 };
@@ -24,7 +24,10 @@ use crate::ValidityGuardMetrics;
 /// Maximum logical entries in the protected `Mined` tier.
 pub const MAX_MINED_ENTRIES: usize = 65_536;
 /// Maximum mined block records retained in the `Mined` tier.
-pub const MAX_MINED_BLOCKS: usize = 16_384;
+///
+/// At Base's 200 ms cadence this retains roughly 3.6 hours of mined blocks,
+/// beyond ordinary L1 finality windows.
+pub const MAX_MINED_BLOCKS: usize = 65_536;
 /// Maximum logical entries in the `UnverifiedJump` tier.
 pub const MAX_UNVERIFIED_JUMP: usize = 16_384;
 /// Maximum logical entries in the `Abandoned` tier.
@@ -32,9 +35,15 @@ pub const MAX_ABANDONED: usize = 16_384;
 /// Maximum logical entries in the `PendingMinedRace` tier.
 pub const MAX_PENDING_MINED_RACE: usize = 16_384;
 /// Maximum logical entries in the `Tier2Unmined` tier.
-pub const MAX_TIER2_UNMINED: usize = 16_384;
+///
+/// This is also the global fail-closed budget for live validity transactions
+/// plus all non-mined guard tiers. It exceeds the default validity pool cap
+/// (10,000 transactions) and covers roughly 3.6 hours at a 200 ms cadence.
+pub const MAX_TIER2_UNMINED: usize = 65_536;
 /// Maximum single-block canonical headers retained for in-memory settlement.
-pub const MAX_CONTIGUOUS_HEADERS: usize = 8_192;
+///
+/// At Base's 200 ms cadence this retains roughly 3.6 hours of headers.
+pub const MAX_CONTIGUOUS_HEADERS: usize = 65_536;
 /// Maximum provider block-hash lookups one canonical update may make.
 pub const MAX_SETTLE_LOOKUPS_PER_UPDATE: usize = 32;
 
@@ -50,11 +59,12 @@ pub enum Tier {
     Tier2Unmined = 0,
     /// Canonical-state removals awaiting the matching local canonical update.
     PendingMinedRace = 1,
-    /// Hashes whose recorded block failed canonical hash verification, or that were snapshotted
-    /// on two distinct jump tips. Kept until mined or evicted by the cap.
+    /// Hashes whose recorded block failed canonical hash verification, or that were
+    /// unsettled when canonical feed continuity was lost. Kept until mined or
+    /// evicted by the cap.
     Abandoned = 2,
-    /// Live hashes snapshotted on a deep jump or feed gap before exact mining
-    /// was known.
+    /// Live hashes snapshotted on a deep jump or non-contiguous commit before
+    /// exact mining was known.
     UnverifiedJump = 3,
     /// Hashes proven mined in a specific canonical block.
     Mined = 4,
@@ -82,8 +92,7 @@ impl Tier {
 pub struct ValidityReadmissionEntry {
     hash: TxHash,
     tier: Tier,
-    /// Inclusive last block the transaction could have been included in, or
-    /// `u64::MAX` when the pool had no block bound.
+    /// Inclusive last block the transaction could have been included in.
     horizon: u64,
     /// Mined block number, jump tip number, or departure block depending on tier.
     block_number: u64,
@@ -121,6 +130,8 @@ pub struct ValidityReadmissionGuard {
     safe_finalized: Option<u64>,
     /// Last canonical tip observed by the guard.
     tip: Option<BlockNumHash>,
+    /// Rotation cursor for bounded provider block-hash fallback lookups.
+    fallback_cursor: Option<u64>,
     last_overflow_warn: [Option<Instant>; TIER_COUNT],
 }
 
@@ -138,6 +149,7 @@ impl Default for ValidityReadmissionGuard {
             verify_hashes_through: 0,
             safe_finalized: None,
             tip: None,
+            fallback_cursor: None,
             last_overflow_warn: [None; TIER_COUNT],
         }
     }
@@ -190,6 +202,24 @@ impl ValidityReadmissionGuard {
     /// Returns the last canonical tip observed by the guard.
     pub const fn tip(&self) -> Option<BlockNumHash> {
         self.tip
+    }
+
+    /// Returns the highest finalized height whose canonical hashes were verified.
+    pub const fn safe_finalized(&self) -> Option<u64> {
+        self.safe_finalized
+    }
+
+    /// Returns whether a new validity admission fits the bounded non-mined budget.
+    ///
+    /// The live validity pool and the non-mined guard tiers share
+    /// [`MAX_TIER2_UNMINED`] slots, so departures cannot overflow and churn older
+    /// remembered hashes out of the guard.
+    pub fn has_admission_capacity(&self, live: usize) -> bool {
+        let reserved = self.tier_len[Tier::Tier2Unmined.index()]
+            + self.tier_len[Tier::PendingMinedRace.index()]
+            + self.tier_len[Tier::UnverifiedJump.index()]
+            + self.tier_len[Tier::Abandoned.index()];
+        reserved.saturating_add(live) < MAX_TIER2_UNMINED
     }
 
     /// Returns whether any entry is recorded in the `UnverifiedJump` tier.
@@ -362,8 +392,10 @@ impl ValidityReadmissionGuard {
     }
 
     fn enforce_abandoned_cap(&mut self) {
+        // Drop the newest entry on overflow so old remembered hashes are not
+        // flushed by a burst of new departures.
         while self.tier_len[Tier::Abandoned.index()] > MAX_ABANDONED {
-            let idx = self.heads[Tier::Abandoned.index()];
+            let idx = self.tails[Tier::Abandoned.index()];
             if idx == NONE {
                 break;
             }
@@ -373,8 +405,10 @@ impl ValidityReadmissionGuard {
     }
 
     fn enforce_tier2_cap(&mut self) {
+        // Admission reserves this budget fail-closed; if the cap is still
+        // exceeded, drop the newest entry rather than flushing older hashes.
         while self.tier_len[Tier::Tier2Unmined.index()] > MAX_TIER2_UNMINED {
-            let idx = self.heads[Tier::Tier2Unmined.index()];
+            let idx = self.tails[Tier::Tier2Unmined.index()];
             if idx == NONE {
                 break;
             }
@@ -522,36 +556,50 @@ impl ValidityReadmissionGuard {
         self.enforce_unverified_cap();
     }
 
-    /// Moves `hash` to the `Abandoned` tier after its recorded block failed
-    /// canonical hash verification.
-    pub fn insert_abandoned(&mut self, hash: TxHash) {
+    fn reanchor_live_unverified_jump(
+        &mut self,
+        hash: TxHash,
+        horizon: u64,
+        jump_tip: BlockNumHash,
+    ) {
         if let Some(idx) = self.entries.get(&hash).copied() {
-            let tier = self.slots[idx as usize].tier;
-            if tier == Tier::Abandoned {
-                return;
-            }
-            if tier != Tier::Mined && tier != Tier::UnverifiedJump {
-                // Respect monotonic precedence for non-settlement inserts.
-                if tier > Tier::Abandoned {
+            match self.slots[idx as usize].tier {
+                Tier::Mined | Tier::Abandoned => return,
+                Tier::UnverifiedJump => {
+                    let slot = &mut self.slots[idx as usize];
+                    slot.horizon = slot.horizon.max(horizon);
+                    slot.block_number = jump_tip.number;
+                    slot.block_hash = jump_tip.hash;
                     return;
                 }
+                _ => {
+                    self.promote(
+                        idx,
+                        Tier::UnverifiedJump,
+                        horizon,
+                        jump_tip.number,
+                        jump_tip.hash,
+                    );
+                }
             }
-            self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
         } else {
-            self.place_new(hash, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+            self.place_new(hash, Tier::UnverifiedJump, horizon, jump_tip.number, jump_tip.hash);
         }
-        self.enforce_abandoned_cap();
+        self.enforce_unverified_cap();
     }
 
-    /// Snapshot live validity transactions into `UnverifiedJump` and promote any
-    /// `PendingMinedRace` entries to it. Used on deep jumps and feed gaps.
+    /// Snapshots live validity transactions into `UnverifiedJump` and promotes any
+    /// `PendingMinedRace` entries to it. Used on deep jumps and non-contiguous commits.
+    ///
+    /// A live hash already anchored to an earlier jump tip is re-anchored to the
+    /// newer tip instead of failing closed, because the pool still holds it.
     pub fn snapshot_unverified_jump(
         &mut self,
         jump_tip: BlockNumHash,
         live: impl Iterator<Item = (TxHash, u64)>,
     ) {
         for (hash, horizon) in live {
-            self.insert_unverified_jump(hash, horizon, jump_tip);
+            self.reanchor_live_unverified_jump(hash, horizon, jump_tip);
         }
         while self.heads[Tier::PendingMinedRace.index()] != NONE {
             let idx = self.heads[Tier::PendingMinedRace.index()];
@@ -559,6 +607,30 @@ impl ValidityReadmissionGuard {
             self.promote(idx, Tier::UnverifiedJump, horizon, jump_tip.number, jump_tip.hash);
             self.enforce_unverified_cap();
         }
+    }
+
+    /// Fails closed after canonical feed continuity is lost: remembers live
+    /// hashes and promotes unsettled guard entries to `Abandoned`.
+    pub fn abandon_unsettled(&mut self, live: impl Iterator<Item = (TxHash, u64)>) {
+        for (hash, horizon) in live {
+            if let Some(idx) = self.entries.get(&hash).copied() {
+                if matches!(self.slots[idx as usize].tier, Tier::Mined | Tier::Abandoned) {
+                    continue;
+                }
+                self.promote(idx, Tier::Abandoned, horizon, 0, BlockHash::ZERO);
+            } else {
+                self.place_new(hash, Tier::Abandoned, horizon, 0, BlockHash::ZERO);
+            }
+        }
+        while self.heads[Tier::PendingMinedRace.index()] != NONE {
+            let idx = self.heads[Tier::PendingMinedRace.index()];
+            self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+        }
+        while self.heads[Tier::UnverifiedJump.index()] != NONE {
+            let idx = self.heads[Tier::UnverifiedJump.index()];
+            self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+        }
+        self.enforce_abandoned_cap();
     }
 
     /// Records a single-block canonical commit header while the guard is active.
@@ -760,26 +832,36 @@ impl ValidityReadmissionGuard {
 
     /// Returns up to [`MAX_SETTLE_LOOKUPS_PER_UPDATE`] block numbers to verify
     /// through the provider for the bounded fallback path.
-    pub fn fallback_block_numbers(&self, finalized: u64) -> Vec<u64> {
-        let mut numbers = Vec::new();
+    ///
+    /// Selection rotates across eligible heights so persistently missing heights
+    /// cannot starve newer blocks or unverified jump tips.
+    pub fn fallback_block_numbers(&mut self, finalized: u64) -> Vec<u64> {
+        let mut heights = BTreeSet::new();
         for (&(number, _), _) in self.blocks.range(..=(finalized, BlockHash::repeat_byte(u8::MAX)))
         {
-            if !numbers.contains(&number) {
-                numbers.push(number);
-                if numbers.len() >= MAX_SETTLE_LOOKUPS_PER_UPDATE {
-                    return numbers;
-                }
-            }
+            heights.insert(number);
         }
-        if self.tier_len[Tier::UnverifiedJump.index()] > 0 {
-            let mut idx = self.heads[Tier::UnverifiedJump.index()];
-            while idx != NONE && numbers.len() < MAX_SETTLE_LOOKUPS_PER_UPDATE {
-                let number = self.slots[idx as usize].block_number;
-                if number <= finalized && !numbers.contains(&number) {
-                    numbers.push(number);
-                }
-                idx = self.slots[idx as usize].next;
+        let mut idx = self.heads[Tier::UnverifiedJump.index()];
+        while idx != NONE {
+            let number = self.slots[idx as usize].block_number;
+            if number <= finalized {
+                heights.insert(number);
             }
+            idx = self.slots[idx as usize].next;
+        }
+        if heights.is_empty() {
+            self.fallback_cursor = None;
+            return Vec::new();
+        }
+        let cursor = self.fallback_cursor.unwrap_or(u64::MIN);
+        let mut numbers: Vec<u64> =
+            heights.range(cursor..).take(MAX_SETTLE_LOOKUPS_PER_UPDATE).copied().collect();
+        if numbers.len() < MAX_SETTLE_LOOKUPS_PER_UPDATE {
+            let remaining = MAX_SETTLE_LOOKUPS_PER_UPDATE - numbers.len();
+            numbers.extend(heights.iter().take(remaining).copied());
+        }
+        if let Some(&last) = numbers.last() {
+            self.fallback_cursor = Some(last.saturating_add(1));
         }
         numbers
     }
@@ -789,8 +871,12 @@ impl ValidityReadmissionGuard {
     /// A lookup value of `None` means the provider had no hash or errored, and
     /// the entry is retained for a later update.
     pub fn apply_fallback_lookups(&mut self, finalized: u64, lookups: &[(u64, Option<BlockHash>)]) {
-        for &(number, canonical) in lookups {
-            let Some(canonical) = canonical else { continue };
+        let resolved: HashMap<u64, BlockHash> = lookups
+            .iter()
+            .filter_map(|&(number, canonical)| canonical.map(|canonical| (number, canonical)))
+            .collect();
+        for &(number, _) in lookups {
+            let Some(&canonical) = resolved.get(&number) else { continue };
             // Mined blocks at this height.
             let upper = (number, BlockHash::repeat_byte(u8::MAX));
             let keys: Vec<_> = self
@@ -828,28 +914,28 @@ impl ValidityReadmissionGuard {
                     self.enforce_abandoned_cap();
                 }
             }
-            // Unverified jump entries with this tip height.
-            let mut idx = self.heads[Tier::UnverifiedJump.index()];
-            while idx != NONE {
-                let next = self.slots[idx as usize].next;
-                let tip_number = self.slots[idx as usize].block_number;
-                let tip_hash = self.slots[idx as usize].block_hash;
-                let horizon = self.slots[idx as usize].horizon;
-                if tip_number == number {
-                    if canonical == tip_hash {
-                        if horizon > finalized {
-                            self.promote(idx, Tier::Tier2Unmined, horizon, 0, BlockHash::ZERO);
-                            self.enforce_tier2_cap();
-                        } else {
-                            self.remove_index(idx);
-                        }
+        }
+        // Unverified jump entries are settled in one pass over the tier.
+        let mut idx = self.heads[Tier::UnverifiedJump.index()];
+        while idx != NONE {
+            let next = self.slots[idx as usize].next;
+            let tip_number = self.slots[idx as usize].block_number;
+            let tip_hash = self.slots[idx as usize].block_hash;
+            let horizon = self.slots[idx as usize].horizon;
+            if let Some(&canonical) = resolved.get(&tip_number) {
+                if canonical == tip_hash {
+                    if horizon > finalized {
+                        self.promote(idx, Tier::Tier2Unmined, horizon, 0, BlockHash::ZERO);
+                        self.enforce_tier2_cap();
                     } else {
-                        self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
-                        self.enforce_abandoned_cap();
+                        self.remove_index(idx);
                     }
+                } else {
+                    self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+                    self.enforce_abandoned_cap();
                 }
-                idx = next;
             }
+            idx = next;
         }
         self.advance_safe_finalized(finalized);
     }
@@ -1019,13 +1105,72 @@ mod tests {
     #[test]
     fn jump_snapshot_keeps_abandoned_entry() {
         let mut guard = ValidityReadmissionGuard::new();
-        guard.insert_abandoned(hash(1));
-        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x64));
-        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
-
+        guard.insert_unverified_jump(hash(1), 110, tip(100, 0x63));
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
         guard.settle_fast(tip(100, 0x64));
         assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
+        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x64));
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
+    }
+
+    #[test]
+    fn snapshot_reanchors_live_unverified_entry() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(hash(1), 100)].into_iter());
+        guard.snapshot_unverified_jump(tip(110, 0x65), [(hash(1), 200)].into_iter());
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::UnverifiedJump));
+        assert_eq!(guard.horizon_of(&hash(1)), Some(200));
+
+        guard.note_commit_header(110, block_hash(0x65), BlockHash::ZERO);
+        let outcome = guard.settle_fast(tip(110, 0x65));
+        assert!(outcome.applied);
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Tier2Unmined));
+    }
+
+    #[test]
+    fn abandon_unsettled_fails_closed_and_preserves_mined() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.insert_mined(hash(1), 10, block_hash(0xaa));
+        guard.insert_pending_mined_race(hash(2), 100, 9);
+        guard.insert_unverified_jump(hash(3), 100, tip(9, 0x09));
+        guard.abandon_unsettled([(hash(4), 100)].into_iter());
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Mined));
+        assert_eq!(guard.tier_of(&hash(2)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_of(&hash(3)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_of(&hash(4)), Some(Tier::Abandoned));
+    }
+
+    #[test]
+    fn admission_capacity_reserves_live_and_non_mined_entries() {
+        let mut guard = ValidityReadmissionGuard::new();
+        assert!(guard.has_admission_capacity(0));
+        for i in 0..MAX_TIER2_UNMINED as u64 {
+            guard.insert_tier2_unmined(hash(i), 100_000);
+        }
+        assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
+        assert!(!guard.has_admission_capacity(0));
+        // Overflow protects the older entries instead of flushing them.
+        guard.insert_tier2_unmined(hash(u64::MAX), 100_000);
+        assert!(guard.contains(&hash(0)));
+        assert!(!guard.contains(&hash(u64::MAX)));
+    }
+
+    #[test]
+    fn fallback_rotates_through_persistently_missing_heights() {
+        let mut guard = ValidityReadmissionGuard::new();
+        for number in 1..=40u64 {
+            guard.insert_mined(hash(number), number, block_hash(number as u8));
+        }
+        let first = guard.fallback_block_numbers(50);
+        assert_eq!(first, (1..=MAX_SETTLE_LOOKUPS_PER_UPDATE as u64).collect::<Vec<_>>());
+        let lookups: Vec<_> = first.iter().map(|&number| (number, None)).collect();
+        guard.apply_fallback_lookups(50, &lookups);
+
+        let second = guard.fallback_block_numbers(50);
+        assert_eq!(second.len(), MAX_SETTLE_LOOKUPS_PER_UPDATE);
+        assert_ne!(first, second);
+        assert!(second.contains(&(MAX_SETTLE_LOOKUPS_PER_UPDATE as u64 + 1)));
+        assert!(second.contains(&40));
     }
 
     #[test]
