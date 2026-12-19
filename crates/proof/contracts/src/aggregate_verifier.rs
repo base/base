@@ -501,6 +501,11 @@ pub const fn already_proven_selector() -> [u8; 4] {
     IAggregateVerifier::AlreadyProven::SELECTOR
 }
 
+/// The 4-byte selector for `ClaimAlreadyResolved()`.
+pub const fn claim_already_resolved_selector() -> [u8; 4] {
+    IAggregateVerifier::ClaimAlreadyResolved::SELECTOR
+}
+
 /// Encodes the calldata for `IAggregateVerifier.verifyProposalProof()`.
 pub fn encode_verify_proposal_proof_calldata(proof_bytes: Bytes) -> Bytes {
     let call = IAggregateVerifier::verifyProposalProofCall { proofBytes: proof_bytes };

@@ -10,11 +10,12 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
 use base_proof_contracts::{
     AggregateVerifierClient, DelayedWETHClient, DelayedWETHContractClient,
-    DisputeGameFactoryClient, encode_claim_credit_calldata, encode_resolve_calldata,
+    DisputeGameFactoryClient, claim_already_resolved_selector, encode_claim_credit_calldata,
+    encode_resolve_calldata,
 };
 use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
-use base_tx_manager::TxManager;
+use base_tx_manager::{TxManager, TxManagerError};
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 
@@ -278,8 +279,8 @@ impl<C: Clock> BondManager<C> {
     ) -> bool {
         match action {
             BondAction::Resolve(game_address) => {
-                match self.try_resolve(game_address, submitter).await {
-                    Ok(confirmed_at) => {
+                match self.try_resolve(game_address, verifier_client, submitter).await {
+                    Ok(Some(confirmed_at)) => {
                         if self.metrics_enabled {
                             self.record_finality_metric(
                                 game_address,
@@ -289,6 +290,7 @@ impl<C: Clock> BondManager<C> {
                             .await;
                         }
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         warn!(game = %game_address, error = %e, "failed to advance bond claim");
                     }
@@ -317,8 +319,9 @@ impl<C: Clock> BondManager<C> {
     async fn try_resolve<T: TxManager>(
         &self,
         game_address: Address,
+        verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
-    ) -> Result<u64, ChallengeSubmitError> {
+    ) -> Result<Option<u64>, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
         info!(game = %game_address, "submitting resolve transaction");
         match submitter.send_bond_tx(game_address, game_address, calldata).await {
@@ -327,13 +330,59 @@ impl<C: Clock> BondManager<C> {
                 info!(game = %game_address, tx_hash = %tx_hash, "resolve transaction confirmed");
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
-                Ok(confirmed_at)
+                Ok(Some(confirmed_at))
+            }
+            Err(e) if Self::is_already_resolved_error(&e) => {
+                info!(game = %game_address, error = %e, "game already resolved onchain");
+                ChallengerMetrics::resolve_tx_outcome_total(
+                    ChallengerMetrics::STATUS_ALREADY_RESOLVED,
+                )
+                .increment(1);
+                Ok(None)
+            }
+            Err(e) if Self::is_reverted_error(&e) => {
+                if verifier_client.resolved_at(game_address).await.ok().is_some_and(|ts| ts > 0) {
+                    info!(game = %game_address, error = %e, "game already resolved onchain");
+                    ChallengerMetrics::resolve_tx_outcome_total(
+                        ChallengerMetrics::STATUS_ALREADY_RESOLVED,
+                    )
+                    .increment(1);
+                    return Ok(None);
+                }
+                ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_REVERTED)
+                    .increment(1);
+                Err(e)
             }
             Err(e) => {
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                     .increment(1);
                 Err(e)
             }
+        }
+    }
+
+    const fn is_reverted_error(error: &ChallengeSubmitError) -> bool {
+        matches!(
+            error,
+            ChallengeSubmitError::TxReverted { .. }
+                | ChallengeSubmitError::KnownRevert(_)
+                | ChallengeSubmitError::TxManager(TxManagerError::ExecutionReverted { .. })
+        )
+    }
+
+    fn is_already_resolved_error(error: &ChallengeSubmitError) -> bool {
+        let selector = claim_already_resolved_selector();
+        let selector_hex = alloy_primitives::hex::encode(selector);
+        let matches_text = |text: &str| {
+            text.contains("ClaimAlreadyResolved") || text.to_ascii_lowercase().contains(&selector_hex)
+        };
+        match error {
+            ChallengeSubmitError::TxManager(TxManagerError::ExecutionReverted { reason, data }) => {
+                reason.as_deref().is_some_and(matches_text)
+                    || data.as_deref().is_some_and(|bytes| bytes.starts_with(&selector))
+            }
+            ChallengeSubmitError::TxManager(other) => matches_text(&other.to_string()),
+            ChallengeSubmitError::TxReverted { .. } | ChallengeSubmitError::KnownRevert(_) => false,
         }
     }
 
@@ -446,9 +495,13 @@ impl<C: Clock> BondManager<C> {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
             }
+            Err(e) if Self::is_reverted_error(e) => {
+                ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_REVERTED)
+                    .increment(1);
+            }
             Err(_) => {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
-                    .increment(1)
+                    .increment(1);
             }
         }
         result.map(|_| ())
@@ -1058,5 +1111,81 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3);
         assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(3)));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn resolve_and_claim_credit_classify_reverted_already_resolved_and_error_outcomes() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let selector = claim_already_resolved_selector();
+        let claim_addr = claim_addr();
+
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                // 1. Resolve reverted with ClaimAlreadyResolved selector -> already_resolved.
+                let unresolved = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+                let verifier_unresolved = verifier(unresolved);
+                let (submitter, _) = bond_submitter(vec![Err(TxManagerError::ExecutionReverted {
+                    reason: None,
+                    data: Some(alloy_primitives::Bytes::copy_from_slice(&selector)),
+                })]);
+                let mgr = manager(
+                    claim_addr,
+                    "http://localhost:8545".parse().unwrap(),
+                    fixed_clock(1_000),
+                    false,
+                );
+                assert!(mgr.try_resolve(addr(0), &*verifier_unresolved, &submitter).await.unwrap().is_none());
+
+                // 2. Data-less ExecutionReverted when resolved_at > 0 -> already_resolved.
+                let resolved = game_state(claim_addr, Address::ZERO, 1_000, false);
+                let verifier_resolved = verifier(resolved);
+                let (submitter, _) = bond_submitter(vec![Err(TxManagerError::ExecutionReverted {
+                    reason: Some("execution reverted".into()),
+                    data: None,
+                })]);
+                assert!(mgr.try_resolve(addr(0), &*verifier_resolved, &submitter).await.unwrap().is_none());
+
+                // 3. Mined revert while unresolved -> reverted.
+                let (submitter, _) = bond_submitter(vec![Ok(MockTxManager::receipt_with_status(
+                    false,
+                    B256::ZERO,
+                ))]);
+                assert!(mgr.try_resolve(addr(0), &*verifier_unresolved, &submitter).await.is_err());
+
+                // 4. Non-revert tx error -> error.
+                let (submitter, _) = bond_submitter(vec![Err(TxManagerError::NonceTooLow)]);
+                assert!(mgr.try_resolve(addr(0), &*verifier_unresolved, &submitter).await.is_err());
+
+                // 5. claimCredit reverted -> reverted; non-revert error -> error.
+                let (submitter, _) = bond_submitter(vec![
+                    Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
+                    Err(TxManagerError::NonceTooLow),
+                ]);
+                assert!(BondManager::<FixedClock>::send_claim_credit(addr(0), "unlock", &submitter).await.is_err());
+                assert!(BondManager::<FixedClock>::send_claim_credit(addr(0), "unlock", &submitter).await.is_err());
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let count = |name: &str, status: &str| {
+            snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == name
+                    && key.key().labels().any(|l| l.key() == "status" && l.value() == status)
+                    && let DebugValue::Counter(v) = value
+                {
+                    return Some(*v);
+                }
+                None
+            })
+        };
+        assert_eq!(count("base_challenger.resolve_tx_outcome_total", "already_resolved"), Some(2));
+        assert_eq!(count("base_challenger.resolve_tx_outcome_total", "reverted"), Some(1));
+        assert_eq!(count("base_challenger.resolve_tx_outcome_total", "error"), Some(1));
+        assert_eq!(count("base_challenger.claim_credit_tx_outcome_total", "reverted"), Some(1));
+        assert_eq!(count("base_challenger.claim_credit_tx_outcome_total", "error"), Some(1));
     }
 }
