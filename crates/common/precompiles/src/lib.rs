@@ -13,7 +13,7 @@ mod evm2_precompiles;
 pub use evm2_precompiles::{BaseEvm2Precompiles, BaseNativePrecompile};
 
 mod spec;
-pub use spec::{BasePrecompileSpec, UpgradeGatedStorageFeatures};
+pub use spec::UpgradeGatedStorageFeatures;
 
 mod activation;
 pub use activation::{

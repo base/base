@@ -212,8 +212,7 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
         let observer = self.observer.clone();
         let direct_call = message.is_direct_call();
         let available_gas = gas.remaining();
-        // The precompiles that dispatch through the per-call recorder pay the per-call base cost,
-        // as their revm wrappers do.
+        // Precompiles that dispatch through the per-call recorder charge the per-call base cost.
         let min_gas = match native {
             BaseNativePrecompile::TxContext | BaseNativePrecompile::NonceManager => 0,
             BaseNativePrecompile::B20Factory
@@ -516,7 +515,7 @@ mod tests {
     ];
 
     /// From Everest a rejected DELEGATECALL or CALLCODE pays the per-call base cost, and one that
-    /// cannot pay halts out of gas, as on revm. Before Everest the rejection is free.
+    /// cannot pay halts out of gas. Before Everest the rejection is free.
     #[test]
     fn delegated_call_rejection_charges_call_base_gas_from_everest() {
         let mut evm = evm();

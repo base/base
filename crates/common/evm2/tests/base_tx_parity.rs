@@ -518,9 +518,9 @@ fn base_tx_execution_across_modes() {
 }
 
 /// `eth_simulateV1` passes a Base transaction with an empty envelope. With fee charging on, the
-/// block executor prices it from the fallback bytes exactly as the signed envelope, which
-/// [`base_tx_execution_matches_revm`] checks against revm, and as revm's block executor does. The
-/// committed transaction's receipt reports its committed phases.
+/// block executor prices it from the fallback bytes exactly as the signed envelope (exercised by
+/// [`base_tx_execution_across_modes`]). The committed transaction's receipt reports its committed
+/// phases.
 #[test]
 fn empty_envelope_is_priced_from_da_fallback() {
     let case = Case::new("phase revert", vec![vec![call(STOP)], vec![call(REVERT)]]);

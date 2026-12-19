@@ -6,8 +6,8 @@
 //!
 //! The enshrined precompile logic (b20, policy, nonce, tx-context) is written
 //! against these types instead of naming an engine directly, so the same logic
-//! serves every execution engine. The per-engine conversions live next to each
-//! engine's provider (`revm_compat` for revm) and are exact, field-for-field
+//! stays decoupled from the underlying EVM crate. The EVM2 conversions live in
+//! `evm2_compat` next to `Evm2StorageProvider` and are exact, field-for-field
 //! mirrors of the engine types.
 
 use alloc::{string::String, vec::Vec};

@@ -20,9 +20,8 @@ const SYSTEM_ACCOUNT_STUB: [u8; 1] = [0xEF];
 /// together with their storage.
 ///
 /// Only the `NonceManager` storage account qualifies: it persists the 2D nonce channels in the
-/// state trie while never being a deployed contract. Sourced from the engine-neutral
-/// [`NonceManagerSlots`] so this crate stays revm-free while still sharing one address with the
-/// `base_common_precompiles` `NonceManagerStorage::ADDRESS`.
+/// state trie while never being a deployed contract. Sourced from [`NonceManagerSlots`] so this
+/// crate shares one canonical address with `base_common_precompiles`'s `NonceManagerStorage::ADDRESS`.
 const CODELESS_SYSTEM_ACCOUNTS: [Address; 1] = [NonceManagerSlots::ADDRESS];
 
 /// The Everest Base transaction system-account transition.
