@@ -623,8 +623,9 @@ impl<T: BasePooledTx> Iterator for ReadyIndexBest<T> {
             let skip_unknown = self.skips_unknown();
             let walk = &mut self.runs[index];
             // An unclassified head left once the build evaluates no more predicates, with its
-            // lane, as the build would defer it.
-            if member == 0 && walk.unknown && skip_unknown {
+            // lane, as the build would defer it. A head in an eligible map counts as unclassified
+            // once the build cleared its eligibility by writing what it reads.
+            if member == 0 && skip_unknown && (walk.unknown || !is_eligible(&walk.run.head)) {
                 walk.invalidated = true;
                 continue;
             }

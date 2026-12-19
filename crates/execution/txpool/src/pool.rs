@@ -217,6 +217,17 @@ pub struct BaseTransactionPool<
     dormancy_tip: Arc<(Mutex<u64>, Condvar)>,
     /// Set while a sealed build's seal applies on its own thread.
     sealing: Arc<AtomicBool>,
+    /// The locations the owning build's commits wrote whose eligible watchers it cleared, and
+    /// those watchers with the generation each was eligible from.
+    build_stale: Arc<Mutex<BuildStale>>,
+}
+
+/// What the owning build cleared the eligibility of; see
+/// `TwoDNoncePool::clear_eligibility_by_commit`.
+#[derive(Debug, Default)]
+struct BuildStale {
+    seen: alloy_primitives::map::HashSet<crate::ValidityPredicateKey>,
+    cleared: Vec<(TxHash, u64)>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -254,6 +265,7 @@ where
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             dormancy_tip: Arc::clone(&self.dormancy_tip),
             sealing: Arc::clone(&self.sealing),
+            build_stale: Arc::clone(&self.build_stale),
         }
     }
 }
@@ -304,6 +316,7 @@ where
             reconcile_backlog: Arc::default(),
             dormancy_tip: Arc::default(),
             sealing: Arc::default(),
+            build_stale: Arc::default(),
         };
         {
             let _admission_guard = pool.protocol_admission_lock.lock();
@@ -2758,7 +2771,11 @@ where
                 build,
                 pending,
                 wake: Box::new(move |state: &EvmState| {
-                    wake_pool.validity.pool.read().woken_by_commit(build, state)
+                    let validity = wake_pool.validity.pool.read();
+                    let mut stale = wake_pool.build_stale.lock();
+                    let BuildStale { seen, cleared } = &mut *stale;
+                    cleared.extend(validity.clear_eligibility_by_commit(build, state, seen));
+                    validity.woken_by_commit(build, state)
                 }) as DormancyWake<T>,
                 run: Box::new(move |root: &Arc<ValidPoolTransaction<T>>| run_pool.woken_run(root))
                     as WokenRun<T>,
@@ -2785,27 +2802,39 @@ where
         }
         let (build, generation) =
             self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
+        *self.build_stale.lock() = BuildStale::default();
         let (pool, sealing) = (Arc::clone(&self.validity.pool), Arc::clone(&self.sealing));
+        let stale = Arc::clone(&self.build_stale);
         Some(DormancyBuild::new(build, generation, move |sealed| match sealed {
             // Applying a seal can demote many classifications, so it runs after the payload is
             // ready rather than before; the next build, and canonical updates, wait for it.
             Some(sealed) => {
                 sealing.store(true, AtomicOrdering::Release);
                 let (seal, done) = (Arc::clone(&pool), Arc::clone(&sealing));
+                let cleared = std::mem::take(&mut stale.lock().cleared);
                 let applied =
                     std::thread::Builder::new().name("validity-seal".into()).spawn(move || {
-                        seal.write().seal_build(build, sealed);
+                        let mut validity = seal.write();
+                        validity.seal_build(build, sealed);
+                        validity.restore_eligibility(cleared);
+                        drop(validity);
                         done.store(false, AtomicOrdering::Release);
                     });
                 if let Err(error) = applied {
                     // The seal moved into the failed spawn, so the build is abandoned instead and
-                    // the index keeps its tip.
+                    // the index keeps its tip; the eligibility it cleared stays cleared, so those
+                    // transactions are evaluated in later builds until reclassified.
                     warn!(error = %error, "failed to spawn the validity seal thread");
                     pool.write().abandon_build(build);
                     sealing.store(false, AtomicOrdering::Release);
                 }
             }
-            None => pool.write().abandon_build(build),
+            None => {
+                let cleared = std::mem::take(&mut stale.lock().cleared);
+                let mut validity = pool.write();
+                validity.abandon_build(build);
+                validity.restore_eligibility(cleared);
+            }
         }))
     }
 }
@@ -10252,6 +10281,55 @@ mod tests {
                     tip = to;
                 }
             }
+        }
+
+        /// A commit that writes a location eligible transactions read clears their eligibility for
+        /// the rest of the build. An abandoned build restores it; a sealed one restores it for
+        /// those the new tip still holds eligible.
+        #[rstest]
+        #[case::abandoned(false)]
+        #[case::sealed(true)]
+        #[tokio::test]
+        async fn a_commit_clears_the_eligibility_of_what_it_writes(#[case] sealed: bool) {
+            let (pool, client) = build_integration_pool();
+            let slot_is_zero = |slot: U256| ValidityPredicate::Storage {
+                address: CONTRACT,
+                slot,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            };
+            let written = gated(signed_1559(&funded_signer(&client), 0), slot_is_zero(SLOT));
+            let written = add(&pool, written).await;
+            let other = gated(signed_1559(&funded_signer(&client), 0), slot_is_zero(OTHER_SLOT));
+            let other = add(&pool, other).await;
+            seal(&pool, 1, &[]);
+            while pool.classify_validity_batch(usize::MAX) > 0 {}
+            let eligible = |hash: TxHash| {
+                pool.get(&hash)
+                    .and_then(|tx| {
+                        tx.transaction.validity_classification().map(|m| m.eligible_since())
+                    })
+                    .is_some_and(|since| since != 0)
+            };
+            assert!(eligible(written) && eligible(other), "both classified eligible");
+
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            best.wake_by_state(&slot_written(SLOT));
+            assert!(!eligible(written), "cleared by the write");
+            assert!(eligible(other), "untouched");
+            drop(best);
+            if sealed {
+                // The sealed block moved SLOT from zero, which the new tip classifies again.
+                build.seal(block_hash(2), vec![slot_write(SLOT, 0, 1)]);
+                pool.await_seal();
+                assert!(!eligible(written), "demoted on the new tip");
+            } else {
+                drop(build);
+                assert!(eligible(written), "the tip did not move");
+            }
+            assert!(eligible(other));
         }
 
         #[tokio::test]
