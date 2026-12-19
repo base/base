@@ -520,7 +520,7 @@ mod tests {
     };
     use alloy_trie::KECCAK_EMPTY;
     use base_proof_mpt::{NoopTrieHinter, NoopTrieProvider, TrieProvider};
-    use evm2::evm::{StateChangeSink, StorageChange};
+    use evm2::evm::{AccountChangeRef, StateChangeSink, StorageChange};
 
     use super::*;
     use crate::PreimageProvider;
@@ -1354,5 +1354,69 @@ mod tests {
         let requested = db.fetcher.requested.borrow();
         assert!(!requested.contains(&sibling_hash));
         assert!(!requested.contains(&old_storage_root));
+    }
+
+    #[test]
+    fn test_bundle_create_and_selfdestruct_never_in_trie() {
+        let address = Address::repeat_byte(0x07);
+        let slot = U256::from(1);
+
+        // Same-transaction CREATE + SSTORE + SELFDESTRUCT emits storage_wipe, storage, then
+        // account(None -> None) in AccountChanges::visit order.
+        let mut same_tx = BlockStateAccumulator::new();
+        same_tx.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut same_tx,
+            StorageChange { address, key: slot, original: U256::ZERO, current: U256::from(5) },
+        )
+        .unwrap();
+        same_tx
+            .account(AccountChangeRef {
+                address,
+                original: None,
+                current: None,
+                created: true,
+                selfdestructed: true,
+            })
+            .unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&same_tx).unwrap();
+        assert!(bundle.state.is_empty());
+        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
+
+        // Cross-transaction CREATE + SSTORE in tx1 followed by SELFDESTRUCT in tx2.
+        let info = AccountInfo { nonce: 1, ..Default::default() };
+        let mut cross_tx = BlockStateAccumulator::new();
+        cross_tx.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut cross_tx,
+            StorageChange { address, key: slot, original: U256::ZERO, current: U256::from(5) },
+        )
+        .unwrap();
+        cross_tx
+            .account(AccountChangeRef {
+                address,
+                original: None,
+                current: Some(&info),
+                created: true,
+                selfdestructed: false,
+            })
+            .unwrap();
+        cross_tx.storage_wipe(address).unwrap();
+        cross_tx
+            .account(AccountChangeRef {
+                address,
+                original: Some(&info),
+                current: None,
+                created: false,
+                selfdestructed: true,
+            })
+            .unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&cross_tx).unwrap();
+        assert!(bundle.state.is_empty());
+        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
     }
 }
