@@ -12652,7 +12652,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorg_reinjected_validity_transaction_without_predicates_is_refused() {
+    async fn reorg_reinjected_validity_transaction_is_refused() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = validity_1559(&signer, 0, 1_000);
@@ -12663,15 +12663,15 @@ mod tests {
         assert!(!in_validity_pool(&pool, hash));
         canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);
 
-        let without_predicates = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*without_predicates.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, without_predicates).await;
-        assert!(result.is_err(), "validity tx without predicates {hash} was admitted after reorg");
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after reorg");
         assert!(pool.get(&hash).is_none());
     }
 
     #[tokio::test]
-    async fn state_diff_discarded_validity_transaction_refuses_copy_without_predicates() {
+    async fn state_diff_discarded_validity_transaction_refuses_resubmission() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = validity_1559(&signer, 0, 1_000);
@@ -12686,18 +12686,15 @@ mod tests {
         assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![hash]);
         assert!(pool.get(&hash).is_none());
 
-        let without_predicates = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*without_predicates.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, without_predicates).await;
-        assert!(
-            result.is_err(),
-            "validity tx without predicates {hash} was admitted after state diff"
-        );
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after state diff");
         assert!(pool.get(&hash).is_none());
     }
 
     #[tokio::test]
-    async fn jump_snapshot_survives_replacement_and_blocks_copy_without_predicates() {
+    async fn jump_snapshot_survives_replacement_and_refuses_resubmission() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = validity_1559(&signer, 0, 1_000);
@@ -12718,16 +12715,15 @@ mod tests {
         commit_block(&pool, 101, Vec::new(), vec![replacement_hash]);
         assert!(pool.get(&replacement_hash).is_none());
 
-        let without_predicates = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*without_predicates.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, without_predicates).await;
-        assert!(result.is_err(), "validity tx without predicates {hash} was admitted after jump");
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after jump");
         assert!(pool.get(&hash).is_none());
     }
 
     #[tokio::test]
-    async fn jump_snapshot_settles_to_tier2_then_competing_mining_refuses_copy_without_predicates()
-    {
+    async fn jump_snapshot_settles_to_tier2_then_competing_mining_refuses_resubmission() {
         let (pool, client) = build_finalized_integration_pool();
         let signer = signer();
         fund(client.inner(), signer.address());
@@ -12765,11 +12761,11 @@ mod tests {
             PoolUpdateKind::Commit,
         );
 
-        let without_predicates = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*without_predicates.hash(), hash);
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
         assert!(
-            pool.add_transaction(TransactionOrigin::External, without_predicates).await.is_err(),
-            "validity tx without predicates {hash} was admitted after jump settlement"
+            pool.add_transaction(TransactionOrigin::External, resubmission).await.is_err(),
+            "validity tx {hash} was admitted after jump settlement"
         );
         assert!(pool.get(&hash).is_none());
 
@@ -12791,11 +12787,11 @@ mod tests {
             PoolUpdateKind::Reorg,
         );
 
-        let without_predicates = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*without_predicates.hash(), hash);
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
         assert!(
-            pool.add_transaction(TransactionOrigin::External, without_predicates).await.is_err(),
-            "validity tx without predicates {hash} was admitted after reorg"
+            pool.add_transaction(TransactionOrigin::External, resubmission).await.is_err(),
+            "validity tx {hash} was admitted after reorg"
         );
         assert!(pool.get(&hash).is_none());
     }
@@ -12832,18 +12828,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extended_horizon_survives_jump_finality_and_blocks_copy_without_predicates() {
+    async fn extended_horizon_survives_jump_finality_and_refuses_resubmission() {
         let (pool, client) = build_finalized_integration_pool();
         let signer = signer();
         fund(client.inner(), signer.address());
-        let fee_only = || signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        let signed_transaction = || signed_1559_with_fees(&signer, 0, 1_000, 1_000);
         let horizon = |block: u64| {
             vec![ValidityPredicate::BlockNumber {
                 op: ValidityOperator::LessThanOrEqual,
                 value: U256::from(block),
             }]
         };
-        let initial = fee_only().with_validity_predicates(horizon(100));
+        let initial = signed_transaction().with_validity_predicates(horizon(100));
         let hash = *initial.hash();
         pool.add_transaction(TransactionOrigin::External, initial).await.unwrap();
 
@@ -12862,7 +12858,7 @@ mod tests {
         assert!(!pool.validity.pool.read().contains(&hash));
         assert_eq!(pool.remove_transactions(vec![first_replacement_hash]).len(), 1);
 
-        let readmission = fee_only().with_validity_predicates(horizon(110));
+        let readmission = signed_transaction().with_validity_predicates(horizon(110));
         assert_eq!(*readmission.hash(), hash);
         pool.add_transaction(TransactionOrigin::External, readmission).await.unwrap();
         assert!(pool.validity.pool.read().contains(&hash));
@@ -12882,13 +12878,10 @@ mod tests {
             PoolUpdateKind::Commit,
         );
 
-        let without_predicates = fee_only();
-        assert_eq!(*without_predicates.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, without_predicates).await;
-        assert!(
-            result.is_err(),
-            "validity tx without predicates {hash} was admitted after jump settlement"
-        );
+        let resubmission = signed_transaction();
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after jump settlement");
         assert!(pool.get(&hash).is_none());
 
         let competing = finalized_block(&pool, 101);
@@ -12908,12 +12901,9 @@ mod tests {
             Vec::new(),
             PoolUpdateKind::Reorg,
         );
-        let without_predicates = fee_only();
-        let result = pool.add_transaction(TransactionOrigin::External, without_predicates).await;
-        assert!(
-            result.is_err(),
-            "validity tx without predicates {hash} was admitted after reorg of competing block"
-        );
+        let resubmission = signed_transaction();
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after reorg of competing block");
         assert!(pool.get(&hash).is_none());
     }
 
