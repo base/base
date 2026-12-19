@@ -411,6 +411,32 @@ mod tests {
         );
     }
 
+    /// A `payerAuth` without a `payer` is rejected, as pool admission rejects a
+    /// self-paid transaction carrying one, rather than dropped and simulated.
+    #[test]
+    fn payer_auth_without_payer_is_rejected() {
+        for payer_auth in
+            [blob(None, 4), blob(None, 65), blob(Some(TxBaseConstants::K1_AUTHENTICATOR), 65)]
+        {
+            let req: BaseTransactionRequest = serde_json::from_value(json!({
+                "sender": SENDER,
+                "calls": [],
+                "payerAuth": payer_auth,
+            }))
+            .expect("valid request");
+            assert_eq!(
+                req.to_base_tx_simulation_tx(CHAIN_ID, GAS_CAP).err(),
+                Some(TxBaseSimulationRequestError::Structural(
+                    TxBaseStructuralError::MalformedPayerAuth
+                )),
+                "payerAuth {payer_auth} without a payer is rejected",
+            );
+        }
+
+        let tx = sim_tx(json!({ "sender": SENDER, "calls": [], "payerAuth": "0x" }));
+        assert!(signed(&tx).payer_auth().is_empty(), "an empty payerAuth is self-pay");
+    }
+
     #[test]
     fn declared_payer_auth_is_priced_at_its_length() {
         let payer = address!("0x00000000000000000000000000000000000000b2");
