@@ -3,7 +3,7 @@
 //! them.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -132,8 +132,11 @@ pub(crate) struct Dormancy {
     pub height: u64,
     /// Whether canonical state invalidated the tip while a build owned the index.
     pub tip_invalidated: bool,
-    /// Lazy FIFO order for draining entries without rescanning the map from bucket zero.
-    order: VecDeque<TxHash>,
+    /// Drain order paired with `order_index`, so removing an entry also removes its
+    /// order slot and stale hashes cannot accumulate.
+    order: Vec<TxHash>,
+    /// The position of each hash in `order`.
+    order_index: B256Map<usize>,
     /// Mirrors whether `entries` is non-empty for lock-free empty checks.
     nonempty: Arc<AtomicBool>,
 }
@@ -185,7 +188,8 @@ impl Dormancy {
         }
         self.index.park(hash, (), predicate);
         if self.entries.insert(hash, (slot, release)).is_none() {
-            self.order.push_back(hash);
+            self.order_index.insert(hash, self.order.len());
+            self.order.push(hash);
         }
         self.refresh_nonempty();
     }
@@ -193,6 +197,7 @@ impl Dormancy {
     /// Forgets `hash`, returning where it was dormant, or `None` when it was not.
     pub(crate) fn remove(&mut self, hash: TxHash) -> Option<DormantSlot> {
         let (slot, release) = self.entries.remove(&hash)?;
+        self.remove_from_order(hash);
         if let DormantSlot::Lane(lane_id) = slot {
             self.lanes.remove(&lane_id);
         }
@@ -229,28 +234,37 @@ impl Dormancy {
                 return (Vec::new(), false);
             }
             let slots = self.entries.values().map(|(slot, _)| *slot).collect();
-            self.entries.clear();
             self.reset_empty();
             return (slots, true);
         }
         let mut slots = Vec::new();
-        while let Some(hash) = self.order.pop_front() {
-            if !self.entries.contains_key(&hash) {
-                continue;
-            }
+        while let Some(hash) = self.order.last().copied() {
             if budget.is_exhausted() || !budget.charge_roots(1) {
-                self.order.push_front(hash);
                 return (slots, false);
             }
             if let Some(slot) = self.remove(hash) {
                 slots.push(slot);
+            } else {
+                // Keep the order aligned if an entry was removed elsewhere without updating it.
+                self.remove_from_order(hash);
             }
         }
         if self.entries.is_empty() {
             self.reset_empty();
             return (slots, true);
         }
+        // Every live entry has an order slot; these are defensive for an inconsistent index.
+        debug_assert_eq!(self.order.len(), self.entries.len());
+        debug_assert_eq!(self.order_index.len(), self.entries.len());
         (slots, false)
+    }
+
+    fn remove_from_order(&mut self, hash: TxHash) {
+        let Some(index) = self.order_index.remove(&hash) else { return };
+        self.order.swap_remove(index);
+        if let Some(moved) = self.order.get(index).copied() {
+            self.order_index.insert(moved, index);
+        }
     }
 
     fn reset_empty(&mut self) {
@@ -259,6 +273,7 @@ impl Dormancy {
         self.lanes.clear();
         self.entries.clear();
         self.order.clear();
+        self.order_index.clear();
         self.refresh_nonempty();
     }
 
@@ -294,5 +309,54 @@ impl Dormancy {
         budget: &ValidityBudget,
     ) -> Vec<TxHash> {
         self.index.affected_by_transitions_with_budget(transitions, budget).affected_transactions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use alloy_primitives::{Address, U256};
+
+    use super::*;
+    use crate::{MAX_ROOTS_WOKEN, ValidityBudget};
+
+    fn predicate() -> ValidityPredicate {
+        ValidityPredicate::Balance {
+            address: Address::with_last_byte(1),
+            op: ValidityOperator::GreaterThan,
+            value: U256::from(5),
+        }
+    }
+
+    #[test]
+    fn order_stays_bounded_and_partial_discards_charge_only_live_entries() {
+        let mut dormancy = Dormancy::default();
+        let predicate = predicate();
+        let repeated = B256::with_last_byte(1);
+        let repeated_slot = DormantSlot::NonceFree(repeated);
+        for _ in 0..1024 {
+            dormancy.park(repeated, repeated_slot, predicate.clone());
+            assert_eq!(dormancy.remove(repeated), Some(repeated_slot));
+        }
+        assert!(dormancy.order.is_empty());
+
+        for byte in 1u8..=3 {
+            let hash = B256::with_last_byte(byte);
+            dormancy.park(hash, DormantSlot::NonceFree(hash), predicate.clone());
+        }
+        dormancy.park(repeated, repeated_slot, predicate);
+        assert_eq!(dormancy.len(), 4);
+        assert_eq!(dormancy.order.len(), dormancy.entries.len());
+
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_roots(MAX_ROOTS_WOKEN - 2));
+        let (slots, complete) = dormancy.take_slots_with_budget(&budget);
+        assert_eq!(slots.len(), 2);
+        assert!(!complete);
+        assert_eq!(dormancy.len(), 2);
+        assert_eq!(dormancy.order.len(), 2);
+        assert_eq!(dormancy.order_index.len(), 2);
+        assert!(budget.is_exhausted());
     }
 }
