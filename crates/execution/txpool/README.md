@@ -227,8 +227,11 @@ not written any location they read.
   persistent priority index (`ReadyIndex`), so taking it costs nothing per transaction. Heads
   are placed by the pool's base fee in an uncapped tier keyed by bid and a capped tier keyed by
   fee cap, which orders `max_fee - base_fee`. A base fee change moves only the heads whose tier
-  it changes, so the keys stay exact priorities. Each tier is split into gas buckets, and the
-  walk drops buckets the block's remaining gas cannot fit, and fee caps below the base fee.
+  it changes while they can pay it, so the keys stay exact priorities. A head the base fee
+  prices out stays put: the uncapped tier is split by fee cap band, and the walk leaves out
+  bands, and heads, below the base fee, so a base fee swinging across a fee cap many heads share
+  moves none of them. Each tier is split into gas buckets, and the walk drops buckets the
+  block's remaining gas cannot fit, and fee caps below the base fee.
 - **Classification.** A classifier thread (`spawn_validity_classifier`) evaluates unknown
   transactions on the tip in parallel and marks them dormant or eligible
   (`ValidityClassification`). Each tip move starts a classification generation; eligible
