@@ -1350,10 +1350,10 @@ where
                 validity_consideration_index += 1;
             }
 
-            // The whole dormancy wake call is added to `predicate_eval_duration`, while
-            // `validity_budget` charges only the pool's inner wake work under its own wake
-            // allowance, so the duration can reach the cutoff without the selection budget
-            // exhausting.
+            // A dormancy wake that actually wakes lanes adds its elapsed time to
+            // `predicate_eval_duration`, while `validity_budget` charges only the pool's inner
+            // wake work under its own wake allowance, so the duration can reach the cutoff
+            // without the selection budget exhausting.
             if has_validity_predicates
                 && (validity_budget.is_exhausted()
                     || predicate_eval_duration.is_some_and(|duration| {
@@ -1691,27 +1691,36 @@ where
                                 validity_budget,
                             );
                             let wake_elapsed = wake_start.elapsed();
-                            *predicate_eval_duration.get_or_insert(Duration::ZERO) += wake_elapsed;
                             if complete {
                                 state_change_effects = effects;
                                 predicate_bucket_wakeups +=
                                     state_change_effects.woken_buckets as u64;
-                                // Commits that wake nothing do not spend the selection budget.
+                                // Commits that wake nothing do not spend the selection budget
+                                // or the predicate-evaluation duration.
                                 if !state_change_effects.affected_transactions.is_empty() {
+                                    *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                                        wake_elapsed;
                                     validity_budget.charge_work(wake_elapsed);
                                 }
                             } else {
                                 predicate_wake_missed = true;
-                                validity_budget.charge_work(wake_elapsed);
+                                if !effects.affected_transactions.is_empty() {
+                                    *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                                        wake_elapsed;
+                                    validity_budget.charge_work(wake_elapsed);
+                                }
                             }
                         }
                         if owns_dormancy {
                             // The wake keeps running after selection exhaustion and bounds itself
-                            // with the build's wake caps; time it here only for the work metric.
+                            // with the build's wake caps; time it for the work metric and only
+                            // charge the duration when it actually woke something.
                             let wake_start = Instant::now();
-                            best_txs.wake_by_state(&result_and_state.state);
-                            *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                                wake_start.elapsed();
+                            let woke = best_txs.wake_by_state(&result_and_state.state);
+                            if woke {
+                                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
+                                    wake_start.elapsed();
+                            }
                             if missed_wake
                                 .as_ref()
                                 .is_some_and(|missed| missed.load(Ordering::Relaxed))
@@ -1818,7 +1827,9 @@ where
 
             if predicate_wake_missed {
                 predicate_eval_cutoff_hit = true;
-                validity_budget.disable();
+                // A missed wake discards this build's parked index and the pool's dormancy
+                // index at seal, but it must not disable validity selection for the rest of
+                // the build: other validity candidates are still valid against live state.
                 let deferred = predicate_index.len();
                 if deferred > 0 {
                     evaluation_counters.increment(
@@ -2037,8 +2048,8 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityOperator,
-        ValidityPredicate, WatchManifest,
+        BasePooledTransaction, BasePooledTx, DormancyBuild, MissedWake, UnixMillis,
+        ValidityOperator, ValidityPredicate, WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -2508,6 +2519,8 @@ mod tests {
         wake_on: Option<Address>,
         /// Sleeps this long in each `wake_by_state` call, modeling a slow wake.
         wake_delay: Duration,
+        /// Marks the build's missed-wake flag on each `wake_by_state` call.
+        wake_missed: Option<MissedWake>,
     }
 
     impl TestParkableTransactions {
@@ -2528,6 +2541,7 @@ mod tests {
                 invalid,
                 wake_on: None,
                 wake_delay: Duration::ZERO,
+                wake_missed: None,
             }
         }
 
@@ -2540,6 +2554,12 @@ mod tests {
         /// Makes each `wake_by_state` call sleep for `delay`.
         fn with_wake_delay(mut self, delay: Duration) -> Self {
             self.wake_delay = delay;
+            self
+        }
+
+        /// Marks `missed` on each `wake_by_state` call, modeling a missed wake.
+        fn with_wake_missed(mut self, missed: MissedWake) -> Self {
+            self.wake_missed = Some(missed);
             self
         }
     }
@@ -2588,6 +2608,9 @@ mod tests {
         fn wake_by_state(&mut self, state: &EvmState) -> bool {
             if !self.wake_delay.is_zero() {
                 std::thread::sleep(self.wake_delay);
+            }
+            if let Some(missed) = &self.wake_missed {
+                missed.store(true, Ordering::Relaxed);
             }
             self.wake_on.is_some_and(|account| state.contains_key(&account))
         }
@@ -3483,6 +3506,93 @@ mod tests {
         };
         let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
         assert_eq!(included.collect::<Vec<_>>(), expected);
+    }
+
+    /// Empty commit wakes must not accumulate `predicate_eval_duration` and close the
+    /// validity gate; slow no-op wakes still let a satisfied validity transaction land.
+    #[test]
+    fn native_builder_no_op_commit_wakes_do_not_spend_the_duration_cutoff() {
+        let mut transactions = Vec::new();
+        let mut senders = Vec::new();
+        for index in 0..5u8 {
+            let sender = Address::repeat_byte(0x70 + index);
+            let plain = pool_transaction_from(sender, 0, U256::ONE);
+            senders.push(plain.sender());
+            transactions.push(plain);
+        }
+        let matching = pool_transaction_from(Address::repeat_byte(0x80), 0, U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let matching_hash = *matching.hash();
+        senders.push(matching.sender());
+        transactions.push(matching);
+
+        let provider = funded_provider(&senders);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_millis(10);
+        let outcome = Builder::new(move |_, _, _| {
+            TestParkableTransactions::new(transactions).with_wake_delay(Duration::from_millis(5))
+        })
+        .with_dormancy(|_, _, _, _| Some(DormancyBuild::new(1, |_| {})))
+        .build(
+            StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            &provider,
+            Some(state_root_handle()),
+            ctx,
+        )
+        .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included =
+            payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>();
+        assert!(
+            included.contains(&matching_hash),
+            "no-op wakes must not close the validity gate: {included:?}"
+        );
+    }
+
+    /// A missed wake resets the build's parks but must not disable validity selection;
+    /// a later satisfied validity candidate still lands in the same build.
+    #[test]
+    fn native_builder_missed_wake_does_not_disable_validity_selection() {
+        let build = DormancyBuild::new(1, |_| {});
+        let missed = build.missed_wake();
+        let plain = pool_transaction_from(Address::repeat_byte(0x71), 0, U256::ONE);
+        let matching = pool_transaction_from(Address::repeat_byte(0x81), 0, U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let matching_hash = *matching.hash();
+        let provider = funded_provider(&[plain.sender(), matching.sender()]);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let outcome = Builder::new(move |_, _, _| {
+            TestParkableTransactions::new(vec![plain, matching]).with_wake_missed(missed)
+        })
+        .with_dormancy(move |_, _, _, _| Some(build))
+        .build(
+            StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            &provider,
+            Some(state_root_handle()),
+            ctx,
+        )
+        .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included =
+            payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>();
+        assert!(
+            included.contains(&matching_hash),
+            "a missed wake must not disable validity selection: {included:?}"
+        );
     }
 
     /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each
