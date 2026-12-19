@@ -127,7 +127,9 @@ impl BaseTransactionRequest {
         };
 
         let (payer, payer_auth) = match aa.payer {
-            None => (None, Bytes::new()),
+            // Kept as sent, so the structural check below rejects a
+            // `payerAuth` without a payer, as pool admission does.
+            None => (None, aa.payer_auth.clone().unwrap_or_default()),
             Some(payer) => {
                 let named = payer != TxBaseConstants::OPEN_PAYER;
                 let blob = match &aa.payer_auth {
