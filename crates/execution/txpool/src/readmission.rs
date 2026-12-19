@@ -214,7 +214,7 @@ impl ValidityReadmissionGuard {
     /// The live validity pool and the non-mined guard tiers share
     /// [`MAX_TIER2_UNMINED`] slots, so departures cannot overflow and churn older
     /// remembered hashes out of the guard.
-    pub fn has_admission_capacity(&self, live: usize) -> bool {
+    pub const fn has_admission_capacity(&self, live: usize) -> bool {
         let reserved = self.tier_len[Tier::Tier2Unmined.index()]
             + self.tier_len[Tier::PendingMinedRace.index()]
             + self.tier_len[Tier::UnverifiedJump.index()]
