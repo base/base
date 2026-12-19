@@ -1911,14 +1911,13 @@ where
     }
 
     /// Bounded-lock variant of [`Self::merged_best_transactions`] used by builds, with
-    /// descendant bridging on. If the validity store's read lock is held past
-    /// `validity_lock_wait`, the build proceeds with protocol and sidecar transactions and
-    /// leaves validity transactions out of this snapshot.
+    /// descendant bridging on. If the validity store's read lock is held past the
+    /// budget's lock acquire cap, the build proceeds with protocol and sidecar
+    /// transactions and leaves validity transactions out of this snapshot.
     fn merged_best_transactions_with_wait(
         &self,
         attributes: BestTransactionsAttributes,
         skip_dormant: bool,
-        validity_lock_wait: Duration,
         validity_budget: ValidityBudgetHandle,
     ) -> MergeBestTransactions<T, O> {
         let base_fee = attributes.basefee;
@@ -1928,7 +1927,7 @@ where
         let validity_snapshot = if validity_budget.is_exhausted() {
             None
         } else {
-            let snapshot = self.validity.pool.try_read_for(validity_lock_wait);
+            let snapshot = self.validity.pool.try_read_for(validity_budget.lock_acquire_cap());
             if snapshot.is_none() {
                 ValidityPoolMetrics::lock_timeouts("snapshot").increment(1);
             }
@@ -1997,12 +1996,14 @@ where
     /// run and the standard transactions bridged behind it as the pool holds
     /// them now.
     ///
-    /// The wake spends the build's `budget`: it wakes nothing once the budget
-    /// is exhausted, bounds its index scan by the budget, waits at most
-    /// [`ValidityBudget::lock_acquire_cap`] for each validity lock it takes
-    /// before waking anything, and charges its elapsed time. A wake that does
-    /// not run in full sets `missed`, so the build's index is discarded when
-    /// it seals rather than keeping what the commit may have satisfied.
+    /// Runs after selection exhaustion: its state scan is bounded by the block's
+    /// writes and the build's wake caps (`MAX_ROOTS_WOKEN` and
+    /// `MAX_KEYS_AND_MASKS_SCANNED`), and each validity lock wait is capped at
+    /// [`ValidityBudget::lock_acquire_cap`]. A wake cut short by a wake cap or a
+    /// lock timeout sets `missed`; later commits then skip their wakes, so the
+    /// build's index is discarded when it seals rather than keeping what the
+    /// commit may have satisfied. Wake time is charged to the selection budget
+    /// only when it wakes a lane, so no-op scans and failed wakes do not spend it.
     fn wake_dormant(
         &self,
         build: u64,
@@ -2010,27 +2011,26 @@ where
         budget: &ValidityBudget,
         missed: &AtomicBool,
     ) -> Vec<WokenLane<T>> {
-        if budget.is_exhausted() {
-            missed.store(true, Ordering::Relaxed);
+        if missed.load(Ordering::Relaxed) {
             return Vec::new();
         }
         let start = Instant::now();
         let woken = self.wake_dormant_roots(build, state, budget, missed);
         if woken.is_empty() {
-            budget.charge_work(start.elapsed());
             return Vec::new();
         }
         // If either lock is busy past the cap, mark the wake missed so the build's index is
         // discarded rather than keeping dormant entries it may have satisfied.
         let lock_wait = budget.lock_acquire_cap();
-        let sidecar = self.sidecar.pool.try_read_for(lock_wait);
-        let validity = self.validity.pool.try_read_for(lock_wait);
-        let (Some(sidecar), Some(validity)) = (sidecar, validity) else {
+        let Some(sidecar) = self.sidecar.pool.try_read_for(lock_wait) else {
             missed.store(true, Ordering::Relaxed);
-            budget.charge_work(start.elapsed());
             return Vec::new();
         };
-        let lanes = woken
+        let Some(validity) = self.validity.pool.try_read_for(lock_wait) else {
+            missed.store(true, Ordering::Relaxed);
+            return Vec::new();
+        };
+        let lanes: Vec<_> = woken
             .into_iter()
             .filter_map(|root| {
                 let Some(lane_id) = Self::lane_id_of(&root.transaction) else {
@@ -2044,13 +2044,15 @@ where
                 Some((root, run))
             })
             .collect();
-        budget.charge_work(start.elapsed());
+        if !lanes.is_empty() {
+            budget.charge_work(start.elapsed());
+        }
         lanes
     }
 
     /// Wakes the dormant roots a commit of build `build` that wrote `state` may
-    /// satisfy. Sets `missed` and may wake fewer if a validity lock is not
-    /// acquired within `budget`'s lock cap or the budget ends the index scan.
+    /// satisfy. Sets `missed` and may wake fewer if a wake cap cuts the index scan
+    /// short or a validity lock is not acquired within `budget`'s lock cap.
     fn wake_dormant_roots(
         &self,
         build: u64,
@@ -2059,16 +2061,16 @@ where
         missed: &AtomicBool,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         let lock_wait = budget.lock_acquire_cap();
-        let Some(affected) = self
+        let Some((affected, complete)) = self
             .validity
             .pool
             .try_read_for(lock_wait)
-            .map(|validity| validity.dormant_affected_by(state, budget))
+            .map(|validity| validity.dormant_affected_by_for_commit(state, budget))
         else {
             missed.store(true, Ordering::Relaxed);
             return Vec::new();
         };
-        if budget.is_exhausted() {
+        if !complete {
             missed.store(true, Ordering::Relaxed);
         }
         if affected.is_empty() {
@@ -2854,14 +2856,12 @@ where
         &self,
         attributes: BestTransactionsAttributes,
         dormancy: Option<&DormancyBuild>,
-        validity_lock_wait: Duration,
         validity_budget: ValidityBudgetHandle,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         let base_fee = attributes.basefee;
         let mut merged = self.merged_best_transactions_with_wait(
             attributes,
             dormancy.is_some(),
-            validity_lock_wait,
             Arc::clone(&validity_budget),
         );
         let commit_gate = merged.commit_gate();
@@ -3475,9 +3475,10 @@ mod tests {
     use super::*;
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
-        DEFAULT_MAX_VALIDITY_PREDICATES, DEFAULT_VALIDITY_BUDGET_CUTOFF, LimitClass, NoExtensions,
-        TransactionValidity, ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
-        is_already_imported_rejection, two_d_nonce_pool::RECENT_BALANCE_BATCHES,
+        DEFAULT_MAX_VALIDITY_PREDICATES, DEFAULT_VALIDITY_BUDGET_CUTOFF, LimitClass,
+        MAX_ROOTS_WOKEN, NoExtensions, TransactionValidity, ValidatedTransaction, ValidityOperator,
+        ValidityPredicate, WatchSet, is_already_imported_rejection,
+        two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
     fn test_chain_id() -> u64 {
@@ -7286,7 +7287,6 @@ mod tests {
         let mut best = pool.best_transactions_with_attributes_and_parking(
             attributes,
             None,
-            Duration::from_millis(2),
             ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
         );
         let head = best.next().unwrap();
@@ -8892,7 +8892,6 @@ mod tests {
         let mut build = pool.best_transactions_with_attributes_and_parking(
             attributes,
             None,
-            Duration::from_millis(2),
             ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
         );
         let late = [
@@ -8919,7 +8918,6 @@ mod tests {
             .best_transactions_with_attributes_and_parking(
                 attributes,
                 None,
-                Duration::from_millis(2),
                 ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
             )
             .map(|transaction| *transaction.hash())
@@ -8938,7 +8936,6 @@ mod tests {
             .best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
                 None,
-                Duration::from_millis(2),
                 budget,
             )
             .map(|transaction| *transaction.hash())
@@ -8959,7 +8956,6 @@ mod tests {
             .best_transactions_with_attributes_and_parking(
                 attributes,
                 None,
-                Duration::from_millis(1),
                 ValidityBudget::shared(Duration::from_millis(10)),
             )
             .map(|transaction| *transaction.hash())
@@ -9665,7 +9661,6 @@ mod tests {
             pool.best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
                 Some(build),
-                Duration::from_millis(2),
                 budget,
             )
         }
@@ -9726,7 +9721,6 @@ mod tests {
             let mut best = pool.best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
                 concurrent.as_ref(),
-                Duration::from_millis(2),
                 ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
             );
             assert!(
@@ -9804,21 +9798,60 @@ mod tests {
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
+        #[tokio::test]
+        async fn a_commit_wake_still_runs_after_the_selection_budget_is_exhausted() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let nonce_free = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000);
+            let parked = add(&pool, gated(nonce_free, slot_is_one())).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+
+            let build = begin(&pool, 2);
+            let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+            budget.exhaust();
+            let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
+
+            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert_eq!(commit_all(&mut best), vec![parked]);
+        }
+
+        #[tokio::test]
+        async fn a_commit_wake_that_finds_nothing_does_not_spend_the_selection_budget() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let nonce_free = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000);
+            let parked = add(&pool, gated(nonce_free, slot_is_one())).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+
+            let build = begin(&pool, 2);
+            let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+            let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
+
+            assert!(commit_all(&mut best).is_empty());
+            let spent_before = budget.spent();
+            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
+            assert_eq!(
+                budget.spent(),
+                spent_before,
+                "a wake that finds nothing must not spend the selection budget"
+            );
+        }
+
         /// How a test makes a commit wake miss.
         #[derive(Debug, Clone, Copy)]
         enum MissedWake {
-            /// The build's validity budget is already spent.
-            BudgetExhausted,
+            /// The build's wake root allowance is spent, cutting the scan short.
+            RootCapReached,
             /// Another holder keeps the validity write lock, so the wake cannot read the index.
             ReadLockTimeout,
             /// Another holder keeps a validity read lock, so the wake cannot wake what it found.
             WriteLockTimeout,
         }
 
-        /// A wake the build skips leaves nothing dormant past the build: the transaction it
+        /// A wake the build cuts short leaves nothing dormant past the build: the transaction it
         /// would have woken is offered by the next build, even though no later write wakes it.
         #[rstest]
-        #[case::budget_exhausted(MissedWake::BudgetExhausted)]
+        #[case::root_cap_reached(MissedWake::RootCapReached)]
         #[case::read_lock_timeout(MissedWake::ReadLockTimeout)]
         #[case::write_lock_timeout(MissedWake::WriteLockTimeout)]
         #[tokio::test]
@@ -9831,15 +9864,10 @@ mod tests {
 
             let build = begin(&pool, 2);
             let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
-            let mut best = pool.best_transactions_with_attributes_and_parking(
-                BestTransactionsAttributes::new(0, None),
-                Some(&build),
-                Duration::from_millis(2),
-                Arc::clone(&budget),
-            );
+            let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
             match miss {
-                MissedWake::BudgetExhausted => {
-                    budget.exhaust();
+                MissedWake::RootCapReached => {
+                    assert!(budget.charge_roots(MAX_ROOTS_WOKEN));
                     best.wake_by_state(&slot_written(SLOT));
                 }
                 MissedWake::ReadLockTimeout => {

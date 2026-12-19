@@ -3,7 +3,6 @@
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
-    time::Duration,
 };
 
 use alloy_primitives::{
@@ -111,14 +110,13 @@ where
     /// transactions added afterwards are not yielded, so a block build only
     /// sees transactions that arrived before it started. The exception is a
     /// lane a commit wakes from dormancy, which rejoins with its current run.
-    /// Wait time for the validity store's snapshot lock is capped separately;
-    /// iteration charges `validity_budget` and stops offering validity
-    /// transactions once it is exhausted.
+    /// Wait time for the validity store's snapshot lock is capped at
+    /// `validity_budget.lock_acquire_cap()`; iteration charges `validity_budget`
+    /// and stops offering validity transactions once it is exhausted.
     fn best_transactions_with_attributes_and_parking(
         &self,
         attributes: BestTransactionsAttributes,
         dormancy: Option<&DormancyBuild>,
-        validity_lock_wait: Duration,
         validity_budget: ValidityBudgetHandle,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>>;
 
@@ -659,7 +657,6 @@ where
         &self,
         attributes: BestTransactionsAttributes,
         _dormancy: Option<&DormancyBuild>,
-        _validity_lock_wait: Duration,
         _validity_budget: ValidityBudgetHandle,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         Box::new(ParkedBestTransactions::new(

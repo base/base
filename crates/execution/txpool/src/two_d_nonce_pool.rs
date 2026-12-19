@@ -2552,16 +2552,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy, found
-    /// within `budget`.
-    pub(crate) fn dormant_affected_by(
+    /// within the build's wake caps even after selection exhaustion. The boolean is
+    /// false when a cap cut the scan short.
+    pub(crate) fn dormant_affected_by_for_commit(
         &self,
         state: &EvmState,
         budget: &ValidityBudget,
-    ) -> Vec<TxHash> {
+    ) -> (Vec<TxHash>, bool) {
         if self.dormancy.is_empty() {
-            return Vec::new();
+            return (Vec::new(), true);
         }
-        self.dormancy.affected_by_state(state, budget)
+        self.dormancy.affected_by_state_for_commit(state, budget)
     }
 
     /// Wakes `hashes`, which a commit of build `build` may satisfy, returning

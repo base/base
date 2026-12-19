@@ -6,7 +6,7 @@
 #[path = "../../../txpool/benches/support/pool.rs"]
 mod pool;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
@@ -141,7 +141,6 @@ impl Pool {
         let best = self.pool.best_transactions_with_attributes_and_parking(
             BestTransactionsAttributes::new(0, None),
             Some(&build),
-            Duration::from_millis(2),
             budget,
         );
         (ParkableBestPayloadTransactions::new(best), build)

@@ -28,6 +28,44 @@ pub const MAX_ORDERED_BUCKET_MASKS: usize = 16;
 /// Default wall-clock budget for a validity wakeup outside a build.
 const DEFAULT_WAKE_WORK_CUTOFF: Duration = Duration::from_millis(10);
 
+/// Charging mode for a state scan: either bounded by the selection budget or a
+/// commit wake that keeps running after selection exhaustion under the wake caps.
+#[derive(Clone, Copy)]
+struct WakeBudget<'a> {
+    budget: &'a ValidityBudget,
+    after_exhaustion: bool,
+}
+
+impl<'a> WakeBudget<'a> {
+    const fn bounded(budget: &'a ValidityBudget) -> Self {
+        Self { budget, after_exhaustion: false }
+    }
+
+    const fn for_commit(budget: &'a ValidityBudget) -> Self {
+        Self { budget, after_exhaustion: true }
+    }
+
+    fn is_exhausted(self) -> bool {
+        !self.after_exhaustion && self.budget.is_exhausted()
+    }
+
+    fn charge_keys_and_masks(self, count: u32) -> bool {
+        if self.after_exhaustion {
+            self.budget.charge_wake_keys_and_masks(count)
+        } else {
+            self.budget.charge_keys_and_masks(count)
+        }
+    }
+
+    fn charge_roots(self, count: u32) -> bool {
+        if self.after_exhaustion {
+            self.budget.charge_wake_roots(count)
+        } else {
+            self.budget.charge_roots(count)
+        }
+    }
+}
+
 /// Location that currently blocks a parked validity predicate.
 ///
 /// State keys ([`Self::Balance`], [`Self::Nonce`], [`Self::Storage`]) are woken by
@@ -237,10 +275,29 @@ impl<T> ParkedPredicateIndex<T> {
         state: &EvmState,
         budget: &ValidityBudget,
     ) -> StateChangeEffects {
+        self.affected_by_state_inner(state, WakeBudget::bounded(budget)).0
+    }
+
+    /// Scans `state` for a commit wake that keeps running after selection exhaustion.
+    /// Keys, masks and roots still stop at the build's wake caps; the boolean is
+    /// false when a cap cut the scan short.
+    pub fn affected_by_state_for_commit(
+        &self,
+        state: &EvmState,
+        budget: &ValidityBudget,
+    ) -> (StateChangeEffects, bool) {
+        self.affected_by_state_inner(state, WakeBudget::for_commit(budget))
+    }
+
+    fn affected_by_state_inner(
+        &self,
+        state: &EvmState,
+        budget: WakeBudget<'_>,
+    ) -> (StateChangeEffects, bool) {
         let mut effects = StateChangeEffects::default();
         for (address, account) in state {
             if budget.is_exhausted() || !budget.charge_keys_and_masks(1) {
-                break;
+                return (effects, false);
             }
             let destroyed = account.is_selfdestructed();
             // An account created in this transaction had no storage before it, so destroying it
@@ -274,10 +331,10 @@ impl<T> ParkedPredicateIndex<T> {
                 budget,
             );
             if !completed {
-                break;
+                return (effects, false);
             }
         }
-        effects
+        (effects, true)
     }
 
     /// Returns parked transactions and index-bucket wakeups triggered by the net changes a
@@ -297,6 +354,7 @@ impl<T> ParkedPredicateIndex<T> {
         transitions: &TransitionState,
         budget: &ValidityBudget,
     ) -> StateChangeEffects {
+        let budget = WakeBudget::bounded(budget);
         let mut effects = StateChangeEffects::default();
         for (address, transition) in &transitions.transitions {
             if budget.is_exhausted() || !budget.charge_keys_and_masks(1) {
@@ -391,7 +449,7 @@ impl<T> ParkedPredicateIndex<T> {
         address: Address,
         change: AccountChange,
         changed_slots: impl Iterator<Item = (U256, U256, U256, bool)>,
-        budget: &ValidityBudget,
+        budget: WakeBudget<'_>,
     ) -> bool {
         if change.new_nonce != change.old_nonce
             && !self.wake_bucket(
@@ -455,7 +513,7 @@ impl<T> ParkedPredicateIndex<T> {
         key: ValidityPredicateKey,
         old: U256,
         new: U256,
-        budget: &ValidityBudget,
+        budget: WakeBudget<'_>,
     ) -> bool {
         if !budget.charge_keys_and_masks(1) {
             return false;
@@ -527,7 +585,7 @@ impl PredicateBucket {
         }
     }
 
-    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: &ValidityBudget) -> bool {
+    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: WakeBudget<'_>) -> bool {
         match self {
             Self::Flat(hashes) => extend_hashes_with_budget(hashes.iter(), target, budget),
             Self::Ordered(bucket) => bucket.extend_all_with_budget(target, budget),
@@ -539,7 +597,7 @@ impl PredicateBucket {
         old: U256,
         new: U256,
         target: &mut Vec<TxHash>,
-        budget: &ValidityBudget,
+        budget: WakeBudget<'_>,
     ) -> bool {
         match self {
             Self::Flat(hashes) => extend_hashes_with_budget(hashes.iter(), target, budget),
@@ -585,7 +643,7 @@ impl OrderedPredicateBucket {
         self.len -= usize::from(removed);
     }
 
-    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: &ValidityBudget) -> bool {
+    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: WakeBudget<'_>) -> bool {
         let groups = self
             .thresholds
             .values()
@@ -606,7 +664,7 @@ impl OrderedPredicateBucket {
         old: U256,
         new: U256,
         target: &mut Vec<TxHash>,
-        budget: &ValidityBudget,
+        budget: WakeBudget<'_>,
     ) -> bool {
         if !extend_hashes_with_budget(self.overflow.iter(), target, budget) {
             return false;
@@ -668,7 +726,7 @@ fn ordered_predicate(predicate: &ValidityPredicate) -> Option<(U256, OrderedPred
 fn extend_hashes_with_budget<'a>(
     hashes: impl Iterator<Item = &'a TxHash>,
     target: &mut Vec<TxHash>,
-    budget: &ValidityBudget,
+    budget: WakeBudget<'_>,
 ) -> bool {
     for hash in hashes {
         if !budget.charge_roots(1) {
@@ -840,8 +898,8 @@ mod tests {
         test_utils::{ReadError, RecordingDatabase},
     };
     use crate::{
-        MAX_KEYS_AND_MASKS_SCANNED, PredicateContext, ValidityBudget, ValidityConditions,
-        ValidityOperator, ValidityPredicate,
+        MAX_KEYS_AND_MASKS_SCANNED, MAX_ROOTS_WOKEN, PredicateContext, ValidityBudget,
+        ValidityConditions, ValidityOperator, ValidityPredicate,
     };
 
     #[test]
@@ -903,6 +961,35 @@ mod tests {
                 .affected_transactions
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn commit_wake_scan_continues_after_budget_exhaustion() {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        budget.exhaust();
+        let (effects, complete) =
+            index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
+        assert!(complete);
+        assert_eq!(effects.affected_transactions, vec![hash]);
+    }
+
+    #[test]
+    fn commit_wake_scan_reports_when_the_root_cap_cuts_it_short() {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_roots(MAX_ROOTS_WOKEN));
+        let (effects, complete) =
+            index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
+        assert!(!complete);
+        assert!(effects.affected_transactions.is_empty());
+        assert!(budget.is_exhausted());
     }
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {

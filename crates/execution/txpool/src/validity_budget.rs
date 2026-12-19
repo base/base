@@ -3,7 +3,9 @@
 //! A build shares one [`ValidityBudget`] between its selection loop and the
 //! merged best-transaction iterator it drives, so nested validity work stops at
 //! a step or wall-clock bound instead of blocking standard transactions behind
-//! it. All numeric caps are unbenchmarked engineering defaults.
+//! it. Commit wakes and predicate-index state scans keep running after selection
+//! exhaustion, bounded by the key/mask and root caps. All numeric caps are
+//! unbenchmarked engineering defaults.
 
 use std::{
     sync::{
@@ -146,9 +148,22 @@ impl ValidityBudget {
         charge_by(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED, self)
     }
 
+    /// Charges `count` account/slot/mask buckets inspected by a commit wake that
+    /// keeps running after selection exhaustion. Only the per-build key/mask cap
+    /// stops it.
+    pub fn charge_wake_keys_and_masks(&self, count: u32) -> bool {
+        charge_by_unchecked(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED, self)
+    }
+
     /// Charges `count` woken validity roots.
     pub fn charge_roots(&self, count: u32) -> bool {
         charge_by(&self.roots_woken, count, MAX_ROOTS_WOKEN, self)
+    }
+
+    /// Charges `count` woken validity roots for a commit wake that keeps running
+    /// after selection exhaustion. Only the per-build root cap stops it.
+    pub fn charge_wake_roots(&self, count: u32) -> bool {
+        charge_by_unchecked(&self.roots_woken, count, MAX_ROOTS_WOKEN, self)
     }
 
     /// Charges one validity transaction parked into this build's predicate index.
@@ -177,6 +192,10 @@ fn charge_by(counter: &AtomicU32, count: u32, cap: u32, budget: &ValidityBudget)
     if budget.is_exhausted() {
         return false;
     }
+    charge_by_unchecked(counter, count, cap, budget)
+}
+
+fn charge_by_unchecked(counter: &AtomicU32, count: u32, cap: u32, budget: &ValidityBudget) -> bool {
     let previous = counter.fetch_add(count, Ordering::Relaxed);
     if previous.saturating_add(count) > cap {
         budget.exhaust();
@@ -289,5 +308,22 @@ mod tests {
         assert!(budget.is_disabled());
         assert!(budget.is_exhausted());
         assert!(!budget.charge_new_park());
+    }
+
+    #[test]
+    fn wake_charges_continue_after_selection_exhaustion() {
+        let budget = ValidityBudget::new(Duration::ZERO);
+        assert!(budget.is_exhausted());
+        assert!(!budget.charge_keys_and_masks(1));
+        assert!(budget.charge_wake_keys_and_masks(1));
+        assert!(budget.charge_wake_roots(1));
+    }
+
+    #[test]
+    fn wake_charges_stop_at_their_caps() {
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_roots(MAX_ROOTS_WOKEN));
+        assert!(!budget.charge_wake_roots(1));
+        assert!(budget.is_exhausted());
     }
 }

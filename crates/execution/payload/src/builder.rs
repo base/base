@@ -2,7 +2,7 @@
 use std::{
     marker::PhantomData,
     ops::DerefMut,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -348,7 +348,6 @@ where
                     self.pool.best_transactions_with_attributes_and_parking(
                         attrs,
                         dormancy,
-                        validity_budget.lock_acquire_cap(),
                         Arc::clone(validity_budget),
                     ),
                 )
@@ -1227,8 +1226,10 @@ where
 
     /// Executes the given best transactions under `validity_budget`.
     ///
-    /// Validity reads and wakes stop once the budget is exhausted; standard transactions keep
-    /// executing while validity candidates are deferred to a later build.
+    /// Validity evaluation and selection stop once the budget is exhausted; standard
+    /// transactions keep executing while validity candidates are deferred to a later
+    /// build. Commit wakes and predicate-index state scans continue after exhaustion
+    /// under their per-build wake caps.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
     pub fn execute_best_transactions_with_budget<Builder, StateDb>(
         &self,
@@ -1262,6 +1263,7 @@ where
             builder.evm_mut().block().number().try_into().expect("block number must fit in u64");
         let predicate_context = PredicateContext { block_number };
         let owns_dormancy = dormancy.is_some();
+        let missed_wake = dormancy.as_ref().map(|dormancy| dormancy.missed_wake());
         let mut predicate_index =
             ParkedPredicateIndex::new(self.builder_config.predicate_bucket_ordered_threshold);
         let mut predicate_loads = PredicateLoadTracker::default();
@@ -1347,18 +1349,11 @@ where
                 validity_consideration_index += 1;
             }
 
-            if has_validity_predicates
-                && (validity_budget.is_exhausted()
-                    || predicate_eval_duration.is_some_and(|duration| {
-                        duration >= self.builder_config.predicate_eval_hard_cutoff
-                    }))
-            {
+            if has_validity_predicates && validity_budget.is_exhausted() {
                 evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
                 validity_candidates_deferred += 1;
                 predicate_eval_cutoff_hit = true;
-                if validity_budget.is_exhausted() {
-                    validity_budget.disable();
-                }
+                validity_budget.disable();
                 trace!(
                     target: "payload_builder",
                     tx_hash = ?tx_hash,
@@ -1660,7 +1655,7 @@ where
             let mut state_change_effects = StateChangeEffects::default();
             let mut pending_resource_usage = None;
             let mut executed_decision = None;
-            let mut commit_wake_skipped = false;
+            let mut predicate_wake_missed = false;
             let gas_output = match builder.execute_transaction_with_commit_condition(
                 WithEncoded::new(tx_encoded, tx.clone()),
                 |result| {
@@ -1677,38 +1672,40 @@ where
                         CommitChanges::No
                     } else {
                         pending_resource_usage = decision.committed_usage();
-                        if validity_budget.is_exhausted() {
-                            commit_wake_skipped = true;
-                        } else {
+                        if !predicate_index.is_empty() {
                             let wake_start = Instant::now();
-                            if !predicate_index.is_empty() {
-                                state_change_effects = predicate_index
-                                    .affected_by_state_with_budget(
-                                        &result_and_state.state,
-                                        validity_budget,
-                                    );
-                                predicate_bucket_wakeups +=
-                                    state_change_effects.woken_buckets as u64;
-                            }
+                            let (effects, complete) = predicate_index.affected_by_state_for_commit(
+                                &result_and_state.state,
+                                validity_budget,
+                            );
                             let wake_elapsed = wake_start.elapsed();
                             *predicate_eval_duration.get_or_insert(Duration::ZERO) += wake_elapsed;
-                            // Wakeups charge elapsed time even when they wake nothing:
-                            // unchanged slots and lock waits still spend the cutoff.
-                            validity_budget.charge_work(wake_elapsed);
-                            if validity_budget.is_exhausted() {
-                                commit_wake_skipped = true;
+                            if complete {
+                                state_change_effects = effects;
+                                predicate_bucket_wakeups +=
+                                    state_change_effects.woken_buckets as u64;
+                                // Commits that wake nothing do not spend the selection budget.
+                                if !state_change_effects.affected_transactions.is_empty() {
+                                    validity_budget.charge_work(wake_elapsed);
+                                }
+                            } else {
+                                predicate_wake_missed = true;
+                                validity_budget.charge_work(wake_elapsed);
                             }
                         }
                         if owns_dormancy {
-                            // Called even with the budget exhausted, so the pool records the
-                            // missed wake. The wake charges `validity_budget` itself; time it
-                            // here only for the per-build work metric.
-                            commit_wake_skipped |= validity_budget.is_exhausted();
+                            // The wake keeps running after selection exhaustion and bounds itself
+                            // with the build's wake caps; time it here only for the work metric.
                             let wake_start = Instant::now();
                             best_txs.wake_by_state(&result_and_state.state);
                             *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                                 wake_start.elapsed();
-                            commit_wake_skipped |= validity_budget.is_exhausted();
+                            if missed_wake
+                                .as_ref()
+                                .is_some_and(|missed| missed.load(Ordering::Relaxed))
+                            {
+                                predicate_wake_missed = true;
+                            }
                         }
                         CommitChanges::Yes
                     }
@@ -1807,7 +1804,7 @@ where
             // transaction using its whole limit.
             let metered_gas = MeteredGas::take();
 
-            if commit_wake_skipped {
+            if predicate_wake_missed {
                 predicate_eval_cutoff_hit = true;
                 validity_budget.disable();
                 let deferred = predicate_index.len();
@@ -1840,15 +1837,9 @@ where
             for (rescanned, parked_hash) in
                 state_change_effects.affected_transactions.iter().copied().enumerate()
             {
-                if validity_budget.is_exhausted()
-                    || predicate_eval_duration.is_some_and(|duration| {
-                        duration >= self.builder_config.predicate_eval_hard_cutoff
-                    })
-                {
+                if validity_budget.is_exhausted() {
                     let remaining = state_change_effects.affected_transactions.len() - rescanned;
-                    if validity_budget.is_exhausted() {
-                        validity_budget.disable();
-                    }
+                    validity_budget.disable();
                     evaluation_counters.increment(
                         ValidityEvaluationOutcome::RescanBudgetExhausted,
                         remaining as u64,
@@ -3323,14 +3314,61 @@ mod tests {
         assert_eq!(*sealed.lock().unwrap(), Vec::from_iter(expected));
     }
 
-    /// Every commit charges its wake elapsed time to the predicate budget even when the index wakes
-    /// nothing. With a zero budget, a validity transaction after a plain commit is deferred
+    /// A commit that writes nothing a parked predicate watches leaves the park in the
+    /// build's index after the evaluation budget is exhausted, so it still becomes dormant.
+    #[test]
+    fn native_builder_seals_unaffected_parks_after_budget_exhaustion() {
+        let watched_address = Address::repeat_byte(0x4d);
+        let blocker = ValidityPredicate::Balance {
+            address: watched_address,
+            op: ValidityOperator::Equal,
+            value: U256::ONE,
+        };
+        let gated = pool_transaction_to(0, Address::repeat_byte(0x5e), U256::ZERO)
+            .with_validity_predicates(vec![blocker.clone()]);
+        // Writes a different address, so `gated`'s watched balance is unchanged.
+        let trigger = pool_transaction_to(0, Address::repeat_byte(0x6f), U256::ONE);
+        let gated_hash = *gated.hash();
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+        let (parent, block_number) = (ctx.parent().hash(), ctx.parent().number + 1);
+        let provider = funded_provider(&[gated.sender(), trigger.sender()]);
+        let sealed = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&sealed);
+
+        let outcome = Builder::new(|_, _, _| TestParkableTransactions::new(vec![gated, trigger]))
+            .with_dormancy(move |begun_on, number, pre_selection, _| {
+                assert_eq!(
+                    (begun_on, number, pre_selection.is_some()),
+                    (parent, block_number, true)
+                );
+                Some(DormancyBuild::new(1, move |seal| record.lock().unwrap().extend(seal)))
+            })
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        assert_eq!(
+            *sealed.lock().unwrap(),
+            vec![(payload.block().hash(), vec![(gated_hash, blocker)])]
+        );
+    }
+
+    /// With a zero budget, a validity transaction after a plain commit is deferred
     /// regardless of index ownership.
     #[rstest::rstest]
     #[case::non_owner_plain_commit(false, false)]
     #[case::dormancy_plain_commit(true, false)]
     #[case::dormancy_wake(true, true)]
-    fn native_builder_charges_commits_that_wake_nothing(
+    fn native_builder_defers_validity_after_a_plain_commit_with_zero_budget(
         #[case] dormancy: bool,
         #[case] wakes: bool,
     ) {

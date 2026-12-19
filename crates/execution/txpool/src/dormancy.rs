@@ -224,13 +224,15 @@ impl Dormancy {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy, found
-    /// within `budget`.
-    pub(crate) fn affected_by_state(
+    /// within the build's wake caps even after selection exhaustion. The boolean is
+    /// false when a cap cut the scan short.
+    pub(crate) fn affected_by_state_for_commit(
         &self,
         state: &EvmState,
         budget: &ValidityBudget,
-    ) -> Vec<TxHash> {
-        self.index.affected_by_state_with_budget(state, budget).affected_transactions
+    ) -> (Vec<TxHash>, bool) {
+        let (effects, complete) = self.index.affected_by_state_for_commit(state, budget);
+        (effects.affected_transactions, complete)
     }
 
     /// The dormant transactions the writes `transitions` hold may satisfy, found within `budget`.

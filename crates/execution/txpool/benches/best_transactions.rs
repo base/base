@@ -29,7 +29,7 @@
 
 mod support;
 
-use std::{hint::black_box, time::Duration};
+use std::hint::black_box;
 
 use base_execution_txpool::{
     BasePooledTransaction, DEFAULT_VALIDITY_BUDGET_CUTOFF, ParkableTransactionPool, ValidityBudget,
@@ -172,7 +172,6 @@ fn best_transactions_benches(c: &mut Criterion) {
                 pool.best_transactions_with_attributes_and_parking(
                     BestTransactionsAttributes::new(0, None),
                     None,
-                    Duration::from_millis(2),
                     ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
                 )
             },
