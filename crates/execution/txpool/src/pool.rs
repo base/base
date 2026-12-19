@@ -4033,12 +4033,13 @@ mod tests {
         (BaseTransactionPool::new(pool, ordering).with_guard_limits(GuardLimits::default()), client)
     }
 
-    type MockProvider = MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>;
+    /// Mock execution provider backing integration test fixtures.
+    pub type MockProvider = MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>;
 
     /// [`MockEthProvider`] with a configurable finalized block for testing hash-anchored
     /// finality settlement through the pool's public canonical-update path.
     #[derive(Clone, Debug)]
-    struct FinalizedMockProvider {
+    pub struct FinalizedMockProvider {
         inner: MockProvider,
         finalized: Arc<parking_lot::RwLock<Option<BlockNumHash>>>,
     }
@@ -4376,7 +4377,8 @@ mod tests {
         }
     }
 
-    type FinalizedIntegrationPool =
+    /// Pool fixture backed by [`FinalizedMockProvider`] for canonical-update tests.
+    pub type FinalizedIntegrationPool =
         BaseTransactionPool<FinalizedMockProvider, InMemoryBlobStore, BaseEvmConfig>;
 
     fn build_finalized_integration_pool() -> (FinalizedIntegrationPool, FinalizedMockProvider) {
