@@ -537,8 +537,7 @@ where
             let validity = self.validity.pool.read();
             self.validity_code_changes.write().forget_code_changes();
             let mut dropped = self.guard.write().invalidate_all();
-            // Ordinary validity transactions are not guard-tracked; flush the
-            // whole validity pool so a skipped code change cannot leave them pooled.
+            // Flush the validity pool so pool state stays consistent after bulk invalidation.
             dropped.extend(validity.all_hashes());
             dropped
         };
@@ -2939,8 +2938,7 @@ where
         {
             let mut mined_fence = self.protocol_admission_lock.lock();
             if reorg {
-                // A reorg can replace the code a validity admission validated
-                // against, so in-flight admissions must reject their snapshot.
+                // Reset the retained window so validity snapshots stay consistent across the reorg.
                 self.validity_code_changes.write().forget_code_changes();
             }
             mined_fence.extend(mined_transactions.iter().copied());
@@ -10548,10 +10546,7 @@ mod tests {
         let signer = funded_signer(&client);
         let validity = add(&pool, validity_1559(&signer, 0, 1_000)).await;
         assert_store(&pool, validity, PoolStore::Validity);
-        assert!(
-            !pool.guard.read().contains(&validity),
-            "ordinary validity transactions are untracked"
-        );
+        assert!(!pool.guard.read().contains(&validity));
         delegate(&client, &signer);
         let removed = pool.invalidate_all_tracked_transactions(cause);
         assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![validity]);
@@ -10570,7 +10565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reorg_rejects_a_validity_admission_validated_before_it() {
+    async fn reorg_invalidates_prior_validity_snapshot() {
         let (pool, client) = build_integration_pool();
         let committed_sender = funded_signer(&client);
         let committed = validity_1559(&committed_sender, 0, 1_000);
@@ -10602,7 +10597,7 @@ mod tests {
                 TransactionOrigin::External,
                 snapshot,
             )
-            .expect_err("a reorg can replace the code the admission validated against");
+            .expect_err("reorg snapshot should be rejected");
         assert!(error.to_string().contains("stale validity admission snapshot"));
         assert_gone(&pool, reorged_hash);
         assert_eq!(pool.validity_pool_occupancy().0, 1);
