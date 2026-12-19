@@ -17,7 +17,7 @@ use crate::{
     asset::{AssetVariant, operator_role, warp},
     common::{
         ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role,
         seize_receiver_policy, signed_permit, storage_at, u,
     },
     token::{Roots, Suite, make_seizable},
@@ -39,6 +39,7 @@ const ROOTS: Roots = Roots {
     mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
     mint_with_memo: b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8"),
     pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
+    permit: b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803"),
     renounce_last_admin: b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"),
     renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
     revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
@@ -252,6 +253,11 @@ fn golden_update_policy() {
 #[test]
 fn golden_update_policy_reverts_missing_policy() {
     SUITE.golden_update_policy_reverts_missing_policy();
+}
+
+#[test]
+fn golden_permit_sets_allowance_and_increments_nonce() {
+    SUITE.golden_permit_sets_allowance_and_increments_nonce();
 }
 
 #[test]
@@ -496,7 +502,6 @@ const LOGIC: AssetV2 = AssetV2;
 // pin. Re-blessing reflects the true Cobalt snapshot for each.
 
 const ROOT_FRESH: B256 = b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091");
-const ROOT_PERMIT: B256 = b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803");
 const ROOT_MULTIPLIER_SCALED: B256 =
     b256!("686201a1ea687d57677c2b0bbf82da29be8e43b7028935651294f77cbd4e32e2");
 const ROOT_ANNOUNCE_ID_USED: B256 =
@@ -621,24 +626,6 @@ fn golden_seize_reverts_zero_from() {
 // ============================================================================
 // permit (behavior-preserving: V1 roots reused)
 // ============================================================================
-
-#[test]
-fn golden_permit_sets_allowance_and_increments_nonce() {
-    let mut s = fresh();
-    let owner = anvil_owner();
-    let domain = domain_separator(&mut s);
-    let call = signed_permit(domain, U256::ZERO, owner, BOB, u(500), U256::MAX);
-    s.set_timestamp(U256::ZERO);
-    let out = op(&mut s, owner, FakePolicyAccounting::new(), call.abi_encode()).unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.allowance(owner, BOB).unwrap(), u(500));
-        assert_eq!(t.nonce(owner).unwrap(), U256::ONE);
-    });
-    assert_eq!(last_topic0(&s), IB20::Approval::SIGNATURE_HASH);
-    assert_root("permit", s, ROOT_PERMIT);
-}
 
 #[test]
 fn golden_permit_charges_recovery_gas() {
