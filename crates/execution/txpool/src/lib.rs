@@ -116,8 +116,8 @@ pub use store::PoolStore;
 mod validity_budget;
 pub use validity_budget::{
     DEFAULT_VALIDITY_BUDGET_CUTOFF, LOCK_ACQUIRE_CAP, MAX_CANDIDATE_POPS, MAX_INNER_VALIDITY_SCANS,
-    MAX_KEYS_AND_MASKS_SCANNED, MAX_NEW_PARKS_PER_BUILD, MAX_ROOTS_WOKEN, ValidityBudget,
-    ValidityBudgetHandle,
+    MAX_KEYS_AND_MASKS_SCANNED, MAX_NEW_PARKS_PER_BUILD, MAX_ROOTS_WOKEN, MAX_WAKE_DESCENDANTS,
+    MAX_WAKE_WORK, ValidityBudget, ValidityBudgetHandle,
 };
 
 mod validity_limits;

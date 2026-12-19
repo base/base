@@ -4,8 +4,9 @@
 //! merged best-transaction iterator it drives, so nested validity work stops at
 //! a step or wall-clock bound instead of blocking standard transactions behind
 //! it. Commit wakes and predicate-index state scans keep running after selection
-//! exhaustion, bounded by the key/mask and root caps. All numeric caps are
-//! unbenchmarked engineering defaults.
+//! exhaustion, bounded by the key/mask and root caps plus a cumulative per-build
+//! wake-work allowance and descendant cap. All numeric caps are unbenchmarked
+//! engineering defaults.
 
 use std::{
     sync::{
@@ -41,6 +42,13 @@ pub const DEFAULT_VALIDITY_BUDGET_CUTOFF: Duration = Duration::from_millis(10);
 /// build's validity cutoff.
 pub const LOCK_ACQUIRE_CAP: Duration = Duration::from_millis(2);
 
+/// Maximum wall-clock work commit wakes may spend in one build, including lock
+/// waits, empty dormancy scans, and lane reconstruction.
+pub const MAX_WAKE_WORK: Duration = Duration::from_millis(10);
+
+/// Maximum lane descendants commit wakes may reconstruct in one build.
+pub const MAX_WAKE_DESCENDANTS: u32 = 4_096;
+
 /// Shared handle to a build's [`ValidityBudget`].
 pub type ValidityBudgetHandle = Arc<ValidityBudget>;
 
@@ -57,6 +65,8 @@ pub struct ValidityBudget {
     inner_scans: AtomicU32,
     keys_and_masks: AtomicU32,
     roots_woken: AtomicU32,
+    wake_work_nanos: AtomicU64,
+    wake_descendants: AtomicU32,
     new_parks: AtomicU32,
     exhausted: AtomicBool,
     disabled: AtomicBool,
@@ -74,6 +84,8 @@ impl ValidityBudget {
             inner_scans: AtomicU32::new(0),
             keys_and_masks: AtomicU32::new(0),
             roots_woken: AtomicU32::new(0),
+            wake_work_nanos: AtomicU64::new(0),
+            wake_descendants: AtomicU32::new(0),
             new_parks: AtomicU32::new(0),
             exhausted: AtomicBool::new(cutoff.is_zero()),
             disabled: AtomicBool::new(false),
@@ -131,6 +143,41 @@ impl ValidityBudget {
         {
             self.exhaust();
         }
+    }
+
+    /// Returns the wall-clock commit-wake work charged in this build.
+    pub fn wake_work_spent(&self) -> Duration {
+        Duration::from_nanos(self.wake_work_nanos.load(Ordering::Relaxed))
+    }
+
+    /// Returns the commit-wake wall-clock allowance left in this build.
+    pub fn wake_work_remaining(&self) -> Duration {
+        MAX_WAKE_WORK.saturating_sub(self.wake_work_spent())
+    }
+
+    /// Charges `duration` of commit-wake work and reports whether the per-build
+    /// wake-work allowance still has room.
+    pub fn charge_wake_work(&self, duration: Duration) -> bool {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let previous = self.wake_work_nanos.fetch_add(nanos, Ordering::Relaxed);
+        if previous.saturating_add(nanos)
+            >= u64::try_from(MAX_WAKE_WORK.as_nanos()).unwrap_or(u64::MAX)
+        {
+            self.exhaust();
+            return false;
+        }
+        true
+    }
+
+    /// Charges one lane descendant reconstructed by a commit wake.
+    pub fn charge_wake_descendant(&self) -> bool {
+        self.charge_wake_descendants(1)
+    }
+
+    /// Charges `count` lane descendants reconstructed by commit wakes in this
+    /// build. Only the per-build descendant cap stops it.
+    pub fn charge_wake_descendants(&self, count: u32) -> bool {
+        self.charge_counter_unchecked(&self.wake_descendants, count, MAX_WAKE_DESCENDANTS)
     }
 
     /// Charges one candidate pop before the iterator inspects the popped entry.
@@ -320,6 +367,29 @@ mod tests {
         let budget = ValidityBudget::new(Duration::from_secs(60));
         assert!(budget.charge_wake_roots(MAX_ROOTS_WOKEN));
         assert!(!budget.charge_wake_roots(1));
+        assert!(budget.is_exhausted());
+    }
+
+    #[test]
+    fn repeated_near_cap_wake_lock_waits_exhaust_the_allowance() {
+        let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+        let near_cap = budget.lock_acquire_cap().saturating_sub(Duration::from_nanos(1));
+        assert!(!near_cap.is_zero());
+        let charges = MAX_WAKE_WORK.as_nanos() / near_cap.as_nanos();
+        for _ in 0..charges {
+            assert!(budget.charge_wake_work(near_cap));
+        }
+        assert!(!budget.charge_wake_work(near_cap));
+        assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
+        assert!(budget.is_exhausted());
+    }
+
+    #[test]
+    fn wake_descendants_stop_at_the_build_cap() {
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS - 1));
+        assert!(budget.charge_wake_descendant());
+        assert!(!budget.charge_wake_descendant());
         assert!(budget.is_exhausted());
     }
 }

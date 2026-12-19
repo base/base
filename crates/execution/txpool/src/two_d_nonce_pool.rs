@@ -2580,13 +2580,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// The rest of the pending run `root` heads in `lane_id`, or `None` when
     /// `root` does not head it.
-    pub(crate) fn pending_run_behind(
-        &self,
+    pub(crate) fn pending_run_behind<'a>(
+        &'a self,
         lane_id: &LaneId,
         root: &Arc<ValidPoolTransaction<T>>,
-    ) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
+    ) -> Option<impl Iterator<Item = &'a Arc<ValidPoolTransaction<T>>> + 'a> {
         let mut run = self.lanes.get(lane_id)?.consecutive_pending_transactions();
-        run.next().is_some_and(|head| Arc::ptr_eq(head, root)).then(|| run.cloned().collect())
+        run.next().is_some_and(|head| Arc::ptr_eq(head, root)).then_some(run)
     }
 
     /// Makes dormant `hash` ready, returning it, or `None` when it was not dormant.
