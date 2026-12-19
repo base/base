@@ -1,14 +1,18 @@
 //! Stablecoin fixtures and variant-specific golden cases.
-use alloy_primitives::Bytes;
+use alloy_primitives::{B256, Bytes};
+use alloy_sol_types::{SolCall, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
-    B20_MAX_SUPPLY_CAP, B20StablecoinInit, B20StablecoinStorage, B20StablecoinToken,
-    FakePolicyAccounting, NoopPrecompileCallObserver, PolicyVersions, StablecoinVersions,
+    B20_MAX_SUPPLY_CAP, B20StablecoinInit, B20StablecoinStorage, B20StablecoinToken, B20TokenRole,
+    FakePolicyAccounting, IB20Stablecoin, NoopPrecompileCallObserver, PolicyVersions,
+    StablecoinVersions,
 };
-use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::{
+    BasePrecompileError, HashMapStorageProvider, PrecompileResult, StorageCtx,
+};
 
-use super::token::TokenVariant;
-use crate::common::{TOKEN, storage_at};
+use super::token::{Suite, TokenVariant};
+use crate::common::{ADMIN, ALICE, CHAIN_ID, TOKEN, assert_token_root as assert_root, storage_at};
 
 const CURRENCY: &str = "USD";
 
@@ -68,5 +72,61 @@ impl TokenVariant for StablecoinVariant {
             privileged,
             NoopPrecompileCallObserver,
         )
+    }
+
+    fn dispatch(
+        self,
+        ctx: StorageCtx<'_>,
+        upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
+    ) -> PrecompileResult {
+        Self::token(ctx, upgrade, FakePolicyAccounting::new()).dispatch(ctx, calldata, at)
+    }
+
+    fn dispatch_with_observer(
+        self,
+        ctx: StorageCtx<'_>,
+        upgrade: BaseUpgrade,
+        calldata: &[u8],
+        at: BaseUpgrade,
+    ) -> PrecompileResult {
+        Self::token(ctx, upgrade, FakePolicyAccounting::new()).dispatch_with_observer(
+            ctx,
+            calldata,
+            at,
+            NoopPrecompileCallObserver,
+        )
+    }
+
+    fn domain_separator(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) -> B256 {
+        let token = Self::token(ctx, upgrade, FakePolicyAccounting::new());
+        let version = StablecoinVersions::from_base_upgrade(upgrade)
+            .expect("the suite's upgrade activates a token version");
+        version.implementation().domain_separator(&token, CHAIN_ID).unwrap()
+    }
+
+    fn grant_first_admin(self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) {
+        Self::token(ctx, upgrade, FakePolicyAccounting::new())
+            .grant_role_unchecked(B20TokenRole::DefaultAdmin.id(), ADMIN, TOKEN, upgrade)
+            .unwrap();
+    }
+}
+
+impl Suite<StablecoinVariant> {
+    // computed reads
+
+    pub(crate) fn golden_read_currency(&self) {
+        let mut s = self.fresh();
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Stablecoin::currencyCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(out, Bytes::from(CURRENCY.abi_encode()));
+        assert_root("read_currency", s, self.roots.fresh);
     }
 }
