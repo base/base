@@ -4500,6 +4500,7 @@ dependencies = [
  "alloy-primitives",
  "criterion",
  "crossbeam-channel",
+ "metrics",
  "mockall",
  "reth-ethereum-primitives",
  "reth-evm",

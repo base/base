@@ -1,0 +1,306 @@
+//! Dedicated OS thread pool for lookahead scout workers with bounded stuck-worker tolerance.
+
+use std::{
+    any::Any,
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+
+const SLOT_RUNNING: u8 = 0;
+const SLOT_FINISHED: u8 = 1;
+const SLOT_STUCK: u8 = 2;
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// Execution path chosen for a single build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LookaheadBuildPath {
+    /// Build ran on the lookahead scout/follower pipeline.
+    Lookahead,
+    /// Build ran directly on the build thread (lookahead disabled or single setup fallback).
+    Direct,
+    /// Circuit breaker was open; build fell back to direct mode.
+    BreakerOpen,
+    /// No idle worker slot remained below `max_stuck_workers`.
+    NoWorker,
+}
+
+impl LookaheadBuildPath {
+    /// Returns the canonical metric label for this build path.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lookahead => "lookahead",
+            Self::Direct => "direct",
+            Self::BreakerOpen => "breaker_open",
+            Self::NoWorker => "no_worker",
+        }
+    }
+}
+
+impl fmt::Display for LookaheadBuildPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Terminal failure returned when a scout job does not produce a summary.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LookaheadWorkerFailure {
+    /// The scout job panicked.
+    #[error("lookahead worker panicked: {0}")]
+    Panic(String),
+    /// The scout summary channel closed without delivering a result.
+    #[error("lookahead worker disconnected without summary")]
+    Disconnected,
+}
+
+#[derive(Debug)]
+struct PoolInner {
+    idle_slots: Mutex<Vec<usize>>,
+    stuck_workers: AtomicUsize,
+    total_workers: usize,
+}
+
+#[derive(Debug)]
+struct SlotGuard {
+    pool: Arc<PoolInner>,
+    slot: usize,
+    state: Arc<AtomicU8>,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.state.swap(SLOT_FINISHED, Ordering::AcqRel) == SLOT_STUCK {
+            self.pool.stuck_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        let mut idle = self.pool.idle_slots.lock().unwrap_or_else(|e| e.into_inner());
+        idle.push(self.slot);
+    }
+}
+
+/// Handle representing a single dispatched scout job.
+#[derive(Debug)]
+pub struct LookaheadWorkerHandle<R> {
+    state: Arc<AtomicU8>,
+    summary_rx: Receiver<Result<R, LookaheadWorkerFailure>>,
+}
+
+impl<R> LookaheadWorkerHandle<R> {
+    /// Attempts to receive the scout job summary without blocking.
+    pub fn try_recv_summary(&self) -> Result<Result<R, LookaheadWorkerFailure>, TryRecvError> {
+        self.summary_rx.try_recv()
+    }
+
+    /// Waits up to `timeout` for the scout job summary.
+    pub fn recv_summary_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Result<R, LookaheadWorkerFailure>, RecvTimeoutError> {
+        self.summary_rx.recv_timeout(timeout)
+    }
+
+    /// Returns `true` if the worker job has already finished executing.
+    pub fn is_finished(&self) -> bool {
+        self.state.load(Ordering::Acquire) == SLOT_FINISHED
+    }
+}
+
+/// Owns `1 + max_stuck_workers` named OS threads that execute lookahead scout jobs.
+///
+/// Jobs run inside `catch_unwind` so a panic never kills the worker thread. Abandoned jobs keep
+/// their slot unavailable and counted toward [`Self::stuck_workers`] until they actually return.
+#[derive(Debug)]
+pub struct LookaheadExecutor {
+    inner: Arc<PoolInner>,
+    senders: Vec<Sender<Job>>,
+}
+
+impl LookaheadExecutor {
+    /// Spawns `1 + max_stuck_workers` named scout threads.
+    pub fn new(max_stuck_workers: usize) -> Self {
+        let total_workers = 1usize.saturating_add(max_stuck_workers);
+        let mut senders = Vec::with_capacity(total_workers);
+        let mut idle_slots = Vec::with_capacity(total_workers);
+
+        for slot in (0..total_workers).rev() {
+            idle_slots.push(slot);
+        }
+
+        for slot in 0..total_workers {
+            let (tx, rx) = crossbeam_channel::bounded::<Job>(1);
+            senders.push(tx);
+            let name = format!("lookahead-scout-{slot}");
+            thread::Builder::new()
+                .name(name)
+                .spawn(move || {
+                    for job in rx {
+                        job();
+                    }
+                })
+                .expect("spawn lookahead scout thread");
+        }
+
+        Self {
+            inner: Arc::new(PoolInner {
+                idle_slots: Mutex::new(idle_slots),
+                stuck_workers: AtomicUsize::new(0),
+                total_workers,
+            }),
+            senders,
+        }
+    }
+
+    /// Dispatches `job` on an idle worker slot, or returns `Err(job)` if all slots are busy/stuck.
+    pub fn try_spawn<R, F>(&self, job: F) -> Result<LookaheadWorkerHandle<R>, F>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        let slot = {
+            let mut idle = self.inner.idle_slots.lock().unwrap_or_else(|e| e.into_inner());
+            idle.pop()
+        };
+        let Some(slot) = slot else {
+            return Err(job);
+        };
+
+        let (summary_tx, summary_rx) = crossbeam_channel::bounded(1);
+        let state = Arc::new(AtomicU8::new(SLOT_RUNNING));
+        let guard = SlotGuard { pool: Arc::clone(&self.inner), slot, state: Arc::clone(&state) };
+
+        let wrapped: Job = Box::new(move || {
+            let _guard = guard;
+            let outcome = match catch_unwind(AssertUnwindSafe(job)) {
+                Ok(value) => Ok(value),
+                Err(payload) => Err(LookaheadWorkerFailure::Panic(panic_message(payload))),
+            };
+            let _ = summary_tx.send(outcome);
+        });
+
+        // Slot was removed from `idle_slots` after its previous job dropped `SlotGuard`, so this
+        // bounded(1) send cannot block.
+        self.senders[slot].send(wrapped).expect("lookahead scout thread alive");
+
+        Ok(LookaheadWorkerHandle { state, summary_rx })
+    }
+
+    /// Marks an unfinished worker handle as abandoned/stuck until its job returns.
+    ///
+    /// Returns `true` if the worker was still running and transitioned to stuck.
+    pub fn mark_stuck<R>(&self, handle: &LookaheadWorkerHandle<R>) -> bool {
+        if handle
+            .state
+            .compare_exchange(SLOT_RUNNING, SLOT_STUCK, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.inner.stuck_workers.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// Returns the number of workers currently marked stuck and still executing.
+    pub fn stuck_workers(&self) -> usize {
+        self.inner.stuck_workers.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of idle worker slots available for immediate dispatch.
+    pub fn idle_workers(&self) -> usize {
+        self.inner.idle_slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns total worker threads owned by this executor (`1 + max_stuck_workers`).
+    pub const fn total_workers(&self) -> usize {
+        self.inner.total_workers
+    }
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    #[test]
+    fn refuses_spawn_past_stuck_cap_and_reclaims_when_released() {
+        let executor = LookaheadExecutor::new(1);
+        assert_eq!(executor.total_workers(), 2);
+        assert_eq!(executor.idle_workers(), 2);
+
+        let release = Arc::new(AtomicBool::new(false));
+        let release_a = Arc::clone(&release);
+        let release_b = Arc::clone(&release);
+
+        let handle_a = executor
+            .try_spawn(move || {
+                while !release_a.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                1u64
+            })
+            .expect("first slot available");
+        let handle_b = executor
+            .try_spawn(move || {
+                while !release_b.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                2u64
+            })
+            .expect("second slot available");
+
+        assert_eq!(executor.idle_workers(), 0);
+        assert!(executor.try_spawn(|| 3u64).is_err());
+
+        assert!(executor.mark_stuck(&handle_a));
+        // Marking twice must not double-count.
+        assert!(!executor.mark_stuck(&handle_a));
+        assert_eq!(executor.stuck_workers(), 1);
+
+        release.store(true, Ordering::Release);
+        assert_eq!(handle_a.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(1)));
+        assert_eq!(handle_b.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(2)));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while executor.idle_workers() < 2 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(executor.idle_workers(), 2);
+        assert_eq!(executor.stuck_workers(), 0);
+    }
+
+    #[test]
+    fn catches_panics_and_keeps_worker_thread_usable() {
+        let executor = LookaheadExecutor::new(0);
+        let handle =
+            executor.try_spawn(|| -> u64 { panic!("boom") }).expect("single worker available");
+
+        let outcome = handle.recv_summary_timeout(Duration::from_secs(2)).expect("summary sent");
+        assert!(matches!(outcome, Err(LookaheadWorkerFailure::Panic(msg)) if msg == "boom"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while executor.idle_workers() < 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let next = executor.try_spawn(|| 42u64).expect("thread survived panic");
+        assert_eq!(next.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(42)));
+    }
+}

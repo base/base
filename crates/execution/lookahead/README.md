@@ -1,6 +1,6 @@
 # base-execution-lookahead
 
-Core types, policies, deadline enforcement, block builder adapter, session tracking, and feed primitives for lookahead execution (pipelined pre-execution during payload building).
+Core types, policies, deadline enforcement, block builder adapter, session tracking, feed primitives, worker executor, circuit breaker, and metrics for lookahead execution (pipelined pre-execution during payload building).
 
 ## Contents
 
@@ -13,3 +13,6 @@ Core types, policies, deadline enforcement, block builder adapter, session track
 - `session`: `LookaheadProgress`, `LookaheadStopHandle`, `LookaheadStopToken`, `LookaheadDrop`, `LookaheadBuildSummary`, and `LookaheadSession`.
 - `feed`: `AcceptedTx`, `FeedSendError`, `LookaheadFeed`, `LookaheadReceiver`, and `LookaheadChannel`.
 - `block_builder`: `LookaheadInspectorControl`, `LookaheadTxMeta`, `LookaheadExecOutcome`, and `LookaheadBlockBuilder`.
+- `breaker`: `LookaheadFailureKind`, `LookaheadBreakerDecision`, and `LookaheadBreaker`.
+- `executor`: `LookaheadBuildPath`, `LookaheadWorkerFailure`, `LookaheadWorkerHandle`, and `LookaheadExecutor`.
+- `metrics`: `LookaheadTruncationCause`, `LookaheadDivergenceCause`, and `LookaheadMetrics`.
