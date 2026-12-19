@@ -8,7 +8,7 @@ use alloy_eips::{
     eip7910::{EthConfig, EthForkConfig, SystemContract},
 };
 use base_common_chains::{BaseFeature, Upgrades};
-use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+use jsonrpsee_reth::{core::RpcResult, proc_macros::rpc};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
 use reth_evm::ConfigureEvm;
 use reth_node_api::NodePrimitives;
@@ -67,8 +67,7 @@ fn for_each_fork(config: &mut EthConfig, mut f: impl FnMut(&mut EthForkConfig)) 
 /// Base does not currently support native blob transactions, so its `blobSchedule` should be
 /// reported as zeroed rather than inheriting synthetic Cancun/Prague/Osaka defaults from the
 /// upstream Ethereum handler.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "eth"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait BaseEthConfigApi {
     /// Returns an object with data about recent and upcoming fork configurations.
     #[method(name = "config")]

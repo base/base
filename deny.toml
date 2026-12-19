@@ -89,12 +89,8 @@ skip = [
     "thiserror",
     "thiserror-impl",
 
-    # Remove these pins and the sigp/discv5 git allowance when Reth moves to discv5 0.12.
-    "discv5@0.10.4",
-    "enr@0.13.0",
-
-    # Discovery 0.12 uses newer networking/crypto versions than libp2p 0.56
-    # and other upstream crypto consumers.
+    # Discovery uses newer networking/crypto versions than libp2p 0.56,
+    # reth-ecies, and other upstream crypto consumers.
     "aead",
     "aes",
     "aes-gcm",
@@ -109,7 +105,6 @@ skip = [
     "inout",
     "libp2p-identity",
     "multiaddr",
-    "pkcs8",
     "polyval",
     "universal-hash",
 
@@ -136,8 +131,6 @@ skip = [
     "redox_users",
 
     # Network crates
-    "tungstenite",
-    "tokio-tungstenite",
     "axum",
     "axum-core",
     "hyper-timeout",
@@ -166,11 +159,9 @@ skip = [
     "nom",
     "ordered-float",
     "proc-macro-crate",
-    "gloo-timers",
     "miniz_oxide",
     "prost-derive",
     "prost",
-    "prost-types",
     "redox_syscall",
     "ripemd",
     "rustc-hash",
@@ -203,9 +194,6 @@ skip = [
     # quanta version mismatch: reth-primitives-traits uses 0.13.x, governor and metrics-exporter-prometheus use 0.12.x
     "quanta",
 
-    # quick-error version mismatch: proptest -> rusty-fork uses 1.x, other deps use 2.x
-    "quick-error",
-
     # rustls-platform-verifier version mismatch: jsonrpsee uses 0.5.x, reqwest uses 0.6.x
     "rustls-platform-verifier",
 
@@ -236,8 +224,6 @@ skip = [
 
     # SP1 and other upstream transitive dependency mismatches
     "opentelemetry",
-    "opentelemetry-appender-tracing",
-    "opentelemetry-http",
     "opentelemetry-otlp",
     "opentelemetry-proto",
     "opentelemetry_sdk",
@@ -292,11 +278,33 @@ skip = [
     "group",
     "k256",
     "p256",
+    "pkcs8",
     "primeorder",
     "rfc6979",
     "sec1",
+    "serdect",
     "signature",
     "spki",
+
+    # zstd version mismatch: reth v2.9 (reth-cli-commands) uses 0.14.x, other deps use 0.13.x
+    "zstd",
+    "zstd-safe",
+
+    # Alloy 2.8 pulls newer coins/pbkdf2/darling than older transitive alloy deps
+    "coins-bip32",
+    "coins-bip39",
+    "coins-core",
+    "darling",
+    "darling_core",
+    "darling_macro",
+    "pbkdf2",
+
+    # Reth v2.12.1 vendors a server-only jsonrpsee 0.26.1; non-Reth crates retain crates.io 0.26.0 for http-client
+    "jsonrpsee",
+    "jsonrpsee-core",
+    "jsonrpsee-proc-macros",
+    "jsonrpsee-server",
+    "jsonrpsee-types",
 ]
 
 [sources]
@@ -309,5 +317,4 @@ allow-git = [
     "https://github.com/base/reth",
     "https://github.com/op-rs/op-reth",
     "https://github.com/ethereum-optimism/optimism",
-    "https://github.com/sigp/discv5",
 ]

@@ -302,10 +302,15 @@ impl<'de> Deserialize<'de> for BaseTransactionRequest {
         }
 
         let wire = Wire::deserialize(deserializer)?;
-        // An incomplete or ambiguous sidecar is dropped, as `TransactionRequest`
-        // drops it.
+        // Reject both proof formats at once, matching `TransactionRequest`; an incomplete
+        // sidecar is dropped.
         let sidecar =
             match (wire.blobs, wire.commitments, wire.proofs, wire.cell_proofs) {
+                (_, _, Some(_), Some(_)) => {
+                    return Err(serde::de::Error::custom(
+                        "Both 'cellProofs' and 'proofs' cannot be present",
+                    ));
+                }
                 (Some(Blobs(blobs)), Some(commitments), Some(proofs), None) => {
                     Some(BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
                         blobs,
@@ -789,7 +794,13 @@ mod tests {
         request.base_tx.sender = Some(SENDER);
         request.base_tx.calls = Some(vec![Vec::new(); TxBaseConstants::MAX_CALL_PHASES_PER_TX + 1]);
         assert_eq!(
-            request.to_base_tx_simulation_tx(8453, 30_000_000).err(),
+            request
+                .to_base_tx_simulation_tx(
+                    8453,
+                    30_000_000,
+                    base_common_evm2::TxBaseSimulationMode::Estimate,
+                )
+                .err(),
             Some(crate::TxBaseSimulationRequestError::Structural(
                 base_common_consensus::TxBaseStructuralError::TooManyCallPhases
             ))
@@ -860,12 +871,14 @@ mod tests {
             json!({ "blobs": [], "commitments": [] }),
             json!({ "blobs": [], "commitments": [], "proofs": [] }),
             json!({ "blobs": [], "commitments": [], "cellProofs": [] }),
-            json!({ "blobs": [], "commitments": [], "proofs": [], "cellProofs": [] }),
         ] {
             let expected: TransactionRequest = serde_json::from_value(body.clone()).unwrap();
             let request: BaseTransactionRequest = serde_json::from_value(body).unwrap();
             assert_eq!(request.inner, expected);
         }
+        let ambiguous = json!({ "blobs": [], "commitments": [], "proofs": [], "cellProofs": [] });
+        assert!(serde_json::from_value::<TransactionRequest>(ambiguous.clone()).is_err());
+        assert!(serde_json::from_value::<BaseTransactionRequest>(ambiguous).is_err());
     }
 
     #[test]

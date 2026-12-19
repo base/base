@@ -14,10 +14,11 @@ use alloy_primitives::{
 };
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{FeeCheck, IntrinsicGas};
+use evm2::evm::TxStateChanges;
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{ChangedAccount, StateUpdate};
 use reth_primitives_traits::Recovered;
 use reth_storage_api::StateProviderFactory;
 use reth_transaction_pool::{
@@ -31,7 +32,6 @@ use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
     pool::{AddedTransactionState, QueuedReason, TransactionEvent},
 };
-use revm::{database::TransitionState, state::EvmState};
 use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
@@ -1883,7 +1883,7 @@ where
     /// run and the standard transactions bridged behind it as the pool holds
     /// them now. Only a commit that may wake something takes the validity
     /// pool's write lock.
-    fn wake_dormant(&self, build: u64, state: &EvmState) -> Vec<WokenLane<T>> {
+    fn wake_dormant(&self, build: u64, state: TxStateChanges<'_>) -> Vec<WokenLane<T>> {
         let affected = self.validity.pool.read().dormant_affected_by(state);
         if affected.is_empty() {
             return Vec::new();
@@ -2689,7 +2689,8 @@ where
         merged.no_updates();
         let wake = dormancy.map(|dormancy| {
             let (pool, build) = (self.clone(), dormancy.id());
-            Box::new(move |state: &EvmState| pool.wake_dormant(build, state)) as DormancyWake<T>
+            Box::new(move |state: TxStateChanges<'_>| pool.wake_dormant(build, state))
+                as DormancyWake<T>
         });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
@@ -2701,7 +2702,7 @@ where
         &self,
         parent: B256,
         block_number: u64,
-        pre_selection: Option<&TransitionState>,
+        pre_selection: Option<&[StateUpdate]>,
     ) -> Option<DormancyBuild> {
         let build = self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
         let pool = Arc::clone(&self.validity.pool);
@@ -3231,13 +3232,12 @@ mod tests {
     use alloy_primitives::{Bytes, TxKind, U256};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
-    use base_common_chains::ChainConfig;
+    use base_common_chains::{BaseUpgrade, BaseUpgradeExt, ChainConfig};
     use base_common_consensus::{
         AccountChange, BaseBlock, BasePooledTransaction as ConsensusPooledTransaction,
         BasePrimitives, BaseTransactionSigned, BaseTxEnvelope, Call, Delegation, Predeploys,
         TxBase, TxBaseConstants, TxBaseSigned, TxDeposit,
     };
-    use base_common_evm::BaseSpecId;
     use base_execution_chainspec::BaseChainSpec;
     use base_execution_evm::BaseEvmConfig;
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
@@ -4171,7 +4171,7 @@ mod tests {
             .await
             .expect_err("configured head reporting no canonical head must fail closed");
 
-        assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
+        assert_eq!(error.code(), jsonrpsee_reth::types::ErrorCode::InternalError.code());
         assert!(
             error.message().contains("canonical head is unavailable"),
             "unexpected error: {error}"
@@ -4197,7 +4197,7 @@ mod tests {
         let error = results[0]
             .as_ref()
             .expect("configured head reporting no canonical head must fail closed");
-        assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
+        assert_eq!(error.code(), jsonrpsee_reth::types::ErrorCode::InternalError.code());
         assert!(
             error.message().contains("canonical head is unavailable"),
             "unexpected error: {error}"
@@ -4227,7 +4227,7 @@ mod tests {
 
         assert_eq!(results.len(), 2);
         let error = results[0].as_ref().expect("validity entry must carry the head error");
-        assert_eq!(error.code(), jsonrpsee::types::ErrorCode::InternalError.code());
+        assert_eq!(error.code(), jsonrpsee_reth::types::ErrorCode::InternalError.code());
         assert!(error.message().contains("best block does not exist"), "unexpected error: {error}");
         assert!(results[1].is_none(), "ordinary entry must succeed");
         assert!(!in_validity_pool(&pool, validity_hash));
@@ -4704,7 +4704,7 @@ mod tests {
                 PoolError::new(newcomer_hash, PoolErrorKind::DiscardedOnInsert)
             )
         );
-        assert!(is_already_imported_rejection(&duplicate), "{duplicate}");
+        assert!(is_already_imported_rejection(duplicate.message()), "{duplicate}");
         assert_store(&pool, incumbent_hash, store);
 
         let journal = |hash: TxHash| {
@@ -6677,13 +6677,20 @@ mod tests {
     /// The L1 data and operator fees a self-paid transaction prepays under
     /// [`ISTHMUS_L1_INFO_CALLDATA`].
     fn l1_and_operator_fees(pool: &IntegrationPool, transaction: &BasePooledTransaction) -> U256 {
-        let mut l1_block_info = base_execution_evm::parse_l1_info(&ISTHMUS_L1_INFO_CALLDATA)
+        let l1_fee_params = base_execution_evm::parse_l1_info(&ISTHMUS_L1_INFO_CALLDATA)
             .expect("valid L1 info fixture");
-        let spec = BaseSpecId::from_timestamp(
+        let upgrade = BaseUpgrade::from_timestamp(
             pool.validator().validator().chain_spec(),
             INTEGRATION_POOL_NOW_SECS,
         );
-        l1_block_info.tx_cost(transaction.encoded_2718(), U256::from(transaction.gas_limit()), spec)
+        let encoded = transaction.encoded_2718();
+        l1_fee_params.calculate_tx_l1_cost(encoded, upgrade).saturating_add(
+            l1_fee_params.operator_fee_charge(
+                encoded,
+                U256::from(transaction.gas_limit()),
+                upgrade,
+            ),
+        )
     }
 
     /// A self-paid tip is prepaid after the L1 data and operator fees, so a
@@ -7760,7 +7767,7 @@ mod tests {
 
         // A standard transaction replacing validity nonce 1 leaves nonce 2 pending
         // behind the new standard run.
-        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_100, 0)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 1_100, 1_100)).await;
         assert_gone(&pool, validity1);
         assert!(is_pending(&pool, validity2));
         assert_eq!(best_hashes(&pool), vec![standard0, standard1, validity2]);
@@ -8044,7 +8051,7 @@ mod tests {
             signed_1559(&bridged, 1),
             validity_1559(&replaced, 0, 1_000),
             // Replaces the validity transaction before it only if admitted after it.
-            signed_1559_with_fees(&replaced, 0, 2_000, 0),
+            signed_1559_with_fees(&replaced, 0, 2_000, 2_000),
         ];
         let hashes: Vec<_> = batch.iter().map(|transaction| *transaction.hash()).collect();
 
@@ -9622,17 +9629,14 @@ mod tests {
         assert_store(&pool, channel, PoolStore::Validity);
 
         // A canonical block funds the sender, creating its account without code.
-        let mut bundle = revm::database::BundleState::default();
+        let mut bundle = reth_evm::BundleState::default();
         bundle.state.insert(
             sender.address(),
-            revm::database::BundleAccount {
-                info: Some(revm::state::AccountInfo {
-                    balance: U256::from(1),
-                    ..Default::default()
-                }),
+            reth_trie_common::bundle_state::BundleAccount {
+                info: Some(evm2::evm::AccountInfo { balance: U256::from(1), ..Default::default() }),
                 original_info: None,
                 storage: Default::default(),
-                status: revm::database::AccountStatus::InMemoryChange,
+                status: reth_trie_common::bundle_state::AccountStatus::InMemoryChange,
             },
         );
         let removed = pool.apply_state_diff(&AccountStateDiff::collect(&bundle));
@@ -9642,10 +9646,9 @@ mod tests {
     }
 
     mod dormancy {
-        use revm::{
-            database::{AccountStatus, TransitionAccount, states::StorageSlot},
-            state::{Account, AccountInfo, EvmStorageSlot},
-        };
+        use evm2::evm::{AccountInfo, PendingState};
+        use reth_execution_types::AccountUpdate;
+        use reth_trie_common::bundle_state::StorageSlot;
         use rstest::rstest;
 
         use super::*;
@@ -9681,8 +9684,7 @@ mod tests {
 
         /// Starts the owning build of block `number` on block `number - 1`.
         fn begin(pool: &IntegrationPool, number: u64) -> DormancyBuild {
-            let no_writes = TransitionState::default();
-            pool.begin_dormancy_build(block_hash(number - 1), number, Some(&no_writes))
+            pool.begin_dormancy_build(block_hash(number - 1), number, Some(&[]))
                 .expect("no other build owns the index")
         }
 
@@ -9723,14 +9725,15 @@ mod tests {
         }
 
         /// The state a commit leaves after moving `CONTRACT`'s `slot` to one.
-        fn slot_written(slot: U256) -> EvmState {
-            let mut account = Account::default();
-            account.storage.insert(
-                slot,
-                EvmStorageSlot::new_changed(U256::ZERO, U256::from(1), Default::default()),
+        fn slot_written(slot: U256) -> PendingState {
+            let mut state = PendingState::default();
+            state.insert_account(
+                CONTRACT,
+                Some(AccountInfo::default()),
+                Some(AccountInfo::default()),
             );
-            account.mark_touch();
-            EvmState::from_iter([(CONTRACT, account)])
+            state.insert_storage(CONTRACT, slot, U256::ZERO, U256::from(1));
+            state
         }
 
         #[rstest]
@@ -9752,8 +9755,7 @@ mod tests {
             assert!(!offered(&pool, &build).contains(&parked));
             assert!(best_hashes(&pool).contains(&parked), "other snapshots offer it");
 
-            let concurrent =
-                pool.begin_dormancy_build(block_hash(1), 2, Some(&TransitionState::default()));
+            let concurrent = pool.begin_dormancy_build(block_hash(1), 2, Some(&[]));
             assert!(concurrent.is_none());
             let mut best = pool.best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
@@ -9812,9 +9814,9 @@ mod tests {
             let build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
             assert!(commit_all(&mut best).is_empty());
-            best.wake_by_state(&slot_written(OTHER_SLOT));
+            best.wake_by_state(slot_written(OTHER_SLOT).changes());
             assert!(commit_all(&mut best).is_empty());
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
@@ -9828,9 +9830,9 @@ mod tests {
             let build = begin(&pool, 2);
             let mut best = snapshot(&pool, &build);
 
-            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
+            assert!(!best.wake_by_state(slot_written(OTHER_SLOT).changes()));
             assert!(commit_all(&mut best).is_empty(), "an unrelated write wakes nothing");
-            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert!(best.wake_by_state(slot_written(SLOT).changes()));
             assert_eq!(commit_all(&mut best), vec![parked]);
         }
 
@@ -9848,7 +9850,7 @@ mod tests {
             let mut best = snapshot(&pool, &build);
 
             assert!(commit_all(&mut best).is_empty());
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![root, tail, bridged]);
         }
 
@@ -9903,7 +9905,7 @@ mod tests {
             let arrival =
                 if validity { validity_1559(&signer, 1, 1_000) } else { signed_1559(&signer, 1) };
             let arrival = add(&pool, arrival).await;
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![root, arrival]);
         }
 
@@ -9928,7 +9930,7 @@ mod tests {
             let mut best = snapshot(&pool, &build);
 
             canonical_update(&pool, 1, Vec::new(), Vec::new(), kind);
-            best.wake_by_state(&slot_written(SLOT));
+            best.wake_by_state(slot_written(SLOT).changes());
             assert_eq!(commit_all(&mut best), vec![woken]);
 
             build.park(woken, slot_is_one());
@@ -9944,13 +9946,12 @@ mod tests {
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             let tip = canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
-            let no_writes = TransitionState::default();
-            let mut build = pool.begin_dormancy_build(block_hash(0), 1, Some(&no_writes)).unwrap();
+            let mut build = pool.begin_dormancy_build(block_hash(0), 1, Some(&[])).unwrap();
             build.park(parked, slot_is_one());
             build.seal(tip);
 
             canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);
-            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes)).unwrap();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&[])).unwrap();
             assert!(!offered(&pool, &build).contains(&parked));
         }
 
@@ -9976,9 +9977,8 @@ mod tests {
 
             match discard {
                 Discard::BuildOnAnotherParent => {
-                    let no_writes = TransitionState::default();
                     let other_parent = B256::repeat_byte(0xff);
-                    let build = pool.begin_dormancy_build(other_parent, 2, Some(&no_writes));
+                    let build = pool.begin_dormancy_build(other_parent, 2, Some(&[]));
                     build.unwrap().seal(block_hash(2));
                 }
                 Discard::AbandonedBuild => drop(begin(&pool, 2)),
@@ -10000,26 +10000,27 @@ mod tests {
                 value: U256::from(3),
             },
             3,
-            TransitionState::default(),
+            Vec::new(),
         )]
-        #[case::pre_selection_write(slot_is_one(), 2, TransitionState::single(
-            CONTRACT,
-            TransitionAccount {
-                info: Some(AccountInfo::default()),
-                status: AccountStatus::Changed,
-                previous_info: Some(AccountInfo::default()),
-                previous_status: AccountStatus::Loaded,
-                storage: [(SLOT, StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
-                    .into_iter()
-                    .collect(),
-                storage_was_destroyed: false,
-            },
-        ))]
+        #[case::pre_selection_write(
+            slot_is_one(),
+            2,
+            vec![StateUpdate {
+                accounts: vec![AccountUpdate {
+                    address: CONTRACT,
+                    original: Some(AccountInfo::default()),
+                    current: Some(AccountInfo::default()),
+                    created: false,
+                    wiped: false,
+                    storage: vec![(SLOT, StorageSlot::new_changed(U256::ZERO, U256::from(1)))],
+                }],
+            }],
+        )]
         #[tokio::test]
         async fn a_build_start_wakes_what_its_height_or_pre_selection_writes_satisfy(
             #[case] blocker: ValidityPredicate,
             #[case] number: u64,
-            #[case] pre_selection: TransitionState,
+            #[case] pre_selection: Vec<StateUpdate>,
         ) {
             let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);

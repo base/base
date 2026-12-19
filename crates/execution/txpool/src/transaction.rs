@@ -966,12 +966,21 @@ mod tests {
     #[test]
     fn validity_replacement_of_non_validity_transaction_uses_configured_price_bumps() {
         let existing = eip1559_pooled_with_fees(10, 100);
-        let underpriced =
-            eip1559_pooled_with_fees(0, 109).with_validity_predicates(vec![balance_predicate()]);
-        assert!(existing.is_replacement_underpriced(&underpriced, &PriceBumpConfig::default()));
+        let underpriced_max_fee =
+            eip1559_pooled_with_fees(11, 109).with_validity_predicates(vec![balance_predicate()]);
+        assert!(
+            existing.is_replacement_underpriced(&underpriced_max_fee, &PriceBumpConfig::default())
+        );
+
+        let underpriced_priority_fee =
+            eip1559_pooled_with_fees(10, 110).with_validity_predicates(vec![balance_predicate()]);
+        assert!(
+            existing
+                .is_replacement_underpriced(&underpriced_priority_fee, &PriceBumpConfig::default())
+        );
 
         let replacement =
-            eip1559_pooled_with_fees(0, 110).with_validity_predicates(vec![balance_predicate()]);
+            eip1559_pooled_with_fees(11, 110).with_validity_predicates(vec![balance_predicate()]);
         assert!(!existing.is_replacement_underpriced(&replacement, &PriceBumpConfig::default()));
     }
 

@@ -8,6 +8,8 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod version;
+#[doc(hidden)]
+pub use reth_node_core;
 pub use version::Version;
 
 mod engine;

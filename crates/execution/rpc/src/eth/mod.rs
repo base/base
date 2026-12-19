@@ -7,14 +7,10 @@ pub mod transaction;
 mod base_time;
 pub use base_time::BaseTimeCache;
 
-mod transfer;
-pub use transfer::{CommittedTransferInspector, EthTransfer, TRANSFER_LOG_MARKER};
-
 mod block;
 mod call;
+pub use call::{MaskPrecompiles, MaskedPrecompiles};
 mod pending_block;
-mod precompile_overrides;
-pub use precompile_overrides::CodeOverriddenPrecompiles;
 mod pubsub;
 
 use std::{
@@ -30,9 +26,9 @@ use base_execution_evm::BaseNextBlockEnvAttributes;
 use eyre::WrapErr;
 pub use receipt::{BaseReceiptBuilder, ReceiptFieldsBuilder};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
-use reth_evm::ConfigureEvm;
+use reth_evm::{ConfigureEvm, execute::BlockExecutorFactory};
 use reth_node_api::{FullNodeComponents, FullNodeTypes, NodeTypes};
-use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx};
+use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_rpc::eth::core::EthApiInner;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter, RpcNodeCore,
@@ -271,6 +267,8 @@ impl<N, Rpc> Trace for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
     N::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
+    for<'a> <<N::Evm as ConfigureEvm>::BlockExecutorFactory as BlockExecutorFactory>::Evm<'a>:
+        MaskPrecompiles,
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
@@ -281,6 +279,8 @@ impl<N, Rpc> GetBlockAccessList for BaseEthApi<N, Rpc>
 where
     N: RpcNodeCore,
     N::Evm: ConfigureEvm<NextBlockEnvCtx = BaseNextBlockEnvAttributes>,
+    for<'a> <<N::Evm as ConfigureEvm>::BlockExecutorFactory as BlockExecutorFactory>::Evm<'a>:
+        MaskPrecompiles,
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError, Evm = N::Evm>,
@@ -385,10 +385,10 @@ where
     N::Provider: ChainSpecProvider<ChainSpec = BaseChainSpec>,
     NetworkT: RpcTypes,
     BaseRpcConvert<N, NetworkT>: RpcConvert<Network = NetworkT>,
-    BaseEthApi<N, BaseRpcConvert<N, NetworkT>>:
+    BaseEthApi<RpcNodeCoreFor<N>, BaseRpcConvert<N, NetworkT>>:
         FullEthApiServer<Provider = N::Provider, Pool = N::Pool>,
 {
-    type EthApi = BaseEthApi<N, BaseRpcConvert<N, NetworkT>>;
+    type EthApi = BaseEthApi<RpcNodeCoreFor<N>, BaseRpcConvert<N, NetworkT>>;
 
     async fn build_eth_api(self, ctx: EthApiCtx<'_, N>) -> eyre::Result<Self::EthApi> {
         let provider = ctx.components.provider().clone();

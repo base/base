@@ -2,16 +2,13 @@
 
 use std::fmt::Debug;
 
-use alloy_primitives::keccak256;
+use alloy_primitives::{Address, B256, BlockNumber, Bytes, StorageValue, keccak256};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
+use reth_evm::BundleState;
 use reth_primitives_traits::{Account, Bytecode};
 use reth_provider::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, ProviderError,
     ProviderResult, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
-};
-use reth_revm::{
-    db::BundleState,
-    primitives::{Address, B256, Bytes, StorageValue, alloy_primitives::BlockNumber},
 };
 use reth_trie::{
     StateRoot, StorageRoot,
@@ -21,8 +18,8 @@ use reth_trie::{
 };
 use reth_trie_common::{
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    KeccakKeyHasher, MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof,
-    StorageProof, TrieInput, updates::TrieUpdates,
+    KeccakKeyHasher, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted,
+    updates::TrieUpdates,
 };
 
 use crate::{
@@ -137,10 +134,6 @@ impl<'a, Storage: BaseProofsStore + Clone> StateRootProvider
         Ok(StateRoot::overlay_root(self.storage, self.block_number, state)?)
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        Ok(StateRoot::overlay_root_from_nodes(self.storage, self.block_number, input)?)
-    }
-
     fn state_root_with_updates(
         &self,
         state: HashedPostState,
@@ -150,7 +143,7 @@ impl<'a, Storage: BaseProofsStore + Clone> StateRootProvider
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         Ok(StateRoot::overlay_root_from_nodes_with_updates(self.storage, self.block_number, input)?)
     }
@@ -200,34 +193,25 @@ impl<'a, Storage: BaseProofsStore + Clone> StorageRootProvider
 impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
     for BaseProofsStateProviderRef<'a, Storage>
 {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
-        Proof::overlay_account_proof(self.storage, self.block_number, input, address, slots)
-            .map_err(ProviderError::from)
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        Proof::overlay_multiproof(self.storage, self.block_number, input, targets)
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
+        Proof::overlay_account_proof(self.storage, self.block_number, address, slots)
             .map_err(ProviderError::from)
     }
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        TrieWitness::overlay_witness(self.storage, self.block_number, input, target, mode)
-            .map_err(ProviderError::from)
-            .map(|hm| hm.into_values().collect())
+        TrieWitness::overlay_witness(
+            self.storage,
+            self.block_number,
+            TrieInputSorted::default(),
+            target,
+            mode,
+        )
+        .map_err(ProviderError::from)
+        .map(|hm| hm.into_values().collect())
     }
 
     fn multiproof_v2(

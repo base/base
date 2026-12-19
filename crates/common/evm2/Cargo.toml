@@ -27,6 +27,9 @@ base-common-precompiles = { workspace = true, features = ["evm2"] }
 # evm2
 evm2.workspace = true
 
+# reth
+reth-evm = { workspace = true, optional = true }
+
 # alloy
 alloy-eips.workspace = true
 alloy-consensus.workspace = true
@@ -71,6 +74,7 @@ std = [
 	"evm2/std",
 ]
 metrics = [ "base-common-precompiles/metrics" ]
+reth = [ "dep:reth-evm", "std" ]
 bn = [ "evm2/bn" ]
 blst = [ "evm2/blst" ]
 c-kzg = [ "evm2/c-kzg" ]

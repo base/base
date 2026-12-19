@@ -16,6 +16,8 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
 use base_common_consensus::TxBaseConstants;
+use evm2::evm::TxStateChanges;
+use reth_execution_types::StateUpdate;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BestTransactions, LocalTransactionConfig, PoolConfig, PoolResult,
@@ -24,7 +26,6 @@ use reth_transaction_pool::{
     identifier::{SenderId, TransactionId},
     pool::{AddedTransactionState, QueuedReason},
 };
-use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
@@ -2384,16 +2385,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         parent: B256,
         block_number: u64,
-        pre_selection: Option<&TransitionState>,
+        pre_selection: Option<&[StateUpdate]>,
     ) -> Option<u64> {
         if self.dormancy.owner.is_some() {
             return None;
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => {
+            Some(updates) => {
                 let mut woken = self.dormancy.released_by(block_number);
-                woken.extend(self.dormancy.affected_by_transitions(transitions));
+                woken.extend(self.dormancy.affected_by_updates(updates));
                 for hash in woken {
                     self.wake(hash);
                 }
@@ -2489,7 +2490,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn dormant_affected_by(&self, state: &EvmState) -> Vec<TxHash> {
+    pub(crate) fn dormant_affected_by(&self, state: TxStateChanges<'_>) -> Vec<TxHash> {
         if self.dormancy.is_empty() {
             return Vec::new();
         }

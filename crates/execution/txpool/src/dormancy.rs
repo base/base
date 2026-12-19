@@ -9,7 +9,8 @@ use alloy_primitives::{
     B256, TxHash,
     map::{B256Map, B256Set, HashMap},
 };
-use revm::{database::TransitionState, state::EvmState};
+use evm2::evm::TxStateChanges;
+use reth_execution_types::StateUpdate;
 
 use crate::{ParkedPredicateIndex, ValidityOperator, ValidityPredicate, two_d_nonce_pool::LaneId};
 
@@ -171,12 +172,12 @@ impl Dormancy {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn affected_by_state(&self, state: &EvmState) -> Vec<TxHash> {
-        self.index.affected_by_state(state).affected_transactions
+    pub(crate) fn affected_by_state(&self, state: TxStateChanges<'_>) -> Vec<TxHash> {
+        self.index.affected_by_state(state.account_changes()).affected_transactions
     }
 
-    /// The dormant transactions the writes `transitions` hold may satisfy.
-    pub(crate) fn affected_by_transitions(&self, transitions: &TransitionState) -> Vec<TxHash> {
-        self.index.affected_by_transitions(transitions).affected_transactions
+    /// The dormant transactions the writes `updates` hold may satisfy.
+    pub(crate) fn affected_by_updates(&self, updates: &[StateUpdate]) -> Vec<TxHash> {
+        self.index.affected_by_updates(updates).affected_transactions
     }
 }

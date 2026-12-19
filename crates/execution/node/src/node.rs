@@ -12,10 +12,11 @@ use alloy_primitives::{Address, B64, B256, Bytes, map::AddressSet};
 use alloy_rlp::encode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePrimitives, BaseTransaction, BaseTxEnvelope};
+use base_common_evm2::MeteredGasEvmTypes;
 use base_common_rpc_types_engine::{BasePayloadAttributes, ExecutionData, PayloadReady};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::BaseBeaconConsensus;
-use base_execution_evm::{BaseEvmConfig, BaseRethReceiptBuilder};
+use base_execution_evm::{BaseEvmConfig, ClearStateHook};
 use base_execution_payload_builder::{
     Attributes, BaseBuiltPayload, BasePayloadBuilderAttributes,
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, PayloadPrimitives, RejectionCache,
@@ -34,8 +35,7 @@ use base_execution_txpool::{
 };
 use reth_chain_state::CanonStateSubscriptions;
 use reth_chainspec::{BaseFeeParams, ChainSpecProvider, EthChainSpec, Hardforks};
-use reth_discv5::discv5::enr::{IP_ENR_KEY, IP6_ENR_KEY};
-use reth_evm::ConfigureEvm;
+use reth_evm::{BlockExecutorFactory, ConfigureEvm};
 use reth_network::{
     NetworkConfig, NetworkConfigBuilder, NetworkHandle, NetworkManager, NetworkPrimitives,
     PeersInfo, types::BasicNetworkPrimitives,
@@ -787,7 +787,7 @@ where
     >;
 
     async fn build_evm(self, ctx: &BuilderContext<Node>) -> eyre::Result<Self::EVM> {
-        let evm_config = BaseEvmConfig::new(ctx.chain_spec(), BaseRethReceiptBuilder::default());
+        let evm_config = BaseEvmConfig::new(ctx.chain_spec());
 
         Ok(evm_config)
     }
@@ -1072,7 +1072,9 @@ where
                 HeaderTy<Node::Types>,
                 <Node::Types as NodeTypes>::ChainSpec,
             >,
+            BlockExecutorFactory: BlockExecutorFactory<EvmTypes: MeteredGasEvmTypes>,
         > + 'static,
+    for<'b> <Evm::BlockExecutorFactory as BlockExecutorFactory>::Executor<'b>: ClearStateHook,
     Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = TxTy<Node::Types>>>
         + Unpin
         + 'static,
@@ -1250,8 +1252,8 @@ impl BaseDiscoveryConfig {
     /// Encodes the NAT-discovered external IP as an ENR key-value pair.
     pub fn enr_ip_kv_pair(external_addr: Option<IpAddr>) -> Option<(&'static [u8], Bytes)> {
         match external_addr {
-            Some(IpAddr::V4(addr)) => Some((IP_ENR_KEY, Bytes::from(encode(addr.octets())))),
-            Some(IpAddr::V6(addr)) => Some((IP6_ENR_KEY, Bytes::from(encode(addr.octets())))),
+            Some(IpAddr::V4(addr)) => Some((b"ip".as_slice(), Bytes::from(encode(addr.octets())))),
+            Some(IpAddr::V6(addr)) => Some((b"ip6".as_slice(), Bytes::from(encode(addr.octets())))),
             None => None,
         }
     }

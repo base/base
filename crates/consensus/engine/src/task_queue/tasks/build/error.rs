@@ -2,7 +2,9 @@
 
 use alloy_rpc_types_engine::{INVALID_PAYLOAD_ATTRIBUTES_ERROR, PayloadStatusEnum};
 use alloy_transport::{RpcError, TransportErrorKind};
-use jsonrpsee::types::error::{INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE};
+use jsonrpsee_reth::types::error::{
+    INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, METHOD_NOT_FOUND_CODE,
+};
 use thiserror::Error;
 
 use crate::{EngineTaskError, task_queue::tasks::task::EngineTaskErrorSeverity};
@@ -137,7 +139,7 @@ mod tests {
     use alloy_rpc_types_engine::{
         INVALID_PAYLOAD_ATTRIBUTES_ERROR, INVALID_PAYLOAD_ATTRIBUTES_ERROR_MSG,
     };
-    use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
+    use jsonrpsee_reth::types::error::INTERNAL_ERROR_CODE;
     use rstest::rstest;
 
     use super::*;

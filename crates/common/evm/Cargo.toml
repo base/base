@@ -39,9 +39,6 @@ auto_impl.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
 
-# reth
-reth-evm = { workspace = true, optional = true }
-
 [dev-dependencies]
 rstest.workspace = true
 k256 = { workspace = true, features = ["ecdsa"] }
@@ -83,8 +80,7 @@ serde = [
 	"dep:serde",
 	"revm/serde",
 ]
-reth = [ "dep:reth-evm", "std" ]
-metrics = [ "base-common-precompiles/metrics", "reth-evm?/metrics", "std" ]
+metrics = [ "base-common-precompiles/metrics", "std" ]
 bn = [ "base-common-precompiles/bn", "revm/bn" ]
 blst = [ "base-common-precompiles/blst", "revm/blst" ]
 c-kzg = [ "base-common-precompiles/c-kzg", "revm/c-kzg" ]
