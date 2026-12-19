@@ -1387,6 +1387,10 @@ where
             {
                 evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
                 validity_candidates_deferred += 1;
+                if !predicate_eval_cutoff_hit {
+                    // Every unclassified candidate from here on would be deferred like this one.
+                    best_txs.skip_unclassified();
+                }
                 predicate_eval_cutoff_hit = true;
                 trace!(
                     target: "payload_builder",
@@ -1797,6 +1801,9 @@ where
                     // predicates may hold now.
                     for parked_hash in &state_change_effects.affected_transactions[rescanned..] {
                         predicate_index.remove(*parked_hash);
+                    }
+                    if !predicate_eval_cutoff_hit {
+                        best_txs.skip_unclassified();
                     }
                     predicate_eval_cutoff_hit = true;
                     break;
