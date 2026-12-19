@@ -146,6 +146,9 @@ where
 {
     async fn start_proposer(&self) -> Result<(), String> {
         let mut session = self.session.lock().await;
+        if self.global_cancel.is_cancelled() {
+            return Err("proposer is shutting down".into());
+        }
 
         if self.running.load(Ordering::Acquire) {
             return Err("proposer is already running".into());
@@ -184,6 +187,7 @@ where
         };
 
         cancel.cancel();
+        info!("stopping proving pipeline, waiting for in-flight work to settle");
         if let Err(e) = task.await {
             error!(error = %e, "proving pipeline task panicked");
         }
@@ -451,5 +455,19 @@ mod tests {
         assert!(!handle.is_running());
         assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_handle_start_proposer_rejects_after_global_cancel() {
+        let cancel = CancellationToken::new();
+        let handle = test_pipeline_handle(cancel.clone());
+        cancel.cancel();
+
+        let err = handle
+            .start_proposer()
+            .await
+            .expect_err("start_proposer must reject once shutdown has begun");
+        assert!(err.contains("shutting down"), "unexpected error: {err}");
+        assert!(!handle.is_running());
     }
 }

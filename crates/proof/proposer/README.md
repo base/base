@@ -23,4 +23,4 @@ With `--dry-run`, `ProposerService` uses `DryRunProposer` in place of `ProposalS
 ### Health Probes and Admin RPC
 
 - **Health server (`HealthServer`)**: binds eagerly at startup before starting the proposer driver and serves `GET /healthz` (liveness) and `GET /readyz` (readiness). An unexpected health server exit cancels and stops the service.
-- **Admin RPC (`ProposerAdminApiServerImpl`)**: optional JSON-RPC server (`--rpc.enable-admin`) exposing `admin_startProposer`, `admin_stopProposer`, and `admin_proposerRunning` to control the proposer driver at runtime.
+- **Admin RPC (`ProposerAdminApiServerImpl`)**: optional JSON-RPC server (`--rpc.enable-admin`) exposing `admin_startProposer`, `admin_stopProposer`, and `admin_proposerRunning` to control the proposer driver at runtime. `admin_stopProposer` waits for any in-flight L1 transaction to settle before returning (leaving `SimpleTxManager` open for `admin_startProposer`) and is safe to retry if a client times out.

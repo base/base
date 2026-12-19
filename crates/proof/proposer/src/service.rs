@@ -112,13 +112,33 @@ impl ProposerService {
             return Ok(());
         }
 
-        let admin_server = if let Some(admin_addr) = admin_addr {
+        if !cancel.is_cancelled()
+            && let Err(e) = driver_handle.start_proposer().await
+            && !cancel.is_cancelled()
+        {
+            cancel.cancel();
+            if let Some(tx_manager) = tx_manager {
+                tx_manager.close();
+            }
+            Self::log_health_shutdown_result(health_handle.await);
+            return Err(eyre::eyre!("failed to start proposer: {e}"));
+        }
+
+        let admin_server = if !cancel.is_cancelled()
+            && let Some(admin_addr) = admin_addr
+        {
             info!("Admin RPC enabled");
             let driver = Arc::clone(&driver_handle);
             match crate::admin::ProposerAdminApiServerImpl::spawn(admin_addr, driver).await {
                 Ok(server) => Some(server),
                 Err(err) => {
                     cancel.cancel();
+                    if let Some(tx_manager) = tx_manager {
+                        tx_manager.close();
+                    }
+                    if let Err(e) = driver_handle.stop_proposer().await {
+                        info!(reason = %e, "Proposer driver was already stopped");
+                    }
                     Self::log_health_shutdown_result(health_handle.await);
                     return Err(err);
                 }
@@ -126,18 +146,6 @@ impl ProposerService {
         } else {
             None
         };
-
-        if !cancel.is_cancelled()
-            && let Err(e) = driver_handle.start_proposer().await
-        {
-            cancel.cancel();
-            if let Some(admin_server) = admin_server {
-                let _ = admin_server.stop();
-                admin_server.stopped().await;
-            }
-            Self::log_health_shutdown_result(health_handle.await);
-            return Err(eyre::eyre!("failed to start proposer: {e}"));
-        }
 
         let balance_monitor_handle = if cancel.is_cancelled() {
             None
@@ -421,6 +429,10 @@ impl ProposerService {
 
         ready.store(false, Ordering::SeqCst);
         Metrics::up().set(0.0);
+        // Stop accepting new admin RPCs before closing the tx manager and draining the pipeline.
+        if let Some(admin_server) = admin_server.as_ref() {
+            let _ = admin_server.stop();
+        }
         // Unblock any in-flight `tx_manager.send()` / receipt poll before joining the pipeline.
         close_tx_manager();
 
@@ -430,7 +442,6 @@ impl ProposerService {
         }
 
         if let Some(admin_server) = admin_server {
-            let _ = admin_server.stop();
             admin_server.stopped().await;
         }
 
@@ -466,6 +477,7 @@ mod tests {
         time::Duration,
     };
 
+    use async_trait::async_trait;
     use base_health::HealthServer;
     use clap::Parser;
     #[cfg(feature = "metrics")]
@@ -755,6 +767,79 @@ mod tests {
         assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
         assert!(closed.load(Ordering::SeqCst));
         assert!(!ready.load(Ordering::SeqCst));
+    }
+
+    /// Hand-rolled fake because `mockall::automock` cannot pause inside an
+    /// `#[async_trait]` method while the test observes `admin_server.stopped()` concurrently.
+    #[derive(Debug, Default)]
+    struct BlockingStopDriver {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl ProposerDriverControl for BlockingStopDriver {
+        async fn start_proposer(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn stop_proposer(&self) -> Result<(), String> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_stops_admin_server_before_stopping_driver() {
+        let cancel = CancellationToken::new();
+        let ready = Arc::new(AtomicBool::new(true));
+        let admin_driver = Arc::new(MockProposerDriverControl::new());
+        let admin_server = crate::admin::ProposerAdminApiServerImpl::spawn(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            admin_driver,
+        )
+        .await
+        .expect("spawn admin RPC server");
+        let admin_observer = admin_server.clone();
+
+        let driver = Arc::new(BlockingStopDriver::default());
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let shutdown_task = tokio::spawn({
+            let cancel = cancel.clone();
+            let ready = Arc::clone(&ready);
+            let driver = Arc::clone(&driver);
+            async move {
+                ProposerService::run_until_shutdown(
+                    &cancel,
+                    &ready,
+                    driver.as_ref(),
+                    || {},
+                    Some(admin_server),
+                    health_handle,
+                    None,
+                )
+                .await
+            }
+        });
+
+        driver.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), admin_observer.stopped())
+            .await
+            .expect("admin server must stop accepting requests while driver is draining");
+
+        driver.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+            .await
+            .expect("shutdown should finish once driver stops")
+            .expect("shutdown task should not panic");
+        assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
     }
 
     #[cfg(feature = "metrics")]

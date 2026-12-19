@@ -597,7 +597,7 @@ pub struct BlockingOutputProposer {
 impl BlockingOutputProposer {
     async fn wait_gate(&self) -> Result<ProposalOutcome, ProposerError> {
         self.started.fetch_add(1, Ordering::SeqCst);
-        self.entered.notify_waiters();
+        self.entered.notify_one();
         self.release.notified().await;
         self.completed.fetch_add(1, Ordering::SeqCst);
         if let Some(error) = self.result_error.lock().unwrap().take() {

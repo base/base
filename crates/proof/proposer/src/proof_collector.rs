@@ -523,7 +523,7 @@ where
 mod tests {
     use std::{
         num::{NonZeroU64, NonZeroUsize},
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
     };
 
     use alloy_primitives::{Address, B256};
@@ -1148,8 +1148,8 @@ mod tests {
 
         proposer.release.notify_one();
         let (tick, _) = tick_task.await.expect("collector task should not panic");
-        assert_eq!(proposer.started.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(proposer.completed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
         assert_eq!(tick.outcome, CollectorOutcome::Idle);
     }
 

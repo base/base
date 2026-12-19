@@ -2,6 +2,11 @@
 //!
 //! Provides `admin_startProposer`, `admin_stopProposer`, and `admin_proposerRunning` JSON-RPC
 //! methods for controlling the proposer driver at runtime.
+//!
+//! `admin_stopProposer` cancels the active proving pipeline and waits for any in-flight L1
+//! transaction to settle before returning (without closing `SimpleTxManager`, so
+//! `admin_startProposer` can reuse it). It is cancel-safe and can be retried if a client times out
+//! while waiting for settlement.
 
 use std::{net::SocketAddr, sync::Arc};
 

@@ -13,7 +13,7 @@ use base_proof_rpc::RollupProvider;
 use futures::FutureExt;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     Metrics,
@@ -130,45 +130,54 @@ where
                 ))
                 .catch_unwind(),
             );
-            let outcome = recovery_outcome.and(dispatcher_outcome).and(collector_outcome);
+            let mut panicked = false;
+            for (loop_name, outcome) in [
+                ("recovery", recovery_outcome),
+                ("dispatcher", dispatcher_outcome),
+                ("collector", collector_outcome),
+            ] {
+                if let Err(panic) = outcome {
+                    panicked = true;
+                    let panic = panic
+                        .downcast_ref::<&'static str>()
+                        .copied()
+                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("unknown panic payload");
+                    error!(loop_name, panic = %panic, "Pipeline loop panicked");
+                }
+            }
             let curr_tip = session_tip.into_inner().unwrap_or_else(|e| e.into_inner());
             let prev_tip = highest_tip;
             if let Some(curr) = curr_tip {
                 highest_tip = Some(highest_tip.map_or(curr, |prev| prev.max(curr)));
             }
 
-            let should_backoff = match outcome {
-                Ok(()) if cancel.is_cancelled() => break,
-                Ok(()) => {
-                    // Allow one immediate restart after the first session observes a tip
-                    // (e.g. a freshly submitted game missed by RPC lag); subsequent restarts
-                    // back off unless the monotonic tip watermark advanced.
-                    let made_progress = match (prev_tip, curr_tip) {
-                        (None, Some(_)) => true,
-                        (Some(prev), Some(curr)) => curr > prev,
-                        (_, None) => false,
-                    };
-                    if !made_progress {
-                        warn!(
-                            backoff_secs = self.config.poll_interval.as_secs(),
-                            "Pipeline restarted without progress, backing off"
-                        );
-                    }
-                    !made_progress
-                }
-                Err(panic) => {
-                    let panic = panic
-                        .downcast_ref::<&'static str>()
-                        .copied()
-                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown panic payload");
+            if cancel.is_cancelled() {
+                break;
+            }
+
+            let should_backoff = if panicked {
+                warn!(
+                    backoff_secs = self.config.poll_interval.as_secs(),
+                    "Backing off before restarting pipeline session after panic"
+                );
+                true
+            } else {
+                // Allow one immediate restart after the first session observes a tip
+                // (e.g. a freshly submitted game missed by RPC lag); subsequent restarts
+                // back off unless the monotonic tip watermark advanced.
+                let made_progress = match (prev_tip, curr_tip) {
+                    (None, Some(_)) => true,
+                    (Some(prev), Some(curr)) => curr > prev,
+                    (_, None) => false,
+                };
+                if !made_progress {
                     warn!(
-                        panic = %panic,
                         backoff_secs = self.config.poll_interval.as_secs(),
-                        "Pipeline loop panicked, backing off before restarting session"
+                        "Pipeline restarted without progress, backing off"
                     );
-                    true
                 }
+                !made_progress
             };
 
             if should_backoff
@@ -469,7 +478,7 @@ mod tests {
         collections::HashMap,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicU64, AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -564,7 +573,7 @@ mod tests {
     struct CountingRollupClient {
         inner: MockRollupClient,
         sync_status_calls: AtomicUsize,
-        panic_next_sync_status: std::sync::atomic::AtomicBool,
+        panic_next_sync_status: AtomicBool,
         panicked: tokio::sync::Notify,
     }
 
@@ -577,7 +586,7 @@ mod tests {
                     max_safe_block: None,
                 },
                 sync_status_calls: AtomicUsize::new(0),
-                panic_next_sync_status: std::sync::atomic::AtomicBool::new(false),
+                panic_next_sync_status: AtomicBool::new(false),
                 panicked: tokio::sync::Notify::new(),
             }
         }
@@ -588,7 +597,7 @@ mod tests {
         async fn sync_status(&self) -> RpcResult<SyncStatus> {
             self.sync_status_calls.fetch_add(1, Ordering::SeqCst);
             if self.panic_next_sync_status.swap(false, Ordering::SeqCst) {
-                self.panicked.notify_waiters();
+                self.panicked.notify_one();
                 panic!("simulated recovery panic");
             }
             self.inner.sync_status().await
