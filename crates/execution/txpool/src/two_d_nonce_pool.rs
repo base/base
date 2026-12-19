@@ -3178,17 +3178,20 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Clears the eligibility markers of `hashes`, returning those it cleared with the generation
     /// each was eligible from.
     fn clear_eligibility(&self, hashes: Vec<TxHash>) -> Vec<(TxHash, u64)> {
-        hashes
-            .into_iter()
-            .filter_map(|hash| {
-                let marker = self.hashes.get(&hash)?.transaction.validity_classification()?;
-                let since = marker.eligible_since();
-                (since != 0).then(|| {
-                    marker.set_eligible_since(0);
-                    (hash, since)
-                })
+        let clear = |hash: TxHash| {
+            let marker = self.hashes.get(&hash)?.transaction.validity_classification()?;
+            let since = marker.eligible_since();
+            (since != 0).then(|| {
+                marker.set_eligible_since(0);
+                (hash, since)
             })
-            .collect()
+        };
+        // A write to a location a burst's transactions all read clears hundreds of thousands.
+        if hashes.len() >= PARALLEL_OFFER_MIN {
+            hashes.into_par_iter().filter_map(clear).collect()
+        } else {
+            hashes.into_iter().filter_map(clear).collect()
+        }
     }
 
     /// Restores the eligibility a build cleared for transactions classification still holds

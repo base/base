@@ -125,6 +125,9 @@ pub const OFFER_CHUNK: usize = 1 << 14;
 /// heaps more than a build would, so a build popping many rarely refills.
 pub const OFFER_HEAPED: usize = 1 << 16;
 
+/// Woken heap entries split by gas bucket, as lists of chunks; see [`TopHeap::extend_chunks`].
+pub type BucketedEntries<P> = Vec<Vec<Vec<(BestTransactionPriority<P>, usize)>>>;
+
 /// The roots of a [`WokenOffer`], shared so the pool, not the build, frees them.
 pub type OfferRoots<T> = Arc<Vec<Arc<ValidPoolTransaction<T>>>>;
 
@@ -174,34 +177,8 @@ impl<T: BasePooledTx, P: Ord + Clone + Send + Sync> WokenOffer<T, P> {
     where
         O: TransactionOrdering<Transaction = T, PriorityValue = P> + Sync,
     {
-        // Roots that cannot pay the base fee are never heaped, so they are never reached. Each
-        // chunk of roots is keyed and split by gas bucket on its own thread, and the heaps keep
-        // the chunks, so no entry is copied twice.
-        let chunks: Vec<Vec<Vec<_>>> = roots
-            .par_chunks(OFFER_CHUNK)
-            .enumerate()
-            .map(|(chunk, roots)| {
-                let mut by_bucket: Vec<Vec<_>> =
-                    (0..GAS_BUCKETS.len()).map(|_| Vec::new()).collect();
-                for (offset, root) in roots.iter().enumerate() {
-                    if root.transaction.effective_tip_per_gas(base_fee).is_none() {
-                        continue;
-                    }
-                    let priority = BestTransactionPriority::new(ordering, root, base_fee);
-                    by_bucket[gas_bucket(root.transaction.gas_limit())]
-                        .push((priority, chunk * OFFER_CHUNK + offset));
-                }
-                by_bucket
-            })
-            .collect();
-        let mut by_bucket: Vec<Vec<Vec<_>>> = (0..GAS_BUCKETS.len()).map(|_| Vec::new()).collect();
-        for chunk in chunks {
-            for (bucket, entries) in chunk.into_iter().enumerate() {
-                if !entries.is_empty() {
-                    by_bucket[bucket].push(entries);
-                }
-            }
-        }
+        // Roots that cannot pay the base fee are never heaped, so they are never reached.
+        let (by_bucket, _) = Self::key_by_bucket(ordering, base_fee, &roots, 0, |_| Some(true));
         let heaps = by_bucket
             .into_par_iter()
             .map(|chunks| {
@@ -213,6 +190,60 @@ impl<T: BasePooledTx, P: Ord + Clone + Send + Sync> WokenOffer<T, P> {
             })
             .collect();
         Self { base_fee, tip, epoch, log_end, roots: Arc::new(roots), heaps }
+    }
+
+    /// Keys `roots`, the woken roots from index `base` on, by priority under `ordering` at
+    /// `base_fee`, in parallel chunks of [`OFFER_CHUNK`], as heap entries split by gas bucket:
+    /// one list of chunks per bucket, so no entry is copied again on its way into a heap. Roots
+    /// that cannot pay the base fee are left out, and so are those `keep` rejects; those it defers
+    /// are returned by index, for the caller to key itself.
+    fn key_by_bucket<O>(
+        ordering: &O,
+        base_fee: u64,
+        roots: &[Arc<ValidPoolTransaction<T>>],
+        base: usize,
+        keep: impl Fn(&Arc<ValidPoolTransaction<T>>) -> Option<bool> + Sync,
+    ) -> (BucketedEntries<P>, Vec<usize>)
+    where
+        O: TransactionOrdering<Transaction = T, PriorityValue = P> + Sync,
+    {
+        let chunks: Vec<(Vec<Vec<_>>, Vec<usize>)> = roots
+            .par_chunks(OFFER_CHUNK)
+            .enumerate()
+            .map(|(chunk, roots)| {
+                let mut by_bucket: Vec<Vec<_>> =
+                    (0..GAS_BUCKETS.len()).map(|_| Vec::new()).collect();
+                let mut deferred = Vec::new();
+                for (offset, root) in roots.iter().enumerate() {
+                    let index = base + chunk * OFFER_CHUNK + offset;
+                    if root.transaction.effective_tip_per_gas(base_fee).is_none() {
+                        continue;
+                    }
+                    match keep(root) {
+                        Some(true) => {}
+                        Some(false) => {
+                            deferred.push(index);
+                            continue;
+                        }
+                        None => continue,
+                    }
+                    let priority = BestTransactionPriority::new(ordering, root, base_fee);
+                    by_bucket[gas_bucket(root.transaction.gas_limit())].push((priority, index));
+                }
+                (by_bucket, deferred)
+            })
+            .collect();
+        let mut by_bucket: Vec<Vec<Vec<_>>> = (0..GAS_BUCKETS.len()).map(|_| Vec::new()).collect();
+        let mut deferred = Vec::new();
+        for (chunk, chunk_deferred) in chunks {
+            deferred.extend(chunk_deferred);
+            for (bucket, entries) in chunk.into_iter().enumerate() {
+                if !entries.is_empty() {
+                    by_bucket[bucket].push(entries);
+                }
+            }
+        }
+        (by_bucket, deferred)
     }
 
     /// How many roots the offer holds.
@@ -435,40 +466,64 @@ where
         if roots.is_empty() {
             return;
         }
+        if roots.len() >= PARALLEL_OFFER_MIN {
+            return self.offer_many_woken(roots);
+        }
         let (ordering, base_fee, build) = (&self.ordering, self.base_fee, self.build);
-        let offer = |root: Arc<ValidPoolTransaction<T>>| {
-            root.transaction.effective_tip_per_gas(base_fee)?;
-            let classification = root.transaction.validity_classification();
-            if classification.is_some_and(|classification| !classification.offer_to(build)) {
-                return None;
-            }
-            let priority = BestTransactionPriority::new(ordering, &root, base_fee);
-            Some((
-                gas_bucket(root.transaction.gas_limit()),
-                priority,
-                classification.is_none(),
-                root,
-            ))
-        };
-        // A burst offers hundreds of thousands, whose priorities are computed in parallel; a
-        // commit's few are not worth waking the thread pool for.
-        let offered: Vec<_> = if roots.len() >= PARALLEL_OFFER_MIN {
-            roots.into_par_iter().filter_map(offer).collect()
-        } else {
-            roots.into_iter().filter_map(offer).collect()
-        };
         let mut by_bucket: Vec<Vec<_>> = (0..self.woken.len()).map(|_| Vec::new()).collect();
-        for (bucket, priority, unclassified, root) in offered {
-            if unclassified && !self.woken_seen.insert(*root.hash()) {
+        for root in roots {
+            if root.transaction.effective_tip_per_gas(base_fee).is_none() {
                 continue;
             }
-            by_bucket[bucket].push((priority, self.ordered_roots.len() + self.woken_roots.len()));
+            let fresh = match root.transaction.validity_classification() {
+                Some(classification) => classification.offer_to(build),
+                None => self.woken_seen.insert(*root.hash()),
+            };
+            if !fresh {
+                continue;
+            }
+            let priority = BestTransactionPriority::new(ordering, &root, base_fee);
+            by_bucket[gas_bucket(root.transaction.gas_limit())]
+                .push((priority, self.ordered_roots.len() + self.woken_roots.len()));
             self.woken_roots.push(root);
         }
         self.woken_best = None;
         for (heap, added) in self.woken.iter_mut().zip(by_bucket) {
             if !added.is_empty() {
                 heap.extend(added);
+            }
+        }
+    }
+
+    /// Offers a burst's woken roots, keyed in parallel; only the dedup of roots without a
+    /// [`crate::ValidityClassification`], which are few, runs on this thread.
+    fn offer_many_woken(&mut self, roots: Vec<Arc<ValidPoolTransaction<T>>>) {
+        let (ordering, base_fee, build) = (&self.ordering, self.base_fee, self.build);
+        let start = self.woken_roots.len();
+        let base = self.ordered_roots.len() + start;
+        self.woken_roots.extend(roots);
+        let (mut by_bucket, deferred) = WokenOffer::<T, O::PriorityValue>::key_by_bucket(
+            ordering,
+            base_fee,
+            &self.woken_roots[start..],
+            base,
+            |root| {
+                root.transaction.validity_classification().map_or(Some(false), |classification| {
+                    classification.offer_to(build).then_some(true)
+                })
+            },
+        );
+        for index in deferred {
+            let root = &self.woken_roots[index - self.ordered_roots.len()];
+            if self.woken_seen.insert(*root.hash()) {
+                let priority = BestTransactionPriority::new(ordering, root, base_fee);
+                by_bucket[gas_bucket(root.transaction.gas_limit())].push(vec![(priority, index)]);
+            }
+        }
+        self.woken_best = None;
+        for (heap, chunks) in self.woken.iter_mut().zip(by_bucket) {
+            if !chunks.is_empty() {
+                heap.extend_chunks(chunks);
             }
         }
     }
@@ -889,6 +944,7 @@ where
 mod tests {
     use std::{collections::VecDeque, time::Instant};
 
+    use alloy_consensus::Transaction as _;
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::Bytes;
     use alloy_signer::SignerSync;
@@ -1335,13 +1391,26 @@ mod tests {
                 .with_woken_offer(Some(offer), Box::new(move |hash| !pending.contains(hash)))
                 .with_dormancy_wakes(Some(wakes(1, since.clone()))),
         );
-        let still_pending =
+        let still_pending: Vec<_> =
             roots.iter().filter(|root| !gone.contains(root.hash())).cloned().chain(since).collect();
+        // Independently: every payable root once, and the source's head, by priority.
+        let mut expected: Vec<_> = still_pending
+            .iter()
+            .chain([&head])
+            .filter(|root| root.transaction.effective_tip_per_gas(20).is_some())
+            .map(|root| (BestTransactionPriority::new(&ordering, root, 20), *root.hash()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .rev()
+            .map(|(_, hash)| hash)
+            .collect();
+        expected.dedup();
         let direct = drain(
             ParkedBestTransactions::new(source(), ordering, 20)
                 .with_dormancy_wakes(Some(wakes(2, still_pending))),
         );
         assert!(direct.len() > TopHeap::<u8>::HEAPED, "offers enough to refill");
         assert_eq!(ordered, direct);
+        assert_eq!(direct, expected);
     }
 }
