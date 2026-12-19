@@ -330,7 +330,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::TxEip1559;
+    use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
     use alloy_eips::Encodable2718;
     use alloy_primitives::{Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
@@ -425,12 +425,13 @@ mod tests {
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
             seal_handle.request_finalization();
+            seal_handle
         });
 
         let mut follower = LookaheadFollower::new(rx, progress, &cancel, None)
             .with_poll_interval(Duration::from_millis(1));
         assert!(follower.next(()).is_none());
-        thread.join().expect("seal thread");
+        let _seal_handle = thread.join().expect("seal thread");
 
         assert!(follower.is_stopped());
         assert!(follower.stats().stalled_at_seal);

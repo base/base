@@ -99,7 +99,7 @@ where
 mod tests {
     use std::{collections::VecDeque, time::Instant};
 
-    use alloy_consensus::TxEip1559;
+    use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
     use alloy_eips::Encodable2718;
     use alloy_primitives::{Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
