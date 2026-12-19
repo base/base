@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::{Address, U256};
-use base_common_genesis::{BaseFeature, BaseUpgrade, UpgradeConfig};
+use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, UpgradeConfig};
 use evm2::{
     AccountInfo, Evm,
     evm::{BlockStateAccumulator, PendingState, StateChangeSource},
@@ -42,6 +42,46 @@ pub trait BaseForkActivations {
 impl BaseForkActivations for UpgradeConfig {
     fn is_active_at_timestamp(&self, upgrade: BaseUpgrade, timestamp: u64) -> bool {
         self.activation_timestamp(upgrade).is_some_and(|activation| timestamp >= activation)
+    }
+}
+
+impl BaseForkActivations for RollupConfig {
+    fn is_active_at_timestamp(&self, upgrade: BaseUpgrade, timestamp: u64) -> bool {
+        fn effective_timestamp(config: &RollupConfig, upgrade: BaseUpgrade) -> Option<u64> {
+            match upgrade {
+                BaseUpgrade::Regolith => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Regolith)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Canyon)),
+                BaseUpgrade::Canyon => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Canyon)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Ecotone)),
+                BaseUpgrade::Ecotone => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Ecotone)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Fjord)),
+                BaseUpgrade::Fjord => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Fjord)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Granite)),
+                BaseUpgrade::Granite => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Granite)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Holocene)),
+                BaseUpgrade::Holocene => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Holocene)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Isthmus)),
+                BaseUpgrade::Isthmus => config
+                    .upgrade_activation_timestamp(BaseUpgrade::Isthmus)
+                    .or_else(|| effective_timestamp(config, BaseUpgrade::Jovian)),
+                BaseUpgrade::Jovian
+                | BaseUpgrade::Azul
+                | BaseUpgrade::Beryl
+                | BaseUpgrade::Cobalt
+                | BaseUpgrade::Denim
+                | BaseUpgrade::Everest
+                | BaseUpgrade::Zenith => config.upgrade_activation_timestamp(upgrade),
+                _ => None,
+            }
+        }
+
+        effective_timestamp(self, upgrade).is_some_and(|activation| timestamp >= activation)
     }
 }
 
@@ -144,5 +184,24 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn rollup_config_cascades_unset_op_stack_forks_only() {
+        let mut config = RollupConfig {
+            upgrades: UpgradeConfig { ecotone_time: Some(100), ..Default::default() },
+            ..Default::default()
+        };
+        config.upgrades.base.denim = Some(200);
+
+        // Unset Canyon cascades to Ecotone (100).
+        assert!(!config.is_active_at_timestamp(BaseUpgrade::Canyon, 99));
+        assert!(config.is_active_at_timestamp(BaseUpgrade::Canyon, 100));
+        assert!(config.is_feature_active_at_timestamp(BaseFeature::Create2Deployer, 100));
+
+        // Base-specific upgrades (Azul..Everest) do not cascade into unset earlier Base upgrades.
+        assert!(config.is_active_at_timestamp(BaseUpgrade::Denim, 200));
+        assert!(!config.is_active_at_timestamp(BaseUpgrade::Cobalt, 200));
+        assert!(!config.is_active_at_timestamp(BaseUpgrade::Jovian, 200));
     }
 }

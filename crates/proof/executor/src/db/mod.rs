@@ -111,26 +111,39 @@ where
                 ),
             );
         }
-        for address in
-            changes.storage_wipes().chain(changes.storage().map(|(key, _)| key.address()))
-        {
-            if let Entry::Vacant(entry) = bundle.state.entry(address) {
-                let info = self.get_account(&address)?.ok_or(TrieDBError::MissingAccountInfo)?;
-                entry.insert(BundleAccount::new(
-                    Some(info.clone()),
-                    Some(info),
-                    Default::default(),
-                    AccountStatus::Changed,
-                ));
+        for address in changes.storage_wipes() {
+            match bundle.state.entry(address) {
+                Entry::Occupied(mut entry) => {
+                    if entry.get().info.is_some() {
+                        entry.get_mut().status = AccountStatus::DestroyedChanged;
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    if let Some(info) = self.get_account(&address)? {
+                        entry.insert(BundleAccount::new(
+                            Some(info.clone()),
+                            Some(info),
+                            Default::default(),
+                            AccountStatus::DestroyedChanged,
+                        ));
+                    }
+                }
             }
         }
-        for address in changes.storage_wipes() {
-            bundle.state.get_mut(&address).ok_or(TrieDBError::MissingAccountInfo)?.status =
-                AccountStatus::DestroyedChanged;
-        }
         for (key, delta) in changes.storage() {
-            let account =
-                bundle.state.get_mut(&key.address()).ok_or(TrieDBError::MissingAccountInfo)?;
+            let account = match bundle.state.entry(key.address()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let info =
+                        self.get_account(&key.address())?.ok_or(TrieDBError::MissingAccountInfo)?;
+                    entry.insert(BundleAccount::new(
+                        Some(info.clone()),
+                        Some(info),
+                        Default::default(),
+                        AccountStatus::Changed,
+                    ))
+                }
+            };
             // A wipe must reinsert even a value that matches the pre-block value.
             let original = if account.was_destroyed() { U256::ZERO } else { delta.original };
             account.storage.insert(key.key(), StorageSlot::new_changed(original, delta.current));
@@ -343,7 +356,7 @@ where
     fn get_code_by_hash(&mut self, &code_hash: &B256) -> Result<Bytecode, Self::Error> {
         self.fetcher
             .bytecode_by_hash(code_hash)
-            .map(Bytecode::new_raw)
+            .map(Bytecode::from_stored)
             .map_err(|e| TrieDBError::Provider(e.to_string()))
     }
 
@@ -724,5 +737,53 @@ mod tests {
         let bundle = db.bundle(&cross_tx).unwrap();
         assert!(bundle.state.is_empty());
         assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
+    }
+
+    #[test]
+    fn test_bundle_skips_orphan_storage_wipe_for_absent_account() {
+        let address = Address::repeat_byte(0x0a);
+        let mut acc = BlockStateAccumulator::new();
+        acc.storage_wipe(address).unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&acc).unwrap();
+        assert!(bundle.state.is_empty());
+        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
+    }
+
+    #[test]
+    fn test_get_code_by_hash_accepts_non_designator_ef01_bytecode() {
+        #[derive(Debug)]
+        struct FixedCodeProvider(alloy_primitives::Bytes);
+
+        impl base_proof_mpt::TrieProvider for FixedCodeProvider {
+            type Error = TrieDBError;
+
+            fn trie_node_by_hash(&self, _key: B256) -> Result<TrieNode, Self::Error> {
+                Ok(TrieNode::Empty)
+            }
+        }
+
+        impl TrieDBProvider for FixedCodeProvider {
+            fn bytecode_by_hash(
+                &self,
+                _hash: B256,
+            ) -> Result<alloy_primitives::Bytes, Self::Error> {
+                Ok(self.0.clone())
+            }
+
+            fn header_by_hash(&self, _hash: B256) -> Result<Header, Self::Error> {
+                Ok(Header::default())
+            }
+        }
+
+        let raw = alloy_primitives::Bytes::from_static(&[0xef, 0x01, 0x00, 0x60, 0x01]);
+        let mut db = TrieDB::new(
+            Header::default().seal_slow(),
+            FixedCodeProvider(raw.clone()),
+            NoopTrieHinter,
+        );
+        let bytecode = db.get_code_by_hash(&B256::ZERO).unwrap();
+        assert_eq!(bytecode.original_bytes(), raw);
     }
 }
