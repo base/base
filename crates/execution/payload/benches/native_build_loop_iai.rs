@@ -162,14 +162,15 @@ fn setup() -> Blocks {
         let mut included = 0;
         let mut finished = Vec::with_capacity(blocks.len());
         for (block, (mut builder, mut info)) in (1..).zip(blocks) {
-            let (inner, mut build) = pool.begin(block);
+            let (inner, mut build, budget) = pool.begin(block);
             let transactions = Counted { inner, lifecycle: Rc::clone(&lifecycle) };
             black_box(
-                ctx.execute_best_transactions(
+                ctx.execute_best_transactions_with_budget(
                     &mut info,
                     &mut builder,
                     transactions,
                     Some(&mut build),
+                    budget.as_ref(),
                 )
                 .expect("in-memory execution cannot fail"),
             );

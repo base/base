@@ -22,7 +22,7 @@ use base_execution_payload_builder::{
 };
 use base_execution_txpool::{
     BasePooledTransaction, DEFAULT_VALIDITY_BUDGET_CUTOFF, DormancyBuild, ParkableTransactionPool,
-    ValidityBudget, ValidityOperator, ValidityPredicate,
+    ValidityBudget, ValidityBudgetHandle, ValidityOperator, ValidityPredicate,
 };
 use pool::BenchPool;
 use reth_basic_payload_builder::PayloadConfig;
@@ -130,7 +130,8 @@ impl Pool {
     pub(crate) fn begin(
         &self,
         block: u64,
-    ) -> (ParkableBestPayloadTransactions<BasePooledTransaction>, DormancyBuild) {
+    ) -> (ParkableBestPayloadTransactions<BasePooledTransaction>, DormancyBuild, ValidityBudgetHandle)
+    {
         // Each iteration starts at parent zero, off the previous iteration's sealed tip.
         let parent = B256::from(U256::from(block - 1));
         let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
@@ -141,9 +142,9 @@ impl Pool {
         let best = self.pool.best_transactions_with_attributes_and_parking(
             BestTransactionsAttributes::new(0, None),
             Some(&build),
-            budget,
+            Arc::clone(&budget),
         );
-        (ParkableBestPayloadTransactions::new(best), build)
+        (ParkableBestPayloadTransactions::new(best), build, budget)
     }
 }
 
