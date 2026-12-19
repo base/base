@@ -51,7 +51,6 @@ FROM rust-builder-base AS workspace-source
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo ./.cargo
 COPY actions ./actions
-COPY acceptance ./acceptance
 COPY bin ./bin
 COPY crates ./crates
 COPY etc/tools ./etc/tools

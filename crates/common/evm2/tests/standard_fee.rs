@@ -266,21 +266,68 @@ fn l1_fee_is_priced_from_the_l1_block_predeploy() {
 #[test]
 fn balance_top_up_without_balance_check_is_fatal() {
     // The hooks apply revm's simulation rule themselves, so a version that turns off the balance
-    // check but leaves the top-up on would charge fees the caller never had: it fails instead.
+    // check but leaves the top-up on would charge fees the caller never had: it fails instead,
+    // whether or not fee charging is enabled.
     let balance_before = U256::from(10u128.pow(18));
+    for fee_charge in [true, false] {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            evm2::AccountInfo { balance: balance_before, ..Default::default() },
+        );
+        let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
+        let mut version = Version::new(spec.into());
+        version.features.remove(EvmFeatures::BALANCE_CHECK);
+        version.features.set(EvmFeatures::FEE_CHARGE, fee_charge);
+        assert!(version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+        let block = BlockEnv::<BaseEvmTypes> {
+            beneficiary: COINBASE,
+            basefee: U256::from(BASEFEE),
+            ext: l1_fee_params(),
+            ..Default::default()
+        };
+        let mut evm = Evm::new_with_execution_config(
+            ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            Precompiles::base(spec.into()),
+        )
+        .with_ext(preloaded_l1_fee_params(&block));
+
+        let error = evm
+            .transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER))
+            .map(|_| ())
+            .expect_err("BALANCE_TOP_UP without BALANCE_CHECK must be rejected");
+        assert!(matches!(error, HandlerError::Fatal(_)), "fee_charge={fee_charge}: got {error:?}");
+        assert_eq!(balance(&mut evm, SENDER), balance_before, "the caller must not be charged");
+    }
+}
+
+#[test]
+fn fee_charge_disabled_skips_l1_block_reads_and_fee_computation() {
+    let initial = U256::from(10u128.pow(18));
     let mut db = InMemoryDB::default();
-    db.insert_account_info(
-        &SENDER,
-        evm2::AccountInfo { balance: balance_before, ..Default::default() },
+    db.insert_account_info(&SENDER, evm2::AccountInfo { balance: initial, ..Default::default() });
+    db.insert_account_info(&Predeploys::L1_BLOCK_INFO, evm2::AccountInfo::default());
+    db.insert_account_storage(
+        &Predeploys::L1_BLOCK_INFO,
+        &L1Block::L1_BASE_FEE_SLOT,
+        &U256::from(L1_BASE_FEE),
     );
-    let spec = BaseSpecId::new(BaseUpgrade::Isthmus);
+    db.insert_account_storage(
+        &Predeploys::L1_BLOCK_INFO,
+        &L1Block::ECOTONE_L1_FEE_SCALARS_SLOT,
+        &(U256::from(L1_BASE_FEE_SCALAR) << 96),
+    );
+
+    let spec = BaseSpecId::new(BaseUpgrade::Everest);
     let mut version = Version::new(spec.into());
-    version.features.remove(EvmFeatures::BALANCE_CHECK);
-    assert!(version.features.contains(EvmFeatures::BALANCE_TOP_UP));
+    version.features.remove(EvmFeatures::FEE_CHARGE);
     let block = BlockEnv::<BaseEvmTypes> {
         beneficiary: COINBASE,
         basefee: U256::from(BASEFEE),
-        ext: l1_fee_params(),
         ..Default::default()
     };
     let mut evm = Evm::new_with_execution_config(
@@ -290,13 +337,20 @@ fn balance_top_up_without_balance_check_is_fatal() {
         BaseEvmTypes::tx_registry(spec),
         db,
         Precompiles::base(spec.into()),
-    )
-    .with_ext(preloaded_l1_fee_params(&block));
+    );
 
-    let error = evm
-        .transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER))
-        .map(|_| ())
-        .expect_err("BALANCE_TOP_UP without BALANCE_CHECK must be rejected");
-    assert!(matches!(error, HandlerError::Fatal(_)), "got {error:?}");
-    assert_eq!(balance(&mut evm, SENDER), balance_before, "the caller must not be charged");
+    let result =
+        evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).unwrap().commit();
+    assert!(result.is_success());
+    assert!(
+        !L1Block::fee_params_loaded(&evm),
+        "FEE_CHARGE disabled must short-circuit before L1Block::ensure_fee_params",
+    );
+    assert_eq!(result.ext.l1_fee, U256::ZERO);
+    assert_eq!(evm.ext().l1_fee, U256::ZERO);
+    assert_eq!(evm.ext().operator_fee, U256::ZERO);
+    assert_eq!(balance(&mut evm, SENDER), initial);
+    assert_eq!(balance(&mut evm, Predeploys::L1_FEE_VAULT), U256::ZERO);
+    assert_eq!(balance(&mut evm, Predeploys::BASE_FEE_VAULT), U256::ZERO);
+    assert_eq!(balance(&mut evm, Predeploys::OPERATOR_FEE_VAULT), U256::ZERO);
 }

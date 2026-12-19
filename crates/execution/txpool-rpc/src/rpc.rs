@@ -886,6 +886,15 @@ mod tests {
             .with_genesis_block()
     }
 
+    /// Provider with a header index entry but no block, so the latest header resolves to `None`.
+    fn provider_without_canonical_header() -> MockEthProvider<BasePrimitives, Arc<BaseChainSpec>> {
+        let provider = MockEthProvider::<BasePrimitives>::new()
+            .with_chain_spec(Arc::new(BaseChainSpecBuilder::base_mainnet().build()));
+        provider.add_header(B256::repeat_byte(0x01), Header::default());
+        assert!(provider.latest_header().unwrap().is_none());
+        provider
+    }
+
     fn validity_pool() -> NoopTransactionPool<BasePooledTransaction> {
         NoopTransactionPool::<BasePooledTransaction>::new()
     }
@@ -1417,6 +1426,71 @@ mod tests {
 
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
         assert!(error.message().contains("require a block-number predicate"));
+    }
+
+    #[tokio::test]
+    async fn send_raw_transaction_validity_expiry_checks_with_and_without_head() {
+        let signer = PrivateKeySigner::random();
+        let headerless_provider = provider_without_canonical_header();
+
+        // Without a canonical header, a distant finite bound passes expiry validation and is
+        // submitted to the pool.
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = SendRawTransactionValidityApiImpl::new(headerless_provider.clone(), sender);
+        let (raw, mut options) = validity_request(signed_eip1559(&signer, 0, 1));
+        options.validity = vec![ValidityPredicate::BlockNumber {
+            op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
+            value: U256::from(10_000),
+        }];
+        let response = rpc.send_raw_transaction_validity(raw, options);
+        tokio::pin!(response);
+        let queued = tokio::select! {
+            result = &mut response => {
+                panic!("a finite bound should pass without a header: {result:?}")
+            }
+            request = receiver.recv() => {
+                request.expect("validity transaction should be submitted to the pool")
+            }
+        };
+        drop(queued);
+
+        // Without a canonical header, a batch without an upper bound is still rejected.
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = SendRawTransactionValidityApiImpl::new(headerless_provider, sender);
+        let (raw, mut options) = validity_request(signed_eip1559(&signer, 1, 1));
+        options.validity = vec![ValidityPredicate::BlockNumber {
+            op: base_execution_txpool::ValidityOperator::GreaterThanOrEqual,
+            value: U256::ZERO,
+        }];
+        let error = rpc
+            .send_raw_transaction_validity(raw, options)
+            .await
+            .expect_err("a batch without an upper bound should be rejected");
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
+        assert!(error.message().contains("require a block-number predicate"));
+        assert!(matches!(receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        // Once a canonical header exists, the same far-future bound exceeds the window.
+        let provider = pre_everest_provider();
+        provider.add_block(
+            B256::repeat_byte(8),
+            BaseBlock {
+                header: Header { number: 100, ..Default::default() },
+                body: BlockBody::default(),
+            },
+        );
+        let rpc = SendRawTransactionValidityApiImpl::new(provider, test_transaction_sender());
+        let (raw, mut options) = validity_request(signed_eip1559(&signer, 2, 1));
+        options.validity = vec![ValidityPredicate::BlockNumber {
+            op: base_execution_txpool::ValidityOperator::LessThanOrEqual,
+            value: U256::from(10_000),
+        }];
+        let error = rpc
+            .send_raw_transaction_validity(raw, options)
+            .await
+            .expect_err("a bound beyond the window should be rejected once a header exists");
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
+        assert!(error.message().contains("expires too far in the future"));
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, address};
 use base_common_genesis::BaseFeature;
-use base_common_precompiles::BaseEvm2Precompiles;
+use base_common_precompiles::{BaseEvm2Precompiles, PrecompileCallObserver};
 use evm2::{
     Evm, Precompiles,
     interpreter::{GasTracker, Message},
@@ -11,7 +11,7 @@ use evm2::{
     },
 };
 
-use crate::{BaseEvmTypes, BaseSpecId};
+use crate::{BaseEvmTypes, BaseSpecId, BerylPrecompileMetricsObserver};
 
 // Precompile addresses whose Base variants override the stock Ethereum entries.
 const BN254_PAIR_ADDRESS: Address = address!("0x0000000000000000000000000000000000000008");
@@ -188,22 +188,44 @@ impl BaseEvmTypes {
     /// Returns the full Base precompile provider for `spec`: the static set of
     /// [`Self::precompiles`] plus the stateful native precompiles, gated exactly like the revm
     /// `BasePrecompiles` — the B-20 factory and tokens, the policy registry, and the activation
-    /// registry from **Beryl**, and the Base transaction `TxContext` and `NonceManager` from **Cobalt**.
+    /// registry from **Beryl**, and the Base transaction `TxContext` and `NonceManager` from **Cobalt**,
+    /// wired with [`BerylPrecompileMetricsObserver`].
     ///
     /// `activation_admin_address` is the chain's static activation registry admin.
     pub fn native_precompiles(
         spec: BaseSpecId,
         activation_admin_address: Option<Address>,
-    ) -> BaseEvm2Precompiles<Self> {
+    ) -> BaseEvm2Precompiles<Self, BerylPrecompileMetricsObserver> {
+        Self::native_precompiles_with_observer(
+            spec,
+            activation_admin_address,
+            BerylPrecompileMetricsObserver,
+        )
+    }
+
+    /// Returns the full Base precompile provider for `spec` with a custom
+    /// [`PrecompileCallObserver`].
+    pub fn native_precompiles_with_observer<O: PrecompileCallObserver>(
+        spec: BaseSpecId,
+        activation_admin_address: Option<Address>,
+        observer: O,
+    ) -> BaseEvm2Precompiles<Self, O> {
         BaseEvm2Precompiles::new(Self::precompiles(spec), spec.upgrade())
             .with_activation_admin_address(activation_admin_address)
+            .with_observer(observer)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::{vec, vec::Vec};
+
     use base_common_genesis::BaseUpgrade;
-    use evm2::{env::BlockEnv, evm::InMemoryDB};
+    use base_common_precompiles::ActivationRegistryStorage;
+    use evm2::{
+        env::BlockEnv,
+        evm::{InMemoryDB, precompile::PrecompileProvider},
+    };
 
     use super::*;
 
@@ -312,5 +334,27 @@ mod tests {
         {
             assert!(map.contains(&address), "expected a precompile at {address}");
         }
+    }
+
+    #[test]
+    fn native_precompiles_install_beryl_metrics_observer() {
+        BerylPrecompileMetricsObserver::reset_recorded_calls_for_test();
+        let admin = Address::repeat_byte(0xaa);
+        let spec = BaseSpecId::new(BaseUpgrade::Beryl);
+        let mut provider = BaseEvmTypes::native_precompiles(spec, Some(admin));
+        let mut evm = evm(BaseUpgrade::Beryl);
+        let mut gas = GasTracker::new(100_000);
+        // `admin()` selector (`keccak256("admin()")[..4] = 0xf851a440`).
+        let mut msg = message(vec![0xf8, 0x51, 0xa4, 0x40]);
+        msg.call_target = ActivationRegistryStorage::ADDRESS;
+        msg.destination = ActivationRegistryStorage::ADDRESS;
+
+        let out = provider
+            .execute(&mut evm, &msg, &mut gas)
+            .expect("activation registry is registered at Beryl")
+            .expect("admin() succeeds");
+        assert_eq!(out.bytes().len(), 32);
+        assert_eq!(Address::from_slice(&out.bytes()[12..]), admin);
+        assert!(BerylPrecompileMetricsObserver::recorded_calls_for_test() > 0);
     }
 }

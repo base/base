@@ -113,7 +113,7 @@ and `privateKey` before ingest.
 
 ## Local Devnet Verification
 
-Core devnet (`just devnet up` / `just devnet up-single`) enables durable
+Core devnet (`just devnet up` / `just devnet up-ha`) enables durable
 transaction event journals on `base-client` and `base-builder`, writing JSONL
 under `.devnet/transaction-events/`. The tx-observability overlay adds the collection
 pipeline (Vector, Postgres, `audit-archiver`) plus the proxyd producer; it
@@ -279,7 +279,8 @@ ID; `txpool.builder_rpc.txs_rejected` still counts every answer. Consequence for
 neither `TXPOOL_VALIDATED_INSERT_ACCEPTED` nor `TXPOOL_VALIDATED_INSERT_REJECTED`
 from the leader did not necessarily fail to reach it. Capacity discards leave no
 verdict, and neither do inserts the builder refuses before asking the pool
-(undecodable bytes, extension or validity-signature policy, an oversized batch).
+(undecodable bytes, extension or validity-signature policy, an oversized batch, or a validity
+block-number bound already expired at the builder's head).
 
 `TXPOOL_BUILDER_FORWARD_DROPPED` is emitted only for transaction-scoped drops
 where the forwarding task still knows the `tx_hash`, such as final RPC failure

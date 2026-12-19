@@ -152,19 +152,18 @@ impl L1Provider for L1Client {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
-
-    use alloy_transport_http::reqwest;
+    use tokio::net::TcpListener;
 
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn build_provider_enforces_configured_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback listener");
         let addr = listener.local_addr().expect("local addr");
-        let endpoint = Url::parse(&format!("http://{addr}")).expect("valid url");
+        let endpoint = Url::parse(&format!("http://user:pass@{addr}/v2/secret-key?token=abc"))
+            .expect("valid url");
 
-        let timeout = Duration::from_millis(50);
+        let timeout = Duration::from_secs(1);
         let provider =
             L1Client::build_provider(endpoint.clone(), timeout, false).expect("build provider");
         let l1_client = L1Client::new(RpcClientConfig::new(endpoint).with_timeout(timeout))
@@ -181,15 +180,23 @@ mod tests {
             false
         };
 
-        let err = provider.get_chain_id().await.expect_err("stalled endpoint should time out");
-        assert!(is_timeout(&err), "expected timeout error, got: {err:?}");
-
-        let shared_err = l1_client
-            .provider()
-            .get_chain_id()
+        let err = tokio::time::timeout(timeout * 2, provider.get_chain_id())
             .await
+            .expect("provider should time out instead of hanging")
+            .expect_err("stalled endpoint should time out");
+        assert!(is_timeout(&err), "expected timeout error, got: {err:?}");
+        for secret in ["user", "pass", "secret-key", "token=abc"] {
+            assert!(!err.to_string().contains(secret), "leaked {secret}: {err}");
+        }
+
+        let shared_err = tokio::time::timeout(timeout * 2, l1_client.provider().get_chain_id())
+            .await
+            .expect("shared provider should time out instead of hanging")
             .expect_err("shared provider should also enforce timeout");
         assert!(is_timeout(&shared_err), "expected timeout error, got: {shared_err:?}");
+        for secret in ["user", "pass", "secret-key", "token=abc"] {
+            assert!(!shared_err.to_string().contains(secret), "leaked {secret}: {shared_err}");
+        }
         drop(listener);
     }
 }
