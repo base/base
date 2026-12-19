@@ -30,7 +30,7 @@ pub enum SubmitOutcome {
     /// Proof submission or cleanup failed with a retryable error; back off
     /// before retrying.
     Failed,
-    /// No submission took place (e.g. cancelled); wait for the next poll.
+    /// No cursor advance occurred (e.g. cancelled before send or post-send lookup); wait for the next poll.
     Idle,
 }
 

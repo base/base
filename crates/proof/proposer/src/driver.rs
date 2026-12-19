@@ -107,7 +107,7 @@ pub struct PipelineSession {
     cancel: CancellationToken,
     done: CancellationToken,
     stopping: bool,
-    task: Option<JoinHandle<()>>,
+    task: JoinHandle<()>,
 }
 
 /// Manages the lifecycle of a [`ProvingPipeline`], allowing it to be started
@@ -169,7 +169,7 @@ where
                 return Err("proposer is already running".into());
             }
 
-            let stale_task = guard.take().and_then(|session| session.task);
+            let stale_task = guard.take().map(|session| session.task);
 
             let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
             let cancel = self.global_cancel.child_token();
@@ -182,8 +182,7 @@ where
                 pipeline.run(run_cancel).await;
             });
 
-            *guard =
-                Some(PipelineSession { id, cancel, done, stopping: false, task: Some(handle) });
+            *guard = Some(PipelineSession { id, cancel, done, stopping: false, task: handle });
             stale_task
         };
 
@@ -219,7 +218,7 @@ where
         let task = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(guard.as_ref(), Some(session) if session.id == session_id) {
-                guard.take().and_then(|session| session.task)
+                guard.take().map(|session| session.task)
             } else {
                 None
             }
@@ -423,7 +422,7 @@ mod tests {
         assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pipeline_handle_stop_proposer_is_cancel_safe() {
         let (handle, proposer) = blocking_pipeline_handle().await;
 
@@ -465,7 +464,7 @@ mod tests {
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pipeline_handle_start_proposer_recovers_after_dropped_stop() {
         let (handle, proposer) = blocking_pipeline_handle().await;
 
@@ -513,7 +512,7 @@ mod tests {
         assert!(!handle.is_running());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_pipeline_handle_concurrent_stop_proposer_shares_drain() {
         let (handle, proposer) = blocking_pipeline_handle().await;
 

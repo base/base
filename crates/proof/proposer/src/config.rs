@@ -118,16 +118,14 @@ impl ProposerConfig {
         let (signing, tx_manager) = if proposer.dry_run {
             (None, None)
         } else {
-            (
-                Some(
-                    base_tx_manager::SignerConfig::try_from(proposer.signer)
-                        .wrap_err("invalid signing config")?,
-                ),
-                Some(
-                    base_tx_manager::TxManagerConfig::try_from(proposer.tx_manager)
-                        .wrap_err("invalid tx manager config")?,
-                ),
-            )
+            let signing = base_tx_manager::SignerConfig::try_from(proposer.signer)
+                .wrap_err("invalid signing config")?;
+            let tx_manager = base_tx_manager::TxManagerConfig::try_from(proposer.tx_manager)
+                .wrap_err("invalid tx manager config")?;
+            if tx_manager.tx_send_timeout.is_zero() {
+                eyre::bail!("tx-manager.tx-send-timeout must be greater than 0");
+            }
+            (Some(signing), Some(tx_manager))
         };
 
         Ok(Self {
@@ -218,12 +216,16 @@ mod tests {
 
     #[test]
     fn test_invalid_values() {
-        let cases: [InvalidCase; 12] = [
+        let cases: [InvalidCase; 13] = [
             (
                 |cli| cli.proposer.poll_interval = Duration::ZERO,
                 "poll-interval must be greater than 0",
             ),
             (|cli| cli.proposer.rpc_timeout = Duration::ZERO, "rpc-timeout must be greater than 0"),
+            (
+                |cli| cli.proposer.tx_manager.tx_send_timeout = Duration::ZERO,
+                "tx-manager.tx-send-timeout must be greater than 0",
+            ),
             (
                 |cli| {
                     cli.proposer.rpc_retry_initial_delay = Duration::from_secs(5);
@@ -322,6 +324,7 @@ mod tests {
         cli.proposer.dry_run = true;
         cli.proposer.signer =
             SignerCli { private_key: None, signer_endpoint: None, signer_address: None };
+        cli.proposer.tx_manager.tx_send_timeout = Duration::ZERO;
         let config = ProposerConfig::from_cli(cli).unwrap();
         assert!(config.dry_run);
         assert!(config.signing.is_none());

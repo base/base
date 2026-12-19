@@ -1552,7 +1552,7 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn cancel_waits_for_in_flight_tx_without_starting_another() {
         let requester = Arc::new(GatedProofRequester::new(200));
         let rollup = Arc::new(CountingRollupClient::new(200));
@@ -1587,7 +1587,7 @@ mod tests {
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn recovery_panic_lets_in_flight_tx_complete() {
         let requester = Arc::new(GatedProofRequester::new(200));
         let rollup = Arc::new(CountingRollupClient::new(200));
