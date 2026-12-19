@@ -246,6 +246,16 @@ not written any location they read.
   commits. The writes made before selection, the block height, the sealed block's writes and
   canonical advances put what they may satisfy on a pending list. The owning build offers
   pending transactions the same way, and the classifier makes them ready in the background.
+  Parking a pending transaction again, on a predicate it fails on the tip, takes it off the
+  list.
+- **Ordered offer.** A burst can leave hundreds of thousands pending, which a build would
+  otherwise order on its own path. Once a build seals, the classifier orders the pending list
+  at the next block's base fee, which the builder computes from the sealed block as the pool
+  will once it is canonical (`WokenOffer`). The next build on that tip, base fee and priority
+  epoch (which moves with any sender's tip backing) offers it and what was woken since, read
+  from a log of pending wakes, and leaves out each root that stopped being pending or was
+  offered already as it reaches it. The offer's heaps order only their best roots
+  (`TopHeap`), and its roots are freed off the build's path.
 - **Follow the canonical chain.** The canonical-state feed moves the tip along each committed
   segment or reorg (`DormancyAdvance`), with the values every changed account and slot has on
   the old and new tip. Dormant transactions whose blocking predicate those values can flip are

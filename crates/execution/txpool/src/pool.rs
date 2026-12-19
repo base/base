@@ -51,10 +51,10 @@ use tracing::{debug, warn};
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, DormancyAdvance, DormancyBuild,
     DormancyWake, DormancyWakes, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause,
-    InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
+    InvalidationKey, LimitRejection, MempoolGuard, OfferRoots, ParkableBestTransactions,
     ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
     StateDiffInvalidation, UnixMillis, ValidityPoolFullReason, ValidityPoolLimits,
-    ValidityPoolMetrics, ValidityPredicateEvaluation, WokenRun,
+    ValidityPoolMetrics, ValidityPredicateEvaluation, WokenOffer, WokenRun,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -62,6 +62,17 @@ use crate::{
 };
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
+
+/// Where the classifier leaves the offer it ordered ahead of the next owning build.
+pub type WokenOfferSlot<T, P> = Arc<Mutex<Option<WokenOffer<T, P>>>>;
+
+/// What the owning build offers as woken from the start: the pending wakes it orders itself, and
+/// the offer the classifier ordered ahead of it.
+pub type PendingOffer<T, P> = (Vec<Arc<ValidPoolTransaction<T>>>, Option<WokenOffer<T, P>>);
+
+/// The fewest pending wakes the classifier orders ahead of the next build; a build orders fewer
+/// in about a millisecond.
+pub const WOKEN_OFFER_MIN: usize = 4_096;
 
 /// How long a build waits for the previous build's seal to apply before it starts.
 pub const DORMANCY_SEAL_WAIT: Duration = Duration::from_millis(150);
@@ -220,6 +231,12 @@ pub struct BaseTransactionPool<
     /// The locations the owning build's commits wrote whose eligible watchers it cleared, and
     /// those watchers with the generation each was eligible from.
     build_stale: Arc<Mutex<BuildStale>>,
+    /// The pending wakes the classifier ordered ahead of the next owning build; see
+    /// [`WokenOffer`].
+    woken_offer: WokenOfferSlot<T, O::PriorityValue>,
+    /// The roots of offers builds took, freed by the classifier once no build holds them, so a
+    /// build ends without dropping a burst's worth of transactions.
+    retired_offers: Arc<Mutex<Vec<OfferRoots<T>>>>,
 }
 
 /// What the owning build cleared the eligibility of; see
@@ -265,6 +282,8 @@ where
             dormancy_tip: Arc::clone(&self.dormancy_tip),
             sealing: Arc::clone(&self.sealing),
             build_stale: Arc::clone(&self.build_stale),
+            woken_offer: Arc::clone(&self.woken_offer),
+            retired_offers: Arc::clone(&self.retired_offers),
         }
     }
 }
@@ -316,6 +335,8 @@ where
             dormancy_tip: Arc::default(),
             sealing: Arc::default(),
             build_stale: Arc::default(),
+            woken_offer: Arc::default(),
+            retired_offers: Arc::default(),
         };
         {
             let _admission_guard = pool.protocol_admission_lock.lock();
@@ -1859,7 +1880,7 @@ where
         skip_dormant: bool,
         gas_left: Option<Arc<AtomicU64>>,
         skip_unknown: Option<Arc<AtomicBool>>,
-    ) -> (MergeBestTransactions<T, O>, Vec<Arc<ValidPoolTransaction<T>>>) {
+    ) -> (MergeBestTransactions<T, O>, PendingOffer<T, O::PriorityValue>) {
         let base_fee = attributes.basefee;
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
         // the lane stores' iterators are snapshotted under one pair of read
@@ -1870,7 +1891,7 @@ where
         // The bookkeeping comes from the validity pool's incremental indexes,
         // so this costs the lanes that straddle stores, not the pool sizes:
         // bridged runs are read member by member as the merge reaches them.
-        let (sidecar, validity, anchors, bridged_next, snapshot_at, pending) = {
+        let (sidecar, validity, anchors, bridged_next, snapshot_at, (pending, offer)) = {
             let sidecar = self.sidecar.pool.read();
             let validity = self.validity.pool.read();
             (
@@ -1887,7 +1908,11 @@ where
                 Instant::now(),
                 // Read with the snapshot, so a pending wake made ready in between is in one of
                 // them.
-                if skip_dormant { validity.pending_wakes() } else { Vec::new() },
+                if skip_dormant {
+                    self.pending_offer(&validity, base_fee)
+                } else {
+                    Default::default()
+                },
             )
         };
         // A member admitted after the snapshot waits for the next build, as in every store.
@@ -1913,7 +1938,29 @@ where
         )
         .with_external_anchors(anchors)
         .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) });
-        (merged, pending)
+        (merged, (pending, offer))
+    }
+
+    /// What the owning build offers as woken from the start: the offer the classifier ordered
+    /// ahead of it, when it still fits the build, and what was woken since, or else every pending
+    /// wake, for the build to order.
+    fn pending_offer(
+        &self,
+        validity: &TwoDNoncePool<T>,
+        base_fee: u64,
+    ) -> PendingOffer<T, O::PriorityValue> {
+        let offer = self.woken_offer.lock().take().filter(|offer| {
+            validity.dormancy_tip_hash() == Some(offer.tip)
+                && offer.epoch == validity.offer_epoch()
+                && offer.base_fee == base_fee
+        });
+        match offer.and_then(|offer| Some((validity.pending_since(offer.log_end)?, offer))) {
+            Some((since, offer)) => {
+                self.retired_offers.lock().push(Arc::clone(offer.roots()));
+                (since, Some(offer))
+            }
+            None => (validity.pending_wakes(), None),
+        }
     }
 
     /// Waits up to [`DORMANCY_TIP_WAIT`] for the canonical feed to move the dormancy tip to
@@ -2753,7 +2800,7 @@ where
         // Only the owning build walks the ready index, which skips what its block cannot fit.
         let gas_left = dormancy.map(|_| Arc::new(AtomicU64::new(u64::MAX)));
         let skip_unknown = dormancy.map(|_| Arc::new(AtomicBool::new(false)));
-        let (mut merged, pending) = self.merged_best_transactions(
+        let (mut merged, (pending, offer)) = self.merged_best_transactions(
             attributes,
             dormancy.is_some(),
             gas_left.clone(),
@@ -2779,8 +2826,11 @@ where
                     as WokenRun<T>,
             }
         });
+        let validity = Arc::clone(&self.validity.pool);
+        let still_pending = Box::new(move |hash: &TxHash| validity.read().is_pending_wake(hash));
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
+                .with_woken_offer(offer, still_pending)
                 .with_dormancy_wakes(wakes)
                 .with_gas_left(gas_left)
                 .with_skip_unknown(skip_unknown),
@@ -2914,6 +2964,8 @@ where
     pub fn spawn_validity_classifier(&self, threads: usize) -> std::io::Result<()> {
         let validity = Arc::downgrade(&self.validity.pool);
         let client = self.validator().validator().client().clone();
+        let (ordering, woken_offer) = (self.ordering.clone(), Arc::clone(&self.woken_offer));
+        let retired_offers = Arc::clone(&self.retired_offers);
         let workers = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
             .thread_name(|index| format!("validity-classifier-{index}"))
@@ -2921,6 +2973,8 @@ where
             .map_err(std::io::Error::other)?;
         std::thread::Builder::new().name("validity-classifier".into()).spawn(move || {
             while let Some(validity) = validity.upgrade() {
+                Self::free_retired_offers(&retired_offers);
+                let ordered = Self::order_woken_offer(&validity, &ordering, &woken_offer);
                 let classified = Self::classify_validity_round(
                     &validity,
                     &client,
@@ -2928,7 +2982,7 @@ where
                     VALIDITY_CLASSIFIER_BATCH,
                 );
                 drop(validity);
-                if classified == 0 {
+                if classified == 0 && !ordered {
                     std::thread::sleep(VALIDITY_CLASSIFIER_IDLE);
                 }
             }
@@ -2949,6 +3003,63 @@ where
                 max,
             )
         })
+    }
+
+    /// Frees the roots of offers no build holds any more.
+    fn free_retired_offers(retired_offers: &Mutex<Vec<OfferRoots<T>>>) {
+        let freed: Vec<_> = {
+            let mut retired = retired_offers.lock();
+            let (held, freed) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|roots| Arc::strong_count(roots) > 1);
+            *retired = held;
+            freed
+        };
+        drop(freed);
+    }
+
+    /// Orders the pending wakes ahead of the next owning build, unless the offer in place still
+    /// fits it or too few are pending to be worth it, and returns whether it did. A build offering
+    /// a burst's wakes would otherwise order hundreds of thousands of them on its own path.
+    fn order_woken_offer(
+        validity: &RwLock<TwoDNoncePool<T>>,
+        ordering: &O,
+        woken_offer: &WokenOfferSlot<T, O::PriorityValue>,
+    ) -> bool {
+        let (roots, key, base_fee) = {
+            let validity = validity.read();
+            let (Some(tip), Some(base_fee)) =
+                (validity.dormancy_tip_hash(), validity.tip_base_fee())
+            else {
+                return false;
+            };
+            if validity.is_building() {
+                return false;
+            }
+            let (epoch, log_end) = (validity.offer_epoch(), validity.pending_log_end());
+            let mut offer = woken_offer.lock();
+            let fits = offer.as_ref().is_some_and(|offer| {
+                offer.tip == tip
+                    && offer.epoch == epoch
+                    && offer.base_fee == base_fee
+                    && log_end - offer.log_end < WOKEN_OFFER_MIN as u64
+            });
+            if fits {
+                return false;
+            }
+            if validity.pending_wakes_len() < WOKEN_OFFER_MIN {
+                *offer = None;
+                return false;
+            }
+            (validity.pending_wakes(), (tip, epoch, log_end), base_fee)
+        };
+        // On the global pool: ordering competes with no build, and every core shortens it.
+        let ordered = WokenOffer::new(ordering, base_fee, roots, key);
+        let validity = validity.read();
+        if validity.dormancy_tip_hash() == Some(key.0) && validity.offer_epoch() == key.1 {
+            *woken_offer.lock() = Some(ordered);
+        }
+        true
     }
 
     /// Waits, up to a slot, while a build owns the dormancy index.
@@ -3137,6 +3248,7 @@ where
                 block_expiry.remove(hash);
             }
             self.sync_base_fee(update.pending_block_base_fee);
+            self.validity.pool.write().set_base_fee_block(block_hash);
         }
         self.protocol_pool.on_canonical_state_change(update);
         // `protocol_pool.on_canonical_state_change` has already advanced the

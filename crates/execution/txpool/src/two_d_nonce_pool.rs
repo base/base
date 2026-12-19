@@ -4,7 +4,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet, VecDeque},
     ops::{Bound, Range},
     sync::{
         Arc,
@@ -32,8 +32,8 @@ use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     AccountWrite, BasePooledTx, BestTransactionPriority, Classification, DormancyAdvance,
-    SealedBuild, UnifiedTipPriority, ValidityPoolFullReason, ValidityPoolMetrics,
-    ValidityPredicate, ValidityPredicateEvaluation,
+    PARALLEL_OFFER_MIN, SealedBuild, UnifiedTipPriority, ValidityPoolFullReason,
+    ValidityPoolMetrics, ValidityPredicate, ValidityPredicateEvaluation,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
     ready_index::{ReadyId, ReadyIndex, ReadyIndexBest, ReadyRun},
@@ -880,6 +880,18 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Replay ids of the nonce-free transactions that are not dormant.
     ready_nonce_free: IndexSet<B256>,
     dormancy: Dormancy,
+    /// Every pending wake in the order it was added, from `pending_log_start` on, so an offer
+    /// ordered ahead of a build learns what was woken since; see [`Self::pending_since`].
+    pending_log: VecDeque<TxHash>,
+    /// The position of the first entry of `pending_log` among every wake ever logged.
+    pending_log_start: u64,
+    /// Moves whenever the priority of a pooled validity transaction may have changed: a sender's
+    /// tip backing changed. An offer ordered on another epoch is stale.
+    offer_epoch: u64,
+    /// The block whose canonical update set `base_fee`, the base fee of the block after it.
+    base_fee_block: Option<B256>,
+    /// The base fee of the block after the last sealed one, as its builder computed it.
+    next_base_fee: Option<(B256, u64)>,
     /// What is known about each ready root on the dormancy tip; `None` unless enabled with
     /// [`Self::with_classification`].
     classification: Option<Classification>,
@@ -900,6 +912,10 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// that expired.
     nonce_free_expiry: BTreeSet<(u64, B256)>,
 }
+
+/// The most pending wakes [`TwoDNoncePool`] logs; older entries are dropped, and an offer ordered
+/// before them is rebuilt.
+pub const PENDING_LOG_LIMIT: usize = 1 << 21;
 
 /// What [`TwoDNoncePool::begin_build`] hands the owning build: its id, the classification
 /// generation of the tip it starts on, and the eligibility the writes before selection cleared,
@@ -983,6 +999,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ready_lanes: IndexSet::default(),
             ready_nonce_free: IndexSet::default(),
             dormancy: Dormancy::default(),
+            pending_log: VecDeque::new(),
+            pending_log_start: 0,
+            offer_epoch: 0,
+            base_fee_block: None,
+            next_base_fee: None,
             classification: None,
             classified_lanes: HashMap::default(),
             classified_nonce_free: B256Map::default(),
@@ -2962,9 +2983,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         match pre_selection.filter(|_| on_tip) {
             Some(transitions) => {
                 let released = self.dormancy.released_by(block_number);
-                self.dormancy.pending.extend(released);
+                self.add_pending(released);
                 let written = self.dormancy.affected_by_transitions(transitions);
-                self.dormancy.pending.extend(written);
+                self.add_pending(written);
             }
             None => self.discard_dormancy(),
         }
@@ -3008,7 +3029,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return false;
         }
         let woken = self.dormancy.affected_by_advance(advance);
-        self.dormancy.pending.extend(woken);
+        self.add_pending(woken);
         self.dormancy.tip = Some(advance.to);
         self.classify_tip_move(&advance.writes, tip.number + 1, advance.to.number + 1);
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
@@ -3022,7 +3043,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// first when the index lost its tip mid-build. Ignored unless `build`
     /// owns the index.
     pub(crate) fn seal_build(&mut self, build: u64, sealed: SealedBuild) {
-        let SealedBuild { block_hash, parked, writes } = sealed;
+        let SealedBuild { block_hash, parked, writes, next_base_fee } = sealed;
         if self.dormancy.owner != Some(build) {
             return;
         }
@@ -3042,8 +3063,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         // The build offered what its commits woke without making it ready; those its block's
         // writes may satisfy on the new tip are woken for good.
         let woken = self.dormancy.affected_by_writes(&writes);
-        self.dormancy.pending.extend(woken);
+        self.add_pending(woken);
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
+        self.next_base_fee = next_base_fee.map(|base_fee| (block_hash, base_fee));
         self.classify_tip_move(&writes, old_height, self.dormancy.height + 1);
         for (hash, predicate) in parked {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
@@ -3100,6 +3122,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.owner.is_some() || self.dormancy.is_empty() {
             return;
         }
+        self.offer_epoch += 1;
         for slot in self.dormancy.take_slots() {
             self.make_ready(slot);
         }
@@ -3126,10 +3149,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        self.dormant_affected_by(state)
-            .into_iter()
-            .filter_map(|hash| self.hashes.get(&hash).cloned())
-            .collect()
+        let affected = self.dormant_affected_by(state);
+        // A commit can wake hundreds of thousands at once, which are resolved in parallel.
+        if affected.len() >= PARALLEL_OFFER_MIN {
+            affected.into_par_iter().filter_map(|hash| self.hashes.get(&hash).cloned()).collect()
+        } else {
+            affected.into_iter().filter_map(|hash| self.hashes.get(&hash).cloned()).collect()
+        }
     }
 
     /// Clears the eligibility of the eligible transactions a commit of build `build` that wrote
@@ -3178,6 +3204,69 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 marker.set_eligible_since(since);
             }
         }
+    }
+
+    /// Marks `hashes` as woken and waiting to be made ready, logging each newly pending one.
+    fn add_pending(&mut self, hashes: Vec<TxHash>) {
+        for hash in hashes {
+            if self.dormancy.pending.insert(hash) {
+                self.pending_log.push_back(hash);
+            }
+        }
+        let excess = self.pending_log.len().saturating_sub(PENDING_LOG_LIMIT);
+        if excess > 0 {
+            self.pending_log.drain(..excess);
+            self.pending_log_start += excess as u64;
+        }
+    }
+
+    /// Where the pending log ends: the position the next logged wake takes.
+    pub(crate) fn pending_log_end(&self) -> u64 {
+        self.pending_log_start + self.pending_log.len() as u64
+    }
+
+    /// The pending wakes logged from position `from` on that are still pending, or `None` when
+    /// the log no longer reaches back that far.
+    pub(crate) fn pending_since(&self, from: u64) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
+        let skip = usize::try_from(from.checked_sub(self.pending_log_start)?).ok()?;
+        Some(
+            self.pending_log
+                .iter()
+                .skip(skip)
+                .filter(|hash| self.is_pending_wake(hash))
+                .filter_map(|hash| self.hashes.get(hash).cloned())
+                .collect(),
+        )
+    }
+
+    /// Whether `hash` is dormant, woken and waiting to be made ready.
+    pub(crate) fn is_pending_wake(&self, hash: &TxHash) -> bool {
+        self.dormancy.pending.contains(hash) && self.dormancy.contains(hash)
+    }
+
+    /// The epoch of pooled priorities, which moves whenever a sender's tip backing changes.
+    pub(crate) const fn offer_epoch(&self) -> u64 {
+        self.offer_epoch
+    }
+
+    /// The hash of the dormancy tip.
+    pub(crate) fn dormancy_tip_hash(&self) -> Option<B256> {
+        self.dormancy.tip.map(|tip| tip.hash)
+    }
+
+    /// Records that `block`'s canonical update set the base fee.
+    pub(crate) const fn set_base_fee_block(&mut self, block: B256) {
+        self.base_fee_block = Some(block);
+    }
+
+    /// The base fee builds on the dormancy tip price at: the pool's, once the tip's canonical
+    /// update set it, or else the one the tip's builder computed for the block after it.
+    pub(crate) fn tip_base_fee(&self) -> Option<u64> {
+        let tip = self.dormancy.tip?.hash;
+        if self.base_fee_block == Some(tip) {
+            return Some(self.base_fee);
+        }
+        self.next_base_fee.filter(|(block, _)| *block == tip).map(|(_, base_fee)| base_fee)
     }
 
     /// The dormant transactions woken and waiting to be made ready, which the owning build offers.
@@ -3304,6 +3393,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return;
         }
         self.usage.backing_changes.insert(sender);
+        self.offer_epoch += 1;
         let mut lanes = HashSet::new();
         let mut replay_ids = Vec::new();
         for hash in self.usage.sender_hashes.get(&sender).into_iter().flatten() {
