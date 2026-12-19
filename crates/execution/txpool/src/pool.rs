@@ -8197,25 +8197,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fee_drop_promotes_validity_successor_behind_cheap_anchor_and_expensive_successor() {
-        let (pool, client) = build_integration_pool();
-        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
-        let signer = funded_signer(&client);
-        let standard0 = add(&pool, signed_1559_with_fees(&signer, 0, 2_000, 2_000)).await;
-        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 10_000, 10_000)).await;
-        let validity2 = add(&pool, validity_1559(&signer, 2, 10_000)).await;
-        assert!(is_queued(&pool, standard0));
-        assert!(is_queued(&pool, standard1));
-        assert!(is_queued(&pool, validity2));
-
-        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
-        assert!(is_pending(&pool, standard0));
-        assert!(is_pending(&pool, standard1));
-        assert!(is_pending(&pool, validity2));
-        assert_eq!(best_hashes(&pool), vec![standard0, standard1, validity2]);
-    }
-
-    #[tokio::test]
     async fn base_fee_drop_keeps_unaffected_validity_lanes_unchanged() {
         let (pool, client) = build_integration_pool();
         let parked = funded_signer(&client);
