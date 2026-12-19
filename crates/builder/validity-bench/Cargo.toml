@@ -29,6 +29,7 @@ reth-tasks.workspace = true
 reth-node-core.workspace = true
 reth-node-metrics.workspace = true
 reth-node-builder.workspace = true
+reth-storage-api.workspace = true
 reth-transaction-pool.workspace = true
 
 # alloy

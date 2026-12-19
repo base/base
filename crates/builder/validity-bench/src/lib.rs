@@ -41,7 +41,7 @@ pub use traffic::{
 };
 
 mod churn;
-pub use churn::{Churn, ChurnReport, LiveValidity, ValidityHashes};
+pub use churn::{Churn, ChurnReport, LiveValidity, NonceReader, Recycle, ValidityHashes};
 
 mod process;
 pub use process::{ProcessSample, RSS_SAMPLE_INTERVAL, RssPoint, RssSampler};
@@ -53,4 +53,6 @@ pub use report::{
 };
 
 mod runner;
-pub use runner::{BenchSigners, DEFAULT_LOG_FILTER, LOAD_BLOCK, METRIC_QUANTILES, ValidityBench};
+pub use runner::{
+    BenchSigners, CHURN_WORKERS, DEFAULT_LOG_FILTER, LOAD_BLOCK, METRIC_QUANTILES, ValidityBench,
+};
