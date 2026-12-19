@@ -113,8 +113,8 @@ base_metrics::define_metrics! {
     dormant_transactions: gauge,
     #[describe("Times the validity pool discarded a non-empty dormancy index, making every dormant transaction ready")]
     dormancy_discards: counter,
-    #[describe("Validity pool lock waits that hit their lock cap without acquiring the lock, labeled by the build path that waited")]
-    #[label(name = "site", default = ["snapshot", "build_start", "build_finish"])]
+    #[describe("Validity pool lock waits that hit their lock cap without acquiring the lock, labeled by the path that waited")]
+    #[label(name = "site", default = ["snapshot", "build_start", "build_finish", "wake_read", "wake_write"])]
     lock_timeouts: counter,
 }
 

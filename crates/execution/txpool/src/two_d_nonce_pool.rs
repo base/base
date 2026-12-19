@@ -6,7 +6,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
     ops::{Bound, Range},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -32,7 +32,6 @@ use crate::{
     ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
-    validity_budget::ValidityWorkTimer,
 };
 
 /// A finite channel: `(sender, nonce_key)`.
@@ -852,6 +851,18 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ready_nonce_free: IndexSet::default(),
             dormancy: Dormancy::default(),
         }
+    }
+
+    /// Returns the shared flag mirroring whether the dormancy index is non-empty.
+    pub(crate) fn dormancy_flag(&self) -> Arc<AtomicBool> {
+        self.dormancy.nonempty_flag()
+    }
+
+    /// Uses `flag` for the shared non-empty dormancy flag.
+    #[must_use]
+    pub(crate) fn with_dormancy_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.dormancy.set_nonempty_flag(flag);
+        self
     }
 
     /// Applies admission and capacity limits. Call before inserting.
@@ -2401,14 +2412,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         pre_selection: Option<&TransitionState>,
         budget: &ValidityBudget,
     ) -> Option<(u64, bool)> {
-        if self.dormancy.owner.is_some() {
+        if budget.is_exhausted() || self.dormancy.owner.is_some() {
             return None;
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
+        let work_budget = budget.fresh_lifecycle_budget();
         let missed = match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => !self.wake_for_build_start(block_number, transitions, budget),
+            Some(transitions) => {
+                !self.wake_for_build_start(block_number, transitions, &work_budget)
+            }
             None => {
-                if !self.discard_dormancy(budget) {
+                if !self.discard_dormancy(&work_budget) {
                     return None;
                 }
                 false
@@ -2417,6 +2431,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.builds += 1;
         self.dormancy.owner = Some(self.dormancy.builds);
         self.dormancy.height = block_number;
+        self.dormancy.tip_invalidated = false;
         Some((self.dormancy.builds, missed))
     }
 
@@ -2465,7 +2480,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return;
         }
         self.dormancy.owner = None;
-        if self.dormancy.tip.is_none() && !self.discard_dormancy(budget) {
+        let discard_budget = budget.fresh_lifecycle_budget();
+        if self.dormancy.tip_invalidated {
+            self.dormancy.tip_invalidated = false;
+            let _ = self.discard_dormancy(&discard_budget);
+            return;
+        }
+        if self.dormancy.tip.is_none() && !self.discard_dormancy(&discard_budget) {
             // Leave the stale index for a later build to finish discarding; this build's parks
             // stay ready rather than joining an index that is not anchored to its tip.
             return;
@@ -2506,7 +2527,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     pub(crate) fn abandon_build(&mut self, build: u64, budget: &ValidityBudget) {
         if self.dormancy.owner == Some(build) {
             self.dormancy.owner = None;
-            let _ = self.discard_dormancy(budget);
+            let _ = self.discard_dormancy(&budget.fresh_lifecycle_budget());
         }
     }
 
@@ -2522,6 +2543,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             && self.dormancy.tip.is_none()
             && !self.dormancy.is_empty();
         if stale || pending {
+            if stale && self.dormancy.owner.is_some() {
+                self.dormancy.tip_invalidated = true;
+            }
             let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
             let _ = self.discard_dormancy(&budget);
         }
@@ -2808,30 +2832,20 @@ where
     type Item = Arc<ValidPoolTransaction<T>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut work = self.validity_budget.as_deref().map(ValidityWorkTimer::new);
         loop {
             if let Some(budget) = &self.validity_budget {
                 if budget.is_exhausted() {
+                    return None;
+                }
+                if self.candidates.is_empty() {
                     return None;
                 }
                 if !budget.charge_candidate_pop() {
                     budget.disable();
                     return None;
                 }
-                if let Some(timer) = work.as_mut()
-                    && !timer.step(budget)
-                {
-                    budget.disable();
-                    return None;
-                }
             }
             let Some((priority, best_index)) = self.candidates.pop() else {
-                if let (Some(budget), Some(timer)) = (&self.validity_budget, work.as_mut()) {
-                    timer.charge(budget);
-                    if budget.is_exhausted() {
-                        budget.disable();
-                    }
-                }
                 return None;
             };
             let lane = &mut self.lanes[best_index];
@@ -2842,13 +2856,6 @@ where
             let transaction = Arc::clone(current);
             lane.index += 1;
             self.push_lane_head(best_index);
-            if let (Some(budget), Some(timer)) = (&self.validity_budget, work.as_mut()) {
-                timer.charge(budget);
-                if budget.is_exhausted() {
-                    budget.disable();
-                    return None;
-                }
-            }
             return Some(transaction);
         }
     }
@@ -2926,7 +2933,28 @@ mod tests {
     use super::*;
     use crate::{
         BaseOrdering, BasePooledTransaction, LimitClass, ValidityOperator, ValidityPredicate,
+        best::{MergeBestTransactions, MergeSource},
     };
+
+    struct EmptyBest;
+
+    impl Iterator for EmptyBest {
+        type Item = Arc<ValidPoolTransaction<BasePooledTransaction>>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            None
+        }
+    }
+
+    impl BestTransactions for EmptyBest {
+        fn mark_invalid(&mut self, _transaction: &Self::Item, _kind: InvalidPoolTransactionError) {}
+
+        fn no_updates(&mut self) {}
+
+        fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
+    }
+
+    impl MergeSource<BasePooledTransaction> for EmptyBest {}
 
     #[derive(Clone, Debug, Default)]
     struct CountingOrdering {
@@ -3189,10 +3217,18 @@ mod tests {
             delay: Duration::from_millis(2),
         };
         let budget = ValidityBudget::shared(Duration::from_millis(1));
-        let mut best = BestTwoDTransactions::new(
+        let validity = BestTwoDTransactions::new(
             lanes.iter().map(|(id, lane)| (*id, lane)),
             std::iter::empty(),
             false,
+            ordering.clone(),
+            0,
+        )
+        .with_validity_budget(Arc::clone(&budget));
+        let mut best = MergeBestTransactions::new(
+            Box::new(EmptyBest),
+            Box::new(EmptyBest),
+            Box::new(validity),
             ordering,
             0,
         )
@@ -3203,6 +3239,25 @@ mod tests {
             "validity source stops once iterator work exhausts the budget"
         );
         assert!(budget.is_exhausted(), "slow ordering charges the budget");
+    }
+
+    #[test]
+    fn empty_lane_set_does_not_charge_candidate_pops() {
+        let budget = ValidityBudget::shared(Duration::from_secs(60));
+        let mut best = BestTwoDTransactions::new(
+            std::iter::empty(),
+            std::iter::empty(),
+            false,
+            CountingOrdering::default(),
+            0,
+        )
+        .with_validity_budget(Arc::clone(&budget));
+
+        assert!(best.next().is_none());
+        for _ in 0..MAX_CANDIDATE_POPS {
+            assert!(budget.charge_candidate_pop());
+        }
+        assert!(!budget.is_exhausted());
     }
 
     #[test]

@@ -151,9 +151,15 @@ impl ValidityBudget {
         Duration::from_nanos(self.wake_work_nanos.load(Ordering::Relaxed))
     }
 
+    /// The per-build wake-work allowance: constant `MAX_WAKE_WORK`, capped at
+    /// this budget's cutoff so a shorter configured cutoff also shortens wakes.
+    fn wake_work_limit(&self) -> Duration {
+        if self.cutoff.as_nanos() < MAX_WAKE_WORK.as_nanos() { self.cutoff } else { MAX_WAKE_WORK }
+    }
+
     /// Returns the commit-wake wall-clock allowance left in this build.
     pub fn wake_work_remaining(&self) -> Duration {
-        MAX_WAKE_WORK.saturating_sub(self.wake_work_spent())
+        self.wake_work_limit().saturating_sub(self.wake_work_spent())
     }
 
     /// Charges `duration` of commit-wake work and reports whether the per-build
@@ -163,7 +169,20 @@ impl ValidityBudget {
     pub fn charge_wake_work(&self, duration: Duration) -> bool {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         let previous = self.wake_work_nanos.fetch_add(nanos, Ordering::Relaxed);
-        previous.saturating_add(nanos) < u64::try_from(MAX_WAKE_WORK.as_nanos()).unwrap_or(u64::MAX)
+        previous.saturating_add(nanos)
+            < u64::try_from(self.wake_work_limit().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// Returns the root-wake allowance remaining before the per-build cap.
+    pub(crate) fn roots_remaining(&self) -> u32 {
+        MAX_ROOTS_WOKEN.saturating_sub(self.roots_woken.load(Ordering::Relaxed))
+    }
+
+    /// Creates a fresh budget for build-lifecycle work such as dormancy wakeups
+    /// and discards. It shares this build's cutoff capped at the default lifecycle
+    /// cutoff, so that work cannot exhaust the build's selection budget.
+    pub(crate) fn fresh_lifecycle_budget(&self) -> Self {
+        Self::new(self.cutoff.min(DEFAULT_VALIDITY_BUDGET_CUTOFF))
     }
 
     /// Charges one lane descendant reconstructed by a commit wake.
@@ -379,6 +398,30 @@ mod tests {
         assert!(!budget.charge_wake_work(near_cap));
         assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
         assert!(!budget.is_exhausted(), "the wake allowance is separate from selection")
+    }
+
+    #[test]
+    fn wake_work_allowance_is_capped_at_a_shorter_cutoff() {
+        let budget = ValidityBudget::new(Duration::from_millis(2));
+        assert_eq!(budget.wake_work_remaining(), Duration::from_millis(2));
+        assert!(!budget.charge_wake_work(Duration::from_millis(2)));
+        assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
+        assert!(!budget.is_exhausted());
+    }
+
+    #[test]
+    fn fresh_lifecycle_budget_shares_the_cutoff_without_sharing_charges() {
+        let selection = ValidityBudget::new(Duration::from_secs(60));
+        selection.charge_roots(MAX_ROOTS_WOKEN);
+        assert!(!selection.is_exhausted());
+        let lifecycle = selection.fresh_lifecycle_budget();
+        assert_eq!(lifecycle.cutoff(), DEFAULT_VALIDITY_BUDGET_CUTOFF);
+        assert_eq!(lifecycle.roots_remaining(), MAX_ROOTS_WOKEN);
+        assert!(lifecycle.charge_roots(MAX_ROOTS_WOKEN));
+        assert!(!lifecycle.charge_roots(1));
+        assert!(lifecycle.is_exhausted());
+        assert!(!selection.is_exhausted());
+        assert_eq!(selection.roots_woken.load(Ordering::Relaxed), MAX_ROOTS_WOKEN);
     }
 
     #[test]

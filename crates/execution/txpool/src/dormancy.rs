@@ -3,7 +3,7 @@
 //! them.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -130,6 +130,12 @@ pub(crate) struct Dormancy {
     pub builds: u64,
     /// The number of the block the latest build builds.
     pub height: u64,
+    /// Whether canonical state invalidated the tip while a build owned the index.
+    pub tip_invalidated: bool,
+    /// Lazy FIFO order for draining entries without rescanning the map from bucket zero.
+    order: VecDeque<TxHash>,
+    /// Mirrors whether `entries` is non-empty for lock-free empty checks.
+    nonempty: Arc<AtomicBool>,
 }
 
 impl Dormancy {
@@ -139,6 +145,19 @@ impl Dormancy {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub(crate) fn nonempty_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.nonempty)
+    }
+
+    pub(crate) fn set_nonempty_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.nonempty = flag;
+        self.refresh_nonempty();
+    }
+
+    fn refresh_nonempty(&self) {
+        self.nonempty.store(!self.entries.is_empty(), Ordering::Relaxed);
     }
 
     pub(crate) fn lane_root(&self, lane_id: &LaneId) -> Option<TxHash> {
@@ -165,7 +184,10 @@ impl Dormancy {
             self.lanes.insert(lane_id, hash);
         }
         self.index.park(hash, (), predicate);
-        self.entries.insert(hash, (slot, release));
+        if self.entries.insert(hash, (slot, release)).is_none() {
+            self.order.push_back(hash);
+        }
+        self.refresh_nonempty();
     }
 
     /// Forgets `hash`, returning where it was dormant, or `None` when it was not.
@@ -183,6 +205,7 @@ impl Dormancy {
             }
         }
         self.index.remove(hash);
+        self.refresh_nonempty();
         Some(slot)
     }
 
@@ -193,21 +216,50 @@ impl Dormancy {
         &mut self,
         budget: &ValidityBudget,
     ) -> (Vec<DormantSlot>, bool) {
+        if self.entries.is_empty() {
+            self.reset_empty();
+            return (Vec::new(), true);
+        }
+        if budget.is_exhausted() {
+            return (Vec::new(), false);
+        }
+        let remaining = budget.roots_remaining() as usize;
+        if self.entries.len() <= remaining {
+            if !budget.charge_roots(self.entries.len() as u32) {
+                return (Vec::new(), false);
+            }
+            let slots = self.entries.values().map(|(slot, _)| *slot).collect();
+            self.entries.clear();
+            self.reset_empty();
+            return (slots, true);
+        }
         let mut slots = Vec::new();
-        loop {
-            let Some(hash) = self.entries.keys().next().copied() else {
-                self.index = ParkedPredicateIndex::default();
-                self.block_releases.clear();
-                self.lanes.clear();
-                return (slots, true);
-            };
+        while let Some(hash) = self.order.pop_front() {
+            if !self.entries.contains_key(&hash) {
+                continue;
+            }
             if budget.is_exhausted() || !budget.charge_roots(1) {
+                self.order.push_front(hash);
                 return (slots, false);
             }
             if let Some(slot) = self.remove(hash) {
                 slots.push(slot);
             }
         }
+        if self.entries.is_empty() {
+            self.reset_empty();
+            return (slots, true);
+        }
+        (slots, false)
+    }
+
+    fn reset_empty(&mut self) {
+        self.index = ParkedPredicateIndex::default();
+        self.block_releases.clear();
+        self.lanes.clear();
+        self.entries.clear();
+        self.order.clear();
+        self.refresh_nonempty();
     }
 
     /// The dormant transactions whose block-number blocker `block` satisfies, as many as `budget`
