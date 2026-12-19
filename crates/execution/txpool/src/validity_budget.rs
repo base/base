@@ -4,8 +4,8 @@
 //! merged best-transaction iterator it drives, so nested validity work stops at
 //! a step or wall-clock bound instead of blocking standard transactions behind
 //! it. Commit wakes and predicate-index state scans keep running after selection
-//! exhaustion, bounded by the key/mask and root caps plus a cumulative per-build
-//! wake-work allowance and descendant cap. All numeric caps are unbenchmarked
+//! exhaustion, bounded by the key/mask and root caps plus a soft cumulative per-build
+//! wake-work allowance and a descendant cap. All numeric caps are unbenchmarked
 //! engineering defaults.
 
 use std::{
@@ -42,8 +42,9 @@ pub const DEFAULT_VALIDITY_BUDGET_CUTOFF: Duration = Duration::from_millis(10);
 /// build's validity cutoff.
 pub const LOCK_ACQUIRE_CAP: Duration = Duration::from_millis(2);
 
-/// Maximum wall-clock work commit wakes may spend in one build, including lock
-/// waits, empty dormancy scans, and lane reconstruction.
+/// Soft accounting threshold for wall-clock work commit wakes may charge in one
+/// build, including lock waits, empty dormancy scans, and lane reconstruction.
+/// A wake already running may cross it before completing; later wakes do not start.
 pub const MAX_WAKE_WORK: Duration = Duration::from_millis(10);
 
 /// Maximum lane descendants commit wakes may reconstruct in one build.
@@ -156,17 +157,13 @@ impl ValidityBudget {
     }
 
     /// Charges `duration` of commit-wake work and reports whether the per-build
-    /// wake-work allowance still has room.
+    /// wake-work allowance remains positive afterward. This is a soft accounting
+    /// threshold: a wake already running can cross it and finish without the
+    /// selection budget being exhausted; later wakes see no remaining allowance.
     pub fn charge_wake_work(&self, duration: Duration) -> bool {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         let previous = self.wake_work_nanos.fetch_add(nanos, Ordering::Relaxed);
-        if previous.saturating_add(nanos)
-            >= u64::try_from(MAX_WAKE_WORK.as_nanos()).unwrap_or(u64::MAX)
-        {
-            self.exhaust();
-            return false;
-        }
-        true
+        previous.saturating_add(nanos) < u64::try_from(MAX_WAKE_WORK.as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// Charges one lane descendant reconstructed by a commit wake.
@@ -381,7 +378,17 @@ mod tests {
         }
         assert!(!budget.charge_wake_work(near_cap));
         assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
-        assert!(budget.is_exhausted());
+        assert!(!budget.is_exhausted(), "the wake allowance is separate from selection")
+    }
+
+    #[test]
+    fn wake_work_allowance_does_not_exhaust_selection_budget() {
+        let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+        let remaining = budget.wake_work_remaining();
+        assert!(!budget.charge_wake_work(remaining));
+        assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
+        assert!(!budget.is_exhausted());
+        assert!(budget.charge_candidate_pop());
     }
 
     #[test]
