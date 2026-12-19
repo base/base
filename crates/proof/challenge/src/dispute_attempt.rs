@@ -17,7 +17,7 @@
 //!
 //! The attempt requests at most one poll and one chain check per tick. A poll
 //! that obtains a proof or fails proceeds to the chain check in the same tick.
-//! A queued or running prover, a ZK decode error, or a completed chain check
+//! A queued or running prover, an active backoff window, or a completed chain check
 //! leaves the tick idle. Only a proof obtained in the current tick sets
 //! `Submit.just_obtained`.
 
@@ -54,6 +54,10 @@ pub struct AttemptLimits {
     pub tee_submit_retry_limit: u32,
     /// Maximum proof failure count allowed when starting a reprove.
     pub max_proof_retries: u32,
+    /// Initial backoff delay after proof retries are exhausted.
+    pub initial_backoff: Duration,
+    /// Maximum backoff delay cap for exponential backoff.
+    pub max_backoff: Duration,
 }
 
 /// The invalid intermediate root being disputed.
@@ -97,6 +101,8 @@ pub enum RetryReason {
     Malformed,
     /// TEE proof validation failed.
     TeeValidation(eyre::Report),
+    /// ZK proof decoding failed.
+    ZkDecode(eyre::Report),
     /// The prover reported failure.
     ProverFailed(Option<String>),
 }
@@ -144,8 +150,17 @@ pub enum AttemptUpdate {
     Ready(AttemptProofSource),
     /// A proof failed.
     NeedsRetry(RetryReason),
-    /// ZK decoding failed without spending a retry or leaving the awaiting state.
-    ZkDecodeError(eyre::Report),
+    /// Proof retries were exhausted; the attempt is retained in exponential backoff.
+    BackedOff {
+        /// Proof failure count that exhausted the retry budget.
+        retry_count: u32,
+        /// Backoff duration before the next chain check and reprove probe.
+        backoff: Duration,
+        /// 1-based count of consecutive backoff rounds entered by this attempt.
+        backoff_count: u32,
+        /// TEE submission failure that triggered retry handling, if any.
+        submission_failure: Option<TeeSubmissionFailure>,
+    },
     /// A generic TEE submission failed and remains ready.
     TeeSubmitRetry {
         /// TEE submission retry count.
@@ -193,13 +208,6 @@ pub enum DropReason {
     },
     /// Submission reported that the dispute already exists.
     AlreadyResolvedRevert(KnownRevert),
-    /// Proof failures exceeded the configured budget.
-    RetriesExhausted {
-        /// Proof failure count before retry handling or its transport failure.
-        retry_count: u32,
-        /// TEE submission failure that triggered retry handling, if any.
-        submission_failure: Option<TeeSubmissionFailure>,
-    },
     /// TEE failure cannot fall back to ZK.
     NoZkFallback {
         /// TEE submission failure that triggered retry handling, if any.
@@ -331,6 +339,11 @@ pub enum AttemptPhase {
         /// Proof failure count before retry handling or its transport failure.
         retry_count: u32,
     },
+    /// Retries exhausted; waiting until `retry_at` before rechecking the chain and reproving.
+    Backoff {
+        /// Earliest time to resume probing this game.
+        retry_at: Instant,
+    },
     /// No further events have an effect.
     Done,
 }
@@ -342,6 +355,7 @@ pub struct DisputeAttempt {
     limits: AttemptLimits,
     source: AttemptSource,
     phase: AttemptPhase,
+    backoff_count: u32,
     tick: Option<Instant>,
     polled: bool,
     checked_chain: bool,
@@ -368,6 +382,7 @@ impl DisputeAttempt {
             polled: false,
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
+            backoff_count: 0,
         }
     }
 
@@ -388,6 +403,7 @@ impl DisputeAttempt {
             polled: false,
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
+            backoff_count: 0,
         }
     }
 
@@ -436,6 +452,15 @@ impl DisputeAttempt {
                 self.checked_chain = true;
                 Need::CheckChain { timeout: None }
             }
+            AttemptPhase::Backoff { retry_at } => {
+                if now < *retry_at {
+                    return Need::Idle;
+                }
+                *self.retry_count_mut() = self.limits.max_proof_retries;
+                self.phase = AttemptPhase::NeedsRetry;
+                self.checked_chain = true;
+                Need::CheckChain { timeout: None }
+            }
             AttemptPhase::Reproving { .. } | AttemptPhase::Done => Need::Idle,
         }
     }
@@ -473,7 +498,7 @@ impl DisputeAttempt {
                                     return Action::Wait(AttemptUpdate::Ready(source));
                                 }
                                 Err(error) if source == AttemptProofSource::Zk => {
-                                    return Action::Wait(AttemptUpdate::ZkDecodeError(error));
+                                    RetryReason::ZkDecode(error)
                                 }
                                 Err(error) => RetryReason::TeeValidation(error),
                             }
@@ -519,7 +544,7 @@ impl DisputeAttempt {
                         source,
                         just_obtained: *just_obtained,
                     },
-                    _ => self.reprove(None),
+                    _ => self.reprove(None, now),
                 }
             }
             Event::Submitted(result) if matches!(self.phase, AttemptPhase::Ready { .. }) => {
@@ -566,19 +591,22 @@ impl DisputeAttempt {
                     ) | ChallengeSubmitError::TxReverted { .. }
                         | ChallengeSubmitError::TxManager(TxManagerError::ExecutionReverted { .. })
                 ) {
-                    return self.reprove(Some(TeeSubmissionFailure::Rejected(error)));
+                    return self.reprove(Some(TeeSubmissionFailure::Rejected(error)), now);
                 }
                 let AttemptSource::Tee(state) = &mut self.source else { unreachable!() };
                 let count = state.submit_retry_count;
                 let limit = self.limits.tee_submit_retry_limit;
                 let has_zk_fallback = state.zk_fallback.is_some();
                 if count >= limit {
-                    return self.reprove(Some(TeeSubmissionFailure::RetryLimit {
-                        count,
-                        limit,
-                        has_zk_fallback,
-                        error,
-                    }));
+                    return self.reprove(
+                        Some(TeeSubmissionFailure::RetryLimit {
+                            count,
+                            limit,
+                            has_zk_fallback,
+                            error,
+                        }),
+                        now,
+                    );
                 }
                 state.submit_retry_count = count.saturating_add(1);
                 Action::Wait(AttemptUpdate::TeeSubmitRetry {
@@ -630,11 +658,32 @@ impl DisputeAttempt {
         }
     }
 
-    fn reprove(&mut self, submission_failure: Option<TeeSubmissionFailure>) -> Action {
+    fn next_backoff_duration(&self, backoff_count: u32) -> Duration {
+        let shift = backoff_count.saturating_sub(1).min(31);
+        let multiplier = 1u32 << shift;
+        self.limits.initial_backoff.saturating_mul(multiplier).min(self.limits.max_backoff)
+    }
+
+    fn reprove(
+        &mut self,
+        submission_failure: Option<TeeSubmissionFailure>,
+        now: Instant,
+    ) -> Action {
         let retry_count = *self.retry_count_mut();
-        if retry_count > self.limits.max_proof_retries {
+        if matches!(&self.source, AttemptSource::Tee(state) if state.zk_fallback.is_none()) {
             self.phase = AttemptPhase::Done;
-            return Action::Drop(DropReason::RetriesExhausted { retry_count, submission_failure });
+            return Action::Drop(DropReason::NoZkFallback { submission_failure });
+        }
+        if retry_count > self.limits.max_proof_retries {
+            self.backoff_count = self.backoff_count.saturating_add(1);
+            let backoff = self.next_backoff_duration(self.backoff_count);
+            self.phase = AttemptPhase::Backoff { retry_at: now + backoff };
+            return Action::Wait(AttemptUpdate::BackedOff {
+                retry_count,
+                backoff,
+                backoff_count: self.backoff_count,
+                submission_failure,
+            });
         }
         let fallback = matches!(self.source, AttemptSource::Tee(_));
         let request = match &self.source {
@@ -700,6 +749,8 @@ mod tests {
             max_proof_duration: Duration::from_secs(10),
             tee_submit_retry_limit: 1,
             max_proof_retries: 2,
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(15 * 60),
         }
     }
     fn target() -> DisputeTarget {
@@ -814,7 +865,13 @@ mod tests {
         retry.apply(response(ProofStatus::Failed), now);
         let cases = [
             ("running", zk(now), now, vec![response(ProofStatus::Running)], vec!["poll", "idle"]),
-            ("decode error", zk(now), now, vec![success(true)], vec!["poll", "idle"]),
+            (
+                "decode error",
+                zk(now),
+                now,
+                vec![success(true), chain(), Event::ReproveStarted(Ok("next".into()))],
+                vec!["poll", "chain", "reprove", "idle"],
+            ),
             (
                 "tee success",
                 tee(now, true),
@@ -930,7 +987,12 @@ mod tests {
         let now = Instant::now();
         for (name, mut attempt, events, next) in [
             ("running", zk(now), vec![response(ProofStatus::Running)], "poll"),
-            ("decode error", zk(now), vec![success(true)], "poll"),
+            (
+                "decode error",
+                zk(now),
+                vec![success(true), chain(), Event::ReproveStarted(Ok("next".into()))],
+                "poll",
+            ),
             ("tee retry", tee(now, true), vec![success(true), chain(), submit_failure()], "chain"),
             ("zk retry", zk(now), vec![success(false), chain(), submit_failure()], "chain"),
             (
@@ -1103,12 +1165,9 @@ mod tests {
         let mut attempt = zk(now);
         assert!(matches!(
             attempt.apply(Event::ProverStatus(response), now),
-            Action::Wait(AttemptUpdate::ZkDecodeError(_))
+            Action::Wait(AttemptUpdate::NeedsRetry(RetryReason::ZkDecode(_)))
         ));
-        assert!(matches!(
-            attempt.need(now + Duration::from_secs(11)),
-            Need::CheckChain { timeout: Some(RetryReason::Timeout { .. }) }
-        ));
+        assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
         assert!(matches!(
             attempt.apply(chain(), now),
             Action::Reprove(AttemptReprove { retry_count: 1, .. })
@@ -1121,10 +1180,9 @@ mod tests {
         let mut attempt = zk(now);
         assert!(matches!(
             attempt.apply(success(true), now),
-            Action::Wait(AttemptUpdate::ZkDecodeError(_))
+            Action::Wait(AttemptUpdate::NeedsRetry(RetryReason::ZkDecode(_)))
         ));
-        assert!(matches!(attempt.need(now), Need::PollProver(_)));
-        attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
         assert!(matches!(
             attempt.apply(chain(), now),
             Action::Reprove(AttemptReprove { retry_count: 1, .. })
@@ -1158,7 +1216,12 @@ mod tests {
             attempt.apply(response(ProofStatus::Failed), now);
             assert!(matches!(
                 attempt.apply(chain(), now),
-                Action::Drop(DropReason::RetriesExhausted { retry_count: 3, .. })
+                Action::Wait(AttemptUpdate::BackedOff {
+                    retry_count: 3,
+                    backoff,
+                    backoff_count: 1,
+                    ..
+                }) if backoff == Duration::from_secs(30)
             ));
         }
     }
@@ -1496,7 +1559,12 @@ mod tests {
             }
             assert!(matches!(
                 attempt.apply(chain(), now),
-                Action::Drop(DropReason::RetriesExhausted { retry_count: 3, .. })
+                Action::Wait(AttemptUpdate::BackedOff {
+                    retry_count: 3,
+                    backoff,
+                    backoff_count: 1,
+                    ..
+                }) if backoff == Duration::from_secs(30)
             ));
         }
     }
@@ -1626,5 +1694,105 @@ mod tests {
                 assert!(matches!(need, Need::PollProver(id) if id == "first"));
             }
         }
+    }
+
+    #[test]
+    fn retries_exhausted_enters_capped_exponential_backoff_and_recovers() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut attempt = zk(now);
+
+        // Initial failure + 2 reprove retries (max_proof_retries = 2) before exhaustion.
+        for retry in 1..=2 {
+            assert!(matches!(attempt.need(now), Need::PollProver(_)));
+            assert!(matches!(
+                attempt.apply(response(ProofStatus::Failed), now),
+                Action::Wait(AttemptUpdate::NeedsRetry(RetryReason::ProverFailed(_)))
+            ));
+            assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
+            assert!(matches!(
+                attempt.apply(chain(), now),
+                Action::Reprove(AttemptReprove { retry_count, .. }) if retry_count == retry
+            ));
+            attempt.apply(Event::ReproveStarted(Ok(format!("retry-{retry}"))), now);
+            now += Duration::from_secs(1);
+        }
+
+        // Expected backoff sequence: 30s -> 60s -> 120s -> 240s -> 480s -> 900s -> 900s (capped).
+        let expected_backoffs = [30, 60, 120, 240, 480, 900, 900];
+        for (idx, secs) in expected_backoffs.into_iter().enumerate() {
+            let round = (idx + 1) as u32;
+            assert!(matches!(attempt.need(now), Need::PollProver(_)));
+            attempt.apply(response(ProofStatus::Failed), now);
+            assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
+            assert!(matches!(
+                attempt.apply(chain(), now),
+                Action::Wait(AttemptUpdate::BackedOff {
+                    retry_count: 3,
+                    backoff,
+                    backoff_count,
+                    ..
+                }) if backoff == Duration::from_secs(secs) && backoff_count == round
+            ));
+            // Must stay idle for the current tick and until the backoff window elapses.
+            assert!(matches!(attempt.need(now), Need::Idle));
+            assert!(matches!(attempt.need(now + Duration::from_secs(secs - 1)), Need::Idle));
+
+            // Once backoff expires, check the chain and issue one probe reprove.
+            now += Duration::from_secs(secs);
+            assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
+            assert!(matches!(
+                attempt.apply(chain(), now),
+                Action::Reprove(AttemptReprove { retry_count: 2, .. })
+            ));
+            attempt.apply(Event::ReproveStarted(Ok(format!("probe-{round}"))), now);
+            now += Duration::from_secs(1);
+        }
+
+        // When the prover recovers, the probe succeeds and submits cleanly.
+        assert!(matches!(attempt.need(now), Need::PollProver(_)));
+        assert!(matches!(
+            attempt.apply(success(false), now),
+            Action::Wait(AttemptUpdate::Ready(AttemptProofSource::Zk))
+        ));
+        assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
+        assert!(matches!(attempt.apply(chain(), now), Action::Submit { .. }));
+        assert!(matches!(
+            attempt.apply(Event::Submitted(Ok(())), now),
+            Action::Drop(DropReason::Disputed)
+        ));
+    }
+
+    #[test]
+    fn backoff_drops_without_proving_if_game_resolves_before_probe() {
+        let now = Instant::now();
+        let mut attempt = zk(now);
+        for _ in 0..2 {
+            attempt.need(now);
+            attempt.apply(response(ProofStatus::Failed), now);
+            attempt.apply(chain(), now);
+            attempt.apply(Event::ReproveStarted(Ok("retry".into())), now);
+        }
+        let t1 = now + Duration::from_secs(1);
+        attempt.need(t1);
+        attempt.apply(response(ProofStatus::Failed), t1);
+        assert!(matches!(
+            attempt.apply(chain(), t1),
+            Action::Wait(AttemptUpdate::BackedOff { .. })
+        ));
+
+        let t2 = t1 + Duration::from_secs(30);
+        assert!(matches!(attempt.need(t2), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            attempt.apply(
+                Event::ChainState {
+                    status: GameStatus::ChallengerWins,
+                    tee_prover: Address::repeat_byte(1),
+                    zk_prover: Address::ZERO,
+                },
+                t2,
+            ),
+            Action::Drop(DropReason::GameNotInProgress(GameStatus::ChallengerWins))
+        ));
     }
 }

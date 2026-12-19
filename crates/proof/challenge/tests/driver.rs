@@ -44,16 +44,18 @@ const BOGUS_CLAIM: B256 = B256::repeat_byte(0x01);
 
 /// Returns a base [`MockGameState`] with standard test defaults.
 /// Override individual fields with struct update syntax:
-/// `MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(20) }`.
-fn game_state(l2_block_number: u64) -> MockGameState {
+/// `MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(20, vec![...]) }`.
+fn game_state(l2_block_number: u64, intermediate_output_roots: Vec<B256>) -> MockGameState {
+    let root_claim = intermediate_output_roots.last().copied().unwrap_or(BOGUS_CLAIM);
     MockGameState {
         game_info: base_proof_contracts::GameInfo {
-            root_claim: BOGUS_CLAIM,
+            root_claim,
             l2_block_number,
             parent_address: Address::ZERO,
         },
         starting_block_number: 10,
         l1_head: DEFAULT_L1_HEAD,
+        intermediate_output_roots,
         ..Default::default()
     }
 }
@@ -110,6 +112,7 @@ fn test_driver_with_timeout(
         Arc::clone(&factory),
         Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
         Arc::clone(&anchor_registry),
+        [1],
     );
     let validator = OutputValidator::new(Arc::clone(&l2_provider));
     let submitter = ChallengeSubmitter::new(tx_manager);
@@ -229,11 +232,7 @@ fn finalized_game_mocks(
 
 /// An unchallenged TEE proposal whose roots match the L2 checkpoints at blocks 15 and 20.
 fn valid_tee_proposal(root_15: B256, root_20: B256) -> MockGameState {
-    MockGameState {
-        tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, root_20],
-        ..game_state(20)
-    }
+    MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(20, vec![root_15, root_20]) }
 }
 
 /// Builds the common L2, factory, and verifier mocks for an invalid-game
@@ -245,8 +244,7 @@ fn invalid_game_mocks()
 
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     (l2, factory, verifier)
@@ -311,22 +309,19 @@ fn complete_zk_proof(zk: &MockZkProofProvider) {
 
 #[tokio::test]
 async fn test_step_valid_proposals_are_skipped() {
-    for game_state in [
-        MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(14) },
-        MockGameState { zk_prover: ZK_PROVER_ADDR, ..game_state(14) },
-        MockGameState {
-            tee_prover: DEFAULT_TEE_PROVER,
-            zk_prover: ZK_PROVER_ADDR,
-            ..game_state(14)
-        },
+    for (tee_prover, zk_prover) in [
+        (DEFAULT_TEE_PROVER, Address::ZERO),
+        (Address::ZERO, ZK_PROVER_ADDR),
+        (DEFAULT_TEE_PROVER, ZK_PROVER_ADDR),
     ] {
-        let mut driver = test_driver(
-            single_game_factory(),
-            single_game_verifier(game_state),
-            default_l2(),
-            default_zk_prover(),
-            default_tx_manager(),
-        );
+        let (l2, factory, root_15, root_20) = base_game_mocks();
+        let verifier = single_game_verifier(MockGameState {
+            tee_prover,
+            zk_prover,
+            ..game_state(20, vec![root_15, root_20])
+        });
+        let mut driver =
+            test_driver(factory, verifier, l2, default_zk_prover(), default_tx_manager());
 
         driver.step().await.unwrap();
 
@@ -341,8 +336,7 @@ async fn test_step_validation_error_blocks_not_available() {
     let factory = single_game_factory();
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![BOGUS_ROOT, B256::repeat_byte(0xEE)],
-        ..game_state(20)
+        ..game_state(20, vec![BOGUS_ROOT, B256::repeat_byte(0xEE)])
     });
 
     let mut l2 = MockL2Provider::default();
@@ -572,11 +566,17 @@ async fn test_step_proof_exceeds_max_retries() {
         assert!(tx.recorded_calls().is_empty());
     }
 
-    // Prevent rediscovery so the exhausted attempt's removal is observable.
-    factory.games.lock().unwrap().clear();
+    // Exhausting retries retains the game in backoff (no instant drop/restart loop) even while the
+    // game remains in the factory and in progress.
     driver.step().await.unwrap();
     assert_zk_requests(&zk, 1 + max_retries as usize);
-    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
+
+    // Additional ticks during the backoff window must not hammer the prover.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 1 + max_retries as usize);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
     assert!(tx.recorded_calls().is_empty());
 }
 
@@ -617,8 +617,7 @@ async fn test_step_invalid_game_tee_proof_succeeds() {
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
         // root_15 is correct, index 1 is bogus — invalid_index == 1
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     let l1_head = Arc::new(MockL1::success(DEFAULT_L1_HEAD, 100));
@@ -662,8 +661,7 @@ async fn test_step_nullified_tee_prover_drops_completed_nullification() {
     let (l2, factory, root_15, root_20) = base_game_mocks();
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
     let prover = succeeded_tee_prover(tee_proposal(root_20, root_15));
     let tx = default_tx_manager();
@@ -703,8 +701,7 @@ async fn test_step_tee_contract_revert_falls_back_to_zk() {
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
         // root_15 is correct, index 1 is bogus — invalid_index == 1
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     let l1_head = Arc::new(MockL1::success(DEFAULT_L1_HEAD, 100));
@@ -763,8 +760,7 @@ async fn test_step_invalid_tee_result_falls_back_to_zk_without_timeout() {
 
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     let l1_head = Arc::new(MockL1::success(DEFAULT_L1_HEAD, 100));
@@ -825,9 +821,8 @@ fn fraudulent_zk_challenge_mocks(
     let verifier = single_game_verifier(MockGameState {
         zk_prover: ZK_PROVER_ADDR,
         tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![root_15, onchain_root_at_20],
         countered_index: 2, // 1-based → challenged_index = 1
-        ..game_state(20)
+        ..game_state(20, vec![root_15, onchain_root_at_20])
     });
 
     (l2, factory, verifier)
@@ -916,9 +911,8 @@ async fn test_step_fraudulent_zk_challenge_nullifies_despite_earlier_invalid_roo
         zk_prover: ZK_PROVER_ADDR,
         tee_prover: DEFAULT_TEE_PROVER,
         // Index 0 is bogus, index 1 (challenged) is correct.
-        intermediate_output_roots: vec![BOGUS_ROOT, root_20],
         countered_index: 2, // 1-based → challenged_index = 1
-        ..game_state(20)
+        ..game_state(20, vec![BOGUS_ROOT, root_20])
     });
 
     let zk = succeeded_zk_prover();
@@ -954,8 +948,7 @@ async fn test_step_invalid_zk_proposal_initiates_zk_nullification() {
 
     let verifier = single_game_verifier(MockGameState {
         zk_prover: ZK_PROVER_ADDR,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     let zk = succeeded_zk_prover();
@@ -992,8 +985,7 @@ async fn test_step_dual_proof_invalid_tee_request_failure_falls_back_to_zk_nulli
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
         zk_prover: ZK_PROVER_ADDR,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     let zk = succeeded_zk_prover();
@@ -1027,8 +1019,7 @@ async fn test_step_dual_proof_invalid_with_tee_provider_nullifies_tee_first() {
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
         zk_prover: ZK_PROVER_ADDR,
-        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![root_15, BOGUS_ROOT])
     });
 
     let l1_head = Arc::new(MockL1::success(DEFAULT_L1_HEAD, 100));
@@ -1062,8 +1053,7 @@ async fn test_step_dual_proof_invalid_with_tee_provider_nullifies_tee_first() {
         MockGameState {
             tee_prover: Address::ZERO,
             zk_prover: ZK_PROVER_ADDR,
-            intermediate_output_roots: vec![root_15, BOGUS_ROOT],
-            ..game_state(20)
+            ..game_state(20, vec![root_15, BOGUS_ROOT])
         },
     );
     factory.games.lock().unwrap().push(factory_game(0, 1));
@@ -1100,8 +1090,7 @@ async fn test_step_checkpoint_count_mismatch_surfaces_error() {
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
         // Onchain: only 1 intermediate root (as if interval=10).
-        intermediate_output_roots: vec![BOGUS_ROOT],
-        ..game_state(20)
+        ..game_state(20, vec![BOGUS_ROOT])
     });
 
     // The mock verifier's `read_intermediate_block_interval` returns 5,
@@ -1201,6 +1190,7 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     driver.bond_manager = Some(BondManager::new(
         BondManagerConfig {
             claim_addresses: vec![claim_addr],
+            allowed_game_types: vec![0],
             l1_rpc_url: "http://localhost:8545".parse().unwrap(),
             lookback: 1000,
             discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -1238,4 +1228,128 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     let calls = tx.recorded_calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[2].to, Some(addr(2)));
+}
+
+#[tokio::test]
+async fn test_step_backoff_recovers_after_prover_recovers() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+    driver.proof_manager =
+        driver.proof_manager.with_backoff(Duration::from_millis(10), Duration::from_millis(50));
+
+    driver.step().await.unwrap();
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=max_retries {
+        driver.step().await.unwrap();
+    }
+    assert_zk_requests(&zk, 1 + max_retries as usize);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    complete_zk_proof(&zk);
+    // Probe reprove starts once backoff elapses.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 2 + max_retries as usize);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // Next tick polls the recovered proof and submits the dispute.
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_decode_error_retries_instead_of_looping() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0x01, 0x02],
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 1);
+
+    // Corrupt Succeeded payload must spend a retry and request a reprove.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 2);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
+
+    complete_zk_proof(&zk);
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_skips_unconfigured_game_types() {
+    let (l2, _, root_15, _root_20) = base_game_mocks();
+    let factory =
+        Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 99), factory_game(1, 1)]));
+    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(
+        addr(1),
+        MockGameState {
+            tee_prover: DEFAULT_TEE_PROVER,
+            ..game_state(20, vec![root_15, BOGUS_ROOT])
+        },
+    )])));
+    let zk = succeeded_zk_prover();
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        l2,
+        Arc::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    assert_eq!(verifier.status_read_count(addr(0)), 0);
+    assert!(driver.proof_manager.has_pending_proof(addr(1)));
+    assert!(!driver.proof_manager.has_pending_proof(addr(0)));
+}
+
+#[tokio::test]
+async fn test_step_rejects_unaligned_span_and_mismatched_claimed_root() {
+    let (l2, _, root_15, root_20) = finalized_game_mocks(Some(20));
+    let factory =
+        Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 1), factory_game(1, 1)]));
+    let mut mismatched = valid_tee_proposal(root_15, root_20);
+    mismatched.game_info.root_claim = BOGUS_CLAIM;
+    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+        (addr(0), MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(14, vec![]) }),
+        (addr(1), mismatched),
+    ])));
+    let mut driver = test_driver(factory, verifier, l2, default_zk_prover(), default_tx_manager());
+
+    driver.step().await.unwrap();
+
+    assert!(driver.valid_games.is_empty(), "invalid/unaligned games must never be cached as valid");
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }

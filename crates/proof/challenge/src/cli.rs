@@ -60,9 +60,16 @@ pub struct ChallengerArgs {
     #[arg(long = "anchor-state-registry-addr", env = cli_env!("ANCHOR_STATE_REGISTRY_ADDR"))]
     pub anchor_state_registry_addr: Address,
 
-    /// Game type ID for `AggregateVerifier` dispute games.
-    #[arg(long = "game-type", env = cli_env!("GAME_TYPE"))]
-    pub game_type: u32,
+    /// Comma-separated allowlist of `AggregateVerifier` game type IDs to monitor, dispute, and
+    /// claim bonds for. The first game type is also used by the anchor updater.
+    #[arg(
+        long = "game-types",
+        env = cli_env!("GAME_TYPES"),
+        value_delimiter = ',',
+        required = true,
+        num_args = 1..,
+    )]
+    pub game_types: Vec<u32>,
 
     /// Polling interval for new dispute games (e.g., "12s", "1m").
     #[arg(

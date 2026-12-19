@@ -43,6 +43,8 @@ pub struct DisputeProofManager<L2: L2Provider, P: ProofRequesterProvider> {
     ignored_game_order: VecDeque<Address>,
     max_proof_duration: Duration,
     tee_submit_retry_limit: u32,
+    initial_backoff: Duration,
+    max_backoff: Duration,
 }
 
 impl<L2: L2Provider, P: ProofRequesterProvider> std::fmt::Debug for DisputeProofManager<L2, P> {
@@ -57,6 +59,12 @@ impl<L2: L2Provider, P: ProofRequesterProvider> std::fmt::Debug for DisputeProof
 impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// Maximum number of times a failed proof job will be retried before being dropped.
     pub const MAX_PROOF_RETRIES: u32 = 3;
+
+    /// Initial exponential backoff delay after proof retries are exhausted.
+    pub const INITIAL_BACKOFF: Duration = Duration::from_secs(30);
+
+    /// Maximum exponential backoff delay cap while a game remains in progress.
+    pub const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
     /// Maximum number of terminally ignored games retained to avoid rediscovery churn.
     ///
@@ -83,7 +91,17 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             ignored_game_order: VecDeque::new(),
             max_proof_duration,
             tee_submit_retry_limit,
+            initial_backoff: Self::INITIAL_BACKOFF,
+            max_backoff: Self::MAX_BACKOFF,
         }
+    }
+
+    /// Overrides the initial and maximum exponential backoff durations for exhausted proof retries.
+    #[must_use]
+    pub const fn with_backoff(mut self, initial_backoff: Duration, max_backoff: Duration) -> Self {
+        self.initial_backoff = initial_backoff;
+        self.max_backoff = max_backoff;
+        self
     }
 
     /// Returns whether a game is terminally ignored.
@@ -328,6 +346,8 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             max_proof_duration: self.max_proof_duration,
             tee_submit_retry_limit: self.tee_submit_retry_limit,
             max_proof_retries: Self::MAX_PROOF_RETRIES,
+            initial_backoff: self.initial_backoff,
+            max_backoff: self.max_backoff,
         }
     }
 
@@ -570,17 +590,35 @@ mod tests {
             );
             assert_eq!(errors[0].fields["game"], game.to_string());
             assert_eq!(errors[0].fields["invalid_index"], "7");
-            let count =
-                snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
-                    if key.kind() == MetricKind::Counter
-                        && key.key().name() == "base_challenger.zk_invalid_proof_total"
-                        && let DebugValue::Counter(count) = value
-                    {
-                        return Some(count);
-                    }
-                    None
-                });
+            let snapshot = snapshotter.snapshot().into_vec();
+            let count = snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.zk_invalid_proof_total"
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            });
             assert_eq!(count, Some(1), "ZK InvalidProof must increment its counter once");
+            let ignored_count = snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.dispute_game_ignored_total"
+                    && key.key().labels().any(|label| {
+                        label.key() == "reason"
+                            && label.value() == ChallengerMetrics::IGNORE_REASON_INVALID_PROOF
+                    })
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            });
+            assert_eq!(
+                ignored_count,
+                Some(1),
+                "ZK InvalidProof must increment dispute_game_ignored_total with invalid_proof reason",
+            );
         }
 
         #[test]
@@ -679,6 +717,72 @@ mod tests {
                     });
                 assert_eq!(count, Some(1), "{expected_reason}");
             }
+
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    let mut manager = TestManager::new(
+                        OutputValidator::new(Arc::new(MockL2Provider::default())),
+                        Arc::new(MockZkProofProvider {
+                            state: Mutex::new(MockZkProofState {
+                                proof_status: ProofStatus::Succeeded,
+                                proof: vec![0x01, 0x02, 0x03],
+                                ..Default::default()
+                            }),
+                        }),
+                        Arc::new(MockL1::failure("unused")),
+                        Arc::new(MockAggregateVerifier::new(HashMap::from([(
+                            addr(0),
+                            MockGameState { tee_prover: addr(1), ..Default::default() },
+                        )]))),
+                        Duration::from_secs(3600),
+                        3,
+                    );
+                    manager.attempts.insert(
+                        addr(0),
+                        DisputeAttempt::awaiting_zk(
+                            "session".to_owned(),
+                            DisputeTarget { invalid_index: 0, expected_root },
+                            SnarkPlonkProofRequest {
+                                proof: ZkProofRequest {
+                                    start_block_number: 0,
+                                    number_of_blocks_to_prove: 1,
+                                    sequence_window: None,
+                                    l1_head: None,
+                                    schedule_l2_block_number: None,
+                                    intermediate_block_interval: NonZeroU64::MIN,
+                                    zk_vm: ZkVm::Sp1,
+                                    zk_backend: ZkBackend::Cluster,
+                                },
+                                prover_address: Address::ZERO,
+                            },
+                            DisputeIntent::Challenge,
+                            manager.attempt_limits(),
+                            Instant::now(),
+                        ),
+                    );
+                    let submitter = ChallengeSubmitter::new(MockTxManager::with_responses(vec![]));
+                    manager.poll_pending_proofs(&submitter).await;
+                });
+            });
+            let decode_count =
+                snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+                    if key.kind() == MetricKind::Counter
+                        && key.key().name() == "base_challenger.proof_session_failures_total"
+                        && key.key().labels().any(|label| {
+                            label.key() == "reason"
+                                && label.value() == ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
+                        })
+                        && let DebugValue::Counter(count) = value
+                    {
+                        return Some(count);
+                    }
+                    None
+                });
+            assert_eq!(decode_count, Some(1), "zk_decode_failed");
         }
     }
 }
