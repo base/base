@@ -33,6 +33,7 @@ pub struct DeadlineInspector {
     deadline: Option<Instant>,
     stop_signal: Option<Arc<AtomicBool>>,
     interrupted: bool,
+    interrupted_flag: Arc<AtomicBool>,
 }
 
 impl DeadlineInspector {
@@ -47,6 +48,7 @@ impl DeadlineInspector {
             deadline: None,
             stop_signal: None,
             interrupted: false,
+            interrupted_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -63,6 +65,7 @@ impl DeadlineInspector {
     /// is `false`, no deadline is armed (an attached stop signal remains active).
     pub fn arm(&mut self, limits: LookaheadLimits) {
         self.interrupted = false;
+        self.interrupted_flag.store(false, Ordering::Relaxed);
         self.steps_until_check = self.check_interval_steps - 1;
         self.deadline = if limits.interruptible {
             limits.deadline.and_then(|d| Instant::now().checked_add(d))
@@ -72,15 +75,17 @@ impl DeadlineInspector {
     }
 
     /// Arms the inspector with an explicit monotonic deadline instant.
-    pub const fn arm_at(&mut self, deadline: Instant) {
+    pub fn arm_at(&mut self, deadline: Instant) {
         self.interrupted = false;
+        self.interrupted_flag.store(false, Ordering::Relaxed);
         self.steps_until_check = self.check_interval_steps - 1;
         self.deadline = Some(deadline);
     }
 
     /// Disarms the deadline and resets the interruption flag and step counter.
-    pub const fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.interrupted = false;
+        self.interrupted_flag.store(false, Ordering::Relaxed);
         self.steps_until_check = self.check_interval_steps - 1;
         self.deadline = None;
     }
@@ -95,6 +100,11 @@ impl DeadlineInspector {
         self.interrupted
     }
 
+    /// Returns a shared handle that becomes `true` when the inspector interrupts execution.
+    pub fn interrupted_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupted_flag)
+    }
+
     /// Returns the configured step interval between clock checks.
     pub const fn check_interval_steps(&self) -> u32 {
         self.check_interval_steps
@@ -106,10 +116,12 @@ impl DeadlineInspector {
         }
         if self.stop_signal.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             self.interrupted = true;
+            self.interrupted_flag.store(true, Ordering::Relaxed);
             return true;
         }
         if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             self.interrupted = true;
+            self.interrupted_flag.store(true, Ordering::Relaxed);
             return true;
         }
         false

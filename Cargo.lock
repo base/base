@@ -4495,9 +4495,17 @@ dependencies = [
 name = "base-execution-lookahead"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-evm",
  "alloy-primitives",
  "criterion",
+ "crossbeam-channel",
  "mockall",
+ "reth-ethereum-primitives",
+ "reth-evm",
+ "reth-primitives-traits",
+ "reth-storage-api",
+ "reth-trie-common",
  "revm",
  "thiserror 2.0.21",
 ]
