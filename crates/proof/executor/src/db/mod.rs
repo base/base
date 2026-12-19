@@ -1,18 +1,25 @@
-//! This module contains an implementation of an in-memory Trie DB for [`revm`], that allows for
+//! This module contains an implementation of an in-memory Trie DB for EVM2, that allows for
 //! incremental updates through fetching node preimages on the fly during execution.
 
 use alloc::{string::ToString, vec::Vec};
 
 use alloy_consensus::{EMPTY_ROOT_HASH, Header, Sealed};
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{
+    Address, B256, U256, keccak256,
+    map::{HashMap, hash_map::Entry},
+};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_trie::{Nibbles, TrieAccount};
 use base_proof_mpt::{TrieHinter, TrieNode, TrieNodeError};
-use revm::{
-    Database,
-    database::{BundleState, states::StorageSlot},
-    primitives::{BLOCK_HASH_HISTORY, HashMap},
-    state::{AccountInfo, Bytecode},
+use evm2::{
+    AccountInfo, BlockStateAccumulator,
+    block::{
+        BundleState,
+        bundle_state::{AccountStatus, BundleAccount, StorageSlot},
+    },
+    bytecode::Bytecode,
+    constants::BLOCK_HASH_HISTORY,
+    evm::Database,
 };
 
 use crate::errors::{TrieDBError, TrieDBResult};
@@ -27,10 +34,10 @@ pub use traits::{NoopTrieDBProvider, TrieDBProvider};
 /// (`F` generic). This allows for data to be fetched in a verifiable manner given an initial
 /// trusted state root as it is needed during execution.
 ///
-/// The [`TrieDB`] is intended to be wrapped by a [`State`], which is then used by [`revm`] to
+/// The [`TrieDB`] is intended to be wrapped by a [`State`], which is then used by EVM2 to
 /// capture state transitions during block execution.
 ///
-/// [`State`]: revm::database::State
+/// [`State`]: evm2::evm::State
 #[derive(Debug, Clone)]
 pub struct TrieDB<F, H>
 where
@@ -82,6 +89,66 @@ where
     /// - `parent_block_header`: The parent block header of the current block.
     pub fn set_parent_block_header(&mut self, parent_block_header: Sealed<Header>) {
         self.parent_block_header = parent_block_header;
+    }
+
+    /// Materializes the changes needed to reconstruct the trie. EVM2 emits storage-only
+    /// changes separately, without repeating unchanged account metadata.
+    pub fn bundle(&mut self, changes: &BlockStateAccumulator) -> TrieDBResult<BundleState> {
+        let mut bundle = BundleState::default();
+        for (address, delta) in changes.accounts() {
+            let status = if delta.current.is_none() {
+                AccountStatus::Destroyed
+            } else {
+                AccountStatus::Changed
+            };
+            bundle.state.insert(
+                address,
+                BundleAccount::new(
+                    delta.original.clone(),
+                    delta.current.clone(),
+                    Default::default(),
+                    status,
+                ),
+            );
+        }
+        for address in changes.storage_wipes() {
+            match bundle.state.entry(address) {
+                Entry::Occupied(mut entry) => {
+                    if entry.get().info.is_some() {
+                        entry.get_mut().status = AccountStatus::DestroyedChanged;
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    if let Some(info) = self.get_account(&address)? {
+                        entry.insert(BundleAccount::new(
+                            Some(info.clone()),
+                            Some(info),
+                            Default::default(),
+                            AccountStatus::DestroyedChanged,
+                        ));
+                    }
+                }
+            }
+        }
+        for (key, delta) in changes.storage() {
+            let account = match bundle.state.entry(key.address()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let info =
+                        self.get_account(&key.address())?.ok_or(TrieDBError::MissingAccountInfo)?;
+                    entry.insert(BundleAccount::new(
+                        Some(info.clone()),
+                        Some(info),
+                        Default::default(),
+                        AccountStatus::Changed,
+                    ))
+                }
+            };
+            // A wipe must reinsert even a value that matches the pre-block value.
+            let original = if account.was_destroyed() { U256::ZERO } else { delta.original };
+            account.storage.insert(key.key(), StorageSlot::new_changed(original, delta.current));
+        }
+        Ok(bundle)
     }
 
     /// Applies a [`BundleState`] changeset to the [`TrieNode`] and recomputes the state root hash.
@@ -261,7 +328,7 @@ where
 {
     type Error = TrieDBError;
 
-    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+    fn get_account(&mut self, &address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
         // Fetch the account from the trie.
         let Some(trie_account) =
             self.get_trie_account(&address, self.parent_block_header.number)?
@@ -271,35 +338,41 @@ where
         };
 
         // Insert the account's storage root into the cache.
-        self.storage_roots.insert(address, TrieNode::new_blinded(trie_account.storage_root));
+        self.storage_roots
+            .entry(address)
+            .or_insert_with(|| TrieNode::new_blinded(trie_account.storage_root));
 
         // Return a partial DB account. The storage and code are not loaded out-right, and are
-        // loaded optimistically in the `Database` + `DatabaseRef` trait implementations.
+        // loaded optimistically in the `Database` trait implementation.
         Ok(Some(AccountInfo {
             balance: trie_account.balance,
             nonce: trie_account.nonce,
             code_hash: trie_account.code_hash,
             code: None,
-            account_id: None,
+            ..Default::default()
         }))
     }
 
-    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+    fn get_code_by_hash(&mut self, &code_hash: &B256) -> Result<Bytecode, Self::Error> {
         self.fetcher
             .bytecode_by_hash(code_hash)
-            .map(Bytecode::new_raw)
+            .map(Bytecode::from_stored)
             .map_err(|e| TrieDBError::Provider(e.to_string()))
     }
 
-    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+    fn get_storage(&mut self, &address: &Address, &index: &U256) -> Result<U256, Self::Error> {
+        // EVM2 may request storage without first requesting the account.
+        if !self.storage_roots.contains_key(&address) && self.get_account(&address)?.is_none() {
+            return Ok(U256::ZERO);
+        }
         // Send a hint to the host to fetch the storage proof.
         self.hinter
             .hint_storage_proof(address, index, self.parent_block_header.number)
             .map_err(|e| TrieDBError::Provider(e.to_string()))?;
 
         // Fetch the account's storage root from the cache. If storage is being accessed, the
-        // account should have been loaded into the cache by the `basic` method. If the account was
-        // non-existing, the storage root will not be present.
+        // account should have been loaded into the cache by the `get_account` method. If the
+        // account was non-existing, the storage root will not be present.
         match self.storage_roots.get_mut(&address) {
             None => {
                 // If the storage root for the account does not exist, return zero.
@@ -324,7 +397,8 @@ where
         }
     }
 
-    fn block_hash(&mut self, block_number: u64) -> Result<B256, Self::Error> {
+    fn get_block_hash(&mut self, number: &U256) -> Result<B256, Self::Error> {
+        let block_number = number.saturating_to::<u64>();
         // Copy the current header
         let mut header = self.parent_block_header.inner().clone();
 
@@ -350,9 +424,12 @@ where
 #[cfg(test)]
 mod tests {
     use alloy_consensus::Sealable;
-    use alloy_primitives::{U256, b256};
+    use alloy_primitives::{
+        U256, b256,
+        map::{AddressMap, U256Map},
+    };
     use base_proof_mpt::NoopTrieHinter;
-    use revm::database::{AccountStatus, BundleAccount, states::StorageSlot as RvmStorageSlot};
+    use evm2::evm::{AccountChangeRef, StateChangeSink, StorageChange};
 
     use super::*;
 
@@ -372,7 +449,7 @@ mod tests {
         let mut db = new_test_db();
         db.parent_block_header = Header { number: 10, ..Default::default() }.seal_slow();
         let block_number = 11;
-        let block_hash = db.block_hash(block_number).unwrap();
+        let block_hash = db.get_block_hash(&U256::from(block_number)).unwrap();
         assert_eq!(block_hash, B256::default());
     }
 
@@ -382,7 +459,7 @@ mod tests {
         db.parent_block_header =
             Header { number: BLOCK_HASH_HISTORY + 10, ..Default::default() }.seal_slow();
         let block_number = 0;
-        let block_hash = db.block_hash(block_number).unwrap();
+        let block_hash = db.get_block_hash(&U256::from(block_number)).unwrap();
         assert_eq!(block_hash, B256::default());
     }
 
@@ -391,7 +468,7 @@ mod tests {
         let mut db = new_test_db();
         db.parent_block_header = Header { number: 10, ..Default::default() }.seal_slow();
         let block_number = 5;
-        let block_hash = db.block_hash(block_number).unwrap();
+        let block_hash = db.get_block_hash(&U256::from(block_number)).unwrap();
         assert_eq!(
             block_hash,
             b256!("78dec18c6d7da925bbe773c315653cdc70f6444ed6c1de9ac30bdb36cff74c3b")
@@ -399,7 +476,7 @@ mod tests {
     }
 
     fn bundle_with_account(address: Address, account: BundleAccount) -> BundleState {
-        let mut state = revm::primitives::HashMap::default();
+        let mut state = AddressMap::default();
         state.insert(address, account);
         BundleState { state, ..Default::default() }
     }
@@ -416,8 +493,35 @@ mod tests {
         db.state_root(&bundle_with_account(address, account)).unwrap();
     }
 
+    #[test]
+    fn storage_only_changes_preserve_account_and_reinsert_wiped_slots() {
+        let mut db = new_test_db();
+        let address = Address::repeat_byte(0x09);
+        insert_account(&mut db, address);
+        let mut changes = BlockStateAccumulator::new();
+        StateChangeSink::storage(
+            &mut changes,
+            StorageChange { address, key: U256::ONE, original: U256::ZERO, current: U256::ONE },
+        )
+        .unwrap();
+        let bundle = db.bundle(&changes).unwrap();
+        let root = db.state_root(&bundle).unwrap();
+        assert_eq!(db.get_storage(&address, &U256::ONE).unwrap(), U256::ONE);
+        assert_eq!(db.get_account(&address).unwrap().unwrap().balance, U256::from(100));
+
+        let mut changes = BlockStateAccumulator::new();
+        changes.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut changes,
+            StorageChange { address, key: U256::ONE, original: U256::ONE, current: U256::ONE },
+        )
+        .unwrap();
+        let bundle = db.bundle(&changes).unwrap();
+        assert_eq!(db.state_root(&bundle).unwrap(), root);
+    }
+
     // A destroyed account (info = None) that already lived in the parent trie must be
-    // removed from the state root for every revm status that maps to "account is gone".
+    // removed from the state root for every account status that maps to "account is gone".
     #[test]
     fn test_destroyed_accounts_removed_from_trie() {
         for status in [AccountStatus::Destroyed, AccountStatus::DestroyedAgain] {
@@ -474,9 +578,9 @@ mod tests {
         insert_account(&mut db, address);
 
         // Re-create the account with one new storage slot.
-        let mut storage = revm::primitives::HashMap::default();
+        let mut storage = U256Map::default();
         let slot_key = U256::from(1u64);
-        storage.insert(slot_key, RvmStorageSlot::new_changed(U256::ZERO, U256::from(42u64)));
+        storage.insert(slot_key, StorageSlot::new_changed(U256::ZERO, U256::from(42u64)));
         let new_info =
             AccountInfo { balance: U256::from(1_000_000_000_000_000_000u64), ..Default::default() };
         let root = db
@@ -531,8 +635,8 @@ mod tests {
         let address = Address::repeat_byte(0x08);
         insert_account(&mut db, address);
 
-        let mut storage = revm::primitives::HashMap::default();
-        storage.insert(U256::from(1u64), RvmStorageSlot::new_changed(U256::from(5u64), U256::ZERO));
+        let mut storage = U256Map::default();
+        storage.insert(U256::from(1u64), StorageSlot::new_changed(U256::from(5u64), U256::ZERO));
         let new_info =
             AccountInfo { balance: U256::from(1_000_000_000_000_000_000u64), ..Default::default() };
         let root = db
@@ -554,7 +658,7 @@ mod tests {
 
     // A destroyed account whose address was never written to the parent trie (e.g.
     // CREATE+SELFDESTRUCT within a single block) must not abort state_root when the
-    // delete is a no-op, for every revm status that maps to "account is gone".
+    // delete is a no-op, for every account status that maps to "account is gone".
     #[test]
     fn test_destroyed_accounts_never_in_trie() {
         for status in [AccountStatus::Destroyed, AccountStatus::DestroyedAgain] {
@@ -569,5 +673,117 @@ mod tests {
                 .unwrap();
             assert_eq!(root, EMPTY_ROOT_HASH, "fresh {status:?} account must not appear in trie");
         }
+    }
+
+    #[test]
+    fn test_bundle_create_and_selfdestruct_never_in_trie() {
+        let address = Address::repeat_byte(0x07);
+        let slot = U256::from(1);
+
+        // Same-transaction CREATE + SSTORE + SELFDESTRUCT emits storage_wipe, storage, then
+        // account(None -> None) in AccountChanges::visit order.
+        let mut same_tx = BlockStateAccumulator::new();
+        same_tx.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut same_tx,
+            StorageChange { address, key: slot, original: U256::ZERO, current: U256::from(5) },
+        )
+        .unwrap();
+        same_tx
+            .account(AccountChangeRef {
+                address,
+                original: None,
+                current: None,
+                created: true,
+                selfdestructed: true,
+            })
+            .unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&same_tx).unwrap();
+        assert!(bundle.state.is_empty());
+        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
+
+        // Cross-transaction CREATE + SSTORE in tx1 followed by SELFDESTRUCT in tx2.
+        let info = AccountInfo { nonce: 1, ..Default::default() };
+        let mut cross_tx = BlockStateAccumulator::new();
+        cross_tx.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut cross_tx,
+            StorageChange { address, key: slot, original: U256::ZERO, current: U256::from(5) },
+        )
+        .unwrap();
+        cross_tx
+            .account(AccountChangeRef {
+                address,
+                original: None,
+                current: Some(&info),
+                created: true,
+                selfdestructed: false,
+            })
+            .unwrap();
+        cross_tx.storage_wipe(address).unwrap();
+        cross_tx
+            .account(AccountChangeRef {
+                address,
+                original: Some(&info),
+                current: None,
+                created: false,
+                selfdestructed: true,
+            })
+            .unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&cross_tx).unwrap();
+        assert!(bundle.state.is_empty());
+        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
+    }
+
+    #[test]
+    fn test_bundle_skips_orphan_storage_wipe_for_absent_account() {
+        let address = Address::repeat_byte(0x0a);
+        let mut acc = BlockStateAccumulator::new();
+        acc.storage_wipe(address).unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&acc).unwrap();
+        assert!(bundle.state.is_empty());
+        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
+    }
+
+    #[test]
+    fn test_get_code_by_hash_accepts_non_designator_ef01_bytecode() {
+        #[derive(Debug)]
+        struct FixedCodeProvider(alloy_primitives::Bytes);
+
+        impl base_proof_mpt::TrieProvider for FixedCodeProvider {
+            type Error = TrieDBError;
+
+            fn trie_node_by_hash(&self, _key: B256) -> Result<TrieNode, Self::Error> {
+                Ok(TrieNode::Empty)
+            }
+        }
+
+        impl TrieDBProvider for FixedCodeProvider {
+            fn bytecode_by_hash(
+                &self,
+                _hash: B256,
+            ) -> Result<alloy_primitives::Bytes, Self::Error> {
+                Ok(self.0.clone())
+            }
+
+            fn header_by_hash(&self, _hash: B256) -> Result<Header, Self::Error> {
+                Ok(Header::default())
+            }
+        }
+
+        let raw = alloy_primitives::Bytes::from_static(&[0xef, 0x01, 0x00, 0x60, 0x01]);
+        let mut db = TrieDB::new(
+            Header::default().seal_slow(),
+            FixedCodeProvider(raw.clone()),
+            NoopTrieHinter,
+        );
+        let bytecode = db.get_code_by_hash(&B256::ZERO).unwrap();
+        assert_eq!(bytecode.original_bytes(), raw);
     }
 }

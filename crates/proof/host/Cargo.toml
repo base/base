@@ -15,7 +15,8 @@ base-protocol.workspace = true
 base-common-chains.workspace = true
 base-common-consensus.workspace = true
 base-proof-mpt.workspace = true
-base-common-evm.workspace = true
+base-common-evm2.workspace = true
+base-proof-executor.workspace = true
 base-optimism-rpc.workspace = true
 base-common-network.workspace = true
 base-consensus-providers.workspace = true
@@ -62,7 +63,7 @@ base-proof-primitives = { workspace = true, features = ["test-utils"] }
 
 [features]
 metrics = [
-	"base-common-evm/metrics",
+	"base-common-evm2/metrics",
 	"base-consensus-providers/metrics",
 	"base-metrics/metrics",
 	"dep:metrics",
