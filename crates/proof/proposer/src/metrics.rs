@@ -67,9 +67,6 @@ base_metrics::define_metrics! {
     #[describe("Total output root mismatches detected at submit time")]
     root_mismatch_total: counter,
 
-    #[describe("Total inline submit attempts that exceeded the submit timeout")]
-    submit_timeouts_total: counter,
-
     #[describe("Time for one pipeline tick (seconds)")]
     tick_duration_seconds: histogram,
 

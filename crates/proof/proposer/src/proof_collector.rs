@@ -1,6 +1,6 @@
 //! Polls and submits prover-service proofs for proposer TEE checkpoints.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use alloy_primitives::Address;
 use base_proof_rpc::RollupProvider;
@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     IntervalResolver, Metrics, ProofSubmitter, ProposalOutcome, ProposerError,
-    ProposerProofAdapter, RecoveredState, SubmitAction, TeeSessionKey,
+    ProposerProofAdapter, RecoveredState, SubmitAction, SubmitSuccess, TeeSessionKey,
 };
 
 /// Outcome of a single proof submission attempt inside [`ProofCollector`].
@@ -30,7 +30,7 @@ pub enum SubmitOutcome {
     /// Proof submission or cleanup failed with a retryable error; back off
     /// before retrying.
     Failed,
-    /// No submission took place (e.g. cancelled); wait for the next poll.
+    /// No cursor advance occurred (e.g. cancelled before send or post-send lookup); wait for the next poll.
     Idle,
 }
 
@@ -65,7 +65,6 @@ where
     rollup_client: Arc<R>,
     submitter: ProofSubmitter,
     intervals: Arc<IntervalResolver>,
-    submit_timeout: Option<Duration>,
     proposer_address: Address,
 }
 
@@ -75,7 +74,6 @@ where
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProofCollector")
-            .field("submit_timeout", &self.submit_timeout)
             .field("proposer_address", &self.proposer_address)
             .finish_non_exhaustive()
     }
@@ -91,17 +89,9 @@ where
         rollup_client: Arc<R>,
         submitter: ProofSubmitter,
         intervals: Arc<IntervalResolver>,
-        submit_timeout: Option<Duration>,
         proposer_address: Address,
     ) -> Self {
-        Self {
-            proof_requester,
-            rollup_client,
-            submitter,
-            intervals,
-            submit_timeout,
-            proposer_address,
-        }
+        Self { proof_requester, rollup_client, submitter, intervals, proposer_address }
     }
 
     /// Runs one collector tick.
@@ -137,7 +127,13 @@ where
             // Resolved per target: the interval changes at the Denim activation
             // block, so the cursor's own starting block picks the cadence.
             let starting_block = current.l2_block_number;
-            let target = match self.intervals.next_target(starting_block, finalized_head).await {
+            let Some(next_target) = cancel
+                .run_until_cancelled(self.intervals.next_target(starting_block, finalized_head))
+                .await
+            else {
+                break CollectorOutcome::Idle;
+            };
+            let target = match next_target {
                 Ok(Some(target)) => target,
                 Ok(None) => {
                     debug!(
@@ -159,8 +155,9 @@ where
             };
             let target_block = target.block;
 
-            let Some(claimed_l2_output_root) =
-                target.canonical_output_root(self.rollup_client.as_ref()).await
+            let Some(Some(claimed_l2_output_root)) = cancel
+                .run_until_cancelled(target.canonical_output_root(self.rollup_client.as_ref()))
+                .await
             else {
                 break CollectorOutcome::Idle;
             };
@@ -171,14 +168,18 @@ where
                 proposer: self.proposer_address,
                 intermediate_block_interval: target.intervals.intermediate_block_interval,
             });
-            let proof = match Self::poll_proof(
-                self.proof_requester.as_ref(),
-                target_block,
-                &session_id,
-                target_block <= dispatched_through,
-            )
-            .await
-            {
+            let Some(polled) = cancel
+                .run_until_cancelled(Self::poll_proof(
+                    self.proof_requester.as_ref(),
+                    target_block,
+                    &session_id,
+                    target_block <= dispatched_through,
+                ))
+                .await
+            else {
+                break CollectorOutcome::Idle;
+            };
+            let proof = match polled {
                 Ok(Some(proof)) => proof,
                 Ok(None) => break CollectorOutcome::Idle,
                 Err(error) => {
@@ -188,10 +189,13 @@ where
                         error = %error,
                         "Deleting proof request after proof collection failure"
                     );
-                    break if self.delete_proof_request(&session_id, target_block).await {
-                        CollectorOutcome::Restart
-                    } else {
-                        CollectorOutcome::Backoff
+                    break match cancel
+                        .run_until_cancelled(self.delete_proof_request(&session_id, target_block))
+                        .await
+                    {
+                        Some(true) => CollectorOutcome::Restart,
+                        Some(false) => CollectorOutcome::Backoff,
+                        None => CollectorOutcome::Idle,
                     };
                 }
             };
@@ -365,61 +369,58 @@ where
         let tee_signer = proof.tee_signer;
 
         let mut submit_timer = base_metrics::timed!(Metrics::proposal_total_duration_seconds());
-        let result = match cancel
-            .run_until_cancelled(async {
-                let submit = self.submitter.submit(
-                    &proof.aggregate_proposal,
-                    &proof.intermediate_roots,
-                    starting_block,
-                    target_block,
-                    parent_address,
-                );
-                match self.submit_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, submit).await,
-                    None => Ok(submit.await),
-                }
-            })
-            .await
-        {
-            Some(Ok(result)) => result,
-            Some(Err(_)) => {
-                submit_timer.disarm();
-                Metrics::submit_timeouts_total().increment(1);
-                warn!(
-                    target_block,
-                    timeout_secs = ?self.submit_timeout.map(|timeout| timeout.as_secs()),
-                    "Submit timed out"
-                );
-                return SubmitOutcome::Restart;
-            }
-            None => {
-                submit_timer.disarm();
-                warn!(target_block, "Submit cancelled");
-                return SubmitOutcome::Idle;
-            }
-        };
+        let result = self
+            .submitter
+            .submit(
+                &proof.aggregate_proposal,
+                &proof.intermediate_roots,
+                starting_block,
+                target_block,
+                parent_address,
+                cancel,
+            )
+            .await;
 
         if result.is_err() {
             submit_timer.disarm();
         }
 
         match result {
-            Ok((next, ProposalOutcome::DryRun)) => {
+            Ok(SubmitSuccess::Advanced(next, ProposalOutcome::DryRun)) => {
                 submit_timer.disarm();
                 info!(target_block, "Dry-run proof validated; skipping submission");
                 SubmitOutcome::Advanced(next, ProposalOutcome::DryRun)
             }
-            Ok((next, ProposalOutcome::Submitted)) => {
+            Ok(SubmitSuccess::Advanced(next, ProposalOutcome::Submitted)) => {
                 drop(submit_timer);
                 info!(target_block, "Submission successful");
                 Metrics::last_proposed_block().set(target_block as f64);
                 SubmitOutcome::Advanced(next, ProposalOutcome::Submitted)
             }
+            Ok(SubmitSuccess::Submitted) => {
+                drop(submit_timer);
+                info!(target_block, "Submission successful");
+                Metrics::last_proposed_block().set(target_block as f64);
+                SubmitOutcome::Idle
+            }
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
                 warn!(target_block, "Output root mismatch at submit time");
-                self.delete_proof_request(session_id, target_block).await;
+                if cancel.is_cancelled() {
+                    return SubmitOutcome::Idle;
+                }
+                if cancel
+                    .run_until_cancelled(self.delete_proof_request(session_id, target_block))
+                    .await
+                    .is_none()
+                {
+                    return SubmitOutcome::Idle;
+                }
                 SubmitOutcome::Restart
+            }
+            Err(SubmitAction::Cancelled) => {
+                info!(target_block, "Submit cancelled");
+                SubmitOutcome::Idle
             }
             Err(SubmitAction::GameAlreadyExists) => {
                 info!(target_block, "Game already exists onchain");
@@ -437,6 +438,14 @@ where
             }
             Err(SubmitAction::Discard(error)) => {
                 Metrics::errors_total(error.metric_label()).increment(1);
+                if cancel.is_cancelled() {
+                    warn!(
+                        target_block,
+                        error = %error,
+                        "Submission discarded during cancellation, skipping proof request deletion"
+                    );
+                    return SubmitOutcome::Idle;
+                }
                 warn!(
                     target_block,
                     error = %error,
@@ -525,7 +534,7 @@ where
 mod tests {
     use std::{
         num::{NonZeroU64, NonZeroUsize},
-        sync::Arc,
+        sync::{Arc, atomic::Ordering},
     };
 
     use alloy_primitives::{Address, B256};
@@ -546,9 +555,9 @@ mod tests {
     use crate::{
         DriverConfig, DryRunProposer, OutputProposer,
         test_utils::{
-            MockAggregateVerifier, MockDisputeGameFactory, MockOutputProposer, MockProofRequester,
-            MockRollupClient, test_fixed_interval_resolver, test_proof_request, test_proposal,
-            test_sync_status,
+            BlockingOutputProposer, MockAggregateVerifier, MockDisputeGameFactory,
+            MockOutputProposer, MockProofRequester, MockRollupClient, test_fixed_interval_resolver,
+            test_proof_request, test_proposal, test_sync_status,
         },
     };
 
@@ -600,14 +609,7 @@ mod tests {
             &DriverConfig { recovery_scan_concurrency: NonZeroUsize::MIN, ..Default::default() },
         );
 
-        ProofCollector::new(
-            proof_requester,
-            rollup_client,
-            submitter,
-            intervals,
-            Some(std::time::Duration::from_secs(60)),
-            Address::ZERO,
-        )
+        ProofCollector::new(proof_requester, rollup_client, submitter, intervals, Address::ZERO)
     }
 
     #[tokio::test]
@@ -1028,7 +1030,6 @@ mod tests {
             rollup,
             submitter,
             intervals,
-            Some(std::time::Duration::from_secs(60)),
             Address::ZERO,
         );
 
@@ -1084,7 +1085,6 @@ mod tests {
                     rollup,
                     submitter,
                     intervals,
-                    Some(std::time::Duration::from_secs(60)),
                     Address::ZERO,
                 );
 
@@ -1115,6 +1115,115 @@ mod tests {
                 ) => samples.is_empty(),
                 _ => true,
             }
+        }));
+    }
+
+    #[tokio::test]
+    async fn tick_lets_in_flight_submit_finish_on_cancel() {
+        let requester = Arc::new(MockProofRequester::default());
+        let target_block = 200;
+        let claimed_root = B256::repeat_byte(target_block as u8);
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: claimed_root,
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("test setup should dispatch root session");
+
+        let proposer = Arc::new(BlockingOutputProposer::default());
+        let collector = make_collector(
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            rollup_client(target_block, Some(claimed_root)),
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+        );
+        let cancel = CancellationToken::new();
+        let entered = proposer.entered.notified();
+        let mut current = recovered(100);
+
+        let tick_task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                let tick = collector.tick(&mut current, target_block, target_block, &cancel).await;
+                (tick, current)
+            }
+        });
+
+        entered.await;
+        cancel.cancel();
+        tokio::task::yield_now().await;
+        assert!(!tick_task.is_finished(), "collector must wait for in-flight L1 tx to settle");
+
+        proposer.release.notify_one();
+        let (tick, _) = tick_task.await.expect("collector task should not panic");
+        assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(tick.outcome, CollectorOutcome::Idle);
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn tick_records_metrics_when_in_flight_create_lands_after_cancel() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let target_block = 200;
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let requester = Arc::new(MockProofRequester::default());
+                let claimed_root = B256::repeat_byte(target_block as u8);
+                let proof_request = ProofRequest {
+                    claimed_l2_output_root: claimed_root,
+                    claimed_l2_block_number: target_block,
+                    l1_head_number: 1000,
+                    ..test_proof_request()
+                };
+                requester
+                    .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(
+                        proof_request,
+                    ))
+                    .await
+                    .expect("test setup should dispatch root session");
+
+                let proposer = Arc::new(BlockingOutputProposer::default());
+                let collector = make_collector(
+                    Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+                    rollup_client(target_block, Some(claimed_root)),
+                    Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+                );
+                let cancel = CancellationToken::new();
+                let entered = proposer.entered.notified();
+                let mut current = recovered(100);
+
+                let tick_task = tokio::spawn({
+                    let cancel = cancel.clone();
+                    async move {
+                        collector.tick(&mut current, target_block, target_block, &cancel).await
+                    }
+                });
+
+                entered.await;
+                cancel.cancel();
+                proposer.release.notify_one();
+                let tick = tick_task.await.expect("collector task should not panic");
+                assert_eq!(tick.outcome, CollectorOutcome::Idle);
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Gauge
+                && ck.key().name() == "base_proposer.last_proposed_block"
+                && matches!(value, DebugValue::Gauge(v) if (v.into_inner() - target_block as f64).abs() < f64::EPSILON)
+        }));
+        assert!(snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Histogram
+                && ck.key().name() == "base_proposer.proposal_total_duration_seconds"
+                && matches!(value, DebugValue::Histogram(samples) if samples.len() == 1)
         }));
     }
 }
