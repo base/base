@@ -1,12 +1,13 @@
 //! Base block executor for EVM2.
 
+use alloc::vec::Vec;
+
 use alloy_consensus::{Eip658Value, Receipt, Transaction, transaction::Recovered};
 use alloy_eips::{Encodable2718, eip2718::Typed2718};
 use alloy_primitives::{Address, B256, Bytes};
 use base_common_consensus::{BASE_TX_TYPE_ID, BaseReceipt, DepositReceipt, TxBaseReceipt};
 use base_common_flz::flz_compress_len;
 use base_common_genesis::BaseFeature;
-use base_execution_base_tx::TxBaseError;
 use evm2::{
     BlockStateAccumulator, Evm, EvmFeatures, PendingState, SpecId, TxResultWithState,
     evm::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, SystemTx},
@@ -17,6 +18,18 @@ use crate::{
     BaseBlockState, BaseEvmTypes, BaseForkActivations, BaseTime, Canyon, Everest, IntrinsicGas,
     L1Block, TxBaseEnv, transaction::BaseTxEnvelope,
 };
+
+/// Error returned when a read-only Base transaction simulation is passed to block execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseTxSimulationInBlock;
+
+impl core::fmt::Display for BaseTxSimulationInBlock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Base transaction simulation in block execution")
+    }
+}
+
+impl core::error::Error for BaseTxSimulationInBlock {}
 
 /// Error returned when a block's cumulative gas used would overflow `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,9 +380,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         // A block includes what it executes, so it must never run an unverified read-only
         // Base transaction simulation, which skips signature checks and fee settlement.
         if tx.as_base_tx().is_some_and(|tx| tx.simulation.is_some()) {
-            return Err(HandlerError::external(TxBaseError::invalid(
-                "Base transaction simulation in block execution",
-            )));
+            return Err(HandlerError::external(BaseTxSimulationInBlock));
         }
         let mut da_fallback = Some(da_fallback);
         let fee_charge = self.evm.feature(EvmFeatures::FEE_CHARGE);

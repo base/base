@@ -500,6 +500,8 @@ services:
       <<: *rust-service-build
       target: base
     container_name: base-rpc
+    # Enabled by the HA and Anvil-L1 overlays; base-client serves RPC on the default devnet.
+    profiles: ["rpc"]
     depends_on:
       setup-devnet:
         condition: service_completed_successfully

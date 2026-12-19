@@ -218,6 +218,8 @@ impl BaseEvmTypes {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{vec, vec::Vec};
+
     use base_common_genesis::BaseUpgrade;
     use base_common_precompiles::ActivationRegistryStorage;
     use evm2::{

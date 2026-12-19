@@ -98,10 +98,12 @@ mod pool_error_label;
 pub use pool_error_label::PoolRejectionLabel;
 
 mod builder;
+#[cfg(test)]
+pub use builder::MockBuilderHead;
 pub use builder::{
-    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, InsertMetering,
-    MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL,
-    is_already_imported_rejection,
+    BuilderApiImpl, BuilderApiMetrics, BuilderApiServer, BuilderBuildTarget, BuilderHead,
+    BuilderHeadError, CanonicalBuilderHead, InsertMetering, MAX_VALIDATED_INSERT_BATCH,
+    REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL, is_already_imported_rejection,
 };
 
 mod wire;
