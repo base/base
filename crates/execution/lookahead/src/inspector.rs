@@ -40,7 +40,7 @@ impl DeadlineInspector {
     /// Creates an unarmed inspector that checks the clock every `check_interval_steps` steps.
     ///
     /// Zero intervals are clamped to `1`.
-    pub const fn new(check_interval_steps: u32) -> Self {
+    pub fn new(check_interval_steps: u32) -> Self {
         let interval = if check_interval_steps == 0 { 1 } else { check_interval_steps };
         Self {
             check_interval_steps: interval,
@@ -192,7 +192,7 @@ mod tests {
         context::TxEnv,
         database::InMemoryDB,
         interpreter::{
-            ExtBytecode, InputsImpl, InstructionResult, SharedMemory,
+            InputsImpl, InstructionResult, SharedMemory, interpreter::ExtBytecode,
             interpreter_types::LoopControl,
         },
         primitives::{Address, Bytes, TxKind, U256, address, hardfork::SpecId},
