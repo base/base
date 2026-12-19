@@ -110,6 +110,23 @@ impl FromStr for LookaheadMode {
     }
 }
 
+/// Validation error returned by [`LookaheadConfig::validate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LookaheadConfigError {
+    /// `deadline_check_interval_steps` must be non-zero to avoid division by zero.
+    #[error("deadline_check_interval_steps must be greater than zero")]
+    ZeroDeadlineCheckIntervalSteps,
+    /// `queue_capacity` must be non-zero so the feed does not collapse to a rendezvous channel.
+    #[error("queue_capacity must be greater than zero")]
+    ZeroQueueCapacity,
+    /// `breaker_failures` must be non-zero so the circuit breaker does not open immediately.
+    #[error("breaker_failures must be greater than zero")]
+    ZeroBreakerFailures,
+    /// `max_stuck_workers` must be non-zero so lookahead builds can start.
+    #[error("max_stuck_workers must be greater than zero")]
+    ZeroMaxStuckWorkers,
+}
+
 /// Configuration for the lookahead execution stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LookaheadConfig {
@@ -177,6 +194,23 @@ impl LookaheadConfig {
     pub const fn is_interruptible(&self, gas_limit: u64) -> bool {
         self.is_deadline_enabled() && gas_limit >= self.deadline_min_gas_limit
     }
+
+    /// Validates that fields requiring strictly positive bounds are non-zero.
+    pub const fn validate(&self) -> Result<(), LookaheadConfigError> {
+        if self.deadline_check_interval_steps == 0 {
+            return Err(LookaheadConfigError::ZeroDeadlineCheckIntervalSteps);
+        }
+        if self.queue_capacity == 0 {
+            return Err(LookaheadConfigError::ZeroQueueCapacity);
+        }
+        if self.breaker_failures == 0 {
+            return Err(LookaheadConfigError::ZeroBreakerFailures);
+        }
+        if self.max_stuck_workers == 0 {
+            return Err(LookaheadConfigError::ZeroMaxStuckWorkers);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -233,5 +267,26 @@ mod tests {
         assert_eq!("ENFORCE".parse::<LookaheadMode>(), Ok(LookaheadMode::Enforce));
         assert_eq!(LookaheadMode::from_u8(99), None);
         assert!("bogus".parse::<LookaheadMode>().is_err());
+    }
+
+    #[test]
+    fn validate_accepts_default_and_rejects_zero_bounds() {
+        assert_eq!(LookaheadConfig::default().validate(), Ok(()));
+
+        let zero_interval =
+            LookaheadConfig { deadline_check_interval_steps: 0, ..LookaheadConfig::default() };
+        assert_eq!(
+            zero_interval.validate(),
+            Err(LookaheadConfigError::ZeroDeadlineCheckIntervalSteps)
+        );
+
+        let zero_queue = LookaheadConfig { queue_capacity: 0, ..LookaheadConfig::default() };
+        assert_eq!(zero_queue.validate(), Err(LookaheadConfigError::ZeroQueueCapacity));
+
+        let zero_breaker = LookaheadConfig { breaker_failures: 0, ..LookaheadConfig::default() };
+        assert_eq!(zero_breaker.validate(), Err(LookaheadConfigError::ZeroBreakerFailures));
+
+        let zero_stuck = LookaheadConfig { max_stuck_workers: 0, ..LookaheadConfig::default() };
+        assert_eq!(zero_stuck.validate(), Err(LookaheadConfigError::ZeroMaxStuckWorkers));
     }
 }

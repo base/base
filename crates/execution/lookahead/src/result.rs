@@ -105,7 +105,8 @@ pub struct LookaheadResult {
     pub sender: Address,
     /// Transaction nonce.
     pub nonce: u64,
-    /// Zero-based position among accepted pool transactions, or `None` when dropped.
+    /// Zero-based position among accepted pool transactions committed on the scout, or `None`
+    /// when not committed (dropped or rejected by the commit condition).
     pub position: Option<u64>,
     /// Wall-clock duration spent inside EVM execution.
     pub evm_duration: Duration,
@@ -125,9 +126,11 @@ pub struct LookaheadResult {
     pub log_count: u64,
     /// State-access statistics collected during execution.
     pub access_stats: LookaheadAccessStats,
-    /// Whether execution was interrupted by the worker inspector.
+    /// Whether execution was interrupted by the worker inspector, regardless of disposition.
+    /// In observe mode an interrupted execution may still carry [`LookaheadDisposition::Accepted`].
     pub interrupted: bool,
-    /// Disposition assigned to the transaction.
+    /// Authoritative disposition assigned to the transaction.
+    /// In observe mode a would-drop candidate remains [`LookaheadDisposition::Accepted`].
     pub disposition: LookaheadDisposition,
 }
 
@@ -135,6 +138,16 @@ impl LookaheadResult {
     /// Returns `true` when the transaction was accepted.
     pub const fn is_accepted(&self) -> bool {
         self.disposition.is_accepted()
+    }
+
+    /// Returns `true` when the transaction was dropped by policy.
+    pub const fn is_dropped(&self) -> bool {
+        !self.disposition.is_accepted()
+    }
+
+    /// Returns the drop reason when [`Self::disposition`] is [`LookaheadDisposition::Dropped`].
+    pub const fn drop_reason(&self) -> Option<LookaheadDropReason> {
+        self.disposition.drop_reason()
     }
 
     /// Computes gas executed per second of EVM time, or `None` if duration is zero.
