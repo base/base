@@ -9,6 +9,10 @@ use base_common_precompiles::{
 use base_precompile_storage::HashMapStorageProvider;
 use k256::ecdsa::SigningKey;
 
+/// Exhaustive ABI matches in anonymous constants reference real tests through this signature.
+/// Adding a selector or removing a referenced test then fails at compile time.
+pub fn covered(_goldens: &[fn()]) {}
+
 // --- shared fixtures --------------------------------------------------------
 
 pub const CHAIN_ID: u64 = 8453;
