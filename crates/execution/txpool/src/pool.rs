@@ -46,7 +46,7 @@ use tokio::{
     spawn,
     sync::mpsc::{self, error::TrySendError},
 };
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BaseTxPoolError, DormancyAdvance,
@@ -73,6 +73,14 @@ pub struct ValidityClassifier {
 }
 
 impl ValidityClassifier {
+    /// Runs one classifier round, returning whether it did work, or `None`, after logging it,
+    /// when it panicked.
+    pub fn run_round(round: impl FnOnce() -> bool) -> Option<bool> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(round))
+            .inspect_err(|_| error!("validity classifier round panicked; continuing"))
+            .ok()
+    }
+
     /// Stops the classifier and waits for its current round to finish.
     pub fn stop(&mut self) {
         self.stop.store(true, AtomicOrdering::Release);
@@ -103,6 +111,9 @@ pub const WOKEN_OFFER_MIN: usize = 4_096;
 
 /// Transactions one hold of a lane store's write lock removes, a few milliseconds of work.
 pub const REMOVAL_CHUNK: usize = 1_024;
+
+/// How long the classifier pauses after a round panicked, so a persistent failure does not spin.
+pub const VALIDITY_CLASSIFIER_PANIC_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Parks or restored eligibilities a build's end applies under one hold of the validity store.
 pub const BUILD_END_CHUNK: usize = 4_096;
@@ -3078,17 +3089,24 @@ where
                 while !stopped.load(AtomicOrdering::Acquire)
                     && let Some(validity) = validity.upgrade()
                 {
-                    Self::free_retired_offers(&retired_offers);
-                    let ordered = Self::order_woken_offer(&validity, &ordering, &woken_offer);
-                    let classified = Self::classify_validity_round(
-                        &validity,
-                        &client,
-                        &workers,
-                        VALIDITY_CLASSIFIER_BATCH,
-                    );
+                    // Builds rely on the classifier to drain wakes and settle demotions, so a
+                    // round that panics is logged and the classifier carries on.
+                    let busy = ValidityClassifier::run_round(|| {
+                        Self::free_retired_offers(&retired_offers);
+                        let ordered = Self::order_woken_offer(&validity, &ordering, &woken_offer);
+                        let classified = Self::classify_validity_round(
+                            &validity,
+                            &client,
+                            &workers,
+                            VALIDITY_CLASSIFIER_BATCH,
+                        );
+                        classified > 0 || ordered
+                    });
                     drop(validity);
-                    if classified == 0 && !ordered {
-                        std::thread::sleep(VALIDITY_CLASSIFIER_IDLE);
+                    match busy {
+                        Some(true) => {}
+                        Some(false) => std::thread::sleep(VALIDITY_CLASSIFIER_IDLE),
+                        None => std::thread::sleep(VALIDITY_CLASSIFIER_PANIC_BACKOFF),
                     }
                 }
             })?;
@@ -11041,6 +11059,15 @@ mod tests {
             let started = Instant::now();
             let _next = begin(&pool, 2);
             assert!(started.elapsed() < DORMANCY_SEAL_WAIT, "the next build did not wait");
+        }
+
+        #[test]
+        fn a_panicking_classifier_round_is_survived() {
+            assert_eq!(
+                ValidityClassifier::run_round(|| panic!("injected classifier failure")),
+                None
+            );
+            assert_eq!(ValidityClassifier::run_round(|| true), Some(true), "the next round runs");
         }
 
         #[tokio::test]
