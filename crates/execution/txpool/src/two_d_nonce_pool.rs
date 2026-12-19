@@ -270,7 +270,7 @@ pub(crate) struct PruneMinedOutcome<T: BasePooledTx> {
 pub(crate) struct SidecarLimits {
     /// Count and byte caps across all sidecar transactions.
     pub capacity: SubPoolLimit,
-    /// Transactions one non-local sender may hold beyond its lane heads.
+    /// Per-sender transaction slot cap; one existing lane head may exceed it.
     pub max_account_slots: usize,
     /// Minimum `max_fee_per_gas` accepted, in wei.
     pub minimal_protocol_basefee: u64,
@@ -899,10 +899,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// the protocol floor, or a transaction from a non-local sender that already
     /// fills its slots. Replacements never add a slot.
     ///
-    /// Reth exempts an account's next nonce from the slot cap. A sender can open
-    /// any number of lanes, each with its own head, so only the head of a lane
-    /// already holding queued transactions is exempt; a head on a fresh lane
-    /// counts against the cap.
+    /// Reth exempts an account's next nonce from the slot cap, which lets an
+    /// account hold one transaction past it. A sender can open any number of
+    /// lanes, each with its own head, so only the head of a lane already
+    /// holding queued transactions is exempt, a head on a fresh lane counts
+    /// against the cap, and the exemption admits one transaction past the cap
+    /// per sender rather than one per lane.
     fn ensure_admissible(
         &self,
         transaction: &ValidPoolTransaction<T>,
@@ -918,12 +920,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ));
         }
         let sender = transaction.sender();
-        if !is_replacement
-            && !fills_existing_lane_head
-            && !self.limits.local_transactions.is_local(transaction.origin, &sender)
-            && self.usage.sender_count(&sender) >= self.limits.max_account_slots
-        {
-            return Err(PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)));
+        let local = &self.limits.local_transactions;
+        if !is_replacement && !local.is_local(transaction.origin, &sender) {
+            let limit = if fills_existing_lane_head {
+                self.limits.max_account_slots.saturating_add(1)
+            } else {
+                self.limits.max_account_slots
+            };
+            if self.usage.sender_count(&sender) >= limit {
+                return Err(PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)));
+            }
         }
         Ok(())
     }
