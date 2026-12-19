@@ -333,6 +333,20 @@ pub struct PacingMetrics {
     pub undrained_transactions: u64,
     /// Estimated gas intentionally left undrained at cutoff.
     pub undrained_gas: u128,
+    /// Sender nonce resyncs triggered after terminal rejections or expired transactions.
+    pub sender_resets: u64,
+    /// Submitted batches that encountered RPC rate limiting.
+    pub rate_limited_batches: u64,
+    /// Total retryable transaction re-attempts across submitted batches.
+    pub retried_transactions: u64,
+    /// Measured transactions settled as already known or nonce-too-low.
+    pub known_outcomes: u64,
+    /// Measured transactions accepted under a different server hash.
+    pub rehashed_outcomes: u64,
+    /// Measured transactions expired without confirmation during the run.
+    pub expired_transactions: u64,
+    /// Peak observed backlog depth of the run coordinator inbox.
+    pub inbox_high_water: usize,
 }
 
 /// Range of block numbers in which test transactions were included.

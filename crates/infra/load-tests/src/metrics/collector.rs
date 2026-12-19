@@ -34,6 +34,13 @@ pub struct MetricsCollector {
     pacing_duration: Option<Duration>,
     undrained_transactions: u64,
     undrained_gas: u128,
+    sender_resets: u64,
+    rate_limited_batches: u64,
+    retried_transactions: u64,
+    known_outcomes: u64,
+    rehashed_outcomes: u64,
+    expired_transactions: u64,
+    inbox_high_water: usize,
 }
 
 impl MetricsCollector {
@@ -53,6 +60,13 @@ impl MetricsCollector {
             pacing_duration: None,
             undrained_transactions: 0,
             undrained_gas: 0,
+            sender_resets: 0,
+            rate_limited_batches: 0,
+            retried_transactions: 0,
+            known_outcomes: 0,
+            rehashed_outcomes: 0,
+            expired_transactions: 0,
+            inbox_high_water: 0,
         }
     }
 
@@ -191,6 +205,44 @@ impl MetricsCollector {
         self.undrained_gas = gas;
     }
 
+    /// Records sender nonce resyncs triggered after terminal rejections or expirations.
+    pub const fn record_sender_resets(&mut self, count: u64) {
+        self.sender_resets = self.sender_resets.saturating_add(count);
+    }
+
+    /// Records retry and rate-limit counts for a completed submission batch.
+    pub const fn record_batch_retries(&mut self, retried_txs: u64, rate_limited: bool) {
+        self.retried_transactions = self.retried_transactions.saturating_add(retried_txs);
+        if rate_limited {
+            self.rate_limited_batches = self.rate_limited_batches.saturating_add(1);
+        }
+    }
+
+    /// Records a measured transaction that settled as already known or nonce-too-low.
+    pub const fn record_known_outcome(&mut self) {
+        self.known_outcomes = self.known_outcomes.saturating_add(1);
+    }
+
+    /// Records a measured transaction accepted under a server-assigned hash.
+    pub const fn record_rehashed_outcome(&mut self) {
+        self.rehashed_outcomes = self.rehashed_outcomes.saturating_add(1);
+    }
+
+    /// Records measured transactions expired without confirmation during the run.
+    pub const fn record_expired(&mut self, count: u64) {
+        self.expired_transactions = self.expired_transactions.saturating_add(count);
+    }
+
+    /// Updates the peak observed run coordinator inbox backlog depth.
+    pub fn observe_inbox_depth(&mut self, depth: usize) {
+        self.inbox_high_water = self.inbox_high_water.max(depth);
+    }
+
+    /// Returns the peak observed run coordinator inbox backlog depth.
+    pub const fn inbox_high_water(&self) -> usize {
+        self.inbox_high_water
+    }
+
     /// Generates a summary of collected metrics.
     ///
     /// `wall_clock_duration` is used as a fallback when block timestamps are
@@ -246,6 +298,13 @@ impl MetricsCollector {
         self.pacing_duration = None;
         self.undrained_transactions = 0;
         self.undrained_gas = 0;
+        self.sender_resets = 0;
+        self.rate_limited_batches = 0;
+        self.retried_transactions = 0;
+        self.known_outcomes = 0;
+        self.rehashed_outcomes = 0;
+        self.expired_transactions = 0;
+        self.inbox_high_water = 0;
     }
 
     fn summarize_pacing(&self, duration: Duration) -> PacingMetrics {
@@ -363,6 +422,13 @@ impl MetricsCollector {
             refill_lag: Self::latency_summary(refill),
             undrained_transactions: self.undrained_transactions,
             undrained_gas: self.undrained_gas,
+            sender_resets: self.sender_resets,
+            rate_limited_batches: self.rate_limited_batches,
+            retried_transactions: self.retried_transactions,
+            known_outcomes: self.known_outcomes,
+            rehashed_outcomes: self.rehashed_outcomes,
+            expired_transactions: self.expired_transactions,
+            inbox_high_water: self.inbox_high_water,
         }
     }
 
