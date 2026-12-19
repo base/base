@@ -86,6 +86,8 @@ pub use parking::{
 
 mod pool;
 pub use pool::{AccountStateDiff, BaseTransactionPool, ValidityDeparture};
+#[cfg(test)]
+pub use pool::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{

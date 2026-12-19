@@ -12978,3 +12978,6 @@ mod tests {
         assert_eq!(pool.validity_readmission.read().horizon_of(&fallback), Some(110));
     }
 }
+
+#[cfg(test)]
+pub use tests::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
