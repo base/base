@@ -4561,6 +4561,7 @@ dependencies = [
  "base-execution-base-tx",
  "base-execution-chainspec",
  "base-execution-evm",
+ "base-execution-lookahead",
  "base-execution-txpool",
  "base-metrics",
  "base-observability-events",

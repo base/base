@@ -37,6 +37,14 @@ pub use parkable::{
     PayloadTransactionInvalidated,
 };
 
+mod lookahead_candidates;
+pub use lookahead_candidates::LookaheadCandidates;
+mod lookahead_follower;
+pub use lookahead_follower::{
+    DEFAULT_FOLLOWER_POLL_INTERVAL, LookaheadFollower, LookaheadFollowerDivergence,
+    LookaheadFollowerStats, LookaheadFollowerStop,
+};
+
 mod metrics;
 pub use metrics::{
     BuilderMetrics, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
