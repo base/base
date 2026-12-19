@@ -77,8 +77,9 @@ impl Tier {
     }
 }
 
+/// One remembered validity transaction hash and its guard metadata.
 #[derive(Debug)]
-struct Entry {
+pub struct ValidityReadmissionEntry {
     hash: TxHash,
     tier: Tier,
     /// Inclusive last block the transaction could have been included in, or
@@ -105,7 +106,7 @@ pub struct FastSettleOutcome {
 #[derive(Debug)]
 pub struct ValidityReadmissionGuard {
     entries: HashMap<TxHash, u32>,
-    slots: Vec<Entry>,
+    slots: Vec<ValidityReadmissionEntry>,
     free: Vec<u32>,
     heads: [u32; TIER_COUNT],
     tails: [u32; TIER_COUNT],
@@ -197,7 +198,7 @@ impl ValidityReadmissionGuard {
         self.tier_len[Tier::UnverifiedJump.index()] > 0
     }
 
-    fn alloc(&mut self, entry: Entry) -> u32 {
+    fn alloc(&mut self, entry: ValidityReadmissionEntry) -> u32 {
         if let Some(idx) = self.free.pop() {
             self.slots[idx as usize] = entry;
             idx
@@ -278,7 +279,7 @@ impl ValidityReadmissionGuard {
         block_number: u64,
         block_hash: BlockHash,
     ) {
-        let idx = self.alloc(Entry {
+        let idx = self.alloc(ValidityReadmissionEntry {
             hash,
             tier,
             horizon,

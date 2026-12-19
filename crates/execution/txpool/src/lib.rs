@@ -85,7 +85,7 @@ pub use parking::{
 };
 
 mod pool;
-pub use pool::{AccountStateDiff, BaseTransactionPool};
+pub use pool::{AccountStateDiff, BaseTransactionPool, ValidityDeparture};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{
@@ -131,7 +131,7 @@ mod readmission;
 pub use readmission::{
     FastSettleOutcome, MAX_ABANDONED, MAX_CONTIGUOUS_HEADERS, MAX_MINED_BLOCKS, MAX_MINED_ENTRIES,
     MAX_PENDING_MINED_RACE, MAX_SETTLE_LOOKUPS_PER_UPDATE, MAX_TIER2_UNMINED, MAX_UNVERIFIED_JUMP,
-    Tier, ValidityReadmissionGuard,
+    Tier, ValidityReadmissionEntry, ValidityReadmissionGuard,
 };
 
 pub mod estimated_da_size;

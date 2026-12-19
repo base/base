@@ -64,11 +64,15 @@ const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
 /// into the isolated unverified-jump tier.
 const DEEP_UPDATE_DEPTH: u64 = 64;
 
-/// Which bounded tier records non-mined validity departures from a removal.
+/// Selects the guard tier that records validity transactions removed by a pool
+/// operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValidityDeparture {
+pub enum ValidityDeparture {
+    /// Do not record the removal in the guard.
     None,
+    /// Record the removal in the pending canonical-update tier.
     PendingMinedRace,
+    /// Record the removal in the non-mined finality horizon tier.
     Tier2Unmined,
 }
 
@@ -949,7 +953,7 @@ where
     /// isolated unverified-jump tier on a deep jump or feed gap.
     fn snapshot_validity_jump(&self, jump_tip: BlockNumHash) {
         let validity = self.validity.pool.read();
-        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+        if validity.len() == 0 && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.validity_readmission.write();
@@ -2213,7 +2217,7 @@ where
 
     fn deep_feed_active(&self) -> bool {
         self.validity_readmission_non_empty.load(Ordering::Acquire)
-            || !self.validity.pool.read().is_empty()
+            || self.validity.pool.read().len() > 0
     }
 
     fn record_deep_commit_mined<'a>(
@@ -2223,7 +2227,7 @@ where
         tx_hashes: impl Iterator<Item = &'a TxHash>,
     ) {
         let validity = self.validity.pool.read();
-        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+        if validity.len() == 0 && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.validity_readmission.write();
