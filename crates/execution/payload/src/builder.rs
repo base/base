@@ -243,6 +243,7 @@ where
             config,
             cancel,
             best_payload,
+            build_role: Default::default(),
         };
         tracing::Span::current().record("payload_id", tracing::field::display(ctx.payload_id()));
         tracing::Span::current().record("parent_num", ctx.parent().number());
@@ -309,6 +310,7 @@ where
             config,
             cancel,
             best_payload: Default::default(),
+            build_role: Default::default(),
         };
 
         let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
@@ -686,7 +688,7 @@ impl<Txs> Builder<'_, Txs> {
         // `no_tx_pool` builds replay consensus input; the payload-builder cutover also sends one
         // to the unselected builder for every block. Only the builder that composed the block
         // records its inclusion.
-        if !no_tx_pool {
+        if !no_tx_pool && ctx.build_role.emits_inclusion() {
             BuilderMetrics::record_inclusion(&info.inclusion);
             BuilderMetrics::record_native_build(execution_duration, build_start.elapsed());
         }
@@ -947,6 +949,42 @@ impl ExecutionInfo {
     }
 }
 
+/// Selects which build-loop telemetry and transaction events a payload builder emits.
+///
+/// Split execution runs a scout thread for candidate selection and a follower thread for
+/// inclusion, so each role emits only its half of the telemetry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuildRole {
+    /// Single-threaded build that emits both selection and inclusion telemetry.
+    #[default]
+    Direct,
+    /// Selection pass that emits selection metrics and rejection/expiration events only.
+    Scout,
+    /// Commit pass that emits inclusion metrics and accepted events only.
+    Follower,
+}
+
+impl BuildRole {
+    /// Returns `true` when this role emits selection metrics, rejections, and expirations.
+    pub const fn emits_selection(self) -> bool {
+        matches!(self, Self::Direct | Self::Scout)
+    }
+
+    /// Returns `true` when this role emits inclusion metrics and accepted events.
+    pub const fn emits_inclusion(self) -> bool {
+        matches!(self, Self::Direct | Self::Follower)
+    }
+
+    /// Returns a stable lowercase label for logs and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Scout => "scout",
+            Self::Follower => "follower",
+        }
+    }
+}
+
 /// Container type that holds all necessities to build a new payload.
 #[derive(derive_more::Debug)]
 pub struct BasePayloadBuilderCtx<
@@ -966,6 +1004,8 @@ pub struct BasePayloadBuilderCtx<
     pub cancel: CancelOnDrop,
     /// The currently best payload.
     pub best_payload: Option<BaseBuiltPayload<Evm::Primitives>>,
+    /// Controls which build-loop metrics and transaction events this build emits.
+    pub build_role: BuildRole,
 }
 
 impl<Evm, ChainSpec, Attrs> BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>
@@ -1062,6 +1102,9 @@ where
         detail: &'static str,
         permanent: bool,
     ) {
+        if !self.build_role.emits_selection() {
+            return;
+        }
         emit_native_validity_event!(
             self,
             TransactionEventType::BuilderRejected,
@@ -1398,16 +1441,18 @@ where
                     }
                     Ok(ValidityPredicateEvaluation::Unsatisfied { expired: true, .. }) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::Expired, 1);
-                        emit_native_validity_event!(
-                            self,
-                            TransactionEventType::BuilderExpired,
-                            tx_hash,
-                            validity_consideration_index,
-                            {
-                                "expire_reason" => "validity_predicate_expired",
-                                "expire_detail" => "a validity predicate can no longer be satisfied at or after the current block",
-                            }
-                        );
+                        if self.build_role.emits_selection() {
+                            emit_native_validity_event!(
+                                self,
+                                TransactionEventType::BuilderExpired,
+                                tx_hash,
+                                validity_consideration_index,
+                                {
+                                    "expire_reason" => "validity_predicate_expired",
+                                    "expire_detail" => "a validity predicate can no longer be satisfied at or after the current block",
+                                }
+                            );
+                        }
                         trace!(
                             target: "payload_builder",
                             tx_hash = ?tx_hash,
@@ -1446,17 +1491,19 @@ where
                     }
                     Err(error) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::ReadError, 1);
-                        emit_native_validity_event!(
-                            self,
-                            TransactionEventType::BuilderRejected,
-                            tx_hash,
-                            validity_consideration_index,
-                            {
-                                "rejection_reason" => "validity_predicate_read_failed",
-                                "rejection_detail" => "failed to read state required by a validity predicate",
-                                "permanent" => false,
-                            }
-                        );
+                        if self.build_role.emits_selection() {
+                            emit_native_validity_event!(
+                                self,
+                                TransactionEventType::BuilderRejected,
+                                tx_hash,
+                                validity_consideration_index,
+                                {
+                                    "rejection_reason" => "validity_predicate_read_failed",
+                                    "rejection_detail" => "failed to read state required by a validity predicate",
+                                    "permanent" => false,
+                                }
+                            );
+                        }
                         warn!(
                             target: "payload_builder",
                             tx_hash = ?tx_hash,
@@ -1734,25 +1781,40 @@ where
             ) {
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
-                    resource_throttled += 1;
-                    if executed_decision.as_ref().is_some_and(|decision| decision.is_permanent()) {
-                        info.permanently_rejected_txs.push(tx_hash);
-                    }
-                    trace!(
-                        target: "payload_builder",
-                        tx_hash = %tx_hash,
-                        "skipping transaction excluded by resource metering"
-                    );
-                    if has_validity_predicates {
-                        self.emit_validity_rejection(
-                            tx_hash,
-                            validity_consideration_index,
-                            "resource_metering_excluded",
-                            "executed resource usage exceeds the resource metering budget",
-                            executed_decision
-                                .as_ref()
-                                .is_some_and(|decision| decision.is_permanent()),
+                    if let Some(decision) = executed_decision {
+                        resource_throttled += 1;
+                        if decision.is_permanent() {
+                            info.permanently_rejected_txs.push(tx_hash);
+                        }
+                        trace!(
+                            target: "payload_builder",
+                            tx_hash = %tx_hash,
+                            "skipping transaction excluded by resource metering"
                         );
+                        if has_validity_predicates {
+                            self.emit_validity_rejection(
+                                tx_hash,
+                                validity_consideration_index,
+                                "resource_metering_excluded",
+                                "executed resource usage exceeds the resource metering budget",
+                                decision.is_permanent(),
+                            );
+                        }
+                    } else {
+                        trace!(
+                            target: "payload_builder",
+                            tx_hash = %tx_hash,
+                            "skipping transaction dropped by execution policy"
+                        );
+                        if has_validity_predicates {
+                            self.emit_validity_rejection(
+                                tx_hash,
+                                validity_consideration_index,
+                                "execution_policy_dropped",
+                                "transaction was dropped by the execution policy",
+                                false,
+                            );
+                        }
                     }
                     Self::skip_current(&mut best_txs, tx.signer(), tx.nonce(), replay_independent);
                     continue;
@@ -1925,7 +1987,7 @@ where
                 *predicate_eval_duration.get_or_insert(Duration::ZERO) += evaluation_elapsed;
                 validity_budget.charge_work(evaluation_elapsed);
             }
-            if predicates_need_rescan {
+            if predicates_need_rescan && self.build_role.emits_selection() {
                 ValidityMetrics::validity_predicate_rescan_duration()
                     .record(predicate_rescan_start.elapsed().as_secs_f64());
             }
@@ -1952,11 +2014,13 @@ where
                 base_fee,
                 coinbase_tip.unwrap_or_default(),
             );
-            BuilderMetrics::record_tip_per_gas(
-                has_validity_predicates,
-                has_coinbase_tip,
-                miner_fee as f64,
-            );
+            if self.build_role.emits_inclusion() {
+                BuilderMetrics::record_tip_per_gas(
+                    has_validity_predicates,
+                    has_coinbase_tip,
+                    miner_fee as f64,
+                );
+            }
             if has_validity_predicates {
                 if metered_gas.is_none() {
                     warn!(
@@ -1965,35 +2029,39 @@ where
                         "executed transaction published no metered gas"
                     );
                 }
-                emit_native_validity_event!(
-                    self,
-                    TransactionEventType::BuilderAccepted,
-                    tx_hash,
-                    validity_consideration_index,
-                    {
-                        "tx_gas_limit" => tx.gas_limit(),
-                        "gas_used" => gas_used,
-                        "metered_gas_used" => metered_gas.map(|metered| metered.gas_used),
-                        "payer_auth_gas_reserved" =>
-                            metered_gas.and_then(|metered| metered.payer_auth_gas_reserved),
-                    }
-                );
+                if self.build_role.emits_inclusion() {
+                    emit_native_validity_event!(
+                        self,
+                        TransactionEventType::BuilderAccepted,
+                        tx_hash,
+                        validity_consideration_index,
+                        {
+                            "tx_gas_limit" => tx.gas_limit(),
+                            "gas_used" => gas_used,
+                            "metered_gas_used" => metered_gas.map(|metered| metered.gas_used),
+                            "payer_auth_gas_reserved" =>
+                                metered_gas.and_then(|metered| metered.payer_auth_gas_reserved),
+                        }
+                    );
+                }
             }
         }
 
-        if let Some(predicate_eval_duration) = predicate_eval_duration {
-            ValidityMetrics::record_predicate_eval_duration(predicate_eval_duration);
+        if self.build_role.emits_selection() {
+            if let Some(predicate_eval_duration) = predicate_eval_duration {
+                ValidityMetrics::record_predicate_eval_duration(predicate_eval_duration);
+            }
+            ValidityMetrics::record_predicate_evaluation_coverage(
+                validity_candidates_evaluated,
+                validity_candidates_deferred,
+                predicate_eval_cutoff_hit,
+            );
+            ValidityMetrics::record_predicate_loads(&predicate_loads);
+            ValidityMetrics::record_predicate_index_diagnostics(
+                predicate_bucket_wakeups,
+                &predicate_index,
+            );
         }
-        ValidityMetrics::record_predicate_evaluation_coverage(
-            validity_candidates_evaluated,
-            validity_candidates_deferred,
-            predicate_eval_cutoff_hit,
-        );
-        ValidityMetrics::record_predicate_loads(&predicate_loads);
-        ValidityMetrics::record_predicate_index_diagnostics(
-            predicate_bucket_wakeups,
-            &predicate_index,
-        );
         if let Some(dormancy) = dormancy {
             for (hash, predicate) in predicate_index.parked() {
                 dormancy.park(hash, predicate.clone());
@@ -2124,6 +2192,7 @@ mod tests {
             config: PayloadConfig::new(parent, attributes, payload_id),
             cancel: Default::default(),
             best_payload: None,
+            build_role: Default::default(),
         };
         let provider = NoopProvider::default();
         let builder = Builder::new(|_, _, _| NoopPayloadTransactions::<PooledCandidate>::default());
@@ -2367,6 +2436,7 @@ mod tests {
             config: PayloadConfig::new(parent, attributes, payload_id),
             cancel: Default::default(),
             best_payload: None,
+            build_role: Default::default(),
         }
     }
 
@@ -2760,6 +2830,132 @@ mod tests {
             rejections,
             [(TransactionEventType::BuilderRejected, "invalid_transaction".into())]
         );
+    }
+
+    #[test]
+    fn build_role_gates_selection_and_inclusion_capabilities() {
+        assert_eq!(BuildRole::default(), BuildRole::Direct);
+        assert!(BuildRole::Direct.emits_selection());
+        assert!(BuildRole::Direct.emits_inclusion());
+        assert_eq!(BuildRole::Direct.as_str(), "direct");
+
+        assert!(BuildRole::Scout.emits_selection());
+        assert!(!BuildRole::Scout.emits_inclusion());
+        assert_eq!(BuildRole::Scout.as_str(), "scout");
+
+        assert!(!BuildRole::Follower.emits_selection());
+        assert!(BuildRole::Follower.emits_inclusion());
+        assert_eq!(BuildRole::Follower.as_str(), "follower");
+    }
+
+    #[test]
+    fn scout_role_suppresses_accepted_event_while_emitting_rejections() {
+        let event_capture = TransactionEventCapture::install();
+        let accepted_tx = pool_transaction_to(0, Address::repeat_byte(0x91), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let accepted_sender = accepted_tx.sender();
+        let accepted_hash = *accepted_tx.hash();
+
+        let mut accepted_ctx = pool_payload_context(DENIM_TIMESTAMP);
+        accepted_ctx.build_role = BuildRole::Scout;
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            accepted_ctx,
+            TestParkableTransactions::new(vec![accepted_tx]),
+            &[accepted_sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+        assert_eq!(payload.block().body().transactions.len(), 1);
+        let accepted_events = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(accepted_hash))
+            .collect::<Vec<_>>();
+        assert!(accepted_events.is_empty());
+
+        let rejected_tx = pool_transaction_to(5, Address::repeat_byte(0x92), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let rejected_sender = rejected_tx.sender();
+        let rejected_hash = *rejected_tx.hash();
+
+        let mut rejected_ctx = pool_payload_context(DENIM_TIMESTAMP);
+        rejected_ctx.build_role = BuildRole::Scout;
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            rejected_ctx,
+            TestParkableTransactions::new(vec![rejected_tx]),
+            &[rejected_sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+        assert!(payload.block().body().transactions.is_empty());
+        let rejections = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(rejected_hash))
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert_eq!(rejections, [TransactionEventType::BuilderRejected]);
+    }
+
+    #[test]
+    fn follower_role_suppresses_rejection_event_while_emitting_accepted() {
+        let event_capture = TransactionEventCapture::install();
+        let accepted_tx = pool_transaction_to(0, Address::repeat_byte(0x93), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let accepted_sender = accepted_tx.sender();
+        let accepted_hash = *accepted_tx.hash();
+
+        let mut accepted_ctx = pool_payload_context(DENIM_TIMESTAMP);
+        accepted_ctx.build_role = BuildRole::Follower;
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            accepted_ctx,
+            TestParkableTransactions::new(vec![accepted_tx]),
+            &[accepted_sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+        assert_eq!(payload.block().body().transactions.len(), 1);
+        let accepted_events = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(accepted_hash))
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert_eq!(accepted_events, [TransactionEventType::BuilderAccepted]);
+
+        let rejected_tx = pool_transaction_to(5, Address::repeat_byte(0x94), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let rejected_sender = rejected_tx.sender();
+        let rejected_hash = *rejected_tx.hash();
+
+        let mut rejected_ctx = pool_payload_context(DENIM_TIMESTAMP);
+        rejected_ctx.build_role = BuildRole::Follower;
+        let BuildOutcomeKind::Freeze(payload) = build_parkable_pool_payload(
+            rejected_ctx,
+            TestParkableTransactions::new(vec![rejected_tx]),
+            &[rejected_sender],
+        ) else {
+            panic!("Denim payload must freeze")
+        };
+        assert!(payload.block().body().transactions.is_empty());
+        let rejections = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(rejected_hash))
+            .collect::<Vec<_>>();
+        assert!(rejections.is_empty());
     }
 
     /// Builds from `provider` and returns the outcome with the hashes passed to the pool eviction

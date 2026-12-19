@@ -214,6 +214,7 @@ where
                     cancel: task_cancel,
                     best_payload: Default::default(),
                     builder_config: Default::default(),
+                    build_role: Default::default(),
                 };
 
                 let state_provider = this

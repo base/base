@@ -140,6 +140,7 @@ pub(crate) fn context(block_gas_limit: u64) -> BasePayloadBuilderCtx<BaseEvmConf
         config: PayloadConfig::new(parent, attributes, payload_id),
         cancel: Default::default(),
         best_payload: None,
+        build_role: Default::default(),
     }
 }
 
