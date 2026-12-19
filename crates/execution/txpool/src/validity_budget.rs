@@ -135,35 +135,51 @@ impl ValidityBudget {
 
     /// Charges one candidate pop before the iterator inspects the popped entry.
     pub fn charge_candidate_pop(&self) -> bool {
-        charge(&self.candidate_pops, MAX_CANDIDATE_POPS, self)
+        self.charge_counter(&self.candidate_pops, 1, MAX_CANDIDATE_POPS)
     }
 
     /// Charges one inner validity scan (invalid skip or deferred head).
     pub fn charge_inner_scan(&self) -> bool {
-        charge(&self.inner_scans, MAX_INNER_VALIDITY_SCANS, self)
+        self.charge_counter(&self.inner_scans, 1, MAX_INNER_VALIDITY_SCANS)
     }
 
     /// Charges `count` account/slot/mask buckets inspected by a wakeup.
     pub fn charge_keys_and_masks(&self, count: u32) -> bool {
-        charge_by(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED, self)
+        self.charge_counter(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
     }
 
     /// Charges `count` account/slot/mask buckets inspected by a commit wake that
     /// keeps running after selection exhaustion. Only the per-build key/mask cap
     /// stops it.
     pub fn charge_wake_keys_and_masks(&self, count: u32) -> bool {
-        charge_by_unchecked(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED, self)
+        self.charge_counter_unchecked(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
     }
 
     /// Charges `count` woken validity roots.
     pub fn charge_roots(&self, count: u32) -> bool {
-        charge_by(&self.roots_woken, count, MAX_ROOTS_WOKEN, self)
+        self.charge_counter(&self.roots_woken, count, MAX_ROOTS_WOKEN)
     }
 
     /// Charges `count` woken validity roots for a commit wake that keeps running
     /// after selection exhaustion. Only the per-build root cap stops it.
     pub fn charge_wake_roots(&self, count: u32) -> bool {
-        charge_by_unchecked(&self.roots_woken, count, MAX_ROOTS_WOKEN, self)
+        self.charge_counter_unchecked(&self.roots_woken, count, MAX_ROOTS_WOKEN)
+    }
+
+    fn charge_counter(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        self.charge_counter_unchecked(counter, count, cap)
+    }
+
+    fn charge_counter_unchecked(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
+        let previous = counter.fetch_add(count, Ordering::Relaxed);
+        if previous.saturating_add(count) > cap {
+            self.exhaust();
+            return false;
+        }
+        true
     }
 
     /// Charges one validity transaction parked into this build's predicate index.
@@ -182,26 +198,6 @@ impl ValidityBudget {
         }
         true
     }
-}
-
-fn charge(counter: &AtomicU32, cap: u32, budget: &ValidityBudget) -> bool {
-    charge_by(counter, 1, cap, budget)
-}
-
-fn charge_by(counter: &AtomicU32, count: u32, cap: u32, budget: &ValidityBudget) -> bool {
-    if budget.is_exhausted() {
-        return false;
-    }
-    charge_by_unchecked(counter, count, cap, budget)
-}
-
-fn charge_by_unchecked(counter: &AtomicU32, count: u32, cap: u32, budget: &ValidityBudget) -> bool {
-    let previous = counter.fetch_add(count, Ordering::Relaxed);
-    if previous.saturating_add(count) > cap {
-        budget.exhaust();
-        return false;
-    }
-    true
 }
 
 /// Number of iterator steps between wall-clock checks of cumulative work.

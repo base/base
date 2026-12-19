@@ -57,7 +57,7 @@ mod predicate_index;
 pub use predicate_index::test_utils;
 pub use predicate_index::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex,
-    StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
+    StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey, WakeBudget,
 };
 
 mod dormancy;

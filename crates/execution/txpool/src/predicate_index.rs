@@ -31,25 +31,30 @@ const DEFAULT_WAKE_WORK_CUTOFF: Duration = Duration::from_millis(10);
 /// Charging mode for a state scan: either bounded by the selection budget or a
 /// commit wake that keeps running after selection exhaustion under the wake caps.
 #[derive(Clone, Copy)]
-struct WakeBudget<'a> {
+pub struct WakeBudget<'a> {
     budget: &'a ValidityBudget,
     after_exhaustion: bool,
 }
 
 impl<'a> WakeBudget<'a> {
-    const fn bounded(budget: &'a ValidityBudget) -> Self {
+    /// Creates a scan bounded by the selection budget.
+    pub const fn bounded(budget: &'a ValidityBudget) -> Self {
         Self { budget, after_exhaustion: false }
     }
 
-    const fn for_commit(budget: &'a ValidityBudget) -> Self {
+    /// Creates a commit-wake scan that ignores selection exhaustion but still
+    /// enforces the per-build wake caps.
+    pub const fn for_commit(budget: &'a ValidityBudget) -> Self {
         Self { budget, after_exhaustion: true }
     }
 
-    fn is_exhausted(self) -> bool {
+    /// Returns whether the scan must stop because the selection budget is exhausted.
+    pub fn is_exhausted(self) -> bool {
         !self.after_exhaustion && self.budget.is_exhausted()
     }
 
-    fn charge_keys_and_masks(self, count: u32) -> bool {
+    /// Charges `count` account/slot/mask buckets inspected by the scan.
+    pub fn charge_keys_and_masks(self, count: u32) -> bool {
         if self.after_exhaustion {
             self.budget.charge_wake_keys_and_masks(count)
         } else {
@@ -57,7 +62,8 @@ impl<'a> WakeBudget<'a> {
         }
     }
 
-    fn charge_roots(self, count: u32) -> bool {
+    /// Charges `count` validity roots woken by the scan.
+    pub fn charge_roots(self, count: u32) -> bool {
         if self.after_exhaustion {
             self.budget.charge_wake_roots(count)
         } else {
