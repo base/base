@@ -94,6 +94,8 @@ pub struct Discv5Builder {
     bootnodes: BootNodes,
     /// Whether or not to forward the initial set of valid ENRs to the gossip layer.
     forward: bool,
+    /// Whether to run the discv5 service.
+    enabled: bool,
 }
 
 impl Discv5Builder {
@@ -108,6 +110,7 @@ impl Discv5Builder {
             bootstore: None,
             bootnodes: BootNodes::default(),
             forward: true,
+            enabled: true,
         }
     }
 
@@ -153,6 +156,12 @@ impl Discv5Builder {
         self
     }
 
+    /// Disables the discv5 service: no UDP socket, no bootnodes and no discovered peers.
+    pub const fn disable_discovery(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
+
     /// Builds a [`Discv5Driver`].
     pub fn build(self) -> Result<Discv5Driver, Discv5BuilderError> {
         let chain_id = self.chain_id;
@@ -171,6 +180,7 @@ impl Discv5Builder {
             Discv5Driver::new(disc, interval, chain_id, self.bootstore, self.bootnodes)
                 .map_err(|e| Discv5BuilderError::Discv5CreationFailed(e.to_string()))?;
         driver.forward = self.forward;
+        driver.enabled = self.enabled;
         driver.remove_interval = self.randomize;
         Ok(driver)
     }
