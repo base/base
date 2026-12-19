@@ -322,6 +322,7 @@ impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
                 origin_selector: self.origin_selector,
                 recovery_mode: recovery_mode.clone(),
                 rollup_config: Arc::clone(&self.rollup_config),
+                pending_l1_origin_reset: None,
             },
             cancellation_token: cancellation.clone(),
             conductor: None,

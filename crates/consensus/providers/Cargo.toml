@@ -62,7 +62,8 @@ metrics = [
 ]
 
 [dev-dependencies]
-alloy-rpc-types-eth.workspace = true
-tokio = { workspace = true, features = ["macros", "test-util"] }
+rstest.workspace = true
 httpmock.workspace = true
+alloy-rpc-types-eth.workspace = true
 serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "net", "test-util"] }

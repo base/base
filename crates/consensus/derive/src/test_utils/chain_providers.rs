@@ -163,6 +163,8 @@ pub struct TestL2ChainProvider {
     pub base_blocks: Vec<BaseBlock>,
     /// System configs, keyed by L2 block hash.
     pub system_configs: HashMap<B256, SystemConfig>,
+    /// Number of initial system config reads that report temporary unavailability.
+    pub system_config_misses: usize,
 }
 
 impl TestL2ChainProvider {
@@ -172,7 +174,7 @@ impl TestL2ChainProvider {
         base_blocks: Vec<BaseBlock>,
         system_configs: HashMap<B256, SystemConfig>,
     ) -> Self {
-        Self { blocks, short_circuit: false, base_blocks, system_configs }
+        Self { blocks, short_circuit: false, base_blocks, system_configs, system_config_misses: 0 }
     }
 }
 
@@ -217,6 +219,10 @@ impl L2ChainProvider for TestL2ChainProvider {
         hash: B256,
         _: Arc<RollupConfig>,
     ) -> Result<SystemConfig, <Self as L2ChainProvider>::Error> {
+        if self.system_config_misses > 0 {
+            self.system_config_misses -= 1;
+            return Err(TestProviderError::SystemConfigNotFound(hash));
+        }
         self.system_configs.get(&hash).ok_or(TestProviderError::SystemConfigNotFound(hash)).cloned()
     }
 }
