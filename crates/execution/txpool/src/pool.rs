@@ -1817,7 +1817,7 @@ where
         attributes: BestTransactionsAttributes,
         skip_dormant: bool,
         gas_left: Option<Arc<AtomicU64>>,
-    ) -> MergeBestTransactions<T, O> {
+    ) -> (MergeBestTransactions<T, O>, Vec<Arc<ValidPoolTransaction<T>>>) {
         let base_fee = attributes.basefee;
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
         // the lane stores' iterators are snapshotted under one pair of read
@@ -1828,7 +1828,7 @@ where
         // The bookkeeping comes from the validity pool's incremental indexes,
         // so this costs the lanes that straddle stores, not the pool sizes:
         // bridged runs are read member by member as the merge reaches them.
-        let (sidecar, validity, anchors, bridged_next, snapshot_at) = {
+        let (sidecar, validity, anchors, bridged_next, snapshot_at, pending) = {
             let sidecar = self.sidecar.pool.read();
             let validity = self.validity.pool.read();
             (
@@ -1837,6 +1837,9 @@ where
                 validity.lanes_ahead_of_state().clone(),
                 validity.shared_lanes_pending_end().collect(),
                 Instant::now(),
+                // Read with the snapshot, so a pending wake made ready in between is in one of
+                // them.
+                if skip_dormant { validity.pending_wakes() } else { Vec::new() },
             )
         };
         // A member admitted after the snapshot waits for the next build, as in every store.
@@ -1853,7 +1856,7 @@ where
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
         let protocol = self.protocol_pool.best_transactions_with_attributes(attributes);
-        MergeBestTransactions::new(
+        let merged = MergeBestTransactions::new(
             Box::new(protocol),
             Box::new(sidecar),
             Box::new(validity),
@@ -1861,7 +1864,8 @@ where
             base_fee,
         )
         .with_external_anchors(anchors)
-        .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) })
+        .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) });
+        (merged, pending)
     }
 
     /// Waits up to [`DORMANCY_TIP_WAIT`] for the canonical feed to move the dormancy tip to
@@ -2265,14 +2269,14 @@ where
             block_info.pending_basefee,
             block_info.pending_blob_fee.map(|fee| u64::try_from(fee).unwrap_or(u64::MAX)),
         );
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false, None))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, None).0)
     }
 
     fn best_transactions_with_attributes(
         &self,
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false, None))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, None).0)
     }
 
     fn pending_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
@@ -2698,7 +2702,7 @@ where
         let base_fee = attributes.basefee;
         // Only the owning build walks the ready index, which skips what its block cannot fit.
         let gas_left = dormancy.map(|_| Arc::new(AtomicU64::new(u64::MAX)));
-        let mut merged =
+        let (mut merged, pending) =
             self.merged_best_transactions(attributes, dormancy.is_some(), gas_left.clone());
         // Snapshot every store, reth's included, so a transaction that arrives
         // mid-build waits for the next build instead of joining this one, unless
@@ -2708,7 +2712,7 @@ where
             let build = dormancy.id();
             let (wake_pool, run_pool) = (self.clone(), self.clone());
             DormancyWakes {
-                pending: self.validity.pool.read().pending_wakes(),
+                pending,
                 wake: Box::new(move |state: &EvmState| {
                     wake_pool.validity.pool.read().woken_by_commit(build, state)
                 }) as DormancyWake<T>,
@@ -2874,6 +2878,11 @@ where
         let count = batch.transactions.len();
         let context = PredicateContext { block_number: batch.tip.number.saturating_add(1) };
         let tip = batch.tip.hash;
+        // A block this node just sealed becomes readable once it is imported; until then the
+        // batch stays queued rather than being classified as unreadable.
+        if client.state_by_block_hash(tip).is_err() {
+            return drained;
+        }
         let results: Vec<_> = workers.install(|| {
             batch
                 .transactions
