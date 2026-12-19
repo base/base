@@ -1615,8 +1615,7 @@ where
                         "protocol-nonce transaction routed to a lane store",
                     ));
                 };
-                // Recheck sender code changes under the admission lock: validation ran
-                // without it, and a validity transaction requires an unchanged sender.
+                // Ensure the validity snapshot still matches recorded sender state.
                 if store == PoolStore::Validity
                     && snapshot.code_epoch.is_none_or(|code_epoch| {
                         self.validity_code_changes
@@ -1624,10 +1623,7 @@ where
                             .sender_code_changed_since(validated.sender(), code_epoch)
                     })
                 {
-                    return Err(PoolError::other(
-                        hash,
-                        "sender code may have changed during validation",
-                    ));
+                    return Err(PoolError::other(hash, "stale validity admission snapshot"));
                 }
                 let diagnose_overflow =
                     store == PoolStore::Validity && validated.transaction.pool_full_diagnosis();
@@ -10434,7 +10430,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_validity_admission_rejects_a_sender_delegated_during_validation() {
+    async fn validity_admission_rejects_stale_sender_snapshot() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let transaction = validity_1559(&signer, 0, 1_000);
@@ -10449,7 +10445,7 @@ mod tests {
             code_changed: true,
             ..Default::default()
         }]);
-        assert!(removed.is_empty(), "the transaction was not admitted yet");
+        assert!(removed.is_empty());
 
         let error = pool
             .add_validated_lane_transaction(
@@ -10458,9 +10454,9 @@ mod tests {
                 TransactionOrigin::External,
                 snapshot,
             )
-            .expect_err("the sender was delegated during validation");
+            .expect_err("stale snapshot should be rejected");
 
-        assert!(error.to_string().contains("sender code may have changed during validation"));
+        assert!(error.to_string().contains("stale validity admission snapshot"));
         assert_gone(&pool, hash);
         assert_eq!(pool.validity_pool_occupancy().0, 0);
     }
@@ -10517,7 +10513,7 @@ mod tests {
             )
             .expect_err("code changes since validation are no longer retained");
 
-        assert!(error.to_string().contains("sender code may have changed during validation"));
+        assert!(error.to_string().contains("stale validity admission snapshot"));
         assert_gone(&pool, hash);
         assert_eq!(pool.validity_pool_occupancy().0, 0);
     }
@@ -10542,7 +10538,7 @@ mod tests {
             )
             .expect_err("an unrecorded code change must reject the snapshot");
 
-        assert!(error.to_string().contains("sender code may have changed during validation"));
+        assert!(error.to_string().contains("stale validity admission snapshot"));
         assert_gone(&pool, hash);
         assert_eq!(pool.validity_pool_occupancy().0, 0);
     }
@@ -10607,7 +10603,7 @@ mod tests {
                 snapshot,
             )
             .expect_err("a reorg can replace the code the admission validated against");
-        assert!(error.to_string().contains("sender code may have changed during validation"));
+        assert!(error.to_string().contains("stale validity admission snapshot"));
         assert_gone(&pool, reorged_hash);
         assert_eq!(pool.validity_pool_occupancy().0, 1);
     }

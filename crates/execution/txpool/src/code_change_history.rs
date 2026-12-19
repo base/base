@@ -1,5 +1,5 @@
-//! Bounded code-change history used to reject validity admissions that
-//! validated sender code before a canonical state change replaced it.
+//! Bounded history tracking recent account code-change epochs for validity
+//! pool consistency checks.
 
 use alloy_primitives::{Address, map::HashMap};
 
