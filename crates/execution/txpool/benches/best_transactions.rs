@@ -11,6 +11,9 @@
 //! - `drain_shared`: the snapshot plus yielding every shared validity head and the standard
 //!   transactions it releases, so the merge accumulates many released lanes at once.
 //!
+//! These arms take the builder's parking snapshot and commit every transaction they take, as a
+//! build does: only that snapshot bridges standard transactions queued behind a validity run.
+//!
 //! The `isolated` pool has no sender with transactions in two stores. `shared` adds 1 000
 //! senders whose standard transaction is queued right behind their validity transaction, which
 //! is the case the merge has to bridge; there the standard successor outbids everything else, so
@@ -32,7 +35,8 @@ mod support;
 use std::hint::black_box;
 
 use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_VALIDITY_BUDGET_CUTOFF, ParkableTransactionPool, ValidityBudget,
+    BasePooledTransaction, DEFAULT_VALIDITY_BUDGET_CUTOFF, ParkableBestTransactions,
+    ParkableTransactionPool, ValidityBudget,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
@@ -109,6 +113,30 @@ fn large_pool(
     (pool, runtime)
 }
 
+/// The builder's snapshot of `pool`, the only one that bridges queued standard successors.
+fn builder_snapshot(pool: &BenchPool) -> Box<dyn ParkableBestTransactions<BasePooledTransaction>> {
+    pool.best_transactions_with_attributes_and_parking(
+        BestTransactionsAttributes::new(0, None),
+        None,
+        ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
+    )
+}
+
+/// Takes up to `limit` candidates from `best`, committing each as a build does so that a
+/// committed validity head releases its bridged successors. Returns how many were taken.
+fn take_committing(
+    best: &mut dyn ParkableBestTransactions<BasePooledTransaction>,
+    limit: usize,
+) -> usize {
+    let mut taken = 0;
+    while taken < limit {
+        let Some(transaction) = best.next() else { break };
+        best.mark_committed(black_box(&transaction));
+        taken += 1;
+    }
+    taken
+}
+
 /// `PENDING_STANDARD` pending standard transactions plus `SHARED_LANES` senders, each with a
 /// validity transaction at nonce 0 and `PARKED_RUN` standard transactions queued behind it, all
 /// outbidding the pending ones.
@@ -143,12 +171,12 @@ fn best_transactions_benches(c: &mut Criterion) {
     ] {
         let (pool, _runtime) = large_pool(shared_lanes, run, successor_tip);
         group.bench_with_input(BenchmarkId::new("snapshot", name), &pool, |b, pool| {
-            b.iter(|| black_box(pool.best_transactions()));
+            b.iter(|| black_box(builder_snapshot(pool)));
         });
         group.bench_with_input(BenchmarkId::new("first_300", name), &pool, |b, pool| {
             b.iter(|| {
-                let best = pool.best_transactions();
-                assert_eq!(best.take(BLOCK_CANDIDATES).map(black_box).count(), BLOCK_CANDIDATES);
+                let mut best = builder_snapshot(pool);
+                assert_eq!(take_committing(best.as_mut(), BLOCK_CANDIDATES), BLOCK_CANDIDATES);
             });
         });
         if shared_lanes == 0 {
@@ -160,8 +188,8 @@ fn best_transactions_benches(c: &mut Criterion) {
         let drained = PENDING_STANDARD + VALIDITY + shared_lanes * run;
         group.bench_with_input(BenchmarkId::new("drain_shared", name), &pool, |b, pool| {
             b.iter(|| {
-                let best = pool.best_transactions();
-                assert_eq!(best.map(black_box).count(), drained);
+                let mut best = builder_snapshot(pool);
+                assert_eq!(take_committing(best.as_mut(), usize::MAX), drained);
             });
         });
     }

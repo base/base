@@ -395,7 +395,7 @@ where
         let response_payload = reset_res
             .as_ref()
             .map(|_| ())
-            .map_err(|e| EngineClientError::ResetForkchoiceError(e.to_string()));
+            .map_err(|error| self.processor.reset_error_response(error));
         let reset_succeeded = reset_res.is_ok();
         if !responder.finish(reset_outcome, unsafe_after, response_payload).await {
             reset_res?;
