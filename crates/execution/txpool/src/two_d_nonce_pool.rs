@@ -862,9 +862,12 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Every candidate by the base fees at which its group can change; see
     /// [`EvictionKey::thresholds`].
     candidate_thresholds: BTreeSet<(u64, CandidateRef)>,
-    /// The pending block's base fee, which ranks the candidates in
-    /// `eviction_order`. See [`Self::set_base_fee`].
+    /// The pending block's base fee.
     base_fee: u64,
+    /// The base fee `eviction_order` ranks its candidates at. Eviction is the order's only
+    /// reader, so a base fee change re-ranks the candidates it moves only before the next
+    /// eviction, and changes that cancel out cost nothing; see [`Self::sync_eviction_order`].
+    eviction_base_fee: u64,
     /// Lanes whose executable cursor sits past their canonical anchor, with
     /// that anchor. Kept in step with `lanes` so a build never scans them.
     ahead_of_state: HashMap<LaneId, u64>,
@@ -993,6 +996,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             lane_candidates: HashMap::default(),
             nonce_free_candidates: B256Map::default(),
             candidate_thresholds: BTreeSet::new(),
+            eviction_base_fee: 0,
             base_fee: 0,
             ahead_of_state: HashMap::default(),
             shared_lanes: HashSet::default(),
@@ -1168,6 +1172,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let own_lane_tail =
             lane_id.and_then(|id| self.lane_candidates.get(&id).map(|key| key.hash));
 
+        debug_assert_eq!(self.eviction_base_fee, self.base_fee, "eviction synced the order");
         let mut unexec_iter = self.eviction_order.unexecutable.iter().peekable();
         let mut tip_iter = self.eviction_order.by_tip.iter().peekable();
         let mut feecap_iter = self.eviction_order.by_fee_cap.iter().peekable();
@@ -1478,7 +1483,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
-    fn eviction_candidate(&self) -> Option<TxHash> {
+    fn eviction_candidate(&mut self) -> Option<TxHash> {
+        self.sync_eviction_order();
         self.eviction_order.first(self.base_fee)
     }
 
@@ -1591,27 +1597,37 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     fn insert_candidate(&mut self, key: &EvictionKey, candidate: CandidateRef) {
-        self.eviction_order.insert(key, key.group(self.base_fee));
+        self.eviction_order.insert(key, key.group(self.eviction_base_fee));
         for threshold in key.thresholds() {
             self.candidate_thresholds.insert((threshold, candidate));
         }
     }
 
     fn remove_candidate(&mut self, key: &EvictionKey, candidate: CandidateRef) {
-        self.eviction_order.remove(key, key.group(self.base_fee));
+        self.eviction_order.remove(key, key.group(self.eviction_base_fee));
         for threshold in key.thresholds() {
             self.candidate_thresholds.remove(&(threshold, candidate));
         }
     }
 
-    /// Sets the pending block's base fee and moves the candidates whose
-    /// [`EvictionGroup`] it changes: those with a threshold between the old and the new base fee,
-    /// found from the threshold index without scanning the others.
+    /// Sets the pending block's base fee, re-placing the ready runs it moves between the ready
+    /// index's tiers. The eviction order follows before the next eviction.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
         if let Some(index) = self.ready_index.as_mut() {
             index.set_base_fee(base_fee);
         }
-        let previous = std::mem::replace(&mut self.base_fee, base_fee);
+        self.base_fee = base_fee;
+    }
+
+    /// Re-ranks the eviction candidates whose [`EvictionGroup`] differs between the base fee the
+    /// order ranks at and the pending one: those with a threshold between the two, found from the
+    /// threshold index without scanning the others.
+    fn sync_eviction_order(&mut self) {
+        let (previous, base_fee) = (self.eviction_base_fee, self.base_fee);
+        if previous == base_fee {
+            return;
+        }
+        self.eviction_base_fee = base_fee;
         let (low, high) = (previous.min(base_fee), previous.max(base_fee));
         let lowest = CandidateRef::Lane((Address::ZERO, U256::ZERO));
         let highest = CandidateRef::NonceFree(B256::repeat_byte(0xff));
