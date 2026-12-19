@@ -5,17 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Pipelined lookahead execution types, policies, and runtime primitives for the Base payload builder."
+description = "Pipelined lookahead execution types, policies, and inspector primitives for the Base payload builder."
 
 [lints]
 workspace = true
 
 [dependencies]
+# ethereum
+revm.workspace = true
+alloy-primitives.workspace = true
+
 # misc
 thiserror.workspace = true
 
-# ethereum
-alloy-primitives.workspace = true
-
 [dev-dependencies]
 mockall.workspace = true
+criterion.workspace = true
+revm = { workspace = true, features = ["std"] }
+
+[[bench]]
+name = "deadline_inspector"
+harness = false

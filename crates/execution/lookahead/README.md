@@ -1,12 +1,14 @@
 # base-execution-lookahead
 
-Core types, policy interfaces, consumer hooks, and configuration for the pipelined lookahead execution stage in the Base payload builder.
+Core types, policies, consumers, configuration, and EVM inspector primitives for the pipelined lookahead execution stage in the Base payload builder.
 
-Lookahead execution pre-executes pool candidates in block order on a worker thread (the scout) against its own copy of the in-progress block state, then feeds the accepted transactions to the build thread (the follower). Keeping these core types independent of the payload builder allows other consumers to inspect per-transaction execution results without depending on builder internals.
+In lookahead execution, a worker thread selects and executes candidate transactions in block order on its own copy of the in-progress block, emitting a `LookaheadResult` for each candidate. Policies evaluate each candidate before and after execution, consumers observe results without coupling to execution internals, and the build thread follows the accepted sequence.
 
 ## Modules
 
-- `result`: `LookaheadResult`, `LookaheadTxStatus`, `LookaheadAccessStats`, `LookaheadDisposition`, and `LookaheadDropReason`.
-- `policy`: `LookaheadPolicy`, `LookaheadVerdict`, `LookaheadLimits`, and `AcceptAllPolicy`.
-- `consumer`: `LookaheadConsumer` for observing every executed candidate result.
-- `config`: `LookaheadConfig`, `LookaheadMode`, `LookaheadModeParseError`, and default constants.
+- `result`: per-candidate execution results, transaction status, state-access counts, dispositions, and drop reasons.
+- `policy`: `LookaheadPolicy`, `LookaheadLimits`, `LookaheadVerdict`, and the default `AcceptAllPolicy`.
+- `consumer`: `LookaheadConsumer` observer interface.
+- `config`: `LookaheadMode`, `LookaheadConfig`, and named default constants.
+- `deadline`: `DeadlinePolicy` enforcing a per-transaction wall-clock execution deadline.
+- `inspector`: `DeadlineInspector` halting worker-side EVM execution when a deadline or stop signal fires.
