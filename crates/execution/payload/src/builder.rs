@@ -580,9 +580,11 @@ impl<Txs> Builder<'_, Txs> {
                 let rejected = std::mem::take(&mut info.permanently_rejected_txs);
                 let count = rejected.len();
                 ctx.builder_config.rejection_cache.mark_rejected(&rejected);
-                RejectionCacheMetrics::insertions().increment(count as u64);
-                RejectionCacheMetrics::size()
-                    .set(ctx.builder_config.rejection_cache.entry_count() as f64);
+                if ctx.build_role.emits_selection() {
+                    RejectionCacheMetrics::insertions().increment(count as u64);
+                    RejectionCacheMetrics::size()
+                        .set(ctx.builder_config.rejection_cache.entry_count() as f64);
+                }
                 MeteringProvider::remove(
                     ctx.builder_config.resource_metering.provider.as_ref(),
                     &rejected,
@@ -1373,9 +1375,11 @@ where
             let replay_independent = tx.is_base_tx_nonce_free();
             let has_validity_predicates = !tx.validity_conditions().is_empty();
             if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
-                RejectionCacheMetrics::hits().increment(1);
-                RejectionCacheMetrics::size()
-                    .set(self.builder_config.rejection_cache.entry_count() as f64);
+                if self.build_role.emits_selection() {
+                    RejectionCacheMetrics::hits().increment(1);
+                    RejectionCacheMetrics::size()
+                        .set(self.builder_config.rejection_cache.entry_count() as f64);
+                }
                 trace!(
                     target: "payload_builder",
                     tx_hash = %tx_hash,
@@ -1403,7 +1407,9 @@ where
                         duration >= self.builder_config.predicate_eval_hard_cutoff
                     }))
             {
-                evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
+                if self.build_role.emits_selection() {
+                    evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
+                }
                 validity_candidates_deferred += 1;
                 predicate_eval_cutoff_hit = true;
                 if validity_budget.is_exhausted() {
@@ -1437,10 +1443,14 @@ where
                 validity_budget.charge_work(evaluation_elapsed);
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
-                        evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
+                        }
                     }
                     Ok(ValidityPredicateEvaluation::Unsatisfied { expired: true, .. }) => {
-                        evaluation_counters.increment(ValidityEvaluationOutcome::Expired, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters.increment(ValidityEvaluationOutcome::Expired, 1);
+                        }
                         if self.build_role.emits_selection() {
                             emit_native_validity_event!(
                                 self,
@@ -1471,7 +1481,10 @@ where
                         predicate,
                         expired: false,
                     }) => {
-                        evaluation_counters.increment(ValidityEvaluationOutcome::NotSatisfied, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters
+                                .increment(ValidityEvaluationOutcome::NotSatisfied, 1);
+                        }
                         // Parking is the most frequent validity decision and rarely precedes an
                         // inclusion, so it is counted above and not journaled.
                         trace!(
@@ -1490,7 +1503,9 @@ where
                         continue;
                     }
                     Err(error) => {
-                        evaluation_counters.increment(ValidityEvaluationOutcome::ReadError, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters.increment(ValidityEvaluationOutcome::ReadError, 1);
+                        }
                         if self.build_role.emits_selection() {
                             emit_native_validity_event!(
                                 self,
@@ -1532,7 +1547,9 @@ where
                     cause = stale.cause(),
                     "skipping Base transaction with a stale admission manifest"
                 );
-                GuardMetrics::record_builder_precheck_drop(&stale);
+                if self.build_role.emits_selection() {
+                    GuardMetrics::record_builder_precheck_drop(&stale);
+                }
                 if has_validity_predicates {
                     self.emit_validity_rejection(
                         tx_hash,
@@ -1781,9 +1798,26 @@ where
             ) {
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
-                    if let Some(decision) = executed_decision {
+                    if self.build_role == BuildRole::Scout && executed_decision.is_none() {
+                        trace!(
+                            target: "payload_builder",
+                            tx_hash = %tx_hash,
+                            "skipping transaction dropped by execution policy"
+                        );
+                        if has_validity_predicates {
+                            self.emit_validity_rejection(
+                                tx_hash,
+                                validity_consideration_index,
+                                "execution_policy_dropped",
+                                "transaction was dropped by the execution policy",
+                                false,
+                            );
+                        }
+                    } else {
                         resource_throttled += 1;
-                        if decision.is_permanent() {
+                        let is_permanent =
+                            executed_decision.is_some_and(|decision| decision.is_permanent());
+                        if is_permanent {
                             info.permanently_rejected_txs.push(tx_hash);
                         }
                         trace!(
@@ -1797,22 +1831,7 @@ where
                                 validity_consideration_index,
                                 "resource_metering_excluded",
                                 "executed resource usage exceeds the resource metering budget",
-                                decision.is_permanent(),
-                            );
-                        }
-                    } else {
-                        trace!(
-                            target: "payload_builder",
-                            tx_hash = %tx_hash,
-                            "skipping transaction dropped by execution policy"
-                        );
-                        if has_validity_predicates {
-                            self.emit_validity_rejection(
-                                tx_hash,
-                                validity_consideration_index,
-                                "execution_policy_dropped",
-                                "transaction was dropped by the execution policy",
-                                false,
+                                is_permanent,
                             );
                         }
                     }
@@ -1894,10 +1913,12 @@ where
                 // the build: other validity candidates are still valid against live state.
                 let deferred = predicate_index.len();
                 if deferred > 0 {
-                    evaluation_counters.increment(
-                        ValidityEvaluationOutcome::RescanBudgetExhausted,
-                        deferred as u64,
-                    );
+                    if self.build_role.emits_selection() {
+                        evaluation_counters.increment(
+                            ValidityEvaluationOutcome::RescanBudgetExhausted,
+                            deferred as u64,
+                        );
+                    }
                 }
                 predicate_index = ParkedPredicateIndex::new(
                     self.builder_config.predicate_bucket_ordered_threshold,
@@ -1931,10 +1952,12 @@ where
                     if validity_budget.is_exhausted() {
                         validity_budget.disable();
                     }
-                    evaluation_counters.increment(
-                        ValidityEvaluationOutcome::RescanBudgetExhausted,
-                        remaining as u64,
-                    );
+                    if self.build_role.emits_selection() {
+                        evaluation_counters.increment(
+                            ValidityEvaluationOutcome::RescanBudgetExhausted,
+                            remaining as u64,
+                        );
+                    }
                     // They cannot be rescanned in this build. Dropping them keeps later commits
                     // from waking them again and keeps them from becoming dormant although their
                     // predicates may hold now.
@@ -1961,18 +1984,25 @@ where
                 };
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
-                        evaluation_counters.increment(ValidityEvaluationOutcome::RescanMatched, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters
+                                .increment(ValidityEvaluationOutcome::RescanMatched, 1);
+                        }
                         predicate_index.remove(parked_hash);
                         best_txs.promote(parked_hash);
                     }
                     Ok(ValidityPredicateEvaluation::Unsatisfied { predicate, .. }) => {
-                        evaluation_counters
-                            .increment(ValidityEvaluationOutcome::RescanNotSatisfied, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters
+                                .increment(ValidityEvaluationOutcome::RescanNotSatisfied, 1);
+                        }
                         predicate_index.reindex(parked_hash, predicate);
                     }
                     Err(error) => {
-                        evaluation_counters
-                            .increment(ValidityEvaluationOutcome::RescanReadError, 1);
+                        if self.build_role.emits_selection() {
+                            evaluation_counters
+                                .increment(ValidityEvaluationOutcome::RescanReadError, 1);
+                        }
                         warn!(
                             target: "payload_builder",
                             tx_hash = ?parked_hash,
@@ -2142,7 +2172,7 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
-    use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
+    use super::{BasePayloadBuilderCtx, BuildRole, Builder, ExecutionInfo};
     use crate::{
         BasePayloadBuilderAttributes, MeteringProvider, NoopMeteringProvider,
         ParkablePayloadTransactions, ResourceMeteringConfig, ResourceMeteringDimension,
