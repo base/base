@@ -887,29 +887,30 @@ where
         if hashes.is_empty() {
             return Vec::new();
         }
-        let mut pool = store.pool.write();
-        match mode {
-            RemoveMode::Exact => {
-                let removed = pool.remove_transactions(hashes);
-                if !removed.is_empty() {
-                    store.listeners.write().on_discarded(&removed);
-                }
-                removed
-            }
-            RemoveMode::WithDescendants => {
-                let removed = pool.remove_transactions_and_descendants(hashes);
-                if !removed.is_empty() {
-                    store.listeners.write().on_discarded(&removed);
-                }
-                removed
-            }
-            RemoveMode::Mined => {
-                let mut pruned = pool.prune_mined(hashes);
-                store.listeners.write().on_lane_update(&pruned.lanes);
-                pruned.removed.append(&mut pruned.lanes.discarded);
-                pruned.removed
-            }
+        if mode == RemoveMode::Mined {
+            let mut pool = store.pool.write();
+            let mut pruned = pool.prune_mined(hashes);
+            store.listeners.write().on_lane_update(&pruned.lanes);
+            pruned.removed.append(&mut pruned.lanes.discarded);
+            return pruned.removed;
         }
+        // Expiry can remove thousands at once. Each transaction's removal, with its descendants,
+        // is atomic, so the store is released between chunks: a build reading it on every commit
+        // waits for one chunk, not for the whole sweep.
+        let mut removed = Vec::new();
+        for chunk in hashes.chunks(VALIDITY_WRITE_CHUNK) {
+            let mut pool = store.pool.write();
+            let chunk_removed = if mode == RemoveMode::WithDescendants {
+                pool.remove_transactions_and_descendants(chunk)
+            } else {
+                pool.remove_transactions(chunk)
+            };
+            if !chunk_removed.is_empty() {
+                store.listeners.write().on_discarded(&chunk_removed);
+            }
+            removed.extend(chunk_removed);
+        }
+        removed
     }
 
     fn release_from_guard(&self, removed: &[Arc<ValidPoolTransaction<T>>]) {

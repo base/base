@@ -888,8 +888,9 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     pending_log: VecDeque<TxHash>,
     /// The position of the first entry of `pending_log` among every wake ever logged.
     pending_log_start: u64,
-    /// Moves whenever the priority of a pooled validity transaction may have changed: a sender's
-    /// tip backing changed. An offer ordered on another epoch is stale.
+    /// Moves whenever the priority of a pooled validity transaction may have changed: the tip
+    /// backing of a sender with a coinbase tip changed. An offer ordered on another epoch is
+    /// stale.
     offer_epoch: u64,
     /// The block whose canonical update set `base_fee`, the base fee of the block after it.
     base_fee_block: Option<B256>,
@@ -3263,7 +3264,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.pending.contains(hash) && self.dormancy.contains(hash)
     }
 
-    /// The epoch of pooled priorities, which moves whenever a sender's tip backing changes.
+    /// The epoch of pooled priorities, which moves whenever a coinbase tip's backing changes.
     pub(crate) const fn offer_epoch(&self) -> u64 {
         self.offer_epoch
     }
@@ -3412,18 +3413,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return;
         }
         self.usage.backing_changes.insert(sender);
-        self.offer_epoch += 1;
         let mut lanes = HashSet::new();
         let mut replay_ids = Vec::new();
+        let mut reprices = false;
         for hash in self.usage.sender_hashes.get(&sender).into_iter().flatten() {
             if let Some(transaction) = self.hashes.get(hash) {
                 transaction.transaction.set_coinbase_tip_backed(backed);
+                // Backing prices only a coinbase tip.
+                reprices |= transaction.transaction.coinbase_tip().is_some();
                 if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
                     replay_ids.push(replay_id);
                 } else if let Some(nonce_key) = self.lane_key(&transaction.transaction) {
                     lanes.insert((sender, nonce_key));
                 }
             }
+        }
+        if reprices {
+            self.offer_epoch += 1;
         }
         for lane_id in lanes {
             self.refresh_lane_indexes(lane_id);
@@ -5875,6 +5881,30 @@ mod tests {
     /// pool base fee, are walked at several build base fees. Both iterators receive the same
     /// invalidations, holds and releases, keyed on what they yield, and must yield the same
     /// transactions in the same order.
+    #[test]
+    fn only_a_coinbase_tip_backing_change_moves_the_offer_epoch() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+        let (plain, tipper) = (signer(), signer());
+        let transfer = valid_pool_transaction(signed_nonce_free_tx(&plain, 1, 5, 100));
+        let transfer_cost = *transfer.transaction.cost();
+        let coinbase = valid_pool_transaction(signed_coinbase_tip_tx(
+            &tipper,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            5_000_000,
+            0,
+            1_000,
+        ));
+        let coinbase_cost = *coinbase.transaction.cost();
+        pool.insert_validated(transfer, 0).unwrap();
+        pool.insert_validated(coinbase, 0).unwrap();
+        let epoch = pool.offer_epoch();
+        pool.apply_balance_updates([(plain.address(), transfer_cost)]);
+        assert_eq!(pool.offer_epoch(), epoch, "a transfer's priority ignores backing");
+        pool.apply_balance_updates([(tipper.address(), coinbase_cost)]);
+        assert!(pool.offer_epoch() > epoch, "a coinbase tip's priority follows backing");
+    }
+
     /// A backed coinbase tip is never capped, so it stays uncapped once a base fee as high as its
     /// fee cap leaves it no margin; it still pays that base fee, and the walk must reach it.
     #[test]
