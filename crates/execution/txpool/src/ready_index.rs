@@ -278,14 +278,45 @@ impl<T: BasePooledTx> ReadyIndex<T> {
                 .collect()
         };
         for id in crossing {
-            if let Some(indexed) = self.entries.get(&id) {
-                let run = ReadyRun {
-                    id,
-                    head: Arc::clone(&indexed.run.head),
-                    tail: indexed.run.tail.clone(),
-                };
-                self.remove(&id);
-                self.set(run);
+            self.replace(id);
+        }
+    }
+
+    /// Moves the run of `id` to its placement at the index's base fee, keeping the run itself.
+    fn replace(&mut self, id: ReadyId) {
+        let base_fee = self.base_fee;
+        let Some(indexed) = self.entries.get_mut(&id) else { return };
+        let placement = Placement::of(&indexed.run.head, base_fee);
+        if placement == indexed.placement {
+            return;
+        }
+        let run = Arc::clone(&indexed.run);
+        match std::mem::replace(&mut indexed.placement, placement.clone()) {
+            Placement::Uncapped(key) => {
+                self.uncapped[indexed.bucket].remove(&key);
+                if let Some(threshold) = indexed.threshold {
+                    self.uncapped_thresholds.remove(&(threshold, id));
+                }
+            }
+            Placement::Capped(key) => {
+                self.capped[indexed.bucket].remove(&key);
+                if let Some(threshold) = indexed.threshold {
+                    self.capped_thresholds.remove(&(threshold, id));
+                }
+            }
+        }
+        match placement {
+            Placement::Uncapped(key) => {
+                self.uncapped[indexed.bucket].insert(key, run);
+                if let Some(threshold) = indexed.threshold {
+                    self.uncapped_thresholds.insert((threshold, id));
+                }
+            }
+            Placement::Capped(key) => {
+                self.capped[indexed.bucket].insert(key, run);
+                if let Some(threshold) = indexed.threshold {
+                    self.capped_thresholds.insert((threshold, id));
+                }
             }
         }
     }
