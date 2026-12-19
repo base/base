@@ -1390,31 +1390,6 @@ where
                 }
             }
 
-            if self.builder_config.manifest_precheck_enabled
-                && let Some(manifest) = tx.watch_manifest()
-                && let Err(stale) =
-                    manifest.revalidate(builder.evm_mut().db_mut(), block_timestamp_ms)
-            {
-                trace!(
-                    target: "payload_builder",
-                    tx_hash = ?tx.hash(),
-                    cause = stale.cause(),
-                    "skipping Base transaction with a stale admission manifest"
-                );
-                GuardMetrics::record_builder_precheck_drop(&stale);
-                if has_validity_predicates {
-                    self.emit_validity_rejection(
-                        tx_hash,
-                        validity_consideration_index,
-                        "manifest_precheck_stale",
-                        stale.cause(),
-                        false,
-                    );
-                }
-                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
-                continue;
-            }
-
             let tx_da_size = tx.estimated_da_size();
             let tx_uncompressed_size = tx.encoded_length() as u64;
 
@@ -1422,48 +1397,6 @@ where
             // it must be reserved against the block gas budget in addition to `gas_limit` (`0` for
             // non-Base / self-pay); see `IntrinsicGas::payer_auth_cost_of`.
             let tx_payer_auth = tx.as_base_tx().map_or(0, IntrinsicGas::payer_auth_cost_of);
-            // Only a self-paid shortfall is evicted: the sender is then the party that is short.
-            // A sponsor can be drained by other senders' transactions earlier in this block and
-            // topped up before the next one, so those are only skipped.
-            let evict_if_unpayable = has_validity_predicates
-                && tx.as_base_tx().is_none_or(|signed| signed.tx().payer.is_none());
-
-            if coinbase_tip_affordability.unaffordable(
-                tx,
-                tx_payer_auth,
-                builder.evm_mut().db_mut(),
-            ) {
-                trace!(
-                    target: "payload_builder",
-                    tx_hash = ?tx.hash(),
-                    "skipping transaction unable to pay gas plus declared coinbase tip"
-                );
-                // Admission does not require the tip, and the pool holds a transaction whose
-                // sender covers the prepay but not the tip until it funds the tip, so only a
-                // prepay shortfall is evicted.
-                let evict = evict_if_unpayable
-                    && coinbase_tip_affordability.unaffordable_prepay(
-                        tx,
-                        tx_payer_auth,
-                        builder.evm_mut().db_mut(),
-                    )
-                    && info.record_unpayable_validity_tx(
-                        tx_hash,
-                        tx.sender(),
-                        builder.evm_mut().db_mut().transition_state.as_ref(),
-                    );
-                if has_validity_predicates {
-                    self.emit_validity_rejection(
-                        tx_hash,
-                        validity_consideration_index,
-                        "unaffordable_coinbase_tip",
-                        "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
-                        evict,
-                    );
-                }
-                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
-                continue;
-            }
 
             let (simulated, admission) =
                 resource_metering.check_simulated_usage(&tx_hash, &info.resource_metering_usage);
@@ -1493,7 +1426,8 @@ where
                 continue;
             }
 
-            // Checked before cloning the candidate: in a full block most candidates stop here.
+            // Checked before the account reads below (manifest, tip and solvency checks) and
+            // before any clone of the candidate: in a full block most candidates stop here.
             if info.is_tx_over_limits(
                 tx_da_size,
                 block_gas_limit,
@@ -1541,6 +1475,74 @@ where
                         "sequencer_transaction",
                         "blob and deposit transactions are not built from the pool",
                         true,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
+            if self.builder_config.manifest_precheck_enabled
+                && let Some(manifest) = tx.watch_manifest()
+                && let Err(stale) =
+                    manifest.revalidate(builder.evm_mut().db_mut(), block_timestamp_ms)
+            {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = ?tx.hash(),
+                    cause = stale.cause(),
+                    "skipping Base transaction with a stale admission manifest"
+                );
+                GuardMetrics::record_builder_precheck_drop(&stale);
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "manifest_precheck_stale",
+                        stale.cause(),
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
+            // Only a self-paid shortfall is evicted: the sender is then the party that is short.
+            // A sponsor can be drained by other senders' transactions earlier in this block and
+            // topped up before the next one, so those are only skipped.
+            let evict_if_unpayable = has_validity_predicates
+                && tx.as_base_tx().is_none_or(|signed| signed.tx().payer.is_none());
+
+            if coinbase_tip_affordability.unaffordable(
+                tx,
+                tx_payer_auth,
+                builder.evm_mut().db_mut(),
+            ) {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = ?tx.hash(),
+                    "skipping transaction unable to pay gas plus declared coinbase tip"
+                );
+                // Admission does not require the tip, and the pool holds a transaction whose
+                // sender covers the prepay but not the tip until it funds the tip, so only a
+                // prepay shortfall is evicted.
+                let evict = evict_if_unpayable
+                    && coinbase_tip_affordability.unaffordable_prepay(
+                        tx,
+                        tx_payer_auth,
+                        builder.evm_mut().db_mut(),
+                    )
+                    && info.record_unpayable_validity_tx(
+                        tx_hash,
+                        tx.sender(),
+                        builder.evm_mut().db_mut().transition_state.as_ref(),
+                    );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "unaffordable_coinbase_tip",
+                        "sender and gas payer cannot cover worst-case gas plus the declared coinbase tip",
+                        evict,
                     );
                 }
                 Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
@@ -1931,7 +1933,12 @@ mod tests {
     use reth_trie_parallel::state_root_task::{
         PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
     };
-    use revm::{Database, database::TransitionState, state::EvmState};
+    use revm::{
+        Database,
+        database::TransitionState,
+        primitives::StorageValue,
+        state::{AccountInfo, Bytecode, EvmState},
+    };
 
     #[cfg(feature = "metrics")]
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
@@ -3079,6 +3086,72 @@ mod tests {
             included(UnixMillis::from_millis(block_ms)),
             "a transaction is valid through its deadline millisecond"
         );
+    }
+
+    /// Forwards to `inner` and records every account `basic` reads. Hand-rolled because
+    /// `Database` is a foreign trait.
+    #[derive(Debug)]
+    struct AccountReadRecorder<DB> {
+        inner: DB,
+        reads: Arc<Mutex<Vec<Address>>>,
+    }
+
+    impl<DB: Database> Database for AccountReadRecorder<DB> {
+        type Error = DB::Error;
+
+        fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+            self.reads.lock().expect("reads lock").push(address);
+            self.inner.basic(address)
+        }
+
+        fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+            self.inner.code_by_hash(code_hash)
+        }
+
+        fn storage(&mut self, address: Address, index: U256) -> Result<StorageValue, Self::Error> {
+            self.inner.storage(address, index)
+        }
+
+        fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+            self.inner.block_hash(number)
+        }
+    }
+
+    /// A candidate that cannot fit the remaining block is skipped before the manifest and
+    /// coinbase tip checks read its accounts, so a pending transaction too large for the block
+    /// costs no state read in each build.
+    #[test]
+    fn native_builder_skips_oversized_base_transaction_before_reading_its_accounts() {
+        let sender = Address::repeat_byte(0x9a);
+        let payer = Address::repeat_byte(0x9b);
+        let provider = funded_provider(&[sender, payer]);
+        let accounts_read = |block_gas_limit: Option<u64>| {
+            let transaction = tipped_base_transaction(sender, Some(payer));
+            transaction.set_watch_manifest(WatchManifest::new(
+                payer,
+                U256::ONE,
+                UnixMillis::from_millis(u64::MAX),
+            ));
+            let ctx = pool_payload_context(DENIM_TIMESTAMP);
+            if let Some(gas_limit) = block_gas_limit {
+                ctx.builder_config.gas_limit_config.set_gas_limit(gas_limit);
+            }
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let db = AccountReadRecorder {
+                inner: StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                reads: Arc::clone(&reads),
+            };
+            Builder::new(|_, _| TestParkableTransactions::new(vec![transaction]))
+                .build(db, &provider, Some(state_root_handle()), ctx)
+                .expect("payload must build");
+            let reads = reads.lock().expect("reads lock");
+            (reads.contains(&sender), reads.contains(&payer))
+        };
+
+        // With room in the block, the checks read both accounts.
+        assert_eq!(accounts_read(None), (true, true));
+        // The transaction's 100,000 gas does not fit a 50,000 gas block.
+        assert_eq!(accounts_read(Some(50_000)), (false, false));
     }
 
     #[test]
