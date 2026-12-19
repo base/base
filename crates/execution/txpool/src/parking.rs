@@ -187,6 +187,9 @@ where
     woken_roots: Vec<Arc<ValidPoolTransaction<T>>>,
     /// Roots offered so far, so a root woken twice is offered once.
     woken_seen: HashSet<TxHash>,
+    /// Woken roots whose lane is read only once they commit, so roots the build parks or skips
+    /// cost no lane read.
+    unread_runs: HashMap<BestTransactionLane, Arc<ValidPoolTransaction<T>>>,
     /// The block's remaining gas, shared with the sources that skip what cannot fit.
     gas_left: Option<Arc<AtomicU64>>,
 }
@@ -229,6 +232,7 @@ where
             woken: BinaryHeap::new(),
             woken_roots: Vec::new(),
             woken_seen: HashSet::default(),
+            unread_runs: HashMap::default(),
             gas_left: None,
         }
     }
@@ -262,33 +266,49 @@ where
         }
     }
 
-    /// Moves the best woken root, with its lane as the pool holds it now, into the ready set.
+    /// Moves the best woken root into the ready set. The rest of its lane, as the pool holds it
+    /// then, is read when the root commits.
     fn release_woken(&mut self) {
         let Some((_, index)) = self.woken.pop() else { return };
         let root = Arc::clone(&self.woken_roots[index]);
-        let run = self.run.as_ref().map_or_else(|| Some(Vec::new()), |run| run(&root));
-        if let Some(run) = run {
-            self.inject(root, run);
+        let lane = BestTransactionLane::for_transaction(&root);
+        if self.inject(Arc::clone(&root), Vec::new())
+            && let Some(lane) = lane
+            && self.run.is_some()
+        {
+            self.unread_runs.insert(lane, root);
+        }
+    }
+
+    /// Buffers the rest of `lane` behind its committed woken root, if it was not read yet. A root
+    /// that no longer heads its lane brings nothing.
+    fn read_woken_run(&mut self, lane: BestTransactionLane) {
+        let Some(root) = self.unread_runs.remove(&lane) else { return };
+        let Some(run) = self.run.as_ref().and_then(|run| run(&root)) else { return };
+        if let Some(BestTransactionLaneState::Occupied(buffered)) = self.lanes.get_mut(&lane) {
+            buffered.extend(run);
         }
     }
 
     /// Offers a transaction the source never yielded, followed in its lane by `run`, as if it had
     /// been parked and promoted. Skipped when the iterator already holds a member of its lane.
+    /// Returns whether it was offered.
     pub fn inject(
         &mut self,
         transaction: Arc<ValidPoolTransaction<T>>,
         run: Vec<Arc<ValidPoolTransaction<T>>>,
-    ) {
+    ) -> bool {
         let lane = BestTransactionLane::for_transaction(&transaction);
         if let Some(lane) = lane {
             match self.lanes.entry(lane) {
-                Entry::Occupied(_) => return,
+                Entry::Occupied(_) => return false,
                 Entry::Vacant(vacant) => {
                     vacant.insert(BestTransactionLaneState::Occupied(run.into()));
                 }
             }
         }
         self.push_ready(transaction, lane);
+        true
     }
 
     /// Returns a complete priority key for a transaction.
@@ -552,6 +572,7 @@ where
 
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
         if let Some(lane) = BestTransactionLane::for_transaction(transaction) {
+            self.read_woken_run(lane);
             self.release_lane(lane);
         }
     }
@@ -910,7 +931,8 @@ mod tests {
 
     /// Woken dormant roots join the build in exact priority order among the source's candidates:
     /// those woken before the build and those a commit wakes, each with the lane behind it read
-    /// only once it is reached, and a root woken twice offered once.
+    /// only once it commits, and a root woken twice offered once. A root that no longer heads its
+    /// lane is offered alone, as a snapshot would.
     #[test]
     fn woken_roots_interleave_with_the_source_by_priority() {
         let source_signer = PrivateKeySigner::random();
@@ -955,10 +977,36 @@ mod tests {
         assert_eq!(next(&mut best), *high.hash());
         assert_eq!(runs_read.load(std::sync::atomic::Ordering::Relaxed), 0, "no lane read yet");
         assert_eq!(next(&mut best), *pending.hash());
+        assert_eq!(runs_read.load(std::sync::atomic::Ordering::Relaxed), 1, "read on commit");
         assert!(best.wake_by_state(&EvmState::default()));
-        assert_eq!(next(&mut best), *woken.hash(), "the stale root at 60 is skipped");
+        assert_eq!(next(&mut best), *stale.hash());
+        assert_eq!(next(&mut best), *woken.hash());
         assert_eq!(next(&mut best), *low.hash());
         assert_eq!(next(&mut best), *pending_tail.hash());
         assert!(best.next().is_none(), "the twice-woken root is offered once");
+
+        // A woken root the build parks costs no lane read.
+        let parked_signer = PrivateKeySigner::random();
+        let parked = transaction(&parked_signer, U256::from(1), 0, 30);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        let wakes = DormancyWakes {
+            pending: vec![Arc::clone(&parked)],
+            wake: Box::new(|_: &EvmState| Vec::new()),
+            run: Box::new(move |_: &Arc<ValidPoolTransaction<BasePooledTransaction>>| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(Vec::new())
+            }),
+        };
+        let mut best = ParkedBestTransactions::new(
+            StaticBestTransactions::new(Vec::new()),
+            BaseOrdering::coinbase_tip(),
+            0,
+        )
+        .with_dormancy_wakes(Some(wakes));
+        let offered = best.next().expect("the woken root is offered");
+        best.park(&offered);
+        assert!(best.next().is_none());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }
