@@ -66,7 +66,7 @@ responses; the rename is breaking and there are no legacy aliases.
   counts, not `SSTORE`. `STATE_CHANGED_STORAGE_SLOT` is a superset of new slots
   and clears. Loaded but unwritten accounts and slots are omitted.
 
-Standard-transaction values are calculated from the active revm gas schedule,
+Standard-transaction values are calculated from the active EVM2 gas schedule,
 including calldata, creation, initcode, access-list, authorization, and floor
 costs. EIP-2780 names are not emitted with legacy values on Base schedules that
 do not implement EIP-2780. EIP-7928 BAL is a separate block-level artifact and

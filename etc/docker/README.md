@@ -174,7 +174,7 @@ payload building supports balance,
 storage, and block-number predicates; `flashblock_index` predicates are rejected.
 
 Everest enables Base transactions and gas-limit fee billing, which bills
-every non-deposit transaction for its reserved gas (see `crates/common/evm/README.md`): receipts
+every non-deposit transaction for its reserved gas (see `crates/common/evm2/README.md`): receipts
 report `gasUsed` equal to the gas limit, or to `gas_limit + payer_auth_cost` for Base transactions, while
 `eth_estimateGas` keeps returning the metered need. For a sponsored Base transaction request the estimate
 is the sender's budget only: settlement adds payer authentication on top. Everest mode additionally

@@ -1,13 +1,4 @@
-//! Differential parity harness for enshrined Base transaction (type `0x79`) execution.
-//!
-//! Runs the same signed Base transaction through the `base-common-evm2` [`TxBaseHandler`] and the
-//! revm-based `base-common-evm` reference ([`TxBaseExecutor`]), asserting the two engines agree on
-//! whether it is accepted, its success, gas used, metered gas, output, and logs, and the post-state
-//! (balance, nonce, code hash, and every slot the reference wrote) of each account either engine
-//! could touch: the actors, the coinbase, the fee vaults, and everything in the reference's state.
-//!
-//! Every case runs as an included transaction with fee charging on and off, and as an `eth_call`
-//! and `eth_estimateGas` simulation.
+//! Integration tests for enshrined Base transaction (type `0x79`) execution on `base-common-evm2`.
 //!
 //! [`TxBaseHandler`]: base_common_evm2::TxBaseHandler
 
@@ -20,10 +11,6 @@ use base_common_consensus::{
     AccountChange, BaseReceipt, BaseTxEnvelope as ConsensusEnvelope, Call, Delegation, Predeploys,
     TxBase, TxBaseConstants, TxBaseSigned,
 };
-use base_common_evm::{
-    BaseSpecId as RevmBaseSpecId, BaseTransaction, Builder, DefaultBase, MeteredGas,
-    TxBaseCommittedPhases, TxBaseExecutionMode, TxBaseExecutor, TxBaseTransactionParts,
-};
 use base_common_evm2::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, L1Block,
     TxBaseSimulation, TxBaseSimulationMode,
@@ -34,14 +21,6 @@ use evm2::{
     evm::InMemoryDB, registry::HandlerError,
 };
 use k256::ecdsa::SigningKey;
-use revm::{
-    Database as _, DatabaseCommit,
-    context::{BlockEnv as RevmBlockEnv, CfgEnv, Context, TxEnv},
-    context_interface::ContextTr,
-    database::InMemoryDB as RevmDb,
-    inspector::NoOpInspector,
-    state::{AccountInfo as RevmAccountInfo, Bytecode as RevmBytecode, EvmState},
-};
 
 const UPGRADE: BaseUpgrade = BaseUpgrade::Everest;
 const CHAIN_ID: u64 = 8453;
@@ -224,107 +203,7 @@ fn encoded(signed: &TxBaseSigned) -> Bytes {
     ConsensusEnvelope::Base(signed.clone()).encoded_2718().into()
 }
 
-/// Runs `case` in `mode` through the revm reference, returning its outcome and the accounts and
-/// slots its state touched.
-fn run_revm(case: &Case, mode: Mode, watched: &mut Watched) -> Option<Outcome> {
-    let (signed, sender, payer) = case.signed();
-    let mut db = RevmDb::default();
-    let (funded_address, funding) = funded(payer);
-    db.insert_account_info(
-        funded_address,
-        RevmAccountInfo { balance: funding, ..Default::default() },
-    );
-    for (address, code) in contracts() {
-        db.insert_account_info(
-            address,
-            RevmAccountInfo::default().with_code(RevmBytecode::new_legacy(code)),
-        );
-    }
-    for (slot, value) in l1_block_storage() {
-        db.insert_account_storage(Predeploys::L1_BLOCK_INFO, slot, value).unwrap();
-    }
-    let mut cfg = CfgEnv::new_with_spec(RevmBaseSpecId::new(UPGRADE)).with_chain_id(CHAIN_ID);
-    cfg.disable_fee_charge = !mode.fee_charge();
-    let mut evm = Context::base()
-        .with_db(db)
-        .with_cfg(cfg)
-        .with_block(RevmBlockEnv {
-            number: U256::from(1),
-            timestamp: U256::from(NOW),
-            basefee: BASE_FEE,
-            beneficiary: COINBASE,
-            ..Default::default()
-        })
-        .build_base()
-        .with_inspector(NoOpInspector);
-
-    let inner = signed.tx();
-    let mut parts = TxBaseTransactionParts::new(signed.clone());
-    parts.mode = match mode {
-        Mode::Verified { .. } => TxBaseExecutionMode::Verified,
-        Mode::Call => TxBaseExecutionMode::Call,
-        Mode::Estimate => TxBaseExecutionMode::Simulate,
-    };
-    evm.ctx_mut().tx = BaseTransaction {
-        base: TxEnv {
-            caller: sender,
-            gas_limit: inner.gas_limit,
-            gas_price: inner.max_fee_per_gas,
-            gas_priority_fee: Some(inner.max_priority_fee_per_gas),
-            chain_id: Some(inner.chain_id),
-            nonce: inner.nonce_sequence,
-            ..Default::default()
-        },
-        enveloped_tx: Some(encoded(&signed)),
-        enveloped_tx_fastlz_size: None,
-        deposit: Default::default(),
-        base_tx: Some(parts),
-    };
-    let (result, state) = if matches!(mode, Mode::Verified { .. }) {
-        let result = TxBaseExecutor::execute(&mut evm);
-        (result, evm.ctx_mut().journal_mut().finalize())
-    } else {
-        (TxBaseExecutor::simulate(&mut evm), EvmState::default())
-    };
-    let metered_gas_used = MeteredGas::take().map(|metered| metered.gas_used);
-    let committed_phases = TxBaseCommittedPhases::take();
-    let committed_phases = matches!(mode, Mode::Verified { .. }).then_some(committed_phases);
-    let result = result.map_err(|e| eprintln!("revm {}: {e:?}", case.name)).ok()?;
-
-    for (address, account) in &state {
-        watched.entry(*address).or_default().extend(account.storage.keys().copied());
-    }
-    let db = evm.ctx_mut().db_mut();
-    db.commit(state);
-    let accounts = watched
-        .iter()
-        .map(|(address, slots)| {
-            let info = db.basic(*address).unwrap().unwrap_or_default();
-            let storage =
-                slots.iter().map(|slot| (*slot, db.storage(*address, *slot).unwrap())).collect();
-            let state = AccountState {
-                balance: info.balance,
-                nonce: info.nonce,
-                code_hash: norm_code_hash(info.code_hash),
-                storage,
-            };
-            (*address, state)
-        })
-        .collect();
-
-    Some(Outcome {
-        success: result.is_success(),
-        gas_used: result.tx_gas_used(),
-        metered_gas_used,
-        committed_phases,
-        output: result.output().cloned().unwrap_or_default(),
-        logs: result.logs().to_vec(),
-        accounts,
-    })
-}
-
-/// An evm2 instance with the same pre-state, block, and precompiles as the revm reference, with
-/// fee charging per `mode`.
+/// An evm2 instance with the pre-state, block, and precompiles configured for `mode`.
 fn build_evm2(payer: Address, mode: Mode) -> Evm<'static, BaseEvmTypes> {
     build_evm2_funded(&[funded(payer)], mode)
 }
@@ -429,31 +308,52 @@ fn run_evm2(case: &Case, mode: Mode, watched: &Watched) -> Option<Outcome> {
 }
 
 #[test]
-fn base_tx_execution_matches_revm() {
+fn base_tx_execution_across_modes() {
     let sender = eoa_address(&Case::sender_key());
     let mut two_d_nonce = Case::new("2D nonce", vec![vec![call(STOP)]]);
     two_d_nonce.tx.nonce_key = U256::from(7);
     let mut delegation = Case::new("EIP-7702 delegation", vec![vec![call(sender)]]);
     delegation.tx.account_changes = vec![AccountChange::Delegation(Delegation { target: LOGGER })];
     let cases = [
-        Case::new("success", vec![vec![call(STOP)]]),
-        Case::new("sponsored success", vec![vec![call(STOP)]]).sponsored(),
+        (Case::new("success", vec![vec![call(STOP)]]), true, 1, None, 0),
+        (Case::new("sponsored success", vec![vec![call(STOP)]]).sponsored(), true, 1, None, 0),
         // Phase 0's write and log survive; phase 1's write rolls back with its revert.
-        Case::new("phase revert", vec![vec![store(1), call(LOGGER)], vec![store(2), call(REVERT)]]),
-        Case::new("halt", vec![vec![call(INVALID)]]),
+        (
+            Case::new(
+                "phase revert",
+                vec![vec![store(1), call(LOGGER)], vec![store(2), call(REVERT)]],
+            ),
+            false,
+            1,
+            Some(U256::from(1)),
+            1,
+        ),
+        (Case::new("halt", vec![vec![call(INVALID)]]), false, 0, None, 0),
         // The sponsored sender holds no ether, so the transfer fails in the frame (OutOfFunds).
-        Case::new(
-            "unaffordable value",
-            vec![vec![Call { value: U256::from(1), ..call(STOP) }], vec![call(STOP)]],
-        )
-        .sponsored(),
+        (
+            Case::new(
+                "unaffordable value",
+                vec![vec![Call { value: U256::from(1), ..call(STOP) }], vec![call(STOP)]],
+            )
+            .sponsored(),
+            false,
+            0,
+            None,
+            0,
+        ),
         // Slot 0 goes 0 -> 1 -> 0 across two calls of one phase, earning the restore refund.
-        Case::new("cross-call refund", vec![vec![store(1), store(0)]]),
-        two_d_nonce,
-        delegation,
+        (
+            Case::new("cross-call refund", vec![vec![store(1), store(0)]]),
+            true,
+            1,
+            Some(U256::ZERO),
+            0,
+        ),
+        (two_d_nonce, true, 1, None, 0),
+        (delegation, true, 1, None, 1),
     ];
 
-    for case in &cases {
+    for (case, expected_success, expected_phases, expected_slot0, expected_logs) in &cases {
         let (_, sender, payer) = case.signed();
         for mode in Mode::ALL {
             let mut watched: Watched = [sender, payer, COINBASE, STOP, STORE]
@@ -467,18 +367,160 @@ fn base_tx_execution_matches_revm() {
                 .collect();
             // Slot 0 of STORE also shows a simulation's writes rolling back.
             watched.entry(STORE).or_default().insert(U256::ZERO);
-            let revm = run_revm(case, mode, &mut watched);
-            let evm2 = run_evm2(case, mode, &watched);
-            assert!(revm.is_some(), "{} must execute on revm in {mode:?}", case.name);
-            assert_eq!(evm2, revm, "{} diverged in {mode:?}", case.name);
+            let outcome = run_evm2(case, mode, &watched)
+                .unwrap_or_else(|| panic!("{} must execute on evm2 in {mode:?}", case.name));
+            assert_eq!(outcome.success, *expected_success, "{} in {mode:?}", case.name);
+            assert_eq!(outcome.logs.len(), *expected_logs, "{} logs in {mode:?}", case.name);
+            assert_eq!(outcome.output, Bytes::new(), "{} output in {mode:?}", case.name);
+            assert!(outcome.gas_used > 0, "{} gas_used in {mode:?}", case.name);
+
+            let (_, initial_payer_balance) = funded(payer);
+            let expected_nonce = u64::from(case.tx.nonce_key.is_zero());
+
+            match mode {
+                Mode::Verified { fee_charge: true } => {
+                    // Under Everest gas-limit billing, verified fee-charged txs bill the full
+                    // reserved gas budget: `gas_limit` plus the open-EOA payer auth cost (5,100 =
+                    // K1_AUTH_COST = 3,000 ecrecover + 2,100 cold SLOAD) when sponsored.
+                    let expected_gas_used =
+                        case.tx.gas_limit + if case.sponsored { 5_100 } else { 0 };
+                    assert_eq!(outcome.gas_used, expected_gas_used, "{} billed gas", case.name);
+                    if case.name == "success" {
+                        // AA_BASE_COST (12,000) + K1_AUTH_COST (5,100) + COLD_ACCOUNT_ACCESS
+                        // (2,600) + intrinsic calldata tokens (550).
+                        assert_eq!(outcome.metered_gas_used, Some(20_250), "success metered_gas");
+                    } else if case.name == "sponsored success" {
+                        // Adds K1_AUTH_COST (5,100) + COLD_ACCOUNT_ACCESS (2,600) for the payer.
+                        assert_eq!(
+                            outcome.metered_gas_used,
+                            Some(27_950),
+                            "sponsored success metered_gas"
+                        );
+                    }
+
+                    let (signed, _, _) = case.signed();
+                    let storage: BTreeMap<U256, U256> = l1_block_storage().into_iter().collect();
+                    let params = L1Block::read_fee_params(UPGRADE, |slot| {
+                        Ok::<_, std::convert::Infallible>(
+                            storage.get(&slot).copied().unwrap_or_default(),
+                        )
+                    })
+                    .unwrap();
+                    let enveloped = encoded(&signed);
+                    let expected_l1_fee = params.calculate_tx_l1_cost(&enveloped, UPGRADE);
+                    let expected_operator_fee = params.operator_fee_charge(
+                        &enveloped,
+                        U256::from(outcome.gas_used),
+                        UPGRADE,
+                    );
+                    let expected_base_fee = U256::from(outcome.gas_used) * U256::from(BASE_FEE);
+                    let expected_coinbase =
+                        U256::from(outcome.gas_used) * U256::from(case.tx.max_priority_fee_per_gas);
+                    let expected_total_fee = expected_base_fee
+                        + expected_coinbase
+                        + expected_l1_fee
+                        + expected_operator_fee;
+
+                    assert_eq!(
+                        outcome.accounts[&COINBASE].balance, expected_coinbase,
+                        "{} coinbase balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::BASE_FEE_VAULT].balance,
+                        expected_base_fee,
+                        "{} base fee vault balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::L1_FEE_VAULT].balance,
+                        expected_l1_fee,
+                        "{} l1 fee vault balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::OPERATOR_FEE_VAULT].balance,
+                        expected_operator_fee,
+                        "{} operator fee vault balance",
+                        case.name
+                    );
+                    assert_eq!(
+                        outcome.accounts[&payer].balance,
+                        initial_payer_balance - expected_total_fee,
+                        "{} payer balance",
+                        case.name
+                    );
+                    if case.sponsored {
+                        assert_eq!(
+                            outcome.accounts[&sender].balance,
+                            U256::ZERO,
+                            "{} sponsored sender must not be charged",
+                            case.name
+                        );
+                    }
+                    assert_eq!(
+                        outcome.accounts[&sender].nonce, expected_nonce,
+                        "{} sender nonce",
+                        case.name
+                    );
+                }
+                Mode::Verified { fee_charge: false } => {
+                    assert_eq!(outcome.accounts[&COINBASE].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::BASE_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::L1_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::OPERATOR_FEE_VAULT].balance,
+                        U256::ZERO
+                    );
+                    assert_eq!(outcome.accounts[&payer].balance, initial_payer_balance);
+                    assert_eq!(outcome.accounts[&sender].nonce, expected_nonce);
+                }
+                Mode::Call | Mode::Estimate => {
+                    assert_eq!(outcome.accounts[&COINBASE].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::BASE_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(outcome.accounts[&Predeploys::L1_FEE_VAULT].balance, U256::ZERO);
+                    assert_eq!(
+                        outcome.accounts[&Predeploys::OPERATOR_FEE_VAULT].balance,
+                        U256::ZERO
+                    );
+                    assert_eq!(outcome.accounts[&payer].balance, initial_payer_balance);
+                    // Simulation rolls back nonce bumps as well as storage writes.
+                    assert_eq!(outcome.accounts[&sender].nonce, 0);
+                }
+            }
+
+            if matches!(mode, Mode::Verified { .. }) {
+                assert_eq!(
+                    outcome.committed_phases,
+                    Some(*expected_phases),
+                    "{} committed_phases in {mode:?}",
+                    case.name
+                );
+                if let Some(expected) = expected_slot0 {
+                    assert_eq!(
+                        outcome.accounts[&STORE].storage[&U256::ZERO],
+                        *expected,
+                        "{} STORE[0] in {mode:?}",
+                        case.name
+                    );
+                }
+            } else {
+                // Simulations must not persist storage writes to the underlying DB.
+                assert_eq!(
+                    outcome.accounts[&STORE].storage[&U256::ZERO],
+                    U256::ZERO,
+                    "{} simulation leaked STORE[0] in {mode:?}",
+                    case.name
+                );
+            }
         }
     }
 }
 
 /// `eth_simulateV1` passes a Base transaction with an empty envelope. With fee charging on, the
-/// block executor prices it from the fallback bytes exactly as the signed envelope, which
-/// [`base_tx_execution_matches_revm`] checks against revm, and as revm's block executor does. The
-/// committed transaction's receipt reports its committed phases.
+/// block executor prices it from the fallback bytes exactly as the signed envelope (exercised by
+/// [`base_tx_execution_across_modes`]). The committed transaction's receipt reports its committed
+/// phases.
 #[test]
 fn empty_envelope_is_priced_from_da_fallback() {
     let case = Case::new("phase revert", vec![vec![call(STOP)], vec![call(REVERT)]]);

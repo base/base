@@ -119,13 +119,13 @@ mod tests {
     }
 
     /// Drift tripwire: `OUTPUT_WORD_GAS` is the EVM copy-word cost (`W_copy`). If
-    /// revm reprices `gas::COPY`, this fails so the output-word charge is
+    /// `evm2` reprices `gas::COPY`, this fails so the output-word charge is
     /// re-decided deliberately rather than tracked silently (mirrors the
     /// `TxBaseGasSchedule` primitive tripwire).
-    #[cfg(feature = "revm")]
+    #[cfg(feature = "evm2")]
     #[test]
     fn gas_matches_evm_reference() {
-        assert_eq!(super::OUTPUT_WORD_GAS, revm::interpreter::gas::COPY);
+        assert_eq!(super::OUTPUT_WORD_GAS, u64::from(evm2::interpreter::gas::COPY));
     }
 
     #[test]

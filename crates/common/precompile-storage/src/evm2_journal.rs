@@ -1,14 +1,13 @@
 //! Gas-free evm2-state-backed [`PrecompileStorageProvider`].
 //!
-//! [`Evm2JournalStorageProvider`] is the evm2 counterpart of the revm
-//! [`JournalStorageProvider`](crate::JournalStorageProvider): it reads and writes the live evm2
-//! [`Evm`] state without metering any gas. It exists for the *enshrined* Base transaction execution path,
-//! which runs around (not inside) an EVM call and meters its own gas via the Base transaction intrinsic
-//! schedule; the metered [`Evm2PrecompileStorageProvider`](crate::Evm2PrecompileStorageProvider)
-//! would double-count storage gas there.
+//! [`Evm2JournalStorageProvider`] reads and writes the live evm2 [`Evm`] state without metering
+//! any gas. It exists for the *enshrined* Base transaction execution path, which runs around (not
+//! inside) an EVM call and meters its own gas via the Base transaction intrinsic schedule; the
+//! metered [`Evm2PrecompileStorageProvider`](crate::Evm2PrecompileStorageProvider) would
+//! double-count storage gas there.
 //!
-//! Account and slot accesses warm exactly what the revm journal provider warms, so the calls that
-//! follow observe the same EIP-2929 warm set on both engines.
+//! Account and slot accesses warm the live EIP-2929 access set so the calls that follow observe
+//! consistent warmth.
 
 use alloc::{
     borrow::Cow,
@@ -283,8 +282,6 @@ mod tests {
     use core::fmt;
 
     use alloy_consensus::transaction::Recovered;
-    #[cfg(feature = "revm")]
-    use alloy_evm::{EvmInternals, eth::EthEvmContext};
     use alloy_primitives::{Bytes, b256};
     use evm2::{
         AccountInfo as Evm2AccountInfo, BaseEvmTypes, Precompiles, SpecId,
@@ -294,15 +291,8 @@ mod tests {
         evm::{Database, Db, InMemoryDB},
         registry::{TxRegistry, handler},
     };
-    #[cfg(feature = "revm")]
-    use revm::{
-        database::InMemoryDB as RevmDb, primitives::hardfork::SpecId as RevmSpecId,
-        state::AccountInfo as RevmAccountInfo,
-    };
 
     use super::*;
-    #[cfg(feature = "revm")]
-    use crate::JournalStorageProvider;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
     /// case where whether a write touches the account decides if it is cleared.
@@ -338,18 +328,7 @@ mod tests {
         executed.changes().account_changes_for(&ADDR).is_some_and(|account| account.touched)
     }
 
-    /// Runs `body` against the revm journal holding `ADDR` and reports whether it touched `ADDR`.
-    #[cfg(feature = "revm")]
-    fn revm_touched(body: fn(EvmInternals<'_>)) -> bool {
-        let mut db = RevmDb::default();
-        db.insert_account_info(ADDR, RevmAccountInfo::default());
-        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
-        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
-        body(EvmInternals::from_context(&mut ctx));
-        ctx.journaled_state.inner.state.get(&ADDR).is_some_and(|account| account.is_touched())
-    }
-
-    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
+    /// An sstore touches its account, so EIP-161 clears an empty one.
     #[test]
     fn sstore_touches_the_account() {
         let evm2 = evm2_touched(|evm| {
@@ -358,15 +337,6 @@ mod tests {
                 .unwrap();
         });
         assert!(evm2, "an sstore must touch its account");
-        #[cfg(feature = "revm")]
-        assert_eq!(
-            revm_touched(|internals| {
-                JournalStorageProvider::new(internals, Address::ZERO)
-                    .sstore(ADDR, SLOT, U256::ZERO)
-                    .unwrap();
-            }),
-            evm2,
-        );
     }
 
     #[test]

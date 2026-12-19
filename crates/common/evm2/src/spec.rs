@@ -1,5 +1,6 @@
 //! Base fork schedule for the EVM2 execution type family.
 
+use base_common_chains::BaseUpgradeExt;
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use evm2::SpecId;
 
@@ -55,25 +56,10 @@ impl From<BaseUpgrade> for BaseSpecId {
 }
 
 impl From<BaseSpecId> for SpecId {
-    /// Maps a Base upgrade to the EVM2 spec that governs execution at that upgrade.
-    ///
-    /// Mirrors the revm-side mapping (`base-common-chains`' `BaseUpgrade::into_eth_spec`),
-    /// duplicated here rather than reused because that mapping targets revm's `SpecId` and
-    /// pulls in revm, which this crate deliberately avoids.
+    /// Maps a Base upgrade to the EVM2 spec that governs execution at that upgrade, delegating
+    /// to [`BaseUpgradeExt::into_eth_spec`] so there is a single source of truth.
     fn from(spec: BaseSpecId) -> Self {
-        match spec.0 {
-            BaseUpgrade::Bedrock | BaseUpgrade::Regolith => Self::MERGE,
-            BaseUpgrade::Canyon | BaseUpgrade::Delta => Self::SHANGHAI,
-            BaseUpgrade::Ecotone
-            | BaseUpgrade::Fjord
-            | BaseUpgrade::Granite
-            | BaseUpgrade::Holocene
-            | BaseUpgrade::PectraBlobSchedule => Self::CANCUN,
-            BaseUpgrade::Isthmus | BaseUpgrade::Jovian => Self::PRAGUE,
-            // Azul, Beryl, Cobalt, Denim, Everest, Zenith, and newer upgrades inherit the latest known
-            // Ethereum spec until explicitly mapped.
-            _ => Self::OSAKA,
-        }
+        spec.0.into_eth_spec()
     }
 }
 

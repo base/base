@@ -26,7 +26,7 @@ base-common-consensus = { workspace = true, default-features = false, features =
 thiserror.workspace = true
 
 [dev-dependencies]
-revm.workspace = true
+evm2.workspace = true
 k256 = { workspace = true, features = ["ecdsa"] }
 base-precompile-storage = { workspace = true, features = ["test-utils"] }
 

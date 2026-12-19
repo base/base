@@ -13,9 +13,9 @@ use base_common_consensus::TxBaseConstants;
 /// are EIP-2028; together they reproduce the Base transaction `nonce_key_cost` table
 /// (cold SLOAD + SSTORE set = 22,100; cold SLOAD + warm SSTORE reset = 5,000).
 /// The k1 authenticator execution cost is the `ECRECOVER` precompile cost.
-/// The revm-backed `gas_primitives_match_evm_reference` test in
+/// The `gas_primitives_match_evm_reference` test in
 /// `base-execution-base-tx` is a drift tripwire that pins the EVM
-/// primitives to revm's canonical constants, so an upstream repricing is
+/// primitives to `evm2`'s canonical constants, so an upstream repricing is
 /// surfaced and re-decided deliberately rather than tracked silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -49,7 +49,7 @@ impl TxBaseGasSchedule {
     /// transaction whose execution is cheap pays `payload_tokens * this` instead
     /// of the standard `payload_tokens * TX_DATA_ZERO_BYTE`, so it cannot post data
     /// availability more cheaply than a standard EIP-7623 transaction on the same
-    /// chain. Pinned to revm's `TOTAL_COST_FLOOR_PER_TOKEN` by the
+    /// chain. Pinned to `evm2`'s `TxTotalCostFloorPerToken` by the
     /// `gas_primitives_match_evm_reference` drift tripwire.
     pub const TX_TOTAL_COST_FLOOR_PER_TOKEN: u64 = 10;
 

@@ -4,42 +4,33 @@ Base precompile definitions and fork-specific precompile sets.
 
 ## Overview
 
-Provides the Base-specific precompile layer used by the Base EVM. The crate selects the static
-Ethereum and Base precompile table for each supported `BaseUpgrade`, and it also owns the Beryl
-native precompiles that are installed into a dynamic `PrecompilesMap`.
-
-`BasePrecompiles` is the main entry point. It exposes the static precompile table for a fork, and
-`install()` / `install_with_observer()` build the full map used by EVM execution. `BasePrecompiles`
-is not a `PrecompileProvider`; plug the installed `PrecompilesMap` into an EVM, not the selector
-type. `BasePrecompileSpec` is the small trait bound that lets downstream crates use their own spec
-wrapper as long as it converts to and from `BaseUpgrade`. Most EVM users should still go through
-the `BasePrecompiles` alias and builders in `base-common-evm`, because those are already wired to
-`BaseSpecId` and install the full map.
+Provides the Base-specific precompile layer used by the Base EVM (`base-common-evm2`). The crate
+defines the fork-specific BN254 and BLS12-381 input-size limits and capped EVM2 precompile
+wrappers, and it owns the native precompiles (Beryl B-20 token system and Cobalt Base transaction
+precompiles) installed via `BaseEvm2Precompiles`.
 
 The crate also exports the ABI types, storage adapters, entry points, and shared token traits for
 the native B-20 token system. Those exports cover the activation registry, policy registry, B-20
 factory, default B-20 token, stablecoin token, security token, and the reusable role, pause, policy,
 permit, and accounting helpers used by those precompiles.
 
-## Execution engines
+## Execution engine
 
 Native precompile logic (each `*Storage` dispatcher and the B-20 token `run` functions) is
-engine-neutral: it runs on a `base-precompile-storage` `StorageCtx`. Engine bindings sit behind a
-cargo feature:
+engine-neutral: it runs on a `base-precompile-storage` `StorageCtx`. The EVM2 integration sits
+behind the `evm2` cargo feature:
 
 | Feature | Entry point | Engine |
 | --- | --- | --- |
-| `revm` (default) | `BasePrecompiles::install*` builds an alloy-evm `PrecompilesMap` | revm |
 | `evm2` | `BaseEvm2Precompiles` is an evm2 `PrecompileProvider` | evm2 |
 
-Both install the same native precompiles at the same addresses for each upgrade and report the same
-precompile IDs (the `ID` of each entry type such as `NonceManager`). They reject
-`DELEGATECALL`/`CALLCODE` with `DelegateCallNotAllowed` and zero gas, and price storage with the
-Osaka gas schedule whatever the active spec. B-20 token addresses are resolved on lookup on both
-engines, so they are neither listed among the precompile addresses nor pre-warmed.
-`BaseEvm2Precompiles` wraps a caller-supplied static evm2 `Precompiles` set for every other
-address. The fork-specific input-size limits (`GRANITE_MAX_INPUT_SIZE` and friends) are available
-without either feature.
+`BaseEvm2Precompiles` installs the native precompiles at their upgrade-gated addresses and reports
+each entry's precompile ID (the `ID` of each entry type such as `NonceManager`). It rejects
+`DELEGATECALL`/`CALLCODE` with `DelegateCallNotAllowed` and zero gas, and prices storage with the
+Osaka gas schedule whatever the active spec. B-20 token addresses are resolved on lookup, so they
+are neither listed among the precompile addresses nor pre-warmed. `BaseEvm2Precompiles` wraps a
+caller-supplied static evm2 `Precompiles` set for every other address. The fork-specific
+input-size limits (`GRANITE_MAX_INPUT_SIZE` and friends) are available without the `evm2` feature.
 
 ## Behavior
 
@@ -48,15 +39,9 @@ spec. Fjord adds RIP-7212 secp256r1 verification. Granite and Holocene use the F
 Base bn254 pairing input limit. Isthmus adds the Prague BLS12-381 precompiles with Base-specific
 limits. Jovian replaces the variable-input bn254 and BLS12-381 entries with tighter Base limits.
 Azul adopts Osaka pricing and bounds for MODEXP and P256VERIFY. Beryl uses the same static table as
-Azul.
-
-Only the upgrades explicitly mapped by `BasePrecompiles::new_with_spec` are supported. Passing an
-unmapped `BaseUpgrade` panics instead of silently inheriting the previous table.
-
-`precompiles()` returns only the static precompile table. `install()` and `install_with_observer()`
-build the execution map, and for Beryl they add the native dynamic precompiles. The dynamic layer
-installs the B-20 factory, the dynamic B-20 token lookup, the policy registry, and the activation
-registry.
+Azul and activates the B-20 native precompiles (B-20 factory, dynamic B-20 token lookup, policy
+registry, and activation registry). Cobalt adds the Base transaction `TxContext` and
+`NonceManager` native precompiles.
 
 The activation registry lives at `0x8453000000000000000000000000000000000001`. It stores feature
 flags keyed by `bytes32`, defaults every feature to inactive, and exposes `isActivated(bytes32)`,
@@ -88,40 +73,19 @@ Add the dependency to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-base-common-precompiles = { workspace = true }
+base-common-precompiles = { workspace = true, features = ["evm2"] }
 ```
-
-```rust,ignore
-use base_common_genesis::BaseUpgrade;
-use base_common_precompiles::BasePrecompiles;
-
-let precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Jovian);
-let _active = precompiles.precompiles();
-```
-
-Use `install()` when you need the complete execution map, including Beryl native precompiles:
 
 ```rust,ignore
 use alloy_primitives::address;
 use base_common_genesis::BaseUpgrade;
-use base_common_precompiles::BasePrecompiles;
+use base_common_precompiles::BaseEvm2Precompiles;
+use evm2::{Precompiles, SpecId};
 
 let activation_admin = address!("0000000000000000000000000000000000000001");
-let precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Beryl)
-    .with_activation_admin_address(Some(activation_admin))
-    .install();
-```
-
-Downstream EVM crates that use a wrapper spec can pass that wrapper directly as long as it converts
-to and from `BaseUpgrade`:
-
-```rust,ignore
-use base_common_genesis::BaseUpgrade;
-use base_common_evm::BaseSpecId;
-use base_common_precompiles::BasePrecompiles;
-
-let precompiles = BasePrecompiles::new_with_spec(BaseSpecId::new(BaseUpgrade::Azul));
-let _active = precompiles.precompiles();
+let precompiles =
+    BaseEvm2Precompiles::new(Precompiles::base(SpecId::OSAKA), BaseUpgrade::Beryl)
+        .with_activation_admin_address(Some(activation_admin));
 ```
 
 ## License

@@ -1,13 +1,13 @@
 use alloy_hardforks::ForkCondition;
 pub use base_common_genesis::BaseUpgrade;
-use revm_primitives::hardfork::SpecId;
+use evm2::SpecId;
 
 use crate::{ChainConfig, Upgrades};
 
 /// Execution-layer extension methods for [`BaseUpgrade`].
 ///
-/// [`BaseUpgrade`] is defined in `base-common-genesis`, which cannot depend on `revm` or
-/// [`ChainConfig`]. These helpers, which map upgrades onto revm specs and Base chain schedules,
+/// [`BaseUpgrade`] is defined in `base-common-genesis`, which cannot depend on `evm2` or
+/// [`ChainConfig`]. These helpers, which map upgrades onto EVM2 specs and Base chain schedules,
 /// therefore live here in `base-common-chains`. Bring this trait into scope to call them.
 pub trait BaseUpgradeExt: Sized {
     /// Converts the Base upgrade into its matching Ethereum execution spec.

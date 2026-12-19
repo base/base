@@ -8,13 +8,12 @@ no_std_packages=(
   # common crates (ported from op-alloy)
   base-common-blobs
   base-common-consensus
-  base-common-evm
   base-common-evm2
   base-common-chains
   base-common-rpc-types
   base-common-rpc-types-engine
 
-  # native precompile crates; --no-default-features also keeps them building without `revm`
+  # native precompile crates; --no-default-features also keeps them building without `evm2`
   base-precompile-storage
   base-common-precompiles
 

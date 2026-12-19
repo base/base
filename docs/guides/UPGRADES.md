@@ -12,7 +12,7 @@ Upgrade activation flows through three layers:
 
 1. **Config layer** — `UpgradeConfig` stores an optional activation timestamp per upgrade. `RollupConfig` embeds it and exposes `is_X_active(timestamp)` helpers.
 2. **Trait layer** — `BaseUpgrade` (enum) and `BaseUpgrades` (trait) provide typed, generic activation checks used by both the consensus and execution layers.
-3. **Execution layer** — `BaseSpecId` maps the active upgrade to an EVM spec. `spec_by_timestamp_after_bedrock` and `RollupConfig::spec_id` resolve which spec to use. `BasePrecompiles` routes to the correct precompile set.
+3. **Execution layer** — `BaseSpecId` maps the active upgrade to an EVM spec. `spec_by_timestamp_after_bedrock` and `RollupConfig::spec_id` resolve which spec to use. `BaseEvmTypes::precompiles` and `BaseEvm2Precompiles` route to the correct precompile set.
 
 ---
 
@@ -265,25 +265,16 @@ including `ForkCondition::Never` for an unscheduled upgrade.
 
 Skip this section if the upgrade only affects protocol-level behavior (batch decoding, derivation rules, system config) without introducing new EVM opcodes, precompile addresses, or gas rule changes.
 
-### 9. Add the `BaseSpecId` variant
+### 9. Update the `BaseSpecId` / `into_eth_spec` mapping
 
-**File:** [`crates/common/evm/src/spec.rs`](https://github.com/base/base/blob/main/crates/common/evm/src/spec.rs)
+**Files:** [`crates/common/chains/src/upgrade.rs`](../../crates/common/chains/src/upgrade.rs) and [`crates/common/evm2/src/spec.rs`](../../crates/common/evm2/src/spec.rs)
 
-```rust
-pub enum BaseSpecId {
-    // ... existing variants ...
-    JOVIAN,
-    AZUL,  // <-- add
-    OSAKA,
-}
-```
-
-Extend `BaseSpecId::into_eth_spec()` only when the new Base upgrade changes the paired Ethereum EL
-upgrade. `BaseSpecId` wraps `BaseUpgrade`, so new upgrades are added to `BaseUpgrade` first:
+`BaseSpecId(BaseUpgrade)` wraps `BaseUpgrade` directly and delegates `From<BaseSpecId> for evm2::SpecId` to `BaseUpgradeExt::into_eth_spec()`. Extend `BaseUpgradeExt::into_eth_spec()` only when the new Base upgrade changes the paired Ethereum EL upgrade:
 
 ```rust
 BaseUpgrade::Isthmus | BaseUpgrade::Jovian => SpecId::PRAGUE,
-BaseUpgrade::Azul | BaseUpgrade::Beryl => SpecId::OSAKA,
+// Azul, Beryl, Cobalt, Denim, Everest, Zenith, and newer upgrades inherit OSAKA until mapped.
+_ => SpecId::OSAKA,
 ```
 
 Add the new `BaseUpgrade` variant with its canonical string name:
@@ -299,18 +290,9 @@ Beryl,
 
 ### 10. Route precompiles
 
-**File:** [`crates/common/precompiles/src/provider.rs`](../../crates/common/precompiles/src/provider.rs)
+**File:** [`crates/common/evm2/src/precompiles.rs`](../../crates/common/evm2/src/precompiles.rs)
 
-If the upgrade introduces new precompiles, add a new method on `BasePrecompiles`. If it reuses the
-previous set, extend the existing arm in `new_with_spec`:
-
-```rust
-// Reuse previous precompile set
-BaseUpgrade::Azul | BaseUpgrade::Beryl => Self::azul(),
-
-// Or add a new set
-BaseUpgrade::Beryl => Self::beryl(),
-```
+If the upgrade introduces new precompiles, gate them on a `BaseFeature` in `BaseEvmTypes::precompiles` (for static precompiles) or `BaseNativePrecompile::FIXED` in [`crates/common/precompiles/src/evm2_precompiles.rs`](../../crates/common/precompiles/src/evm2_precompiles.rs) (for stateful native precompiles).
 
 ---
 

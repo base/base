@@ -1,7 +1,5 @@
 //! Precompile entry point for the asset B-20 variant.
 
-#[cfg(feature = "revm")]
-use alloy_evm::precompiles::DynPrecompile;
 use alloy_primitives::{Address, Bytes};
 use base_common_genesis::BaseUpgrade;
 use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx};
@@ -9,8 +7,6 @@ use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx}
 use crate::{
     B20AssetStorage, B20AssetToken, PolicyRegistryStorage, PolicyVersions, PrecompileCallObserver,
 };
-#[cfg(feature = "revm")]
-use crate::{UpgradeGatedStorageFeatures, macros::base_precompile};
 
 /// Entry point for the asset B-20 token precompile.
 #[derive(Debug)]
@@ -41,24 +37,5 @@ impl B20AssetPrecompile {
             version,
         )
         .dispatch_with_observer(ctx, calldata, upgrade, observer)
-    }
-
-    /// Returns a revm [`DynPrecompile`] that observes and dispatches to [`B20AssetToken`] logic
-    /// at `token_address`, gated to the version active at `upgrade`.
-    #[cfg(feature = "revm")]
-    pub fn create_precompile_with_observer<O>(
-        token_address: Address,
-        upgrade: BaseUpgrade,
-        observer: O,
-    ) -> DynPrecompile
-    where
-        O: PrecompileCallObserver,
-    {
-        let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
-        base_precompile!(
-            alloc::format!("{}@{token_address}", Self::ID),
-            storage_features: storage_features,
-            |ctx, calldata| Self::run(ctx, calldata, token_address, upgrade, observer.clone())
-        )
     }
 }

@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 # base
 base-common-flz.workspace = true
+base-common-chains.workspace = true
 base-common-genesis.workspace = true
 base-common-base-tx.workspace = true
 base-common-l1-fees.workspace = true
@@ -37,21 +38,9 @@ alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 
 [dev-dependencies]
-# base — the revm execution path, for the differential parity harnesses. The other base, evm2,
-# and alloy crates the tests use are already in [dependencies]; Cargo unifies features across both
-# sections, so only the dev-only crates are listed here.
-# base-common-chains: the revm transition hooks + fork schedule, for the transition-parity harness.
-base-common-chains.workspace = true
 base-common-precompiles = { workspace = true, default-features = false, features = ["evm2", "test-metrics-counter"] }
-base-common-evm = { workspace = true, features = ["blst", "c-kzg", "optional_balance_check", "optional_fee_charge", "portable", "secp256k1", "std"] }
 
-# alloy — ForkCondition, to build the revm-side fork schedule in the transition-parity harness.
-alloy-hardforks.workspace = true
-
-# revm
-revm = { workspace = true, features = ["std"] }
-
-# k256 — signs the transactions in the Base transaction parity harness.
+# k256 — signs the transactions in the Base transaction test harness.
 k256 = { workspace = true, features = ["ecdsa"] }
 
 [[test]]
@@ -65,6 +54,7 @@ std = [
 	"alloy-eips/std",
 	"alloy-primitives/std",
 	"base-common-base-tx/std",
+	"base-common-chains/std",
 	"base-common-consensus/std",
 	"base-common-flz/std",
 	"base-common-genesis/std",
