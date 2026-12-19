@@ -20,7 +20,7 @@ use crate::{
     AcceptedTx, DeadlineInspector, LookaheadAccessStats, LookaheadConfig, LookaheadConsumer,
     LookaheadDisposition, LookaheadDrop, LookaheadDropReason, LookaheadFeed, LookaheadLimits,
     LookaheadMode, LookaheadPolicy, LookaheadProgress, LookaheadProgressGuard, LookaheadResult,
-    LookaheadTxStatus, LookaheadVerdict,
+    LookaheadStopToken, LookaheadTxStatus, LookaheadVerdict,
 };
 
 /// Hook allowing [`LookaheadBlockBuilder`] to arm and observe the worker EVM's inspector.
@@ -107,6 +107,7 @@ pub struct LookaheadBlockBuilder<B, P, T> {
     policy: P,
     consumers: Vec<Arc<dyn LookaheadConsumer>>,
     feed: Option<LookaheadFeed<T>>,
+    stop_token: Option<LookaheadStopToken>,
     progress: Arc<LookaheadProgress>,
     mode: LookaheadMode,
     max_drops_per_build: usize,
@@ -140,6 +141,7 @@ where
             consumers,
             feed,
             progress,
+            stop_token: None,
             mode: config.mode,
             max_drops_per_build: config.max_drops_per_build,
             wants_storage_slot_stats,
@@ -149,6 +151,13 @@ where
             cumulative_gas_used: 0,
             cumulative_da_bytes: 0,
         }
+    }
+
+    /// Attaches a cooperative stop token checked when sending to a full bounded feed.
+    #[must_use]
+    pub fn with_stop_token(mut self, stop_token: LookaheadStopToken) -> Self {
+        self.stop_token = Some(stop_token);
+        self
     }
 
     /// Executes a single candidate transaction through the inner builder, evaluating policy before
@@ -274,12 +283,19 @@ where
                 self.accepted_count = self.accepted_count.saturating_add(1);
 
                 if let (Some(feed), Some(tx_item)) = (&self.feed, feed_tx) {
-                    let _ = feed.send_accepted(AcceptedTx {
+                    let item = AcceptedTx {
                         tx: tx_item,
                         position: next_position,
                         cumulative_gas_used: self.cumulative_gas_used,
                         cumulative_da_bytes: self.cumulative_da_bytes,
-                    });
+                    };
+                    let failed = match &self.stop_token {
+                        Some(token) => feed.send_accepted_with_stop(item, token).is_err(),
+                        None => feed.send_accepted(item).is_err(),
+                    };
+                    if failed {
+                        return Err(BlockExecutionError::msg("lookahead feed closed or stopped"));
+                    }
                 }
 
                 LookaheadExecOutcome::Committed(gas_output)
@@ -440,7 +456,7 @@ mod tests {
     struct TestBlockBuilder {
         executor: EthBlockExecutor<
             'static,
-            EthEvm<State<InMemoryDB>, DeadlineInspector>,
+            EthEvm<State<InMemoryDB>, DeadlineInspector, alloy_evm::precompiles::PrecompilesMap>,
             EthSpec,
             TestReceiptBuilder,
         >,
@@ -451,7 +467,7 @@ mod tests {
         type Primitives = EthPrimitives;
         type Executor = EthBlockExecutor<
             'static,
-            EthEvm<State<InMemoryDB>, DeadlineInspector>,
+            EthEvm<State<InMemoryDB>, DeadlineInspector, alloy_evm::precompiles::PrecompilesMap>,
             EthSpec,
             TestReceiptBuilder,
         >;
