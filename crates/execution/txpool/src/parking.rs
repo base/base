@@ -254,10 +254,13 @@ where
         self
     }
 
-    /// Adds woken dormant roots, each once, to the woken heap.
+    /// Adds woken dormant roots, each once, to the woken heap. Roots that cannot pay the base fee
+    /// are left out, as the merge leaves them out of the source.
     fn offer_woken(&mut self, roots: Vec<Arc<ValidPoolTransaction<T>>>) {
         for root in roots {
-            if !self.woken_seen.insert(*root.hash()) {
+            if root.transaction.effective_tip_per_gas(self.base_fee).is_none()
+                || !self.woken_seen.insert(*root.hash())
+            {
                 continue;
             }
             let priority = self.priority(&root);
@@ -943,13 +946,15 @@ mod tests {
         let pending_tail = transaction(&pending_signer, U256::from(1), 1, 5);
         let woken = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 50);
         let stale = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 60);
+        // Its fee cap of 10 cannot pay the base fee of 20 below.
+        let underpriced = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 0);
 
         let runs_read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let reads = Arc::clone(&runs_read);
         let (tail, stale_hash, woken_root) =
             (Arc::clone(&pending_tail), *stale.hash(), Arc::clone(&woken));
         let wakes = DormancyWakes {
-            pending: vec![Arc::clone(&pending), Arc::clone(&stale)],
+            pending: vec![Arc::clone(&pending), Arc::clone(&stale), Arc::clone(&underpriced)],
             wake: Box::new(move |_: &EvmState| {
                 vec![Arc::clone(&woken_root), Arc::clone(&woken_root)]
             }),
@@ -966,7 +971,7 @@ mod tests {
             }),
         };
         let inner = StaticBestTransactions::new(vec![Arc::clone(&high), Arc::clone(&low)]);
-        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
+        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 20)
             .with_dormancy_wakes(Some(wakes));
 
         let next = |best: &mut ParkedBestTransactions<_, _, _>| {
