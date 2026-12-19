@@ -42,7 +42,9 @@ sha2.workspace = true
 tracing.workspace = true
 spin.workspace = true
 
-# kzg
+# kzg & crypto (0.13/0.10 versions match SP1 [patch.crates-io] precompile patches)
+k256 = { workspace = true, features = ["ecdsa"] }
+p256 = { workspace = true, features = ["ecdsa"] }
 kzg-rs = { workspace = true, features = ["serde", "rkyv"] }
 cfg-if.workspace = true
 

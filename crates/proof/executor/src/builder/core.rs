@@ -115,8 +115,7 @@ where
             self.trie_db.parent_block_header(),
             attrs.payload_attributes.timestamp,
         )?;
-        let spec =
-            BaseSpecId::from_timestamp(&self.config.upgrades, attrs.payload_attributes.timestamp);
+        let spec = BaseSpecId::from_timestamp(self.config, attrs.payload_attributes.timestamp);
         let block_env = self.prepare_block_env(
             spec,
             self.trie_db.parent_block_header(),
@@ -168,7 +167,7 @@ where
             .collect::<Result<Vec<_>, RecoveryError>>()
             .map_err(ExecutorError::Recovery)?;
         executor.apply_pre_execution()?;
-        executor.apply_transition_hooks(&self.config.upgrades)?;
+        executor.apply_transition_hooks(self.config)?;
         for encoded in transactions {
             let (bytes, tx) = encoded.split();
             let tx = tx.map(|tx| BaseTxEnvelope::from_signed(tx, bytes));
