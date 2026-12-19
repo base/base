@@ -33,8 +33,9 @@ pub const FEE_RECIPIENT: Address = address!("0x000000000000000000000000000000000
 /// Balance a balance gate must reach to be open.
 pub const BALANCE_GATE_OPEN: u128 = 2 * ETHER;
 
-/// Per-sender genesis balance for validity and churn senders.
-pub const VALIDITY_SENDER_BALANCE: u128 = ETHER;
+/// Per-sender genesis balance for validity and churn senders: enough for an hour of recycled
+/// sends to be included at a fee cap of 10 000 gwei.
+pub const VALIDITY_SENDER_BALANCE: u128 = 100 * ETHER;
 
 /// Per-sender genesis balance for ordinary-traffic senders.
 pub const ORDINARY_SENDER_BALANCE: u128 = 1_000 * ETHER;
