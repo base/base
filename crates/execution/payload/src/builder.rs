@@ -505,7 +505,7 @@ where
         let scout_cancel = CancelOnDrop::default();
         let scout_cancel_for_thread = scout_cancel.clone();
         let slot: LookaheadCurrentSlot<Pool::Transaction> = Arc::new(Mutex::new(None));
-        let validity_budget = ValidityBudget::shared(self.config.predicate_eval_hard_cutoff);
+        let scout_budget = ValidityBudget::shared(self.config.predicate_eval_hard_cutoff);
 
         let scout_ctx = BasePayloadBuilderCtx {
             evm_config: self.evm_config.clone(),
@@ -522,7 +522,7 @@ where
         let scout_state_provider_metrics = self.config.state_provider_metrics;
         let scout_progress = Arc::clone(&progress);
         let scout_slot = Arc::clone(&slot);
-        let scout_budget = validity_budget.clone();
+        let stop_token_for_check = stop_token.clone();
         let scout_config = lookahead_config.clone();
 
         let worker =
@@ -556,8 +556,8 @@ where
                     scout_progress,
                     &scout_config,
                     Arc::clone(&scout_slot),
-                    stop_token,
-                );
+                )
+                .with_stop_token(stop_token);
                 scout_builder
                     .apply_pre_execution_changes()
                     .map_err(|err| LookaheadScoutError::Execution(err.to_string()))?;
@@ -584,16 +584,22 @@ where
                 );
                 let best_txs = SlotRecordingTransactions::new(raw_best, scout_slot);
                 scout_builder.enable_feed();
-                let cancelled = scout_ctx
-                    .execute_best_transactions_with_budget(
-                        &mut scout_info,
-                        &mut scout_builder,
-                        best_txs,
-                        dormancy.as_mut(),
-                        &scout_budget,
-                    )
-                    .map_err(|err| LookaheadScoutError::Execution(err.to_string()))?
-                    .is_some();
+                let cancelled = match scout_ctx.execute_best_transactions_with_budget(
+                    &mut scout_info,
+                    &mut scout_builder,
+                    best_txs,
+                    dormancy.as_mut(),
+                    &scout_budget,
+                ) {
+                    Ok(cancelled) => cancelled.is_some(),
+                    Err(err) => {
+                        if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
+                            true
+                        } else {
+                            return Err(LookaheadScoutError::Execution(err.to_string()));
+                        }
+                    }
+                };
                 let summary = scout_builder.into_summary();
                 Ok(LookaheadScoutOutput {
                     drops: summary.drops,
@@ -610,8 +616,12 @@ where
                     scout_duration: scout_start.elapsed(),
                 })
             }) {
-                Ok(worker) => worker,
+                Ok(worker) => {
+                    runtime.record_build_path(LookaheadBuildPath::Lookahead);
+                    worker
+                }
                 Err(_) => {
+                    runtime.cancel_probe();
                     runtime.record_build_path(LookaheadBuildPath::Direct);
                     return self.build_direct_payload(args);
                 }
@@ -672,12 +682,13 @@ where
         let mut info = ctx.execute_sequencer_transactions(&mut builder)?;
         let pre_pool_gas = info.cumulative_gas_used;
         let mut follower = LookaheadFollower::new(rx, progress, &ctx.cancel, stuck_timeout);
+        let follower_budget = ValidityBudget::new(Duration::MAX);
         let cancelled = ctx.execute_best_transactions_with_budget(
             &mut info,
             &mut builder,
             &mut follower,
             None,
-            &validity_budget,
+            &follower_budget,
         )?;
         let pool_gas = info.cumulative_gas_used.saturating_sub(pre_pool_gas);
         let gas_divergence = follower.check_gas_parity(pool_gas);
@@ -783,10 +794,7 @@ where
                     runtime.record_build_path(LookaheadBuildPath::BreakerOpen);
                     self.build_direct_payload(args)?
                 }
-                LookaheadBuildPath::Lookahead => {
-                    runtime.record_build_path(LookaheadBuildPath::Lookahead);
-                    self.try_build_lookahead(args, runtime)?
-                }
+                LookaheadBuildPath::Lookahead => self.try_build_lookahead(args, runtime)?,
             }
         } else {
             self.build_direct_payload(args)?
@@ -1404,8 +1412,6 @@ where
             .map_err(PayloadBuilderError::other)
     }
 
-    /// Closes the iterator's current candidate.
-
     /// Prepares a [`BlockBuilder`] with `inspector` attached for lookahead scout execution.
     pub fn scout_block_builder<'a, DB: Database, I>(
         &'a self,
@@ -1436,6 +1442,8 @@ where
             .map_err(PayloadBuilderError::other)?;
         Ok(self.evm_config.create_block_builder(evm, self.parent(), exec_ctx))
     }
+
+    /// Closes the iterator's current candidate.
     ///
     /// Replay-ID entries are independent, so they are committed rather than
     /// invalidating the sender's nonce lane.

@@ -410,6 +410,7 @@ impl Drop for LookaheadBuildHandle {
     fn drop(&mut self) {
         if !self.finished {
             self.cancel();
+            self.runtime.cancel_probe();
         }
     }
 }
@@ -517,14 +518,21 @@ where
         progress: Arc<LookaheadProgress>,
         config: &LookaheadConfig,
         slot: LookaheadCurrentSlot<T>,
-        stop_token: base_execution_lookahead::LookaheadStopToken,
     ) -> Self {
         Self {
-            adapter: LookaheadBlockBuilder::new(inner, policy, consumers, feed, progress, config)
-                .with_stop_token(stop_token),
+            adapter: LookaheadBlockBuilder::new(inner, policy, consumers, feed, progress, config),
             slot,
             feed_active: false,
         }
+    }
+
+    /// Attaches a cooperative stop token checked when the bounded feed is full.
+    pub fn with_stop_token(
+        mut self,
+        stop_token: base_execution_lookahead::LookaheadStopToken,
+    ) -> Self {
+        self.adapter = self.adapter.with_stop_token(stop_token);
+        self
     }
 
     /// Enables policy evaluation and accepted-transaction forwarding for pool selection.
