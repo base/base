@@ -4,7 +4,10 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 
@@ -59,6 +62,12 @@ use crate::{
 };
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
+
+/// How long a build waits for the previous build's seal to apply before it starts.
+pub const DORMANCY_SEAL_WAIT: Duration = Duration::from_millis(150);
+
+/// How often a build polls for the previous seal.
+const DORMANCY_SEAL_POLL: Duration = Duration::from_micros(200);
 
 /// How long a build that starts off the dormancy tip waits for the canonical feed to move the tip
 /// to its parent before it discards the index.
@@ -206,6 +215,8 @@ pub struct BaseTransactionPool<
     /// Counts dormancy tip moves from the canonical feed, and wakes a build waiting for the tip
     /// to reach its parent.
     dormancy_tip: Arc<(Mutex<u64>, Condvar)>,
+    /// Set while a sealed build's seal applies on its own thread.
+    sealing: Arc<AtomicBool>,
 }
 
 impl<Client, S, Evm, T, O> fmt::Debug for BaseTransactionPool<Client, S, Evm, T, O>
@@ -242,6 +253,7 @@ where
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             dormancy_tip: Arc::clone(&self.dormancy_tip),
+            sealing: Arc::clone(&self.sealing),
         }
     }
 }
@@ -291,6 +303,7 @@ where
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             reconcile_backlog: Arc::default(),
             dormancy_tip: Arc::default(),
+            sealing: Arc::default(),
         };
         {
             let _admission_guard = pool.protocol_admission_lock.lock();
@@ -298,6 +311,22 @@ where
             pool.sync_base_fee(base_fee);
         }
         pool
+    }
+
+    /// Waits, up to `limit`, while a build owns the dormancy index.
+    fn await_no_build_for(validity: &RwLock<TwoDNoncePool<T>>, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while validity.read().is_building() && Instant::now() < deadline {
+            std::thread::sleep(DORMANCY_SEAL_POLL);
+        }
+    }
+
+    /// Waits, up to [`DORMANCY_SEAL_WAIT`], for a seal applying on its own thread.
+    fn await_seal(&self) {
+        let deadline = Instant::now() + DORMANCY_SEAL_WAIT;
+        while self.sealing.load(AtomicOrdering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(DORMANCY_SEAL_POLL);
+        }
     }
 
     fn validity_pool(config: &PoolConfig, limits: ValidityPoolLimits) -> TwoDNoncePool<T> {
@@ -1895,6 +1924,8 @@ where
     /// Moves the validity pool's dormancy tip along the canonical chain by `advance`; see
     /// [`DormancyAdvance`].
     pub fn advance_validity_dormancy(&self, advance: &DormancyAdvance) {
+        // A canonical block this node built moves the tip from where its seal leaves it.
+        self.await_seal();
         let advanced = self.validity.pool.write().advance_dormancy(advance);
         ValidityPoolMetrics::dormancy_advances(if advanced { "advanced" } else { "off_tip" })
             .increment(1);
@@ -2733,14 +2764,33 @@ where
         block_number: u64,
         pre_selection: Option<&TransitionState>,
     ) -> Option<DormancyBuild> {
+        // The previous build's seal applies on its own thread; its block becomes the tip.
+        self.await_seal();
         if pre_selection.is_some() {
             self.await_dormancy_tip(parent);
         }
         let (build, generation) =
             self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
-        let pool = Arc::clone(&self.validity.pool);
+        let (pool, sealing) = (Arc::clone(&self.validity.pool), Arc::clone(&self.sealing));
         Some(DormancyBuild::new(build, generation, move |sealed| match sealed {
-            Some(sealed) => pool.write().seal_build(build, sealed),
+            // Applying a seal can demote many classifications, so it runs after the payload is
+            // ready rather than before; the next build, and canonical updates, wait for it.
+            Some(sealed) => {
+                sealing.store(true, AtomicOrdering::Release);
+                let (seal, done) = (Arc::clone(&pool), Arc::clone(&sealing));
+                let applied =
+                    std::thread::Builder::new().name("validity-seal".into()).spawn(move || {
+                        seal.write().seal_build(build, sealed);
+                        done.store(false, AtomicOrdering::Release);
+                    });
+                if let Err(error) = applied {
+                    // The seal moved into the failed spawn, so the build is abandoned instead and
+                    // the index keeps its tip.
+                    warn!(error = %error, "failed to spawn the validity seal thread");
+                    pool.write().abandon_build(build);
+                    sealing.store(false, AtomicOrdering::Release);
+                }
+            }
             None => pool.write().abandon_build(build),
         }))
     }
@@ -2802,7 +2852,7 @@ pub const VALIDITY_WAKE_BATCH: usize = 2_048;
 
 /// Transactions the validity classifier wakes or merges per hold of the validity pool's write
 /// lock, which keeps each hold well under a millisecond.
-pub const VALIDITY_WRITE_CHUNK: usize = 256;
+pub(crate) const VALIDITY_WRITE_CHUNK: usize = 256;
 
 /// How long the validity classifier sleeps when there is nothing to classify.
 pub const VALIDITY_CLASSIFIER_IDLE: Duration = Duration::from_millis(1);
@@ -2848,6 +2898,7 @@ where
     /// Classifies up to `max` queued validity transactions on the dormancy tip and returns how
     /// many it evaluated. With no tip yet, it adopts the canonical head as the tip first.
     pub fn classify_validity_batch(&self, max: usize) -> usize {
+        self.await_seal();
         let workers = rayon::ThreadPoolBuilder::new().num_threads(1).build();
         workers.map_or(0, |workers| {
             Self::classify_validity_round(
@@ -2861,10 +2912,7 @@ where
 
     /// Waits, up to a slot, while a build owns the dormancy index.
     fn await_no_build(validity: &RwLock<TwoDNoncePool<T>>) {
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while validity.read().is_building() && Instant::now() < deadline {
-            std::thread::sleep(VALIDITY_CLASSIFIER_IDLE);
-        }
+        Self::await_no_build_for(validity, Duration::from_millis(200));
     }
 
     fn classify_validity_round(
@@ -9568,13 +9616,15 @@ mod tests {
             }
         }
 
-        /// Builds and seals block `number`, leaving `parked` parked.
+        /// Builds and seals block `number`, leaving `parked` parked, and waits for the seal to
+        /// apply.
         fn seal(pool: &IntegrationPool, number: u64, parked: &[(TxHash, ValidityPredicate)]) {
             let mut build = begin(pool, number);
             for (hash, predicate) in parked {
                 build.park(*hash, predicate.clone());
             }
             build.seal(block_hash(number), Vec::new());
+            pool.await_seal();
         }
 
         /// The snapshot of the build `build` owns, as the native builder takes it.
