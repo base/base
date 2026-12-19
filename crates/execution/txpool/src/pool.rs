@@ -11370,10 +11370,9 @@ mod tests {
                 "the woken root is returned with an empty lane"
             );
             assert!(build.missed_wake().load(Ordering::Relaxed));
-            assert_eq!(
-                commit_all(&mut best),
-                vec![root],
-                "the root is offered without the descendants the cap cut off"
+            assert!(
+                commit_all(&mut best).is_empty(),
+                "the exhausted selection withholds the root in this build"
             );
             drop(best);
             build.seal(block_hash(2));
