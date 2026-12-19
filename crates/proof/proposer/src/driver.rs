@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use base_proof_rpc::RollupProvider;
 use eyre::Result;
 use futures::FutureExt;
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -161,18 +161,6 @@ where
         let _ = panic_reason.set(summary);
         global_cancel.cancel();
     }
-
-    fn handle_join_error(&self, err: JoinError) {
-        if err.is_panic() {
-            let payload = err.into_panic();
-            let panic = ProposerError::panic_payload_message(payload.as_ref());
-            let summary = format!("proving pipeline task panicked: {panic}");
-            error!(panic = %panic, "Proving pipeline task panicked");
-            Self::record_panic(&self.panic_reason, &self.global_cancel, summary);
-        } else {
-            error!(error = %err, "Proving pipeline task cancelled unexpectedly");
-        }
-    }
 }
 
 #[async_trait]
@@ -214,11 +202,14 @@ where
             let handle = tokio::spawn(async move {
                 let _done_guard = done_guard;
                 if let Err(payload) = AssertUnwindSafe(async {
-                    let _ = pipeline
+                    if let Err(summary) = pipeline
                         .run(run_cancel, |summary| {
                             Self::record_panic(&panic_reason, &global_cancel, summary.to_owned());
                         })
-                        .await;
+                        .await
+                    {
+                        Self::record_panic(&panic_reason, &global_cancel, summary);
+                    }
                 })
                 .catch_unwind()
                 .await
@@ -234,17 +225,12 @@ where
             stale_task
         };
 
-        // Drain any stale task from a self-terminated pipeline run so panics are surfaced
-        // and JoinHandle resources are reclaimed.
+        // Reclaim any stale task handle from a self-terminated pipeline run.
         if let Some(task) = stale_task
             && let Err(e) = task.await
         {
-            self.handle_join_error(e);
-            if let Some(reason) = self.panic_reason.get() {
-                return Err(format!(
-                    "proving pipeline panicked; service is shutting down: {reason}"
-                ));
-            }
+            debug_assert!(!e.is_panic(), "pipeline task catches all panics before exiting");
+            error!(error = %e, "Proving pipeline task cancelled unexpectedly");
         }
 
         info!("proving pipeline started");
@@ -281,7 +267,8 @@ where
         };
         if let Some(task) = task {
             if let Err(e) = task.await {
-                self.handle_join_error(e);
+                debug_assert!(!e.is_panic(), "pipeline task catches all panics before exiting");
+                error!(error = %e, "Proving pipeline task cancelled unexpectedly");
             }
             info!("proving pipeline stopped");
         }
