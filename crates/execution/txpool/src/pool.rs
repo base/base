@@ -948,7 +948,7 @@ where
         }
     }
 
-    const fn validity_horizon_at(
+    fn validity_horizon_at(
         block_bound: Option<u64>,
         deadline_ms: Option<u64>,
         now_ms: u64,
