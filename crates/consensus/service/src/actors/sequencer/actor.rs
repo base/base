@@ -537,7 +537,14 @@ where
                 }
 
                 if let Some(sealer) = self.sealer.take() {
-                    Metrics::sequencer_seal_pipeline_duration().record(sealer.started_at.elapsed());
+                    let seal_pipeline_dur = sealer.started_at.elapsed();
+                    Metrics::sequencer_seal_pipeline_duration().record(seal_pipeline_dur);
+                    if let Some((trigger, pre_seal_overhead)) =
+                        pipeline.pending_block_overhead.take()
+                    {
+                        Metrics::sequencer_block_overhead_seconds(trigger.as_str())
+                            .record(pre_seal_overhead + seal_pipeline_dur);
+                    }
                 }
 
                 if reconcile {
@@ -675,6 +682,10 @@ where
         let handle_block_number = handle.block_number();
         let payload_id = handle.payload_id;
         let trigger = if handle.frozen { SealTrigger::ReadyHint } else { SealTrigger::Deadline };
+        let build_start_overhead = handle
+            .build_acknowledged_at
+            .duration_since(self.slot_start(&handle))
+            .unwrap_or(Duration::ZERO);
         let request_offset =
             SystemTime::now().duration_since(self.slot_start(&handle)).unwrap_or(Duration::ZERO);
         match self.try_seal_handle(handle).await? {
@@ -684,6 +695,7 @@ where
                     .record(request_offset);
                 pipeline.sealed_payload_id = Some(payload_id);
                 pipeline.last_seal_duration = dur;
+                pipeline.pending_block_overhead = Some((trigger, build_start_overhead + dur));
                 self.sealer = Some(new_sealer);
                 let target = self.block_seal_target(
                     handle_block_number.saturating_add(1),
@@ -1610,6 +1622,7 @@ mod tests {
             ),
             frozen: false,
             build_requested_at: SystemTime::now(),
+            build_acknowledged_at: SystemTime::now(),
         };
         (ready, BuildPipelineState { next_payload_to_seal: Some(handle), ..Default::default() })
     }
