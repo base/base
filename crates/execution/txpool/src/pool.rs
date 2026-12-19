@@ -9913,7 +9913,16 @@ mod tests {
             let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
 
             assert!(best.wake_by_state(&slot_written(SLOT)));
-            assert_eq!(commit_all(&mut best), vec![parked]);
+            assert!(
+                commit_all(&mut best).is_empty(),
+                "exhausted selection withholds validity-ready candidates in the same build"
+            );
+            drop(best);
+            build.seal(block_hash(2));
+
+            let next = begin(&pool, 3);
+            let mut next_best = snapshot(&pool, &next);
+            assert_eq!(commit_all(&mut next_best), vec![parked]);
         }
 
         #[tokio::test]
