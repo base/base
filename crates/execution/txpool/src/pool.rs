@@ -1,7 +1,15 @@
 //! Base transaction-pool wrapper that combines the reth protocol pool with a
 //! Base transaction 2D nonce sidecar and a separate validity pool.
 
-use std::{collections::HashMap, fmt, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use alloy_eips::{
     BlockNumHash,
@@ -19,7 +27,7 @@ use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
-use reth_storage_api::StateProviderFactory;
+use reth_storage_api::{BlockIdReader, StateProviderFactory};
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlobStore, BlobStoreError, BlockInfo, FullTransactionEvent,
@@ -43,7 +51,7 @@ use crate::{
     DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause, InvalidationKey,
     LimitRejection, MempoolGuard, ParkableBestTransactions, ParkableTransactionPool,
     ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis, ValidityPoolFullReason,
-    ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
+    ValidityPoolLimits, ValidityPoolMetrics, ValidityReadmissionGuard, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -51,6 +59,18 @@ use crate::{
 };
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
+
+/// Canonical tip jump beyond which the pool snapshots live validity hashes
+/// into the isolated unverified-jump tier.
+const DEEP_UPDATE_DEPTH: u64 = 64;
+
+/// Which bounded tier records non-mined validity departures from a removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidityDeparture {
+    None,
+    PendingMinedRace,
+    Tier2Unmined,
+}
 
 /// Guard records checked per canonical block by the rolling reconcile sweep, so
 /// per-block cost stays bounded however many Base transactions are resident.
@@ -180,6 +200,10 @@ pub struct BaseTransactionPool<
     /// Block deadline index for validity transactions, including EIP-1559
     /// advanced submissions, drained as blocks commit.
     block_expiry: Arc<RwLock<crate::BlockExpiryIndex>>,
+    /// Bounded readmission guard for validity hashes that left the pool.
+    validity_readmission: Arc<RwLock<ValidityReadmissionGuard>>,
+    /// Acquire-only fast-path flag mirroring whether the guard is non-empty.
+    validity_readmission_non_empty: Arc<AtomicBool>,
     /// Serializes pool admission with deadline eviction, state-diff
     /// invalidation and guard maintenance, so a same-nonce submission cannot
     /// race a sweep. Validation itself remains outside this lock.
@@ -224,6 +248,8 @@ where
             validity: self.validity.clone(),
             guard: Arc::clone(&self.guard),
             block_expiry: Arc::clone(&self.block_expiry),
+            validity_readmission: Arc::clone(&self.validity_readmission),
+            validity_readmission_non_empty: Arc::clone(&self.validity_readmission_non_empty),
             protocol_admission_lock: Arc::clone(&self.protocol_admission_lock),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
         }
@@ -272,6 +298,8 @@ where
             validity: LaneStore::new(validity),
             guard: Arc::new(RwLock::new(MempoolGuard::unlimited())),
             block_expiry: Arc::new(RwLock::new(crate::BlockExpiryIndex::new())),
+            validity_readmission: Arc::new(RwLock::new(ValidityReadmissionGuard::new())),
+            validity_readmission_non_empty: Arc::new(AtomicBool::new(false)),
             protocol_admission_lock: Arc::new(Mutex::new(B256Set::default())),
             reconcile_backlog: Arc::default(),
         };
@@ -477,7 +505,11 @@ where
             dropped.extend(unaffordable);
             dropped
         };
-        removed.extend(self.remove_from_stores(dropped, RemoveMode::Exact));
+        removed.extend(self.remove_from_stores(
+            dropped,
+            RemoveMode::Exact,
+            ValidityDeparture::PendingMinedRace,
+        ));
         GuardMetrics::record_state_diff_invalidations(removed.len());
         if !removed.is_empty() {
             debug!(count = removed.len(), "Base transactions invalidated by state diff");
@@ -507,12 +539,23 @@ where
         // Keep classification-generation changes atomic with protocol admission.
         let _admission_guard = self.protocol_admission_lock.lock();
         self.validator().validator().clear_limit_classes();
+        if cause == InvalidationCause::FeedGap {
+            let info = self.protocol_pool.block_info();
+            self.snapshot_validity_jump(BlockNumHash::new(
+                info.last_seen_block_number,
+                info.last_seen_block_hash,
+            ));
+        }
         // The skipped updates may have changed balances.
         for store in self.lane_stores() {
             store.pool.write().forget_balances();
         }
         let dropped = self.guard.write().invalidate_all();
-        let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
+        let removed = self.remove_from_stores(
+            dropped,
+            RemoveMode::Exact,
+            ValidityDeparture::PendingMinedRace,
+        );
         GuardMetrics::record_bulk_invalidations(removed.len(), cause);
         removed
     }
@@ -663,6 +706,14 @@ where
             let mut validity = self.validity.pool.write();
             let update = validity.set_lane_cursor(lane_id, target);
             self.publish_lane_update(&self.validity, &update);
+            if !update.discarded.is_empty() {
+                let current_best = self.protocol_pool.block_info().last_seen_block_number;
+                self.record_validity_departures(
+                    &update.discarded,
+                    ValidityDeparture::PendingMinedRace,
+                    current_best,
+                );
+            }
             drop(validity);
             discarded.extend(update.discarded);
         }
@@ -749,12 +800,18 @@ where
         &self,
         hashes: Vec<TxHash>,
         mode: RemoveMode,
+        departure: ValidityDeparture,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if hashes.is_empty() {
             return Vec::new();
         }
         let [protocol_hashes, sidecar_hashes, validity_hashes] =
             self.partition_hashes_by_store(hashes);
+        let current_best = if validity_hashes.is_empty() {
+            0
+        } else {
+            self.protocol_pool.block_info().last_seen_block_number
+        };
         let mut removed = if protocol_hashes.is_empty() {
             Vec::new()
         } else {
@@ -775,12 +832,31 @@ where
             .iter()
             .map(|transaction| ((transaction.sender(), U256::ZERO), anchor(transaction)))
             .collect();
-        let sidecar_removed = self.remove_from_lane_store(&self.sidecar, &sidecar_hashes, mode);
+        let sidecar_removed = self.remove_from_lane_store(
+            &self.sidecar,
+            &sidecar_hashes,
+            mode,
+            ValidityDeparture::None,
+            current_best,
+        );
         touched_lanes.extend(sidecar_removed.iter().filter_map(|transaction| {
             Self::lane_id_of(&transaction.transaction).map(|lane_id| (lane_id, anchor(transaction)))
         }));
         removed.extend(sidecar_removed);
-        let validity_removed = self.remove_from_lane_store(&self.validity, &validity_hashes, mode);
+        // `prune_transactions` names no block, and the pool's tip may not have reached the block
+        // that mined them yet. The canonical update that carries them promotes them to `Mined`
+        // with the real block hash.
+        let validity_departure = match mode {
+            RemoveMode::Mined => ValidityDeparture::PendingMinedRace,
+            _ => departure,
+        };
+        let validity_removed = self.remove_from_lane_store(
+            &self.validity,
+            &validity_hashes,
+            mode,
+            validity_departure,
+            current_best,
+        );
         if mode == RemoveMode::Mined {
             // A mined validity transaction advanced its own lane's anchor; the
             // cursor must now also follow whatever standard run begins there.
@@ -802,6 +878,8 @@ where
         store: &LaneStore<T>,
         hashes: &[TxHash],
         mode: RemoveMode,
+        departure: ValidityDeparture,
+        current_best: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if hashes.is_empty() {
             return Vec::new();
@@ -812,6 +890,7 @@ where
                 let removed = pool.remove_transactions(hashes);
                 if !removed.is_empty() {
                     store.listeners.write().on_discarded(&removed);
+                    self.record_validity_departures(&removed, departure, current_best);
                 }
                 removed
             }
@@ -819,16 +898,69 @@ where
                 let removed = pool.remove_transactions_and_descendants(hashes);
                 if !removed.is_empty() {
                     store.listeners.write().on_discarded(&removed);
+                    self.record_validity_departures(&removed, departure, current_best);
                 }
                 removed
             }
             RemoveMode::Mined => {
                 let mut pruned = pool.prune_mined(hashes);
                 store.listeners.write().on_lane_update(&pruned.lanes);
+                self.record_validity_departures(&pruned.removed, departure, current_best);
+                self.record_validity_departures(&pruned.lanes.discarded, departure, current_best);
                 pruned.removed.append(&mut pruned.lanes.discarded);
                 pruned.removed
             }
         }
+    }
+
+    fn validity_horizon(transaction: &Arc<ValidPoolTransaction<T>>) -> u64 {
+        transaction.transaction.validity_conditions().block().expiry_bound().unwrap_or(u64::MAX)
+    }
+
+    /// Records validity departures into the requested non-mined tier while the
+    /// caller holds the validity pool lock, so admission cannot observe a gap.
+    fn record_validity_departures(
+        &self,
+        transactions: &[Arc<ValidPoolTransaction<T>>],
+        departure: ValidityDeparture,
+        current_best: u64,
+    ) {
+        if transactions.is_empty() || departure == ValidityDeparture::None {
+            return;
+        }
+        let mut guard = self.validity_readmission.write();
+        for transaction in transactions {
+            let hash = *transaction.hash();
+            let horizon = Self::validity_horizon(transaction);
+            match departure {
+                ValidityDeparture::PendingMinedRace => {
+                    guard.insert_pending_mined_race(hash, horizon, current_best);
+                }
+                ValidityDeparture::Tier2Unmined => {
+                    guard.insert_tier2_unmined(hash, horizon);
+                }
+                ValidityDeparture::None => {}
+            }
+        }
+        self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+    }
+
+    /// Snapshots live validity transactions and pending race entries into the
+    /// isolated unverified-jump tier on a deep jump or feed gap.
+    fn snapshot_validity_jump(&self, jump_tip: BlockNumHash) {
+        let validity = self.validity.pool.read();
+        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.validity_readmission.write();
+        guard.snapshot_unverified_jump(
+            jump_tip,
+            validity
+                .all_transactions_iter()
+                .map(|transaction| (*transaction.hash(), Self::validity_horizon(transaction))),
+        );
+        guard.reset_headers_to_tip(Some(jump_tip));
+        self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
     }
 
     fn release_from_guard(&self, removed: &[Arc<ValidPoolTransaction<T>>]) {
@@ -855,7 +987,11 @@ where
         let _admission_guard = self.protocol_admission_lock.lock();
         let (dropped, deadline_count) = self.guard.write().invalidate_expired(now);
         GuardMetrics::expiry_buckets_fired().increment(deadline_count as u64);
-        let removed = self.remove_from_stores(dropped, RemoveMode::Exact);
+        let removed = self.remove_from_stores(
+            dropped,
+            RemoveMode::Exact,
+            ValidityDeparture::PendingMinedRace,
+        );
         GuardMetrics::record_expiry_invalidations(removed.len());
         if !removed.is_empty() {
             debug!(count = removed.len(), "Base transactions invalidated by expiry");
@@ -949,7 +1085,8 @@ where
         // deferring to the reconciliation sweep: a Base transaction may
         // carry block_number validity predicates, so an evicted tx can also
         // hold guard capacity.
-        let removed = self.remove_from_stores(expired, RemoveMode::Exact);
+        let removed =
+            self.remove_from_stores(expired, RemoveMode::Exact, ValidityDeparture::Tier2Unmined);
         if !removed.is_empty() {
             GuardMetrics::record_block_expiry_invalidations(removed.len());
             debug!(
@@ -1087,6 +1224,16 @@ where
     ) -> PoolResult<Option<CrossStoreReplacement<T>>> {
         let sender = transaction.sender();
         let nonce = transaction.nonce();
+        let hash = *transaction.hash();
+        if matches!(target, PoolStore::Protocol | PoolStore::Sidecar)
+            && self.validity_readmission_non_empty.load(Ordering::Acquire)
+            && self.validity_readmission.read().contains(&hash)
+        {
+            return Err(PoolError::other(
+                hash,
+                "validity transaction resubmitted without its predicates",
+            ));
+        }
         let found = match target {
             PoolStore::Protocol => self
                 .validity
@@ -1110,7 +1257,6 @@ where
         let Some((store, existing)) = found else {
             return Ok(None);
         };
-        let hash = *transaction.hash();
         if *existing.hash() == hash {
             return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
         }
@@ -1145,6 +1291,9 @@ where
                 let mut pool = store.pool.write();
                 let removed = pool.remove_transactions(&[hash]);
                 store.listeners.write().on_replaced(&removed, replaced_by);
+                if cross.store == PoolStore::Validity {
+                    self.record_validity_departures(&removed, ValidityDeparture::Tier2Unmined, 0);
+                }
             }
         }
         self.guard.write().release(&hash);
@@ -1593,6 +1742,14 @@ where
                     Err(error) => return Err(error),
                 };
                 pool.record_validated_balance(sender, balance, balance_epoch);
+                if store == PoolStore::Validity && !outcome.anchor.discarded.is_empty() {
+                    let current_best = self.protocol_pool.block_info().last_seen_block_number;
+                    self.record_validity_departures(
+                        &outcome.anchor.discarded,
+                        ValidityDeparture::PendingMinedRace,
+                        current_best,
+                    );
+                }
                 // The pool serializes lane replacement. Never acquire it while holding guard.
                 let mut guard = self.guard.write();
                 // Transactions below the anchored lane cursor are gone whether or
@@ -1677,6 +1834,30 @@ where
                     }
                 }
                 drop(guard);
+                if store == PoolStore::Validity {
+                    let mut validity_guard = self.validity_readmission.write();
+                    let mut changed = false;
+                    for transaction in &evicted {
+                        if *transaction.hash() != inserted_hash {
+                            validity_guard.insert_tier2_unmined(
+                                *transaction.hash(),
+                                Self::validity_horizon(transaction),
+                            );
+                            changed = true;
+                        }
+                    }
+                    if let Some(replaced) = &outcome.replaced {
+                        validity_guard.insert_tier2_unmined(
+                            *replaced.hash(),
+                            Self::validity_horizon(replaced),
+                        );
+                        changed = true;
+                    }
+                    if changed {
+                        self.validity_readmission_non_empty
+                            .store(!validity_guard.is_empty(), Ordering::Release);
+                    }
+                }
                 let survived = |moved: &Arc<ValidPoolTransaction<T>>| {
                     !evicted.iter().any(|transaction| transaction.hash() == moved.hash())
                 };
@@ -1946,6 +2127,73 @@ where
     }
 }
 
+impl<Client, S, Evm, T, O> BaseTransactionPool<Client, S, Evm, T, O>
+where
+    Client: BlockIdReader + 'static,
+    Evm: 'static,
+    BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
+    T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
+    O: reth_transaction_pool::TransactionOrdering<Transaction = T> + Clone,
+    S: BlobStore + Clone,
+{
+    /// Advances hash-anchored finality settlement for the bounded guard.
+    fn settle_validity_finality(&self) {
+        if !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            return;
+        }
+        let client = self.validator().validator().client();
+        let Ok(Some(finalized)) = client.finalized_block_num_hash() else {
+            return;
+        };
+        let outcome = {
+            let mut guard = self.validity_readmission.write();
+            let outcome = guard.settle_fast(finalized);
+            self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+            outcome
+        };
+        if outcome.applied && !outcome.pending {
+            return;
+        }
+        let (tip, lookups) = {
+            let guard = self.validity_readmission.read();
+            (guard.tip(), guard.fallback_block_numbers(finalized.number))
+        };
+        let Some(tip) = tip else {
+            return;
+        };
+        if tip.number < finalized.number {
+            return;
+        }
+        if client.block_hash(tip.number).ok().flatten() != Some(tip.hash) {
+            return;
+        }
+        // The finality tracker and the canonical chain are separate reads, so only settle
+        // against a canonical chain that holds the finalized block.
+        let finalized_canonical = if finalized.number == tip.number {
+            finalized.hash == tip.hash
+        } else {
+            client.block_hash(finalized.number).ok().flatten() == Some(finalized.hash)
+        };
+        if !finalized_canonical {
+            return;
+        }
+        let mut resolved = Vec::with_capacity(lookups.len());
+        for number in lookups {
+            let hash = if number == tip.number {
+                Some(tip.hash)
+            } else if number == finalized.number {
+                Some(finalized.hash)
+            } else {
+                client.block_hash(number).ok().flatten()
+            };
+            resolved.push((number, hash));
+        }
+        let mut guard = self.validity_readmission.write();
+        guard.apply_fallback_lookups(finalized.number, &resolved);
+        self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+    }
+}
+
 impl<Client, S, Evm, T, O> StateDiffInvalidation for BaseTransactionPool<Client, S, Evm, T, O>
 where
     Client: 'static,
@@ -1961,6 +2209,41 @@ where
 
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize {
         self.invalidate_all_tracked_transactions(cause).len()
+    }
+
+    fn deep_feed_active(&self) -> bool {
+        self.validity_readmission_non_empty.load(Ordering::Acquire)
+            || !self.validity.pool.read().is_empty()
+    }
+
+    fn record_deep_commit_mined<'a>(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        tx_hashes: impl Iterator<Item = &'a TxHash>,
+    ) {
+        let validity = self.validity.pool.read();
+        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.validity_readmission.write();
+        let mut changed = false;
+        for hash in tx_hashes {
+            if guard.contains(hash) || validity.contains(hash) {
+                guard.insert_mined(*hash, block_number, block_hash);
+                changed = true;
+            }
+        }
+        if changed {
+            self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+        }
+    }
+
+    fn note_deep_commit_tip(&self, block_number: u64, block_hash: B256) {
+        let mut guard = self.validity_readmission.write();
+        guard.reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
+        guard.demote_pending_through(block_number);
+        self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
     }
 }
 
@@ -2354,7 +2637,7 @@ where
         // Removals re-anchor validity lanes from the standard stores' state, so
         // they are serialized with admission like every other re-anchoring path.
         let _admission_guard = self.protocol_admission_lock.lock();
-        self.remove_from_stores(hashes, RemoveMode::Exact)
+        self.remove_from_stores(hashes, RemoveMode::Exact, ValidityDeparture::PendingMinedRace)
     }
 
     fn remove_transactions_and_descendants(
@@ -2362,7 +2645,11 @@ where
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
         let _admission_guard = self.protocol_admission_lock.lock();
-        self.remove_from_stores(hashes, RemoveMode::WithDescendants)
+        self.remove_from_stores(
+            hashes,
+            RemoveMode::WithDescendants,
+            ValidityDeparture::PendingMinedRace,
+        )
     }
 
     fn remove_transactions_by_sender(
@@ -2376,6 +2663,14 @@ where
             let store_removed = pool.remove_transactions_by_sender(sender);
             if !store_removed.is_empty() {
                 store.listeners.write().on_discarded(&store_removed);
+                if std::ptr::eq(store, &self.validity) {
+                    let current_best = self.protocol_pool.block_info().last_seen_block_number;
+                    self.record_validity_departures(
+                        &store_removed,
+                        ValidityDeparture::PendingMinedRace,
+                        current_best,
+                    );
+                }
             }
             removed.extend(store_removed);
         }
@@ -2389,7 +2684,7 @@ where
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
         let _admission_guard = self.protocol_admission_lock.lock();
-        self.remove_from_stores(hashes, RemoveMode::Mined)
+        self.remove_from_stores(hashes, RemoveMode::Mined, ValidityDeparture::None)
     }
 
     fn retain_unknown<A>(&self, announcement: &mut A)
@@ -2764,11 +3059,19 @@ where
     type Block = <TransactionValidationTaskExecutor<BaseTransactionValidator<Client, T, Evm>> as TransactionValidator>::Block;
 
     fn set_block_info(&self, info: BlockInfo) {
+        let previous = self.protocol_pool.block_info();
+        let jump = info.last_seen_block_number.abs_diff(previous.last_seen_block_number)
+            > DEEP_UPDATE_DEPTH;
+        let jump_tip = BlockNumHash::new(info.last_seen_block_number, info.last_seen_block_hash);
+        let pending_basefee = info.pending_basefee;
         {
             let _admission_guard = self.protocol_admission_lock.lock();
-            self.sync_base_fee(info.pending_basefee);
+            self.sync_base_fee(pending_basefee);
         }
         self.protocol_pool.set_block_info(info);
+        if jump {
+            self.snapshot_validity_jump(jump_tip);
+        }
     }
 
     fn on_canonical_state_change(
@@ -2777,6 +3080,7 @@ where
     ) {
         let block_hash = update.hash();
         let block_number = update.number();
+        let parent_hash = alloy_consensus::BlockHeader::parent_hash(update.new_tip.header());
         let mined_transactions = update.mined_transactions.clone();
         let reorg = update.update_kind == PoolUpdateKind::Reorg;
         let changed_nonces: Vec<(Address, u64)> = update
@@ -2801,6 +3105,28 @@ where
                     listeners.on_mined(&pruned.removed, block_hash);
                 }
                 listeners.on_lane_update(&pruned.lanes);
+                if std::ptr::eq(store, &self.validity)
+                    && (!pruned.removed.is_empty() || !pruned.lanes.discarded.is_empty())
+                {
+                    let mut validity_guard = self.validity_readmission.write();
+                    let mut changed = false;
+                    for transaction in &pruned.removed {
+                        validity_guard.insert_mined(*transaction.hash(), block_number, block_hash);
+                        changed = true;
+                    }
+                    for transaction in &pruned.lanes.discarded {
+                        validity_guard.insert_pending_mined_race(
+                            *transaction.hash(),
+                            Self::validity_horizon(transaction),
+                            block_number,
+                        );
+                        changed = true;
+                    }
+                    if changed {
+                        self.validity_readmission_non_empty
+                            .store(!validity_guard.is_empty(), Ordering::Release);
+                    }
+                }
                 // Lane-store maintenance lock order is pool -> listeners -> guard.
                 // Mined hashes are released from the guard below.
                 let mut guard = self.guard.write();
@@ -2825,7 +3151,11 @@ where
                         .map(|account| (account.address, account.balance)),
                 );
                 unaffordable.retain(|hash| !mined_transactions.contains(hash));
-                self.remove_from_stores(unaffordable, RemoveMode::Exact);
+                self.remove_from_stores(
+                    unaffordable,
+                    RemoveMode::Exact,
+                    ValidityDeparture::PendingMinedRace,
+                );
             }
             // Channel lanes follow only the sidecar, which is pruned already, so
             // re-anchor them before releasing the lock: a concurrent admission
@@ -2861,11 +3191,44 @@ where
                 continue;
             }
             store.listeners.write().on_discarded(&expired);
+            if std::ptr::eq(store, &self.validity) {
+                let mut validity_guard = self.validity_readmission.write();
+                let mut changed = false;
+                for transaction in &expired {
+                    validity_guard.insert_pending_mined_race(
+                        *transaction.hash(),
+                        Self::validity_horizon(transaction),
+                        block_number,
+                    );
+                    changed = true;
+                }
+                if changed {
+                    self.validity_readmission_non_empty
+                        .store(!validity_guard.is_empty(), Ordering::Release);
+                }
+            }
             // Lane-store maintenance lock order is pool -> listeners -> guard.
             let mut guard = self.guard.write();
             for transaction in &expired {
                 guard.release(transaction.hash());
             }
+        }
+        if self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            let mut validity_guard = self.validity_readmission.write();
+            if reorg {
+                validity_guard
+                    .reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
+            } else {
+                validity_guard.note_commit_header(block_number, block_hash, parent_hash);
+            }
+            for hash in &mined_transactions {
+                if validity_guard.contains(hash) {
+                    validity_guard.insert_mined(*hash, block_number, block_hash);
+                }
+            }
+            validity_guard.demote_pending_through(block_number);
+            self.validity_readmission_non_empty
+                .store(!validity_guard.is_empty(), Ordering::Release);
         }
         {
             let mut mined_fence = self.protocol_admission_lock.lock();
@@ -2899,6 +3262,9 @@ where
         self.expire_due(UnixMillis::from_millis(now_ms));
         self.expire_by_block(block_number);
         self.reconcile_guard();
+        if !reorg {
+            self.settle_validity_finality();
+        }
         GuardMetrics::tracked().set(self.guard.read().len() as f64);
         let (validity_transactions, validity_bytes) = self.validity_pool_occupancy();
         ValidityPoolMetrics::record_occupancy(validity_transactions, validity_bytes);
@@ -2926,7 +3292,11 @@ where
                 ));
             }
         }
-        let invalidated = self.remove_from_stores(dropped, RemoveMode::Exact);
+        let invalidated = self.remove_from_stores(
+            dropped,
+            RemoveMode::Exact,
+            ValidityDeparture::PendingMinedRace,
+        );
         GuardMetrics::record_balance_update_invalidations(invalidated.len());
         if !invalidated.is_empty() {
             debug!(count = invalidated.len(), "Base transactions invalidated by balance change");
@@ -12541,5 +12911,74 @@ mod tests {
             "validity tx without predicates {hash} was admitted after reorg of competing block"
         );
         assert!(pool.get(&hash).is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_settlement_requires_canonical_finalized_hash() {
+        let (pool, client) = build_finalized_integration_pool();
+        let block_10 = finalized_block(&pool, 10);
+        let block_11 = finalized_block(&pool, 11);
+        client.inner().add_block(block_10.hash(), block_10.clone().unseal());
+        client.inner().add_block(block_11.hash(), block_11.clone().unseal());
+        let mined = B256::repeat_byte(0x33);
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_mined(mined, 10, block_10.hash());
+            guard.reset_headers_to_tip(Some(BlockNumHash::new(11, block_11.hash())));
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        // The finality tracker reports a block 11 the canonical chain does not hold.
+        client.set_finalized(BlockNumHash::new(11, B256::repeat_byte(0xee)));
+
+        pool.settle_validity_finality();
+        assert_eq!(pool.validity_readmission.read().tier_of(&mined), Some(crate::Tier::Mined));
+    }
+
+    #[tokio::test]
+    async fn pruned_validity_transaction_waits_for_its_canonical_block() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+
+        assert_eq!(pool.prune_transactions(vec![hash]).len(), 1);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::PendingMinedRace)
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_guard_extended_horizon_survives_both_settlement_paths() {
+        let (pool, _client) = build_integration_pool();
+        let jump_tip = B256::repeat_byte(0x64);
+        let jump = BlockNumHash::new(100, jump_tip);
+        let fast = B256::repeat_byte(0x11);
+        let fallback = B256::repeat_byte(0x22);
+
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_unverified_jump(fast, 100, jump);
+            guard.insert_tier2_unmined(fast, 110);
+            guard.note_commit_header(100, jump_tip, B256::ZERO);
+        }
+        let outcome = pool.validity_readmission.write().settle_fast(jump);
+        assert!(outcome.applied);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&fast),
+            Some(crate::Tier::Tier2Unmined)
+        );
+        assert_eq!(pool.validity_readmission.read().horizon_of(&fast), Some(110));
+
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_unverified_jump(fallback, 100, jump);
+            guard.insert_tier2_unmined(fallback, 110);
+        }
+        pool.validity_readmission.write().apply_fallback_lookups(100, &[(100, Some(jump_tip))]);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&fallback),
+            Some(crate::Tier::Tier2Unmined)
+        );
+        assert_eq!(pool.validity_readmission.read().horizon_of(&fallback), Some(110));
     }
 }

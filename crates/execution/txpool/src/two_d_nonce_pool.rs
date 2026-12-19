@@ -890,6 +890,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.len()
     }
 
+    /// Returns whether the pool holds no transactions.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
     /// Returns the configured per-sender transaction slot cap.
     pub(crate) const fn max_account_slots(&self) -> usize {
         self.limits.max_account_slots
