@@ -1827,10 +1827,18 @@ where
 
     /// Snapshots the merged best transactions; with `skip_dormant`, as the
     /// build owning the dormancy index takes it, without the dormant ones.
+    ///
+    /// Standard runs queued behind validity heads are bridged only for the
+    /// builder's parking snapshot (`bridge_descendants`), which evaluates each
+    /// head's predicates and parks it when they fail. Plain snapshots cannot
+    /// evaluate predicates, so they leave those queued runs out; the forwarding
+    /// reader sees only plain snapshots and does not resend a queued run while
+    /// its validity head waits.
     fn merged_best_transactions(
         &self,
         attributes: BestTransactionsAttributes,
         skip_dormant: bool,
+        bridge_descendants: bool,
     ) -> MergeBestTransactions<T, O> {
         let base_fee = attributes.basefee;
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
@@ -1849,33 +1857,43 @@ where
                 sidecar.best_transactions(self.ordering.clone(), base_fee, false),
                 validity.best_transactions(self.ordering.clone(), base_fee, skip_dormant),
                 validity.lanes_ahead_of_state().clone(),
-                validity.shared_lanes_pending_end().collect(),
+                if bridge_descendants {
+                    validity.shared_lanes_pending_end().collect()
+                } else {
+                    HashMap::default()
+                },
                 Instant::now(),
             )
-        };
-        // A member admitted after the snapshot waits for the next build, as in every store.
-        let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
-        let read = move |lane_id: LaneId, nonce| {
-            let (sender, nonce_key) = lane_id;
-            if nonce_key.is_zero() {
-                protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
-            } else {
-                sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
-            }
-            .filter(|transaction| transaction.timestamp <= snapshot_at)
         };
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
         let protocol = self.protocol_pool.best_transactions_with_attributes(attributes);
-        MergeBestTransactions::new(
+        let mut merged = MergeBestTransactions::new(
             Box::new(protocol),
             Box::new(sidecar),
             Box::new(validity),
             self.ordering.clone(),
             base_fee,
         )
-        .with_external_anchors(anchors)
-        .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) })
+        .with_external_anchors(anchors);
+        if bridge_descendants {
+            // A member admitted after the snapshot waits for the next build, as in every store.
+            let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
+            let read = move |lane_id: LaneId, nonce| {
+                let (sender, nonce_key) = lane_id;
+                if nonce_key.is_zero() {
+                    protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
+                } else {
+                    sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
+                }
+                .filter(|transaction| transaction.timestamp <= snapshot_at)
+            };
+            merged = merged.with_bridged_descendants(BridgedDescendants {
+                next: bridged_next,
+                read: Box::new(read),
+            });
+        }
+        merged
     }
 
     /// Wakes the dormant transactions a commit of build `build` that wrote
@@ -2251,14 +2269,14 @@ where
             block_info.pending_basefee,
             block_info.pending_blob_fee.map(|fee| u64::try_from(fee).unwrap_or(u64::MAX)),
         );
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, false))
     }
 
     fn best_transactions_with_attributes(
         &self,
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, false))
     }
 
     fn pending_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
@@ -2682,7 +2700,7 @@ where
         dormancy: Option<&DormancyBuild>,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         let base_fee = attributes.basefee;
-        let mut merged = self.merged_best_transactions(attributes, dormancy.is_some());
+        let mut merged = self.merged_best_transactions(attributes, dormancy.is_some(), true);
         // Snapshot every store, reth's included, so a transaction that arrives
         // mid-build waits for the next build instead of joining this one, unless
         // it follows a dormant transaction a commit wakes.
@@ -6772,6 +6790,21 @@ mod tests {
         pool.best_transactions().map(|transaction| *transaction.hash()).collect()
     }
 
+    /// The builder's parking snapshot, committing each transaction as the build
+    /// loop commits it so a predicate-passing head releases its lane successors.
+    fn builder_best_hashes(pool: &IntegrationPool) -> Vec<TxHash> {
+        let mut best = pool.best_transactions_with_attributes_and_parking(
+            BestTransactionsAttributes::new(0, None),
+            None,
+        );
+        let mut hashes = Vec::new();
+        while let Some(transaction) = best.next() {
+            best.mark_committed(&transaction);
+            hashes.push(*transaction.hash());
+        }
+        hashes
+    }
+
     /// Funds `attacker` with ten times the tipping fees, adds an honest
     /// EIP-1559 transaction with priority fee 1, and returns its hash and the
     /// attacker's balance.
@@ -7570,8 +7603,10 @@ mod tests {
         assert!(is_queued(&pool, standard1), "the protocol pool sees a nonce gap");
         let size = pool.pool_size();
         assert_eq!((size.pending, size.queued), (1, 1));
-        // The merge still releases it, right behind the validity run it waits for.
-        assert_eq!(best_hashes(&pool), vec![validity0, standard1]);
+        // The plain snapshot leaves the queued run out; the builder's parking
+        // snapshot bridges it behind the validity head once that head commits.
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, standard1]);
 
         // Dropping the validity transaction leaves the standard one gapped.
         pool.remove_transactions(vec![validity0]);
@@ -7659,7 +7694,8 @@ mod tests {
         let validity1 = add(&pool, validity_1559(&signer, 1, 1_000)).await;
         let standard2 = add(&pool, signed_1559(&signer, 2)).await;
         assert!(is_queued(&pool, standard2), "reth sees a gap at nonce 1");
-        assert_eq!(best_hashes(&pool), vec![standard0, validity1, standard2]);
+        assert_eq!(best_hashes(&pool), vec![standard0, validity1]);
+        assert_eq!(builder_best_hashes(&pool), vec![standard0, validity1, standard2]);
 
         let removed: Vec<_> = pool
             .remove_transactions_and_descendants(vec![standard0])
@@ -7766,14 +7802,16 @@ mod tests {
         assert_eq!(best_hashes(&pool), vec![standard0, standard1, validity2]);
 
         // A validity transaction replacing standard nonce 0 parks standard nonce 1
-        // in reth and, with it, validity nonce 2. The merge still bridges the
-        // standard transaction behind the validity head; validity nonce 2 waits
-        // for the next canonical update.
+        // in reth and, with it, validity nonce 2. The plain snapshot yields only the
+        // validity head; the builder's parking snapshot bridges the standard
+        // transaction behind it, while validity nonce 2 waits for the next
+        // canonical update.
         let validity0 = add(&pool, validity_1559(&signer, 0, 1_100)).await;
         assert_gone(&pool, standard0);
         assert!(is_queued(&pool, standard1));
         assert!(is_queued(&pool, validity2));
-        assert_eq!(best_hashes(&pool), vec![validity0, standard1]);
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, standard1]);
     }
 
     #[tokio::test]
@@ -7800,7 +7838,8 @@ mod tests {
         // A sidecar successor behind the validity transaction is gapped.
         let sidecar2 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 2, 0, 1_000)).await;
         assert!(is_queued(&pool, sidecar2));
-        assert_eq!(best_hashes(&pool), vec![sidecar0, validity1, sidecar2]);
+        assert_eq!(best_hashes(&pool), vec![sidecar0, validity1]);
+        assert_eq!(builder_best_hashes(&pool), vec![sidecar0, validity1, sidecar2]);
 
         // Same-slot admission across the sidecar boundary follows the price bump.
         let error = add_err(&pool, self_paid_eoa_base_tx(&signer, channel, 1, 0, 1_050)).await;
@@ -7815,7 +7854,8 @@ mod tests {
         assert_gone(&pool, sidecar0);
         assert_store(&pool, validity0, PoolStore::Validity);
         assert!(is_queued(&pool, sidecar1) && is_queued(&pool, sidecar2));
-        assert_eq!(best_hashes(&pool), vec![validity0, sidecar1, sidecar2]);
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, sidecar1, sidecar2]);
     }
 
     #[tokio::test]
@@ -9102,14 +9142,20 @@ mod tests {
         let unrelated = add(&pool, signed_1559_with_fees(&other, 0, 1_000, 500)).await;
         assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
 
-        assert_eq!(best_hashes(&pool), vec![unrelated, validity0, standard1, standard2]);
+        assert_eq!(best_hashes(&pool), vec![unrelated, validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![unrelated, validity0, standard1, standard2]);
 
         // A dropped validity head takes its standard descendants with it.
-        let mut best = pool.best_transactions();
+        let mut best = pool.best_transactions_with_attributes_and_parking(
+            BestTransactionsAttributes::new(0, None),
+            None,
+        );
         let mut yielded = Vec::new();
         while let Some(transaction) = best.next() {
             if *transaction.hash() == validity0 {
                 best.mark_invalid(&transaction, InvalidPoolTransactionError::Underpriced);
+            } else {
+                best.mark_committed(&transaction);
             }
             yielded.push(*transaction.hash());
         }
@@ -9119,7 +9165,50 @@ mod tests {
         pool.remove_transactions(vec![validity0]);
         let validity3 = add(&pool, validity_1559(&signer, 3, 1_000)).await;
         assert!(is_queued(&pool, validity3) && is_queued(&pool, standard4));
-        assert_eq!(best_hashes(&pool), vec![unrelated]);
+        assert_eq!(builder_best_hashes(&pool), vec![unrelated]);
+    }
+
+    /// Forwarding readers take the plain `best_transactions()` snapshot and cannot
+    /// evaluate a validity head's predicates. The merge must therefore not release
+    /// standard runs queued behind unevaluated validity heads there; the builder's
+    /// parking snapshot still bridges them once the head is yielded.
+    #[tokio::test]
+    async fn plain_best_transactions_hold_back_standard_runs_behind_validity_heads() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let other = funded_signer(&client);
+        let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let standard1 = add(&pool, signed_1559(&signer, 1)).await;
+        let standard2 = add(&pool, signed_1559(&signer, 2)).await;
+        let unrelated = add(&pool, signed_1559_with_fees(&other, 0, 1_000, 500)).await;
+        assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
+
+        // Plain snapshot: the head is present, its queued run is not.
+        assert_eq!(best_hashes(&pool), vec![validity0, unrelated]);
+
+        // The builder's parking snapshot still bridges the run behind the head.
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, unrelated, standard1, standard2]);
+
+        // Once the head lands, the run becomes pending and is released normally.
+        commit_block(&pool, 1, vec![account_at(signer.address(), 1)], vec![validity0]);
+        assert_eq!(best_hashes(&pool), vec![unrelated, standard1, standard2]);
+    }
+
+    /// The same hold applies to a Base nonce channel whose standard successors
+    /// are queued behind an unevaluated validity head in the sidecar store.
+    #[tokio::test]
+    async fn plain_best_transactions_hold_back_sidecar_runs_behind_validity_heads() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let validity0 = add(&pool, validity_base_tx(&signer, channel, 0, 1_000)).await;
+        let standard1 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 1, 0, 1_000)).await;
+        let standard2 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 2, 0, 1_000)).await;
+        assert!(is_queued(&pool, standard1) && is_queued(&pool, standard2));
+
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, standard1, standard2]);
     }
 
     /// A build reads a bridged run only as far as it yields: creating the
@@ -9140,18 +9229,24 @@ mod tests {
         };
         let before = held(&queued);
 
-        let mut best = pool.best_transactions();
+        let mut best = pool.best_transactions_with_attributes_and_parking(
+            BestTransactionsAttributes::new(0, None),
+            None,
+        );
         assert_eq!(held(&queued), before, "the snapshot holds none of the queued run");
 
         let late = add(&pool, signed_1559(&signer, 9)).await;
-        let yielded: Vec<_> =
-            std::iter::from_fn(|| best.next()).map(|transaction| *transaction.hash()).collect();
+        let mut yielded = Vec::new();
+        while let Some(transaction) = best.next() {
+            best.mark_committed(&transaction);
+            yielded.push(*transaction.hash());
+        }
         assert_eq!(
             yielded,
             std::iter::once(validity0).chain(run.iter().copied()).collect::<Vec<_>>()
         );
         assert!(!yielded.contains(&late), "a mid-build arrival waits for the next build");
-        assert!(best_hashes(&pool).contains(&late));
+        assert!(builder_best_hashes(&pool).contains(&late));
     }
 
     /// Replaces the unread `run[1]` with `replacement` after a build snapshots, then drains it:
@@ -9163,13 +9258,19 @@ mod tests {
         run: [TxHash; 3],
         replacement: BasePooledTransaction,
     ) {
-        let mut best = pool.best_transactions();
+        let mut best = pool.best_transactions_with_attributes_and_parking(
+            BestTransactionsAttributes::new(0, None),
+            None,
+        );
         let replacement = add(pool, replacement).await;
         assert_gone(pool, run[1]);
-        let yielded: Vec<_> =
-            std::iter::from_fn(|| best.next()).map(|transaction| *transaction.hash()).collect();
+        let mut yielded = Vec::new();
+        while let Some(transaction) = best.next() {
+            best.mark_committed(&transaction);
+            yielded.push(*transaction.hash());
+        }
         assert_eq!(yielded, vec![head, run[0]]);
-        assert_eq!(best_hashes(pool), vec![head, run[0], replacement, run[2]]);
+        assert_eq!(builder_best_hashes(pool), vec![head, run[0], replacement, run[2]]);
     }
 
     #[tokio::test]
@@ -9222,11 +9323,17 @@ mod tests {
         let build = std::thread::spawn({
             let pool = pool.clone();
             move || {
-                let mut best = pool.best_transactions();
+                let mut best = pool.best_transactions_with_attributes_and_parking(
+                    BestTransactionsAttributes::new(0, None),
+                    None,
+                );
                 drain_signal.recv().unwrap();
-                std::iter::from_fn(|| best.next())
-                    .map(|transaction| *transaction.hash())
-                    .collect::<Vec<_>>()
+                let mut yielded = Vec::new();
+                while let Some(transaction) = best.next() {
+                    best.mark_committed(&transaction);
+                    yielded.push(*transaction.hash());
+                }
+                yielded
             }
         });
         // The build holds the sidecar guard while it waits for the validity pool.
@@ -9238,7 +9345,7 @@ mod tests {
         drain.send(()).unwrap();
 
         assert_eq!(build.join().unwrap(), vec![head, member]);
-        assert_eq!(best_hashes(&pool), vec![head, member, late_hash]);
+        assert_eq!(builder_best_hashes(&pool), vec![head, member, late_hash]);
     }
 
     /// The reviewer's second case: a waiting validity head must not starve
@@ -9288,13 +9395,16 @@ mod tests {
         assert!(best_hashes(&pool).is_empty());
 
         let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
-        assert_eq!(best_hashes(&pool), vec![validity0, standard1, standard2]);
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, standard1, standard2]);
 
         // A fresh validity lane meets the waiting descendants again.
         pool.remove_transactions(vec![validity0]);
         assert!(best_hashes(&pool).is_empty());
+        assert!(builder_best_hashes(&pool).is_empty());
         let validity0 = add(&pool, validity_1559(&signer, 0, 1_100)).await;
-        assert_eq!(best_hashes(&pool), vec![validity0, standard1, standard2]);
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, standard1, standard2]);
 
         // The shared flag follows the standard store's hold on the lane: it is
         // dropped once nothing standard is left and set again by the next admission.
@@ -9306,7 +9416,8 @@ mod tests {
         let standard1 = add(&pool, signed_1559(&signer, 1)).await;
         let standard2 = add(&pool, signed_1559(&signer, 2)).await;
         assert!(pool.validity.pool.read().is_shared_lane(&lane));
-        assert_eq!(best_hashes(&pool), vec![validity0, standard1, standard2]);
+        assert_eq!(best_hashes(&pool), vec![validity0]);
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, standard1, standard2]);
 
         // Mining the validity transaction promotes the descendants in reth itself.
         commit_block(&pool, 1, vec![account_at(signer.address(), 1)], vec![validity0]);
