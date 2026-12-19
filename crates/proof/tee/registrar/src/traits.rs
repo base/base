@@ -1,10 +1,10 @@
 //! Abstraction traits for the registration driver.
 
-use std::future::Future;
+use std::{collections::HashSet, future::Future};
 
 use url::Url;
 
-use crate::{ProverInstance, Result};
+use crate::{DiscoveryResult, Result};
 
 /// Discovers active prover instances from the infrastructure layer.
 ///
@@ -13,8 +13,8 @@ use crate::{ProverInstance, Result};
 /// an ALB target group via the AWS SDK. Other implementations (e.g., a static
 /// list for local testing) can be substituted.
 pub trait InstanceDiscovery: Send + Sync {
-    /// Return the current set of prover instances with their health status.
-    fn discover_instances(&self) -> impl Future<Output = Result<Vec<ProverInstance>>> + Send + '_;
+    /// Return the current set of resolved prover instances and any unresolved target IDs.
+    fn discover_instances(&self) -> impl Future<Output = Result<DiscoveryResult>> + Send + '_;
 }
 
 /// Communicates with a prover instance endpoint.
@@ -50,4 +50,9 @@ pub trait EnclaveEndpointClient: Send + Sync {
         endpoint: &'a Url,
         nonces: Option<Vec<Vec<u8>>>,
     ) -> impl Future<Output = Result<Vec<Vec<u8>>>> + Send + 'a;
+
+    /// Drops any cached per-endpoint state for URLs not present in `endpoints`.
+    ///
+    /// Implementations without per-endpoint caches can rely on the default no-op.
+    fn retain_endpoints(&self, _endpoints: &HashSet<Url>) {}
 }

@@ -12,6 +12,21 @@ pub struct ProverInstance {
     pub health_status: InstanceHealthStatus,
 }
 
+/// Output of one infrastructure discovery cycle.
+///
+/// Resolved instances proceed to endpoint probing and signer resolution. Any
+/// `unresolved_instance_ids` represent discovered targets whose endpoints could
+/// not be resolved in this cycle (for example, missing `private_ip_address` or
+/// `InvalidInstanceID.NotFound`) and must block orphan cleanup until resolved or
+/// removed from discovery.
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveryResult {
+    /// Prover instances whose endpoints were resolved.
+    pub instances: Vec<ProverInstance>,
+    /// Discovered target instance IDs whose endpoints could not be resolved.
+    pub unresolved_instance_ids: Vec<String>,
+}
+
 /// Health status of a discovered prover instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceHealthStatus {

@@ -65,22 +65,39 @@ impl SignerReconciler {
 
     /// Applies observations and pending registrations without endpoint I/O.
     ///
-    /// Each step ages missing and unreachable entries once; discovery errors and cancellation skip it.
-    /// Pending signers remain protected until reaped, including cancelled tasks, and block a
-    /// respawn of their signer. A cancelled, unreaped task may be listed in `cancel` again.
+    /// Equivalent to calling [`Self::step_with_unresolved`] with no unresolved discovery targets.
     pub fn step<'a>(
         &mut self,
         observations: Vec<(ProverInstance, InstanceObservation)>,
         pending: impl Iterator<Item = (&'a Address, &'a str)>,
     ) -> SignerReconciliation {
+        self.step_with_unresolved(observations, &[], pending)
+    }
+
+    /// Applies observations, unresolved discovery target IDs, and pending registrations without
+    /// endpoint I/O.
+    ///
+    /// Each step ages missing and unreachable entries once; discovery errors and cancellation skip it.
+    /// Unresolved discovery IDs neither refresh nor age cached signers and block orphan cleanup until
+    /// resolved or removed from discovery, while healthy resolved instances still register.
+    /// Pending signers remain protected until reaped, including cancelled tasks, and block a
+    /// respawn of their signer. A cancelled, unreaped task may be listed in `cancel` again.
+    pub fn step_with_unresolved<'a>(
+        &mut self,
+        observations: Vec<(ProverInstance, InstanceObservation)>,
+        unresolved_discovery_ids: &[String],
+        pending: impl Iterator<Item = (&'a Address, &'a str)>,
+    ) -> SignerReconciliation {
         let mut resolution = SignerReconciliation::default();
         let mut registerable_signers = Vec::new();
-        let mut unresolved_instance_ids = HashSet::new();
+        let mut unresolved_instance_ids: HashSet<String> =
+            unresolved_discovery_ids.iter().cloned().collect();
         let mut active_signers = HashSet::new();
-        let discovered_instance_ids = observations
+        let mut discovered_instance_ids = observations
             .iter()
             .map(|(instance, _)| instance.instance_id.clone())
             .collect::<HashSet<_>>();
+        discovered_instance_ids.extend(unresolved_discovery_ids.iter().cloned());
         let mut unhealthy_instance_ids = HashSet::new();
         for (instance, observation) in observations {
             let (signers, registerable) = match observation {
@@ -760,6 +777,77 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_discovery_blocks_cleanup_and_preserves_cache_while_registering_healthy() {
+        let mut reconciler = SignerReconciler::new(2);
+        let ep1 = healthy_prover_instance(EP1);
+        let ep2 = healthy_prover_instance(EP2);
+        let mut tasks = RegistrationTaskSet::default();
+        spawn_pending(&mut tasks, OTHER_SIGNER, ep2.instance_id.clone());
+        spawn_pending(&mut tasks, ABSENT_SIGNER, healthy_prover_instance(EP3).instance_id);
+
+        reconciler.step(
+            vec![(
+                ep2.clone(),
+                InstanceObservation::Resolved { signers: vec![OTHER_SIGNER], registerable: vec![] },
+            )],
+            std::iter::empty(),
+        );
+        // Age ep2 once while absent so one cycle of grace remains.
+        reconciler.step(vec![], std::iter::empty());
+
+        for _ in 0..3 {
+            let result = reconciler.step_with_unresolved(
+                vec![registerable(EP1, &[SIGNER])],
+                std::slice::from_ref(&ep2.instance_id),
+                tasks.pending(),
+            );
+            assert_eq!(result.cancel, vec![ABSENT_SIGNER]);
+            assert!(result.orphan_cleanup.is_none());
+            assert_eq!(spawned(&result), vec![(SIGNER, ep1.instance_id.as_str())]);
+        }
+        tasks.drain().await;
+
+        // ep2's cached entry did not age while unresolved in discovery; one grace cycle remains.
+        let still_protected = reconciler.step(
+            vec![
+                (ep1, InstanceObservation::Resolved { signers: vec![], registerable: vec![] }),
+                (ep2.clone(), InstanceObservation::Unreachable),
+            ],
+            std::iter::empty(),
+        );
+        assert!(still_protected.orphan_cleanup.unwrap().contains(&OTHER_SIGNER));
+        let expired =
+            reconciler.step(vec![(ep2, InstanceObservation::Unreachable)], std::iter::empty());
+        assert!(!expired.orphan_cleanup.unwrap().contains(&OTHER_SIGNER));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn unresolved_discovery_counts_toward_discovered_and_unresolved_metrics() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let unresolved_id = "i-missing".to_string();
+        let result = metrics::with_local_recorder(&recorder, || {
+            SignerReconciler::new(2).step_with_unresolved(
+                vec![],
+                std::slice::from_ref(&unresolved_id),
+                std::iter::empty(),
+            )
+        });
+        assert!(result.orphan_cleanup.is_none());
+        let snapshot = snapshotter.snapshot().into_vec();
+        for (name, expected) in [
+            ("base_registrar.active_signers_count", 0.0),
+            ("base_registrar.registerable_signers_count", 0.0),
+            ("base_registrar.unresolved_instances_count", 1.0),
+            ("base_registrar.discovered_instances_count", 1.0),
+        ] {
+            let value = &snapshot.iter().find(|(key, _, _, _)| key.key().name() == name).unwrap().3;
+            assert_eq!(value, &metrics_util::debugging::DebugValue::Gauge(expected.into()));
         }
     }
 }

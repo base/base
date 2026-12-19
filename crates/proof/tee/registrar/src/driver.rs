@@ -4,7 +4,7 @@
 //! Applies its registration task decisions through [`RegistrationTaskSet`] and delegates
 //! signer registration and gated orphan cleanup to [`SignerManager`].
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use base_proof_contracts::{CertManagerClient, TEEProverRegistryClient};
@@ -12,6 +12,7 @@ use base_tx_manager::TxManager;
 use futures::stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, warn};
+use url::Url;
 
 use crate::{
     EnclaveEndpointClient, InstanceDiscovery, InstanceHealthStatus, ProverClient, ProverInstance,
@@ -65,7 +66,8 @@ pub struct RegisterableSigner {
 /// Endpoint I/O outcome for one discovered instance, before applying cache grace.
 #[derive(Debug)]
 pub enum InstanceObservation {
-    /// The readiness probe failed.
+    /// The instance was unreachable (readiness probe failed, or a draining instance failed
+    /// `signer_public_key`).
     Unreachable,
     /// Signer addresses resolved; draining instances have no registerable signers.
     Resolved {
@@ -143,8 +145,12 @@ where
             match discovery {
                 Ok(_) if self.config.cancel.is_cancelled() => {}
                 Ok(None) => {}
-                Ok(Some(observations)) => {
-                    let resolution = reconciler.step(observations, registration_tasks.pending());
+                Ok(Some((observations, unresolved_instance_ids))) => {
+                    let resolution = reconciler.step_with_unresolved(
+                        observations,
+                        &unresolved_instance_ids,
+                        registration_tasks.pending(),
+                    );
                     self.apply_task_decisions(
                         &mut registration_tasks,
                         &resolution.cancel,
@@ -234,7 +240,19 @@ where
             return Ok(Some(InstanceObservation::Unreachable));
         }
 
-        let public_keys = self.signer_client.signer_public_key(&instance.endpoint).await?;
+        let public_keys = match self.signer_client.signer_public_key(&instance.endpoint).await {
+            Ok(keys) => keys,
+            Err(e) if instance.health_status == InstanceHealthStatus::Draining => {
+                debug!(
+                    error = %e,
+                    instance = %instance.instance_id,
+                    endpoint = %instance.endpoint,
+                    "draining instance unreachable on signer_public_key"
+                );
+                return Ok(Some(InstanceObservation::Unreachable));
+            }
+            Err(e) => return Err(e),
+        };
         let addresses = public_keys
             .iter()
             .map(|key| ProverClient::derive_address(key))
@@ -380,14 +398,17 @@ where
     /// Runs discovery and endpoint I/O, returning no cycle when cancelled.
     async fn discover_and_resolve(
         &self,
-    ) -> Result<Option<Vec<(ProverInstance, InstanceObservation)>>> {
-        let instances = self.discovery.discover_instances().await?;
+    ) -> Result<Option<(Vec<(ProverInstance, InstanceObservation)>, Vec<String>)>> {
+        let discovery = self.discovery.discover_instances().await?;
         RegistrarMetrics::discovery_success_total().increment(1);
-        let observations = self.observe_instances(instances).await;
+        let active_endpoints: HashSet<Url> =
+            discovery.instances.iter().map(|instance| instance.endpoint.clone()).collect();
+        let observations = self.observe_instances(discovery.instances).await;
         if self.config.cancel.is_cancelled() {
             return Ok(None);
         }
-        Ok(Some(observations))
+        self.signer_client.retain_endpoints(&active_endpoints);
+        Ok(Some((observations, discovery.unresolved_instance_ids)))
     }
 }
 
@@ -399,7 +420,7 @@ mod tests {
     //! The counting registry implements an external trait without an automock.
 
     use std::{
-        collections::{HashMap, HashSet},
+        collections::HashMap,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -410,12 +431,11 @@ mod tests {
     use base_tx_manager::test_utils::MockTxManager;
     use tokio::sync::Notify;
     use tokio_util::sync::CancellationToken;
-    use url::Url;
 
     use super::*;
     use crate::{
-        DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, EnclaveEndpointClient,
-        InstanceHealthStatus, RegistrarError, Result, SignerManagerConfig,
+        DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, DiscoveryResult,
+        EnclaveEndpointClient, InstanceHealthStatus, RegistrarError, Result, SignerManagerConfig,
         test_utils::{
             EP1, EP2, EP3, HARDHAT_KEY_0, HARDHAT_KEY_1, HARDHAT_KEY_2, TEST_REGISTRY_ADDRESS,
             healthy_prover_instance, prover_instance, public_key_from_private,
@@ -424,6 +444,12 @@ mod tests {
     };
 
     impl InstanceDiscovery for Vec<ProverInstance> {
+        async fn discover_instances(&self) -> Result<DiscoveryResult> {
+            Ok(DiscoveryResult { instances: self.clone(), unresolved_instance_ids: Vec::new() })
+        }
+    }
+
+    impl InstanceDiscovery for DiscoveryResult {
         async fn discover_instances(&self) -> Result<Self> {
             Ok(self.clone())
         }
@@ -432,7 +458,7 @@ mod tests {
     struct FailingDiscovery;
 
     impl InstanceDiscovery for FailingDiscovery {
-        async fn discover_instances(&self) -> Result<Vec<ProverInstance>> {
+        async fn discover_instances(&self) -> Result<DiscoveryResult> {
             Err(RegistrarError::Discovery("discovery unavailable".into()))
         }
     }
@@ -451,7 +477,7 @@ mod tests {
     }
 
     impl InstanceDiscovery for OneCycleDiscovery {
-        async fn discover_instances(&self) -> Result<Vec<ProverInstance>> {
+        async fn discover_instances(&self) -> Result<DiscoveryResult> {
             match self.cycle {
                 DiscoveryCycle::Failed => {
                     self.failed.notify_one();
@@ -459,9 +485,9 @@ mod tests {
                 }
                 DiscoveryCycle::Cancelled => {
                     self.cancel.cancel();
-                    Ok(vec![])
+                    Ok(DiscoveryResult::default())
                 }
-                DiscoveryCycle::Complete => Ok(vec![]),
+                DiscoveryCycle::Complete => Ok(DiscoveryResult::default()),
             }
         }
     }
@@ -491,6 +517,7 @@ mod tests {
         requested_public_keys: RequestedEndpoints,
         requested_nonces: RequestedNonces,
         requested_readyz: RequestedEndpoints,
+        retained_endpoints: Arc<Mutex<Vec<HashSet<Url>>>>,
     }
 
     type RequestedEndpoints = Arc<Mutex<Vec<Url>>>;
@@ -553,6 +580,10 @@ mod tests {
             let count = self.keys.get(endpoint).map_or(1, |k| k.len());
             Ok(vec![b"mock-attestation".to_vec(); count])
         }
+
+        fn retain_endpoints(&self, endpoints: &HashSet<Url>) {
+            self.retained_endpoints.lock().unwrap().push(endpoints.clone());
+        }
     }
 
     type TestDriver =
@@ -602,7 +633,7 @@ mod tests {
     async fn discover_once(
         driver: &TestDriver,
     ) -> Option<Vec<(ProverInstance, InstanceObservation)>> {
-        driver.discover_and_resolve().await.unwrap()
+        driver.discover_and_resolve().await.unwrap().map(|(observations, _)| observations)
     }
 
     #[tokio::test]
@@ -1184,5 +1215,143 @@ mod tests {
             .find(|(key, _, _, _)| key.key().name() == "base_registrar.proof_tasks_spawned")
             .map(|(_, _, _, value)| value);
         assert_eq!(spawned, Some(&metrics_util::debugging::DebugValue::Counter(1)));
+    }
+
+    #[tokio::test]
+    async fn observations_map_unreachable_draining_instance_without_processing_error() {
+        #[cfg(feature = "metrics")]
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let driver =
+            cycle_driver(vec![], MockEnclaveEndpointClient::default(), CancellationToken::new());
+
+        let observations = driver
+            .observe_instances(vec![prover_instance(EP1, InstanceHealthStatus::Draining)])
+            .await;
+
+        assert!(matches!(&observations[..], [(_, InstanceObservation::Unreachable)]));
+        #[cfg(feature = "metrics")]
+        {
+            let snapshot = recorder.snapshotter().snapshot().into_vec();
+            let processing_errors = snapshot.iter().find(|(key, _, _, _)| {
+                key.key().name() == "base_registrar.processing_errors_total"
+            });
+            assert!(
+                processing_errors.is_none(),
+                "stopped draining instance must not increment processing_errors_total"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn observations_report_draining_invalid_public_key_as_failed() {
+        let client = MockEnclaveEndpointClient {
+            keys: HashMap::from([(endpoint_url(EP1), vec![vec![0]])]),
+            ..Default::default()
+        };
+        let driver = cycle_driver(vec![], client, CancellationToken::new());
+
+        let observations = driver
+            .observe_instances(vec![prover_instance(EP1, InstanceHealthStatus::Draining)])
+            .await;
+
+        assert!(matches!(&observations[..], [(_, InstanceObservation::Failed)]));
+    }
+
+    #[tokio::test]
+    async fn discover_and_resolve_retains_only_active_endpoints() {
+        let signer_client = MockEnclaveEndpointClient::from_keys(&[(EP1, &HARDHAT_KEY_0)]);
+        let retained = Arc::clone(&signer_client.retained_endpoints);
+        let driver = cycle_driver(
+            DiscoveryResult {
+                instances: vec![healthy_prover_instance(EP1)],
+                unresolved_instance_ids: vec!["i-missing".into()],
+            },
+            signer_client,
+            CancellationToken::new(),
+        );
+
+        let (observations, unresolved) = driver.discover_and_resolve().await.unwrap().unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(unresolved, vec!["i-missing"]);
+        assert_eq!(*retained.lock().unwrap(), vec![HashSet::from([endpoint_url(EP1)])]);
+    }
+
+    struct PartialThenCancelDiscovery {
+        calls: AtomicUsize,
+        cancel: CancellationToken,
+        result: DiscoveryResult,
+    }
+
+    impl InstanceDiscovery for PartialThenCancelDiscovery {
+        async fn discover_instances(&self) -> Result<DiscoveryResult> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(self.result.clone())
+            } else {
+                self.cancel.cancel();
+                Ok(DiscoveryResult::default())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_partial_discovery_registers_healthy_and_skips_orphan_cleanup() {
+        #[cfg(feature = "metrics")]
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        #[cfg(feature = "metrics")]
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let cancel = CancellationToken::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let signer_client = MockEnclaveEndpointClient::from_keys(&[(EP1, &HARDHAT_KEY_0)]);
+        let requested_nonces = Arc::clone(&signer_client.requested_nonces);
+        let manager = SignerManager::new(
+            counting_registry(Arc::clone(&reads), cancel.clone()),
+            CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
+            MockTxManager::default(),
+            SignerManagerConfig {
+                registry_address: TEST_REGISTRY_ADDRESS,
+                max_concurrency: DEFAULT_MAX_CONCURRENCY,
+                max_tx_retries: DEFAULT_MAX_TX_RETRIES,
+                tx_retry_delay: Duration::from_secs(DEFAULT_TX_RETRY_DELAY_SECS),
+                max_attestation_age: TEST_MAX_ATTESTATION_AGE,
+                crl_checks_enabled: false,
+            },
+        )
+        .unwrap();
+        let driver = RegistrationDriver::new(
+            PartialThenCancelDiscovery {
+                calls: AtomicUsize::new(0),
+                cancel: cancel.clone(),
+                result: DiscoveryResult {
+                    instances: vec![healthy_prover_instance(EP1)],
+                    unresolved_instance_ids: vec!["i-missing".into()],
+                },
+            },
+            signer_client,
+            DriverConfig {
+                poll_interval: Duration::from_millis(10),
+                cancel,
+                max_concurrency: DEFAULT_MAX_CONCURRENCY,
+                instance_cache_ttl_cycles: INSTANCE_CACHE_TTL_CYCLES,
+            },
+            Arc::new(manager),
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), driver.run())
+            .await
+            .expect("driver should stop after second cycle cancels")
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "partial discovery must block orphan cleanup");
+        assert_eq!(requested_nonces.lock().unwrap().len(), 1);
+        #[cfg(feature = "metrics")]
+        {
+            let snapshot = recorder.snapshotter().snapshot().into_vec();
+            let spawned = snapshot
+                .iter()
+                .find(|(key, _, _, _)| key.key().name() == "base_registrar.proof_tasks_spawned")
+                .map(|(_, _, _, value)| value);
+            assert_eq!(spawned, Some(&metrics_util::debugging::DebugValue::Counter(1)));
+        }
     }
 }
