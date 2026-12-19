@@ -180,7 +180,7 @@ mod tests {
         context::TxEnv,
         database::InMemoryDB,
         interpreter::{
-            ExtBytecode, InputsImpl, InstructionResult, SharedMemory,
+            InputsImpl, InstructionResult, SharedMemory, interpreter::ExtBytecode,
             interpreter_types::LoopControl,
         },
         primitives::{Address, Bytes, TxKind, U256, address, hardfork::SpecId},
