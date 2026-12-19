@@ -32,7 +32,7 @@ use revm::{database::TransitionState, state::EvmState};
 use crate::{
     AccountWrite, BasePooledTx, BestTransactionPriority, Classification, DormancyAdvance,
     SealedBuild, UnifiedTipPriority, ValidityConditions, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate, ValidityPredicateEvaluation,
+    ValidityPoolMetrics, ValidityPredicate, ValidityPredicateEvaluation, ValidityPredicateKey,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
     ready_index::{ReadyId, ReadyIndex, ReadyIndexBest, ReadyRun},
@@ -1815,14 +1815,19 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     fn forget_classification(&mut self, transaction: &Arc<ValidPoolTransaction<T>>) {
-        if let Some(classification) = self.classification.as_mut() {
+        let was_eligible = self.classification.as_mut().is_some_and(|classification| {
             classification
-                .forget(*transaction.hash(), transaction.transaction.validity_conditions());
-        }
-        if let Some(marker) = transaction.transaction.validity_classification()
-            && marker.eligible_since() != 0
-        {
+                .forget(*transaction.hash(), transaction.transaction.validity_conditions())
+        });
+        let marked = transaction
+            .transaction
+            .validity_classification()
+            .is_some_and(|marker| marker.eligible_since() != 0);
+        if let Some(marker) = transaction.transaction.validity_classification() {
             marker.set_eligible_since(0);
+        }
+        // A build may have cleared the marker already, which leaves the run where it was.
+        if was_eligible || marked {
             self.sync_ready_of(transaction);
         }
     }
@@ -3089,6 +3094,50 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .into_iter()
             .filter_map(|hash| self.hashes.get(&hash).cloned())
             .collect()
+    }
+
+    /// Clears the eligibility of the eligible transactions watching a location a commit of build
+    /// `build` wrote, for the locations not in `seen`, and returns each with the generation it was
+    /// eligible from. The build then treats them as unclassified, and once it evaluates no more
+    /// predicates, leaves them out without visiting each. Only the markers change, through their
+    /// atomics; [`Self::restore_eligibility`] restores those the next tip still holds eligible.
+    pub(crate) fn clear_eligibility_by_commit(
+        &self,
+        build: u64,
+        state: &EvmState,
+        seen: &mut alloy_primitives::map::HashSet<ValidityPredicateKey>,
+    ) -> Vec<(TxHash, u64)> {
+        let Some(classification) = self.classification.as_ref() else { return Vec::new() };
+        if self.dormancy.owner != Some(build) {
+            return Vec::new();
+        }
+        classification
+            .watchers_of_commit(state, seen)
+            .into_iter()
+            .filter_map(|hash| {
+                let marker = self.hashes.get(&hash)?.transaction.validity_classification()?;
+                let since = marker.eligible_since();
+                (since != 0).then(|| {
+                    marker.set_eligible_since(0);
+                    (hash, since)
+                })
+            })
+            .collect()
+    }
+
+    /// Restores the eligibility a build cleared for transactions classification still holds
+    /// eligible: after a seal, the tip move has demoted those whose locations it changed, so the
+    /// rest still hold on the new tip; after an abandoned build, the tip did not move.
+    pub(crate) fn restore_eligibility(&self, cleared: Vec<(TxHash, u64)>) {
+        let Some(classification) = self.classification.as_ref() else { return };
+        for (hash, since) in cleared {
+            if classification.is_eligible(&hash)
+                && let Some(transaction) = self.hashes.get(&hash)
+                && let Some(marker) = transaction.transaction.validity_classification()
+            {
+                marker.set_eligible_since(since);
+            }
+        }
     }
 
     /// The dormant transactions woken and waiting to be made ready, which the owning build offers.

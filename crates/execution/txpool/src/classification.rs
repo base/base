@@ -7,7 +7,7 @@ use alloy_primitives::{
     TxHash, U256,
     map::{AddressMap, AddressSet, B256Map, B256Set, HashMap, HashSet, IndexSet},
 };
-use revm::database::TransitionState;
+use revm::{database::TransitionState, state::EvmState};
 
 use crate::{AccountWrite, ValidityConditions, ValidityPredicate, ValidityPredicateKey};
 
@@ -265,6 +265,48 @@ impl Classification {
             .state_predicates()
             .map(ValidityPredicateKey::for_predicate)
             .chain(conditions.block().has_bounds().then_some(ValidityPredicateKey::BlockNumber))
+    }
+
+    /// The eligible transactions watching a location `state`, a commit's writes, changed, for the
+    /// locations not in `seen`, which it extends with them. A build calls it per commit so it
+    /// visits each location's watchers once.
+    pub fn watchers_of_commit(
+        &self,
+        state: &EvmState,
+        seen: &mut HashSet<ValidityPredicateKey>,
+    ) -> Vec<TxHash> {
+        let mut watchers = Vec::new();
+        let mut visit = |key: ValidityPredicateKey, watchers: &mut Vec<TxHash>| {
+            if seen.insert(key)
+                && let Some(hashes) = self.watchers.get(&key)
+            {
+                watchers.extend(hashes.iter().copied());
+            }
+        };
+        for (address, account) in state {
+            let destroyed = account.is_selfdestructed();
+            let (nonce, balance) = if destroyed {
+                (0, U256::ZERO)
+            } else {
+                (account.info.nonce, account.info.balance)
+            };
+            if nonce != account.original_info().nonce {
+                visit(ValidityPredicateKey::Nonce(*address), &mut watchers);
+            }
+            if balance != account.original_info().balance {
+                visit(ValidityPredicateKey::Balance(*address), &mut watchers);
+            }
+            if destroyed && !account.is_created() {
+                for slot in self.storage_slots.get(address).into_iter().flatten() {
+                    visit(ValidityPredicateKey::Storage(*address, *slot), &mut watchers);
+                }
+            } else {
+                for (slot, _) in account.storage.iter().filter(|(_, value)| value.is_changed()) {
+                    visit(ValidityPredicateKey::Storage(*address, *slot), &mut watchers);
+                }
+            }
+        }
+        watchers
     }
 
     /// Whether the writes `transitions` hold may have changed a location `conditions` read: an
