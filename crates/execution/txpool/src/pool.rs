@@ -13247,7 +13247,7 @@ mod tests {
         let predicates = expiry_predicates();
         let unsigned = signed_1559_with_fees(&signer, 0, 1_000, 1_000)
             .with_validity_predicates(predicates.clone());
-        let wrong_signer = signer();
+        let wrong_signer = PrivateKeySigner::random();
         let signature = wrong_signer
             .sign_hash_sync(&ValidityAuthorization::signing_hash(
                 test_chain_id(),
