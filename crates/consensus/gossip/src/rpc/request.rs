@@ -245,6 +245,7 @@ impl P2pRpcRequest {
 
         // Clone the ping map
         let pings = Arc::clone(&gossip.ping);
+        let peer_directions = gossip.peer_directions.clone();
 
         #[derive(Default)]
         struct PeerMetadata {
@@ -335,55 +336,40 @@ impl P2pRpcRequest {
 
             let pings = { pings.lock().await.clone() };
 
-            let node_to_peer_id: HashMap<NodeId, PeerId> = peer_ids
+            let peer_entries: Vec<(PeerId, Option<NodeId>)> =
+                peer_ids.into_iter().map(|id| (id, Self::peer_id_to_node_id(&id))).collect();
+            let node_ids: HashSet<NodeId> =
+                peer_entries.iter().filter_map(|(_, node_id)| *node_id).collect();
+
+            // Filter out discovery entries for peers not in the gossip result set.
+            let node_to_enr: HashMap<NodeId, _> = table_infos
                 .into_iter()
-                .filter_map(|id| {
-                    let Some(node_id) = Self::peer_id_to_node_id(&id) else {
-                        error!(
-                            target: "p2p::rpc",
-                            peer_id = %id,
-                            "Failed to derive node id from peer id. This is a bug as all peer ids should come from secp256k1 public keys."
-                        );
-                        return None;
-                    };
-                    Some((node_id, id))
-                })
+                .filter(|(id, _, _)| node_ids.contains(id))
+                .map(|(id, enr, _)| (id, enr))
                 .collect();
 
-            // Filter out peers that are not in the gossip network.
-            let node_to_table_infos = table_infos
+            // Build the peer info map for every peer, including non-secp256k1 identities.
+            let infos: HashMap<String, PeerInfo> = peer_entries
                 .into_iter()
-                .filter(|(id, _, _)| node_to_peer_id.contains_key(id))
-                .map(|(id, enr, status)| (id, (enr, status)))
-                .collect::<HashMap<_, _>>();
-
-            // Build the peer info map.
-            let infos: HashMap<String, PeerInfo> = node_to_peer_id
-                .iter()
-                .map(|(id, peer_id)| {
-                    let (maybe_enr, maybe_status) = node_to_table_infos.get(id).cloned().unzip();
+                .map(|(peer_id, maybe_node_id)| {
+                    let maybe_enr = maybe_node_id.and_then(|id| node_to_enr.get(&id).cloned());
 
                     let base_enr = maybe_enr.clone().and_then(|enr| BaseEnr::try_from(&enr).ok());
 
-                    let direction = maybe_status
-                        .map(|status| {
-                            if status.is_incoming() {
-                                Direction::Inbound
-                            } else {
-                                Direction::Outbound
-                            }
-                        })
-                        .unwrap_or_default();
+                    let direction = peer_directions.get(&peer_id).copied().unwrap_or_default();
 
                     let PeerMetadata { protocols, addresses, user_agent, protocol_version, score } =
-                        peer_metadata.remove(peer_id).unwrap_or_default();
+                        peer_metadata.remove(&peer_id).unwrap_or_default();
 
                     let peer_connectedness =
-                        connectedness.get(peer_id).copied().unwrap_or(Connectedness::NotConnected);
+                        connectedness.get(&peer_id).copied().unwrap_or(Connectedness::NotConnected);
 
-                    let latency = pings.get(peer_id).map(|d| d.as_secs()).unwrap_or(0);
+                    let latency = pings
+                        .get(&peer_id)
+                        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                        .unwrap_or(0);
 
-                    let node_id = format!("{:?}", &id);
+                    let node_id = maybe_node_id.map(|id| format!("{id:?}")).unwrap_or_default();
                     (
                         peer_id.to_string(),
                         PeerInfo {
@@ -399,8 +385,8 @@ impl P2pRpcRequest {
                             // Note: we use the chain id from the ENR if it exists, otherwise we
                             // use 0 to be consistent with the reference node's behavior (`<https://github.com/ethereum-optimism/optimism/blob/6a8b2349c29c2a14f948fcb8aefb90526130acec/op-service/apis/p2p.go#L55>`).
                             chain_id: base_enr.map(|enr| enr.chain_id).unwrap_or(0),
-                            gossip_blocks: peer_gossip_info.contains(peer_id),
-                            protected: protected_peers.contains(peer_id),
+                            gossip_blocks: peer_gossip_info.contains(&peer_id),
+                            protected: protected_peers.contains(&peer_id),
                             latency,
                             peer_scores: PeerScores {
                                 gossip: GossipScores {

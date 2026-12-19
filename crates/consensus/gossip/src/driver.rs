@@ -32,8 +32,8 @@ use tokio::{
 };
 
 use crate::{
-    Behaviour, BlockHandler, ConnectionGate, ConnectionGater, ConnectionLimitsConfig, Event,
-    GossipDriverBuilder, Handler, HandlerEncodeError, Metrics, PublishError,
+    Behaviour, BlockHandler, ConnectionGate, ConnectionGater, ConnectionLimitsConfig, Direction,
+    Event, GossipDriverBuilder, Handler, HandlerEncodeError, Metrics, PublishError,
 };
 
 /// Configuration applied when constructing a [`GossipDriver`].
@@ -71,6 +71,8 @@ pub struct GossipDriver<G: ConnectionGate> {
     pub peer_monitoring: Option<PeerMonitoring>,
     /// Tracks connection start time for peers
     pub peer_connection_start: HashMap<PeerId, Instant>,
+    /// Tracks the libp2p connection direction for currently connected peers.
+    pub peer_directions: HashMap<PeerId, Direction>,
     /// The connection gate.
     pub connection_gate: G,
     /// The configured libp2p connection limits enforced by the swarm.
@@ -129,6 +131,7 @@ where
             peerstore: LruCache::new(config.max_identify_peerstore_peers),
             peer_monitoring: config.peer_monitoring,
             peer_connection_start: Default::default(),
+            peer_directions: Default::default(),
             connection_gate: gate,
             connection_limits_config: config.connection_limits_config,
             ping: Arc::new(Mutex::new(Default::default())),
@@ -595,6 +598,11 @@ where
                 Metrics::gossip_peer_count().set(peer_count as f64);
 
                 self.peer_connection_start.insert(peer_id, Instant::now());
+                let direction =
+                    if endpoint.is_listener() { Direction::Inbound } else { Direction::Outbound };
+                // Keep the first connection's direction for the peer's connected lifetime; the
+                // entry is removed only when the last connection closes.
+                self.peer_directions.entry(peer_id).or_insert(direction);
             }
             SwarmEvent::OutgoingConnectionError { peer_id: _peer_id, error, .. } => {
                 debug!(target: "gossip", error = ?error, "Outgoing connection error");
@@ -610,7 +618,7 @@ where
                 debug!(target: "gossip", error = ?error, "Incoming connection error");
                 Metrics::gossipsub_connection("incoming_error").increment(1.0);
             }
-            SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+            SwarmEvent::ConnectionClosed { peer_id, cause, num_established, .. } => {
                 let peer_count = self.swarm.connected_peers().count();
                 debug!(target: "gossip", ?peer_id, ?cause, peer_count, "Connection closed");
                 Metrics::gossipsub_connection("closed").increment(1.0);
@@ -620,6 +628,9 @@ where
                 if let Some(start_time) = self.peer_connection_start.remove(&peer_id) {
                     Metrics::gossip_peer_connection_duration_seconds()
                         .record(start_time.elapsed().as_secs_f64());
+                }
+                if num_established == 0 {
+                    self.peer_directions.remove(&peer_id);
                 }
 
                 // Record the peer score in the metrics if available.
@@ -1465,6 +1476,88 @@ mod tests {
         })
         .await
         .expect("unprotected slow peer must be disconnected");
+    }
+
+    #[tokio::test]
+    async fn opp2p_peers_reports_nanosecond_latency_libp2p_direction_and_ed25519_peers() {
+        let mut node = test_driver();
+        let mut node_addr = node.start().await.unwrap();
+        let node_id = *node.local_peer_id();
+        node_addr.push(libp2p::multiaddr::Protocol::P2p(node_id));
+
+        // Outbound secp256k1 peer: `node` dials `outbound_peer`.
+        let mut outbound_peer = test_driver();
+        let outbound_id = *outbound_peer.local_peer_id();
+        let mut outbound_addr = outbound_peer.start().await.unwrap();
+        outbound_addr.push(libp2p::multiaddr::Protocol::P2p(outbound_id));
+        node.dial_multiaddr(outbound_addr);
+
+        // Inbound ed25519 peer: `inbound_ed_peer` dials `node`.
+        let mut inbound_ed_peer = SwarmBuilder::with_existing_identity(Keypair::generate_ed25519())
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|_| {
+                libp2p::gossipsub::Behaviour::<IdentityTransform, AllowAllSubscriptionFilter>::new(
+                    MessageAuthenticity::Anonymous,
+                    crate::default_config(),
+                )
+                .unwrap()
+            })
+            .unwrap()
+            .build();
+        let inbound_ed_id = *inbound_ed_peer.local_peer_id();
+        inbound_ed_peer.dial(node_addr).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !node.swarm.is_connected(&outbound_id) || !node.swarm.is_connected(&inbound_ed_id)
+            {
+                tokio::select! {
+                    event = node.next() => { node.handle_event(event.unwrap()); }
+                    event = outbound_peer.next() => { outbound_peer.handle_event(event.unwrap()); }
+                    _ = inbound_ed_peer.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("both secp256k1 outbound and ed25519 inbound peers should connect");
+
+        {
+            let mut pings = node.ping.lock().await;
+            pings.insert(outbound_id, Duration::from_millis(42));
+            pings.insert(inbound_ed_id, Duration::from_millis(1500));
+        }
+
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::channel(4);
+        let disc_handler = base_consensus_disc::Discv5Handler::new(8453, req_tx);
+        let disc_task = tokio::spawn(async move {
+            if let Some(base_consensus_disc::HandlerRequest::TableInfos(reply)) =
+                req_rx.recv().await
+            {
+                let _ = reply.send(Vec::new());
+            }
+        });
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::P2pRpcRequest::Peers { out: tx, connected: true }
+            .handle(&mut node, Some(&disc_handler));
+        let dump = rx.await.expect("opp2p_peers should return PeerDump");
+        disc_task.abort();
+
+        assert_eq!(dump.total_connected, 2);
+        assert_eq!(dump.peers.len(), 2, "ed25519 peer must not be omitted from peers map");
+
+        let secp_info = dump.peers.get(&outbound_id.to_string()).expect("secp256k1 peer present");
+        assert_eq!(secp_info.direction, Direction::Outbound);
+        assert_eq!(secp_info.latency, 42_000_000);
+        assert!(!secp_info.node_id.is_empty());
+        assert_eq!(secp_info.connectedness, crate::Connectedness::Connected);
+
+        let ed_info = dump.peers.get(&inbound_ed_id.to_string()).expect("ed25519 peer present");
+        assert_eq!(ed_info.direction, Direction::Inbound);
+        assert_eq!(ed_info.latency, 1_500_000_000);
+        assert!(ed_info.node_id.is_empty());
+        assert_eq!(ed_info.connectedness, crate::Connectedness::Connected);
     }
 
     #[test]
