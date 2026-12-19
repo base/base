@@ -7732,6 +7732,259 @@ mod tests {
         );
     }
 
+    /// A refused cross-store replacement whose insertion anchored the validity
+    /// lane past a mined predecessor must keep that forward anchor: rolling the
+    /// cursor back behind the discarded nonce would gap the lane and queue its
+    /// surviving pending successor.
+    #[tokio::test]
+    async fn refused_cross_store_replacement_keeps_a_forward_validity_lane_anchor() {
+        const CAP: u32 = 2;
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_guard_limits(GuardLimits { payment_limit: CAP, ..GuardLimits::default() });
+        let payer = funded_signer(&client);
+        for key in 1..=u64::from(CAP) {
+            let account = funded_signer(&client);
+            add(&pool, sponsored_eoa_base_tx(&account, &payer, U256::from(key), 1_000)).await;
+        }
+        let signer = funded_signer(&client);
+        let lane = (signer.address(), U256::ZERO);
+        let validity0 = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let validity1 = add(&pool, validity_1559(&signer, 1, 1_000)).await;
+        let standard2 = add(&pool, signed_1559_with_fees(&signer, 2, 1_000, 0)).await;
+        assert_store(&pool, standard2, PoolStore::Protocol);
+        assert!(is_pending(&pool, validity0) && is_pending(&pool, validity1));
+        assert_eq!(
+            pool.validity
+                .pool
+                .read()
+                .lane_cursor(&lane)
+                .map(|cursor| (cursor.state_nonce, cursor.next_nonce)),
+            Some((0, 0))
+        );
+
+        // Nonce 0 mines in canonical state before canonical maintenance reaches
+        // the pool, so the next insertion anchors the stale lane forward.
+        client.add_account(
+            signer.address(),
+            ExtendedAccount::new(1, U256::from(1_000_000_000_000_000_000u64)),
+        );
+
+        let mut all_events = pool.all_transactions_event_listener();
+        let mut pending_transactions = pool.pending_transactions_listener();
+        let mut new_transactions = pool.new_transactions_listener();
+        let mut validity1_events =
+            pool.transaction_event_listener(validity1).expect("validity1 is pooled");
+
+        let bump = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key: U256::ZERO,
+            nonce_sequence: 2,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 2_000,
+            max_fee_per_gas: 2_000,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: Some(payer.address()),
+        };
+        let bump = sign_sponsored_base_tx(&signer, &payer, bump)
+            .with_validity_predicates(expiry_predicates());
+        let bump_hash = *bump.hash();
+        let error = pool.add_transaction(TransactionOrigin::External, bump).await.unwrap_err();
+        assert!(error.to_string().contains("payer Base transaction payment limit"), "{error}");
+
+        assert_gone(&pool, bump_hash);
+        assert_gone(&pool, validity0);
+        assert_eq!(
+            pool.validity
+                .pool
+                .read()
+                .lane_cursor(&lane)
+                .map(|cursor| (cursor.state_nonce, cursor.next_nonce)),
+            Some((1, 1)),
+            "rollback must not move next_nonce behind the discarded nonce"
+        );
+        assert!(is_pending(&pool, validity1));
+        assert!(best_hashes(&pool).contains(&validity1));
+
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the mined predecessor must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == validity0),
+            "expected the mined predecessor's discard"
+        );
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the refused newcomer must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == bump_hash),
+            "expected the refused newcomer's discard"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), all_events.next()).await.is_err(),
+            "the forward anchor must not announce a lane move"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pending_transactions.recv())
+                .await
+                .is_err(),
+            "the surviving pending successor must not be re-announced"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), new_transactions.recv()).await.is_err(),
+            "the refused newcomer must not publish a new transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), validity1_events.next()).await.is_err(),
+            "validity1 must receive no events"
+        );
+    }
+
+    /// The same forward-anchor rule holds on a sidecar lane, whose cursor never
+    /// cuts for a cross-store replacement: a refused replacement must not roll
+    /// `next_nonce` back behind a discarded channel transaction.
+    #[tokio::test]
+    async fn refused_cross_store_replacement_keeps_a_forward_sidecar_lane_anchor() {
+        const CAP: u32 = 2;
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_guard_limits(GuardLimits { payment_limit: CAP, ..GuardLimits::default() });
+        let payer = funded_signer(&client);
+        for key in 1..=u64::from(CAP) {
+            let account = funded_signer(&client);
+            add(&pool, sponsored_eoa_base_tx(&account, &payer, U256::from(key), 1_000)).await;
+        }
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        let lane = (signer.address(), channel);
+        let sidecar0 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 0, 0, 1_000)).await;
+        let sidecar1 = add(&pool, self_paid_eoa_base_tx(&signer, channel, 1, 0, 1_000)).await;
+        let validity2 = add(&pool, validity_base_tx(&signer, channel, 2, 1_000)).await;
+        assert_store(&pool, validity2, PoolStore::Validity);
+        assert!(is_pending(&pool, sidecar1) && is_pending(&pool, validity2));
+        assert_eq!(
+            pool.sidecar
+                .pool
+                .read()
+                .lane_cursor(&lane)
+                .map(|cursor| (cursor.state_nonce, cursor.next_nonce)),
+            Some((0, 0))
+        );
+
+        let mut all_events = pool.all_transactions_event_listener();
+        let mut pending_transactions = pool.pending_transactions_listener();
+        let mut new_transactions = pool.new_transactions_listener();
+        let mut sidecar1_events =
+            pool.transaction_event_listener(sidecar1).expect("sidecar1 is pooled");
+
+        let newcomer = TxBase {
+            chain_id: test_chain_id(),
+            sender: None,
+            nonce_key: channel,
+            nonce_sequence: 2,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 2_000,
+            max_fee_per_gas: 2_000,
+            gas_limit: 1_000_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: Some(payer.address()),
+        };
+        let newcomer = sign_sponsored_base_tx(&signer, &payer, newcomer);
+        let newcomer_hash = *newcomer.hash();
+        let balance_epoch = pool.sidecar.pool.read().balance_epoch();
+        let validated = match pool
+            .validator()
+            .validate_transaction(TransactionOrigin::External, newcomer)
+            .await
+        {
+            TransactionValidationOutcome::Valid {
+                balance,
+                bytecode_hash,
+                transaction,
+                propagate,
+                authorities,
+                ..
+            } => TransactionValidationOutcome::Valid {
+                balance,
+                state_nonce: 1,
+                bytecode_hash,
+                transaction,
+                propagate,
+                authorities,
+            },
+            other => panic!("the cross-store replacement must validate: {other:?}"),
+        };
+        let error = pool
+            .add_validated_lane_transaction(
+                PoolStore::Sidecar,
+                validated,
+                TransactionOrigin::External,
+                balance_epoch,
+            )
+            .expect_err("the payer has no payment slot left");
+        assert!(error.to_string().contains("payer Base transaction payment limit"), "{error}");
+
+        assert_gone(&pool, newcomer_hash);
+        assert_gone(&pool, sidecar0);
+        assert_store(&pool, validity2, PoolStore::Validity);
+        assert_eq!(
+            pool.sidecar
+                .pool
+                .read()
+                .lane_cursor(&lane)
+                .map(|cursor| (cursor.state_nonce, cursor.next_nonce)),
+            Some((1, 1)),
+            "rollback must not move next_nonce behind the discarded nonce"
+        );
+        assert!(is_pending(&pool, sidecar1));
+        assert!(best_hashes(&pool).contains(&sidecar1));
+
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the mined predecessor must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == sidecar0),
+            "expected the mined predecessor's discard"
+        );
+        let event = tokio::time::timeout(Duration::from_secs(1), all_events.next())
+            .await
+            .expect("the refused newcomer must be announced as discarded")
+            .expect("the all-events listener stays open");
+        assert!(
+            matches!(event, FullTransactionEvent::Discarded(hash) if hash == newcomer_hash),
+            "expected the refused newcomer's discard"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), all_events.next()).await.is_err(),
+            "the forward anchor must not announce a lane move"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), pending_transactions.recv())
+                .await
+                .is_err(),
+            "the surviving pending successor must not be re-announced"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), new_transactions.recv()).await.is_err(),
+            "the refused newcomer must not publish a new transaction"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), sidecar1_events.next()).await.is_err(),
+            "sidecar1 must receive no events"
+        );
+    }
+
     #[test]
     fn net_lane_update_cancels_only_round_trips() {
         let signer = signer();
