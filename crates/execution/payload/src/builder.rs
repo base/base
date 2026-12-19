@@ -1226,10 +1226,11 @@ where
 
     /// Executes the given best transactions under `validity_budget`.
     ///
-    /// Validity evaluation and selection stop once the budget is exhausted; standard
+    /// Validity evaluation and selection stop once the budget is exhausted or the
+    /// accumulated predicate-evaluation duration reaches the configured cutoff; standard
     /// transactions keep executing while validity candidates are deferred to a later
     /// build. Commit wakes and predicate-index state scans continue after exhaustion
-    /// under their per-build wake caps.
+    /// under their per-build wake caps and wake-work allowance.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
     pub fn execute_best_transactions_with_budget<Builder, StateDb>(
         &self,
@@ -1349,11 +1350,22 @@ where
                 validity_consideration_index += 1;
             }
 
-            if has_validity_predicates && validity_budget.is_exhausted() {
+            // The whole dormancy wake call is added to `predicate_eval_duration`, while
+            // `validity_budget` charges only the pool's inner wake work under its own wake
+            // allowance, so the duration can reach the cutoff without the selection budget
+            // exhausting.
+            if has_validity_predicates
+                && (validity_budget.is_exhausted()
+                    || predicate_eval_duration.is_some_and(|duration| {
+                        duration >= self.builder_config.predicate_eval_hard_cutoff
+                    }))
+            {
                 evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
                 validity_candidates_deferred += 1;
                 predicate_eval_cutoff_hit = true;
-                validity_budget.disable();
+                if validity_budget.is_exhausted() {
+                    validity_budget.disable();
+                }
                 trace!(
                     target: "payload_builder",
                     tx_hash = ?tx_hash,
@@ -1837,9 +1849,15 @@ where
             for (rescanned, parked_hash) in
                 state_change_effects.affected_transactions.iter().copied().enumerate()
             {
-                if validity_budget.is_exhausted() {
+                if validity_budget.is_exhausted()
+                    || predicate_eval_duration.is_some_and(|duration| {
+                        duration >= self.builder_config.predicate_eval_hard_cutoff
+                    })
+                {
                     let remaining = state_change_effects.affected_transactions.len() - rescanned;
-                    validity_budget.disable();
+                    if validity_budget.is_exhausted() {
+                        validity_budget.disable();
+                    }
                     evaluation_counters.increment(
                         ValidityEvaluationOutcome::RescanBudgetExhausted,
                         remaining as u64,
