@@ -3295,8 +3295,14 @@ where
             let synced_base_fee = self.validity_base_fee.load(Ordering::Acquire);
             let pending_base_fee = self.protocol_pool.block_info().pending_basefee;
             if pending_base_fee != synced_base_fee {
-                touched_lanes
-                    .extend(self.fee_affected_validity_lanes(pending_base_fee, synced_base_fee));
+                // Every lane ahead of state is added just below; only fee-drop
+                // recheck lanes add to that set here.
+                if pending_base_fee < synced_base_fee {
+                    let validity = self.validity.pool.read();
+                    touched_lanes.extend(
+                        validity.lanes_awaiting_base_fee_recheck().map(|lane_id| (lane_id, None)),
+                    );
+                }
                 self.sync_base_fee(pending_base_fee);
                 self.validity_base_fee.store(pending_base_fee, Ordering::Release);
             }
