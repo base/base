@@ -406,6 +406,9 @@ where
             Err(SubmitAction::RootMismatch) => {
                 Metrics::root_mismatch_total().increment(1);
                 warn!(target_block, "Output root mismatch at submit time");
+                if cancel.is_cancelled() {
+                    return SubmitOutcome::Idle;
+                }
                 if cancel
                     .run_until_cancelled(self.delete_proof_request(session_id, target_block))
                     .await
@@ -435,6 +438,14 @@ where
             }
             Err(SubmitAction::Discard(error)) => {
                 Metrics::errors_total(error.metric_label()).increment(1);
+                if cancel.is_cancelled() {
+                    warn!(
+                        target_block,
+                        error = %error,
+                        "Submission discarded during cancellation, skipping proof request deletion"
+                    );
+                    return SubmitOutcome::Idle;
+                }
                 warn!(
                     target_block,
                     error = %error,

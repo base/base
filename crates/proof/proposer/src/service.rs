@@ -173,6 +173,10 @@ impl ProposerService {
         Option<BoundAdminServer>,
         Option<(Address, HttpProvider)>,
     )> {
+        if config.tx_manager.as_ref().is_some_and(|tx| tx.tx_send_timeout.is_zero()) {
+            eyre::bail!("tx-manager.tx-send-timeout must be greater than 0");
+        }
+
         let l1_config = RpcClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
@@ -453,6 +457,7 @@ impl ProposerService {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         future::poll_fn,
         net::{Ipv4Addr, SocketAddr},
         sync::{
@@ -463,8 +468,15 @@ mod tests {
         time::Duration,
     };
 
+    use alloy_primitives::B256;
+    use alloy_provider::RootProvider;
+    use alloy_rpc_types_eth::{Block, Transaction};
+    use alloy_signer_local::PrivateKeySigner;
     use async_trait::async_trait;
     use base_health::HealthServer;
+    use base_proof_primitives::ProofRequest;
+    use base_prover_service_client::ProofRequesterProvider;
+    use base_tx_manager::{NoopTxMetrics, SignerConfig, TxManagerConfig};
     use clap::Parser;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -479,7 +491,16 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::{cli::Cli, driver::MockProposerDriverControl};
+    use crate::{
+        cli::Cli,
+        driver::MockProposerDriverControl,
+        proof_adapter::ProposerProofAdapter,
+        test_utils::{
+            MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
+            MockProofRequester, MockRollupClient, test_anchor_root, test_fixed_interval_resolver,
+            test_proof_request, test_sync_status,
+        },
+    };
 
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
@@ -930,5 +951,251 @@ mod tests {
                 .flatten()
         });
         assert_eq!(up_value, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn init_components_rejects_zero_tx_send_timeout() {
+        let mut config = dry_run_test_config("http://127.0.0.1:8545");
+        config.tx_manager = Some(TxManagerConfig::default());
+        let err = ProposerService::init_components(config, &CancellationToken::new())
+            .await
+            .err()
+            .expect("zero tx_send_timeout should fail fast before RPC initialization");
+        assert!(err.to_string().contains("tx-send-timeout"), "unexpected error: {err}");
+    }
+
+    async fn spawn_stalled_l1_tx_rpc() -> (SocketAddr, Arc<Notify>) {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind stalled L1 RPC listener");
+        let addr = listener.local_addr().expect("read stalled L1 RPC addr");
+        let tx_published = Arc::new(Notify::new());
+        let tx_published_server = Arc::clone(&tx_published);
+        tokio::spawn(async move {
+            let mut block = Block::<Transaction>::default();
+            block.header.base_fee_per_gas = Some(1_000_000_000);
+            let block_json = serde_json::to_value(&block).expect("serialize mock block");
+            let tx_hash = format!("{:#x}", B256::repeat_byte(0x11));
+            let handle_one = |req: &serde_json::Value| -> serde_json::Value {
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+                let result = match method {
+                    "eth_chainId" | "eth_blockNumber" => serde_json::json!("0x1"),
+                    "eth_maxPriorityFeePerGas" => serde_json::json!("0x3b9aca00"),
+                    "eth_getBlockByNumber" => block_json.clone(),
+                    "eth_estimateGas" => serde_json::json!("0x5208"),
+                    "eth_getTransactionCount" => serde_json::json!("0x0"),
+                    "eth_sendRawTransaction" => {
+                        tx_published_server.notify_one();
+                        serde_json::json!(tx_hash)
+                    }
+                    "eth_getTransactionReceipt" => serde_json::Value::Null,
+                    other => panic!("unexpected L1 JSON-RPC method: {other}"),
+                };
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            };
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                let header_end = loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(header_end) = header_end else { continue };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let Ok(req) = serde_json::from_slice::<serde_json::Value>(
+                    &buf[header_end..buf.len().min(header_end + content_len)],
+                ) else {
+                    continue;
+                };
+                let resp = match &req {
+                    serde_json::Value::Array(items) => {
+                        serde_json::Value::Array(items.iter().map(handle_one).collect())
+                    }
+                    _ => handle_one(&req),
+                };
+                let body = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+            }
+        });
+        (addr, tx_published)
+    }
+
+    async fn run_real_tx_manager_shutdown_scenario() {
+        let (rpc_addr, tx_published) = spawn_stalled_l1_tx_rpc().await;
+        let provider = RootProvider::new_http(
+            format!("http://{rpc_addr}").parse().expect("valid loopback URL"),
+        );
+        let tx_config = TxManagerConfig {
+            tx_send_timeout: Duration::from_secs(600),
+            resubmission_timeout: Duration::from_secs(60),
+            receipt_query_interval: Duration::from_secs(60),
+            ..TxManagerConfig::default()
+        };
+        let tx_manager = SimpleTxManager::new(
+            provider,
+            SignerConfig::local(PrivateKeySigner::random()),
+            tx_config,
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("construct real SimpleTxManager");
+
+        let target_block = 100;
+        let proof_requester = Arc::new(MockProofRequester::default());
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: B256::repeat_byte(target_block as u8),
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        proof_requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("dispatch test proof session");
+
+        let l1 = Arc::new(MockL1::new(1000));
+        let l2 = Arc::new(MockL2);
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let factory: Arc<dyn DisputeGameFactoryClient> =
+            Arc::new(MockDisputeGameFactory::default());
+        let verifier: Arc<dyn AggregateVerifierClient> =
+            Arc::new(MockAggregateVerifier::default().client());
+        let config =
+            DriverConfig { poll_interval: Duration::from_millis(20), ..Default::default() };
+        let intervals = test_fixed_interval_resolver(target_block, target_block);
+        let output_proposer: Arc<dyn OutputProposer> = Arc::new(ProposalSubmitter::new(
+            tx_manager.clone(),
+            Address::repeat_byte(0xAA),
+            config.game_type,
+        ));
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::<MockL1>::clone(&l1),
+            l2,
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&intervals),
+            config.proposer_address,
+        );
+        let proof_submitter = ProofSubmitter::new(
+            output_proposer,
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&factory),
+            verifier,
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::<MockRollupClient>::clone(&rollup),
+            anchor_registry,
+            factory,
+            Arc::clone(&intervals),
+        ));
+        let proof_collector = ProofCollector::new(
+            proof_requester,
+            rollup,
+            proof_submitter,
+            intervals,
+            config.proposer_address,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        let cancel = CancellationToken::new();
+        let driver = PipelineHandle::new(pipeline, cancel.clone());
+        let published = tx_published.notified();
+        driver.start_proposer().await.expect("start pipeline");
+        tokio::time::timeout(Duration::from_secs(5), published)
+            .await
+            .expect("SimpleTxManager should publish the proposal transaction");
+
+        let ready = AtomicBool::new(true);
+        let health_handle = tokio::spawn(async { Ok(()) });
+        let tx_manager_for_close = tx_manager.clone();
+        cancel.cancel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                &driver,
+                move || tx_manager_for_close.close(),
+                None,
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("closing real SimpleTxManager must unblock shutdown before tx_send_timeout");
+        assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
+        assert!(tx_manager.is_closed(), "tx_manager should be closed by shutdown");
+        assert!(!driver.is_running(), "pipeline should be stopped after shutdown");
+    }
+
+    #[cfg(not(feature = "metrics"))]
+    #[tokio::test]
+    async fn run_until_shutdown_closes_real_tx_manager_and_drains_pipeline() {
+        run_real_tx_manager_shutdown_scenario().await;
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn run_until_shutdown_closes_real_tx_manager_and_drains_pipeline_without_errors() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(run_real_tx_manager_shutdown_scenario());
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        let errors_incremented = snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Counter
+                && ck.key().name() == "base_proposer.errors_total"
+                && matches!(value, DebugValue::Counter(count) if *count > 0)
+        });
+        assert!(
+            !errors_incremented,
+            "clean shutdown via SimpleTxManager::close() must not increment errors_total",
+        );
     }
 }

@@ -7,10 +7,7 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -117,9 +114,8 @@ where
     R: RollupProvider + 'static,
 {
     pipeline: Arc<ProvingPipeline<R>>,
-    /// Active or unjoined run; locked only for brief state transitions, never across `.await`.
-    session: Mutex<Option<PipelineSession>>,
-    next_session_id: AtomicU64,
+    /// Next session ID and active or unjoined run; locked only for brief state transitions, never across `.await`.
+    session: Mutex<(u64, Option<PipelineSession>)>,
     global_cancel: CancellationToken,
 }
 
@@ -140,12 +136,7 @@ where
 {
     /// Creates a new [`PipelineHandle`] wrapping the given proving pipeline.
     pub fn new(pipeline: ProvingPipeline<R>, global_cancel: CancellationToken) -> Self {
-        Self {
-            pipeline: Arc::new(pipeline),
-            session: Mutex::new(None),
-            next_session_id: AtomicU64::new(1),
-            global_cancel,
-        }
+        Self { pipeline: Arc::new(pipeline), session: Mutex::new((1, None)), global_cancel }
     }
 }
 
@@ -160,7 +151,7 @@ where
             if self.global_cancel.is_cancelled() {
                 return Err("proposer is shutting down".into());
             }
-            if let Some(session) = guard.as_ref()
+            if let Some(session) = guard.1.as_ref()
                 && !session.done.is_cancelled()
             {
                 if session.stopping {
@@ -169,9 +160,10 @@ where
                 return Err("proposer is already running".into());
             }
 
-            let stale_task = guard.take().map(|session| session.task);
+            let stale_task = guard.1.take().map(|session| session.task);
 
-            let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let id = guard.0;
+            guard.0 += 1;
             let cancel = self.global_cancel.child_token();
             let done = CancellationToken::new();
             let pipeline = Arc::clone(&self.pipeline);
@@ -182,7 +174,7 @@ where
                 pipeline.run(run_cancel).await;
             });
 
-            *guard = Some(PipelineSession { id, cancel, done, stopping: false, task: handle });
+            guard.1 = Some(PipelineSession { id, cancel, done, stopping: false, task: handle });
             stale_task
         };
 
@@ -201,7 +193,7 @@ where
     async fn stop_proposer(&self) -> Result<(), String> {
         let (session_id, done) = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(session) = guard.as_mut() else {
+            let Some(session) = guard.1.as_mut() else {
                 return Err("proposer is not running".into());
             };
             let first_stop = !session.stopping;
@@ -217,8 +209,8 @@ where
 
         let task = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(guard.as_ref(), Some(session) if session.id == session_id) {
-                guard.take().map(|session| session.task)
+            if matches!(guard.1.as_ref(), Some(session) if session.id == session_id) {
+                guard.1.take().map(|session| session.task)
             } else {
                 None
             }
@@ -234,13 +226,17 @@ where
 
     fn is_running(&self) -> bool {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().is_some_and(|session| !session.done.is_cancelled())
+        guard.1.as_ref().is_some_and(|session| !session.done.is_cancelled())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
 
     use alloy_primitives::B256;
     use tokio_util::sync::CancellationToken;
