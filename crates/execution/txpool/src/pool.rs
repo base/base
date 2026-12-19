@@ -74,8 +74,8 @@ pub type PendingOffer<T, P> = (Vec<Arc<ValidPoolTransaction<T>>>, Option<WokenOf
 /// in about a millisecond.
 pub const WOKEN_OFFER_MIN: usize = 4_096;
 
-/// Transactions one hold of a lane store's write lock removes, about 15 ms of work.
-pub const REMOVAL_CHUNK: usize = 4_096;
+/// Transactions one hold of a lane store's write lock removes, a few milliseconds of work.
+pub const REMOVAL_CHUNK: usize = 1_024;
 
 /// How long a build waits for the previous build's seal to apply before it starts.
 pub const DORMANCY_SEAL_WAIT: Duration = Duration::from_millis(150);
@@ -2866,7 +2866,10 @@ where
             }
         });
         let validity = Arc::clone(&self.validity.pool);
-        let still_pending = Box::new(move |hash: &TxHash| validity.read().is_pending_wake(hash));
+        let still_pending = Box::new(move |roots: &[Arc<ValidPoolTransaction<T>>]| {
+            let validity = validity.read();
+            roots.iter().map(|root| validity.is_pending_root(root)).collect()
+        });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
                 .with_woken_offer(offer, still_pending)
@@ -2913,7 +2916,10 @@ where
                                 parks = rest;
                             }
                         }
-                        seal.write().restore_eligibility(cleared);
+                        let mut validity = seal.write();
+                        validity.restore_eligibility(cleared);
+                        validity.end_seal();
+                        drop(validity);
                         done.store(false, AtomicOrdering::Release);
                     });
                 if let Err(error) = applied {
@@ -10098,7 +10104,7 @@ mod tests {
         use rstest::rstest;
 
         use super::*;
-        use crate::AccountWrite;
+        use crate::{AccountWrite, ValidityPredicateKey};
 
         const CONTRACT: Address = Address::repeat_byte(0xc0);
         const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
@@ -10832,6 +10838,127 @@ mod tests {
                 assert!(eligible(written), "the tip did not move");
             }
             assert!(eligible(other));
+        }
+
+        fn slot_is_zero() -> ValidityPredicate {
+            ValidityPredicate::Storage {
+                address: CONTRACT,
+                slot: SLOT,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            }
+        }
+
+        fn is_eligible(pool: &IntegrationPool, hash: &TxHash) -> bool {
+            pool.get(hash)
+                .and_then(|tx| tx.transaction.validity_classification().map(|m| m.eligible_since()))
+                .is_some_and(|since| since != 0)
+        }
+
+        /// A classifier result computed before a build and merged while it runs waits for the
+        /// build to end: the build's commits are not part of the tip and clear only transactions
+        /// eligible when they ran, so a result that held on the parent may not hold any more.
+        #[tokio::test]
+        async fn a_classification_merged_during_a_build_waits_for_it() {
+            let (pool, client) = build_integration_pool();
+            let hash =
+                add(&pool, gated(signed_1559(&funded_signer(&client), 0), slot_is_zero())).await;
+            seal(&pool, 1, &[]);
+            pool.await_seal();
+            let batch = pool.validity.pool.read().classification_batch(usize::MAX).expect("queued");
+            let results = batch
+                .transactions
+                .into_iter()
+                .map(|transaction| (transaction, Some(ValidityPredicateEvaluation::Matched)))
+                .collect();
+            let build = begin(&pool, 2);
+            pool.validity.pool.write().merge_classification(batch.generation, results);
+            assert!(!is_eligible(&pool, &hash), "held back while the build runs");
+            drop(build);
+            while pool.classify_validity_batch(usize::MAX) > 0 {}
+            assert!(is_eligible(&pool, &hash), "classified once the build ends");
+        }
+
+        /// A block-number failure the tip's height has moved past is classified again rather than
+        /// parked, so the transaction is in the next block's snapshot.
+        #[tokio::test]
+        async fn a_stale_block_number_failure_is_classified_again() {
+            let (pool, client) = build_integration_pool();
+            let not_two = ValidityPredicate::BlockNumber {
+                op: ValidityOperator::NotEqual,
+                value: U256::from(2),
+            };
+            let hash =
+                add(&pool, gated(signed_1559(&funded_signer(&client), 0), not_two.clone())).await;
+            seal(&pool, 1, &[]);
+            pool.await_seal();
+            // Evaluated for block 2, where the bound fails.
+            let batch = pool.validity.pool.read().classification_batch(usize::MAX).expect("queued");
+            let results = batch
+                .transactions
+                .into_iter()
+                .map(|transaction| {
+                    let failed = ValidityPredicateEvaluation::Unsatisfied {
+                        blocker: ValidityPredicateKey::BlockNumber,
+                        predicate: not_two.clone(),
+                        expired: false,
+                    };
+                    (transaction, Some(failed))
+                })
+                .collect();
+            let to = BlockNumHash::new(2, block_hash(2));
+            pool.advance_validity_dormancy(&advance(block_hash(1), to, Vec::new()));
+            pool.validity.pool.write().merge_classification(batch.generation, results);
+            let build = begin_on(&pool, block_hash(2), 3);
+            assert!(offered(&pool, &build).contains(&hash), "block 3 satisfies the bound");
+        }
+
+        /// A build clears an eligible root's marker and an admission re-places its lane meanwhile:
+        /// once the abandoned build restores the marker, the root is placed as eligible again, so
+        /// a build that evaluates no more predicates still takes it.
+        #[tokio::test]
+        async fn a_restored_root_is_placed_as_eligible_again() {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_zero())).await;
+            seal(&pool, 1, &[]);
+            while pool.classify_validity_batch(usize::MAX) > 0 {}
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            best.wake_by_state(&slot_written(SLOT));
+            drop(best);
+            assert!(!is_eligible(&pool, &root), "cleared by the write");
+            add(&pool, gated(signed_1559(&signer, 1), slot_is_zero())).await;
+            drop(build);
+            assert!(is_eligible(&pool, &root), "restored");
+
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            best.skip_unclassified();
+            assert_eq!(best.next().map(|transaction| *transaction.hash()), Some(root));
+        }
+
+        /// A pending wake is the admission that was woken: one removed and readmitted under the
+        /// same hash, then woken again, is pending as the new admission only, so an offer ordered
+        /// for the old one leaves it out.
+        #[tokio::test]
+        async fn a_pending_root_is_the_admission_that_was_woken() {
+            let (pool, client) = build_integration_pool();
+            let transaction = gated(signed_1559(&funded_signer(&client), 0), slot_is_one());
+            let hash = add(&pool, transaction.clone()).await;
+            let first = pool.get(&hash).expect("pooled");
+            seal(&pool, 1, &[(hash, slot_is_one())]);
+            pool.remove_transactions(vec![hash]);
+            add(&pool, transaction).await;
+            let readmitted = pool.get(&hash).expect("readmitted");
+            seal(&pool, 2, &[(hash, slot_is_one())]);
+            let build = begin(&pool, 3);
+            build.seal(block_hash(3), vec![slot_write(SLOT, 0, 1)]);
+            pool.await_seal();
+            let validity = pool.validity.pool.read();
+            assert!(validity.is_pending_root(&readmitted), "the readmission was woken");
+            assert!(!validity.is_pending_root(&first), "the first admission was not");
         }
 
         #[tokio::test]

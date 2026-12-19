@@ -132,7 +132,11 @@ pub type BucketedEntries<P> = Vec<Vec<Vec<(BestTransactionPriority<P>, usize)>>>
 pub type OfferRoots<T> = Arc<Vec<Arc<ValidPoolTransaction<T>>>>;
 
 /// Whether a woken root an offer ordered ahead of the build holds is still woken and waiting.
-pub type StillPending = Box<dyn Fn(&TxHash) -> bool + Send + Sync>;
+/// Takes a batch, since each call reads the pool under its lock.
+pub type StillPending<T> = Box<dyn Fn(&[Arc<ValidPoolTransaction<T>>]) -> Vec<bool> + Send + Sync>;
+
+/// How many roots of an offer ordered ahead of the build are checked under one read of the pool.
+pub const PENDING_CHECK_BATCH: usize = 64;
 
 /// The pending wakes ordered ahead of a build, off its path: their priorities at `base_fee`, in
 /// one heap per gas bucket, as [`ParkedBestTransactions`] keeps the roots it offers. It stands for
@@ -351,7 +355,9 @@ where
     /// is left out.
     ordered_roots: OfferRoots<T>,
     /// Whether a root an offer ordered ahead of the build holds is still pending.
-    still_pending: Option<StillPending>,
+    still_pending: Option<StillPending<T>>,
+    /// Indexes of ordered roots found still pending, which are offered when reached.
+    checked: HashSet<usize>,
     /// Roots offered so far, so a root woken twice is offered once; for transactions without a
     /// [`crate::ValidityClassification`], which records it instead.
     woken_seen: HashSet<TxHash>,
@@ -407,6 +413,7 @@ where
             woken_roots: Vec::new(),
             ordered_roots: Arc::default(),
             still_pending: None,
+            checked: HashSet::default(),
             woken_seen: HashSet::default(),
             build: 0,
             unread_runs: HashMap::default(),
@@ -435,7 +442,7 @@ where
     pub fn with_woken_offer(
         mut self,
         offer: Option<WokenOffer<T, O::PriorityValue>>,
-        still_pending: StillPending,
+        still_pending: StillPending<T>,
     ) -> Self {
         let Some(offer) = offer else { return self };
         debug_assert!(self.woken_roots.is_empty(), "an ordered offer comes first");
@@ -541,7 +548,7 @@ where
             Some(index) => Arc::clone(&self.woken_roots[index]),
             None => Arc::clone(&self.ordered_roots[index]),
         };
-        if index < ordered && !self.offer_ordered_ahead(&root) {
+        if index < ordered && !self.offer_ordered_ahead(&root, index) {
             return;
         }
         let lane = BestTransactionLane::for_transaction(&root);
@@ -553,10 +560,52 @@ where
         }
     }
 
-    /// Whether `root`, which an offer ordered ahead of the build holds, is offered now: it is
-    /// still pending and was not offered to this build already. Records the offer.
-    fn offer_ordered_ahead(&mut self, root: &Arc<ValidPoolTransaction<T>>) -> bool {
-        if !self.still_pending.as_ref().is_some_and(|still_pending| still_pending(root.hash())) {
+    /// The priority of the best woken root, once it is known to be offered: ordered roots at the
+    /// top of the best bucket are checked first, a batch at a time, and those no longer pending
+    /// are dropped, so the priority compared against the other sources is that of a root the
+    /// build takes.
+    fn best_checked_woken(&mut self) -> Option<BestTransactionPriority<O::PriorityValue>> {
+        loop {
+            let bucket = self.best_woken_bucket()?;
+            let (priority, index) = self.woken[bucket].peek()?.clone();
+            if index >= self.ordered_roots.len() || self.checked.contains(&index) {
+                return Some(priority);
+            }
+            self.check_ordered(bucket);
+        }
+    }
+
+    /// Checks the next unchecked ordered roots at the top of `bucket`, up to
+    /// [`PENDING_CHECK_BATCH`], putting back those still pending.
+    fn check_ordered(&mut self, bucket: usize) {
+        let ordered = self.ordered_roots.len();
+        let (mut unchecked, mut kept) = (Vec::new(), Vec::new());
+        while unchecked.len() < PENDING_CHECK_BATCH {
+            let Some(entry) = self.woken[bucket].pop() else { break };
+            if entry.1 < ordered && !self.checked.contains(&entry.1) {
+                unchecked.push(entry);
+            } else {
+                kept.push(entry);
+            }
+        }
+        let roots: Vec<_> =
+            unchecked.iter().map(|(_, index)| Arc::clone(&self.ordered_roots[*index])).collect();
+        let pending = self.still_pending.as_ref().map_or_else(Vec::new, |check| check(&roots));
+        for (entry, pending) in unchecked.into_iter().zip(pending) {
+            if pending {
+                self.checked.insert(entry.1);
+                kept.push(entry);
+            }
+        }
+        self.woken[bucket].extend(kept);
+        self.woken_best = None;
+    }
+
+    /// Whether `root`, which an offer ordered ahead of the build holds at `index`, is offered
+    /// now: it was found still pending and was not offered to this build already. Records the
+    /// offer.
+    fn offer_ordered_ahead(&mut self, root: &Arc<ValidPoolTransaction<T>>, index: usize) -> bool {
+        if !self.checked.contains(&index) {
             return false;
         }
         match root.transaction.validity_classification() {
@@ -791,10 +840,7 @@ where
         self.fill_source_head();
 
         // A woken root joins the ready set once nothing else outranks it.
-        while let Some(woken) = self
-            .best_woken_bucket()
-            .and_then(|bucket| self.woken[bucket].peek().map(|(priority, _)| priority.clone()))
-        {
+        while let Some(woken) = self.best_checked_woken() {
             let source = self.source_head.as_ref().map(|(source, _)| self.priority(source));
             let ready = self.ready_priority().cloned();
             if source.is_some_and(|source| source > woken)
@@ -917,7 +963,13 @@ where
         let Some(wake) = &self.wake else { return false };
         let woken = wake(state);
         let any = !woken.is_empty();
-        self.offer_woken(woken);
+        // Woken dormant transactions are unclassified, so once the build evaluates no more
+        // predicates they would only be left out again.
+        let skips =
+            self.skip_unknown.as_ref().is_some_and(|skip| skip.load(AtomicOrdering::Relaxed));
+        if !skips {
+            self.offer_woken(woken);
+        }
         any
     }
 }
@@ -1388,7 +1440,14 @@ mod tests {
         let pending = gone.clone();
         let ordered = drain(
             ParkedBestTransactions::new(source(), ordering.clone(), 20)
-                .with_woken_offer(Some(offer), Box::new(move |hash| !pending.contains(hash)))
+                .with_woken_offer(
+                    Some(offer),
+                    Box::new(
+                        move |roots: &[Arc<ValidPoolTransaction<BasePooledTransaction>>]| {
+                            roots.iter().map(|root| !pending.contains(root.hash())).collect()
+                        },
+                    ),
+                )
                 .with_dormancy_wakes(Some(wakes(1, since.clone()))),
         );
         let still_pending: Vec<_> =

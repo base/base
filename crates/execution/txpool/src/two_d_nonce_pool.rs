@@ -894,6 +894,8 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     offer_epoch: u64,
     /// The block whose canonical update set `base_fee`, the base fee of the block after it.
     base_fee_block: Option<B256>,
+    /// Set from [`Self::seal_build`] to [`Self::end_seal`], while a seal applies in chunks.
+    seal_in_progress: bool,
     /// The base fee of the block after the last sealed one, as its builder computed it.
     next_base_fee: Option<(B256, u64)>,
     /// What is known about each ready root on the dormancy tip; `None` unless enabled with
@@ -1008,6 +1010,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             pending_log_start: 0,
             offer_epoch: 0,
             base_fee_block: None,
+            seal_in_progress: false,
             next_base_fee: None,
             classification: None,
             classified_lanes: HashMap::default(),
@@ -1951,7 +1954,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     pub(crate) fn classification_batch(&self, max: usize) -> Option<ClassificationBatch<T>> {
         let classification = self.classification.as_ref()?;
         let tip = self.dormancy.tip?;
-        if self.dormancy.owner.is_some() || classification.unknown_len() == 0 {
+        if self.is_building() || classification.unknown_len() == 0 {
             return None;
         }
         let transactions = classification
@@ -1972,6 +1975,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     ) {
         let Some(tip) = self.dormancy.tip else { return };
         let height = tip.number.saturating_add(1);
+        let building = self.is_building();
         for (transaction, evaluation) in results {
             let hash = *transaction.hash();
             if !self.classified(&hash).is_some_and(|tracked| Arc::ptr_eq(tracked, &transaction)) {
@@ -1985,8 +1989,13 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             // A height change since the batch is fine for state reads; the bounds are rechecked
             // at the current height.
             let block_unsatisfied = conditions.block().first_unsatisfied(U256::from(height));
+            // While a build owns the index its commits are not part of the tip, and they clear
+            // only transactions that were eligible when they ran: a result is held back until the
+            // build ends, so it never marks eligible a transaction such a commit failed.
             match evaluation {
-                Some(ValidityPredicateEvaluation::Matched) if block_unsatisfied.is_none() => {
+                Some(ValidityPredicateEvaluation::Matched)
+                    if block_unsatisfied.is_none() && !building =>
+                {
                     classification.mark_eligible(hash, conditions, height);
                     if let Some(marker) = transaction.transaction.validity_classification() {
                         marker.set_eligible_since(classification.generation());
@@ -1997,9 +2006,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                     predicate,
                     expired: false,
                     ..
-                }) if self.dormancy.owner.is_none()
-                    && (block_unsatisfied.is_none()
-                        || matches!(predicate, ValidityPredicate::BlockNumber { .. })) =>
+                // A block-number failure stands only if the bound still fails at the current
+                // height; one the tip's height moved past is classified again, since the
+                // predicates after it were not evaluated.
+                }) if !building
+                    && block_unsatisfied.is_some()
+                        == matches!(predicate, ValidityPredicate::BlockNumber { .. }) =>
                 {
                     let predicate = match block_unsatisfied {
                         Some((op, value)) => ValidityPredicate::BlockNumber { op, value },
@@ -2993,7 +3005,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         block_number: u64,
         pre_selection: Option<&TransitionState>,
     ) -> Option<BuildStart> {
-        if self.dormancy.owner.is_some() {
+        if self.is_building() {
             return None;
         }
         let on_tip = self.is_dormancy_tip(parent);
@@ -3067,6 +3079,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             return None;
         }
         self.dormancy.owner = None;
+        self.seal_in_progress = true;
         let parent = self.dormancy.build_parent.take();
         match self.dormancy.tip {
             // The tip followed the canonical chain away from this build's parent: its parks
@@ -3226,15 +3239,22 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Restores the eligibility a build cleared for transactions classification still holds
     /// eligible: after a seal, the tip move has demoted those whose locations it changed, so the
     /// rest still hold on the new tip; after an abandoned build, the tip did not move.
-    pub(crate) fn restore_eligibility(&self, cleared: Vec<(TxHash, u64)>) {
+    /// The ready index is re-placed for each, since an update of its lane during the build placed
+    /// it by the cleared marker.
+    pub(crate) fn restore_eligibility(&mut self, cleared: Vec<(TxHash, u64)>) {
         let Some(classification) = self.classification.as_ref() else { return };
+        let mut restored = Vec::new();
         for (hash, since) in cleared {
             if classification.is_eligible(&hash)
                 && let Some(transaction) = self.hashes.get(&hash)
                 && let Some(marker) = transaction.transaction.validity_classification()
             {
                 marker.set_eligible_since(since);
+                restored.push(Arc::clone(transaction));
             }
+        }
+        for transaction in restored {
+            self.sync_ready_of(&transaction);
         }
     }
 
@@ -3269,6 +3289,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 .filter_map(|hash| self.hashes.get(hash).cloned())
                 .collect(),
         )
+    }
+
+    /// Whether `root` is pooled as it is, dormant, woken and waiting to be made ready. A
+    /// transaction removed and readmitted under the same hash, possibly with other sidecar
+    /// predicates, is a different admission.
+    pub(crate) fn is_pending_root(&self, root: &Arc<ValidPoolTransaction<T>>) -> bool {
+        self.is_pending_wake(root.hash())
+            && self.hashes.get(root.hash()).is_some_and(|pooled| Arc::ptr_eq(pooled, root))
     }
 
     /// Whether `hash` is dormant, woken and waiting to be made ready.
@@ -3333,9 +3361,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         count
     }
 
-    /// Whether a build owns the dormancy index.
+    /// Whether a build owns the dormancy index, or the seal of the last one is still applying.
     pub(crate) const fn is_building(&self) -> bool {
-        self.dormancy.owner.is_some()
+        self.dormancy.owner.is_some() || self.seal_in_progress
+    }
+
+    /// Ends the seal [`Self::seal_build`] started, once its parks and restored eligibility are
+    /// applied: until then no build can take the index and no classifier result merges.
+    pub(crate) const fn end_seal(&mut self) {
+        self.seal_in_progress = false;
     }
 
     /// The number of dormant transactions waiting to be made ready, counting stale entries.
@@ -5893,6 +5927,30 @@ mod tests {
     /// pool base fee, are walked at several build base fees. Both iterators receive the same
     /// invalidations, holds and releases, keyed on what they yield, and must yield the same
     /// transactions in the same order.
+    /// A sealed build's seal applies its parks in chunks; until it ends, no build takes the
+    /// index and no classification merges, so none can interleave with it.
+    #[test]
+    fn no_build_starts_until_the_seal_ends() {
+        let mut pool = TwoDNoncePool::<BasePooledTransaction>::new(PriceBumpConfig::default())
+            .with_classification();
+        let (build, _, _) = pool.begin_build(B256::ZERO, 1, None).expect("no owner");
+        let sealed = B256::repeat_byte(1);
+        let parks = pool.seal_build(
+            build,
+            SealedBuild {
+                block_hash: sealed,
+                parked: Vec::new(),
+                writes: Vec::new(),
+                next_base_fee: None,
+            },
+        );
+        assert!(parks.is_some(), "the seal moved the tip");
+        assert!(pool.is_building());
+        assert!(pool.begin_build(sealed, 2, None).is_none(), "the seal still applies");
+        pool.end_seal();
+        assert!(pool.begin_build(sealed, 2, None).is_some());
+    }
+
     #[test]
     fn only_a_coinbase_tip_backing_change_moves_the_offer_epoch() {
         let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
