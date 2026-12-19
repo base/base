@@ -29,14 +29,29 @@ const ROOTS: Roots = Roots {
     approve: b256!("eb54df6e31bdfe6ff3b9c898e776c7a9aa6249604c421c247014bfe38c5320d5"),
     burn: b256!("ade155c4138f7b71f96ace7ac3a5804c10e94c421d79331c790867ba79bf66c1"),
     burn_blocked: b256!("5249765fc1a60e0cca911b0dfca10bcc7c4afd23e15b1b7dbc3d4e91bb9e4603"),
+    fresh: b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091"),
+    grant_default_admin: b256!("e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec"),
+    grant_idempotent: b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8"),
+    grant_role: b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4"),
     mint_priv: b256!("9028416ca6edfb4e75add6f4f9a93b5bf19fe6a04d5b57c5a49ded3009cf3f39"),
     mint_unpriv: b256!("3374c9af2e12ba5ec092f1c4f1f52142110af23ac420f0eb5153bc18b2788666"),
+    pause: b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa"),
+    renounce_last_admin: b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d"),
+    renounce_role: b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a"),
+    revoke_role: b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791"),
+    set_role_admin: b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee"),
     transfer_from_finite: b256!("826132aed4b216cb6157dfbe2eee15c5529b40c640532dc1edd39023d7bfe43e"),
     transfer_from_infinite: b256!(
         "c7c98558f1eefd845c4c8ae6994cfe27921f7e1f75b32a06b1042aea23eedbed"
     ),
     transfer_priv: b256!("8a8c95a5a46fd1968f924479897846bdd2a1cc88c8365741c782c47b0d3ffa81"),
     transfer_unpriv: b256!("63c542ccf49f3be8d67a0e5fc4d1d0f6126e81157d1b1b53b969154ddf9a4f8b"),
+    unpause: b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f"),
+    update_contract_uri: b256!("b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7"),
+    update_name: b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd"),
+    update_policy: b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633"),
+    update_supply_cap: b256!("b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b"),
+    update_symbol: b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d"),
 };
 
 const SUITE: Suite<AssetVariant> = Suite {
@@ -138,6 +153,101 @@ fn golden_burn_blocked_reverts_when_not_blocked() {
 }
 
 #[test]
+fn golden_pause_sets_feature_bit() {
+    SUITE.golden_pause_sets_feature_bit();
+}
+
+#[test]
+fn golden_unpause_clears_feature_bit() {
+    SUITE.golden_unpause_clears_feature_bit();
+}
+
+#[test]
+fn golden_pause_reverts_empty_feature_set() {
+    SUITE.golden_pause_reverts_empty_feature_set();
+}
+
+#[test]
+fn golden_pause_unprivileged_requires_role() {
+    SUITE.golden_pause_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_supply_cap() {
+    SUITE.golden_update_supply_cap();
+}
+
+#[test]
+fn golden_update_supply_cap_reverts_below_supply() {
+    SUITE.golden_update_supply_cap_reverts_below_supply();
+}
+
+#[test]
+fn golden_update_name_emits_name_and_domain_changed() {
+    SUITE.golden_update_name_emits_name_and_domain_changed();
+}
+
+#[test]
+fn golden_update_symbol() {
+    SUITE.golden_update_symbol();
+}
+
+#[test]
+fn golden_update_contract_uri() {
+    SUITE.golden_update_contract_uri();
+}
+
+#[test]
+fn golden_grant_role() {
+    SUITE.golden_grant_role();
+}
+
+#[test]
+fn golden_revoke_role() {
+    SUITE.golden_revoke_role();
+}
+
+#[test]
+fn golden_revoke_last_admin_rejected() {
+    SUITE.golden_revoke_last_admin_rejected();
+}
+
+#[test]
+fn golden_renounce_role() {
+    SUITE.golden_renounce_role();
+}
+
+#[test]
+fn golden_renounce_role_bad_confirmation() {
+    SUITE.golden_renounce_role_bad_confirmation();
+}
+
+#[test]
+fn golden_renounce_last_admin() {
+    SUITE.golden_renounce_last_admin();
+}
+
+#[test]
+fn golden_renounce_last_admin_reverts_when_not_sole() {
+    SUITE.golden_renounce_last_admin_reverts_when_not_sole();
+}
+
+#[test]
+fn golden_set_role_admin() {
+    SUITE.golden_set_role_admin();
+}
+
+#[test]
+fn golden_update_policy() {
+    SUITE.golden_update_policy();
+}
+
+#[test]
+fn golden_update_policy_reverts_missing_policy() {
+    SUITE.golden_update_policy_reverts_missing_policy();
+}
+
+#[test]
 fn golden_transfer_reverts_zero_sender() {
     SUITE.golden_transfer_reverts_zero_sender();
 }
@@ -172,6 +282,81 @@ fn golden_burn_blocked_unprivileged_requires_role() {
     SUITE.golden_burn_blocked_unprivileged_requires_role();
 }
 
+#[test]
+fn golden_unpause_reverts_empty_feature_set() {
+    SUITE.golden_unpause_reverts_empty_feature_set();
+}
+
+#[test]
+fn golden_unpause_unprivileged_requires_role() {
+    SUITE.golden_unpause_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_supply_cap_unprivileged_requires_role() {
+    SUITE.golden_update_supply_cap_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_name_unprivileged_requires_role() {
+    SUITE.golden_update_name_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_symbol_unprivileged_requires_role() {
+    SUITE.golden_update_symbol_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_contract_uri_unprivileged_requires_role() {
+    SUITE.golden_update_contract_uri_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_policy_unprivileged_requires_role() {
+    SUITE.golden_update_policy_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_grant_role_unprivileged_no_admin_reverts() {
+    SUITE.golden_grant_role_unprivileged_no_admin_reverts();
+}
+
+#[test]
+fn golden_grant_role_unprivileged_non_admin_caller_reverts() {
+    SUITE.golden_grant_role_unprivileged_non_admin_caller_reverts();
+}
+
+#[test]
+fn golden_revoke_role_unprivileged_non_admin_caller_reverts() {
+    SUITE.golden_revoke_role_unprivileged_non_admin_caller_reverts();
+}
+
+#[test]
+fn golden_set_role_admin_unprivileged_non_admin_caller_reverts() {
+    SUITE.golden_set_role_admin_unprivileged_non_admin_caller_reverts();
+}
+
+#[test]
+fn golden_renounce_role_reverts_last_admin() {
+    SUITE.golden_renounce_role_reverts_last_admin();
+}
+
+#[test]
+fn golden_grant_default_admin_bumps_member_count() {
+    SUITE.golden_grant_default_admin_bumps_member_count();
+}
+
+#[test]
+fn golden_grant_role_idempotent_when_already_held() {
+    SUITE.golden_grant_role_idempotent_when_already_held();
+}
+
+#[test]
+fn golden_revoke_role_noop_when_not_held() {
+    SUITE.golden_revoke_role_noop_when_not_held();
+}
+
 // --- fixtures ---------------------------------------------------------------
 
 const NAME: &str = "Base Asset";
@@ -190,34 +375,7 @@ const ROOT_MINT_WITH_MEMO: B256 =
     b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8");
 const ROOT_BURN_WITH_MEMO: B256 =
     b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596");
-const ROOT_PAUSE: B256 = b256!("1c2af409faaa966d7e866226209ad6e34784c8f6b34771a5857f3592cdd269fa");
-const ROOT_UNPAUSE: B256 =
-    b256!("6487edf62f45d0209b1d93e668a6d7b7879133062927908c2fd2addd0d7c649f");
-const ROOT_UPDATE_SUPPLY_CAP: B256 =
-    b256!("b7da26ed4139cc7f730792550ee8ce46e0c1d9d7fe480e580d6772ea5000d09b");
-const ROOT_UPDATE_NAME: B256 =
-    b256!("1d4993119f19447ea2738eafadf0dd6fd4d9843ebff11af78f6140c60522f3cd");
-const ROOT_UPDATE_SYMBOL: B256 =
-    b256!("5948dd0afd2cfe783d54fa684a0e79f74afb28ebf3a699868f0e43a607039b9d");
-const ROOT_UPDATE_CONTRACT_URI: B256 =
-    b256!("b9110c98a36b52516f37b6e7b2f1ca7bf45a7a69d882bd73fbd12307d0c24aa7");
-const ROOT_GRANT_ROLE: B256 =
-    b256!("db7327c728187786e000a33766fc33d14f6e990b40b467388e46bf92fe1270f4");
-const ROOT_REVOKE_ROLE: B256 =
-    b256!("bae23d9d6012567505cb15687219c903a7f6264221ae1ce651b157f796116791");
-const ROOT_RENOUNCE_ROLE: B256 =
-    b256!("d51de5372be373c54b010cf92edd87a100b94142641b251e1cc0d3a38d35a50a");
-const ROOT_RENOUNCE_LAST_ADMIN: B256 =
-    b256!("4e3aaeac81242cb1de6434972071d768a40283dc2b428b915125db89b5a35d5d");
-const ROOT_SET_ROLE_ADMIN: B256 =
-    b256!("8b9c7bb4b91bea8469409833f010f0e7d599bec804863b28f8d7c643d2e8f9ee");
-const ROOT_UPDATE_POLICY: B256 =
-    b256!("17c384f3c7009cde9c64520ca48e735f0e74ff44a1c20f5f835252ed5316d633");
 const ROOT_PERMIT: B256 = b256!("073a87de0e60125aeb9df668b6d9462d33559bd8696360dc0fc87ad062545803");
-const ROOT_GRANT_DEFAULT_ADMIN: B256 =
-    b256!("e47421a3157f752161dd7daaa3a042639cb27e92a7d6045a0a541f014feb03ec");
-const ROOT_GRANT_IDEMPOTENT: B256 =
-    b256!("05e26defbbd563cd07319fe3155331476630d5ea43ff8da11ac2283c01253cb8");
 const ROOT_GRANT_UNCHECKED: B256 =
     b256!("3a3145f737b772e3f4cee5cf2c36531117a1e7b9891775d09371c777ed3922a9");
 
@@ -499,45 +657,6 @@ fn golden_burn_with_memo_emits_transfer_then_memo() {
 // pause / unpause
 // ============================================================================
 
-#[test]
-fn golden_pause_sets_feature_bit() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    assert_eq!(last_topic0(&s), IB20::Paused::SIGNATURE_HASH);
-    assert_root("pause", s, ROOT_PAUSE);
-}
-
-#[test]
-fn golden_unpause_clears_feature_bit() {
-    let mut s = fresh();
-    op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::unpauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    assert_eq!(last_topic0(&s), IB20::Unpaused::SIGNATURE_HASH);
-    assert_root("unpause", s, ROOT_UNPAUSE);
-}
-
 /// The `SEIZE` pause feature was introduced at Cobalt (`AssetV2`) as enum member 3. On the frozen V1
 /// (Beryl) common wire the `PausableFeature` enum has only three members, so `pause`/`unpause`/
 /// `isPaused` carrying `SEIZE` fail to decode (`AbiDecodeFailed`) before any shared validation runs.
@@ -558,310 +677,6 @@ fn golden_seize_pause_feature_unknown_at_v1() {
             "expected AbiDecodeFailed for selector {selector:?}, got {err:?}"
         );
     }
-}
-
-#[test]
-fn golden_pause_reverts_empty_feature_set() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![] }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::EmptyFeatureSet {}));
-}
-
-#[test]
-fn golden_pause_unprivileged_requires_role() {
-    let mut s = fresh();
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::Pause.id(),
-        })
-    );
-}
-
-// ============================================================================
-// config / metadata
-// ============================================================================
-
-#[test]
-fn golden_update_supply_cap() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::updateSupplyCapCall { newSupplyCap: u(1_000) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.supply_cap().unwrap(), u(1_000)));
-    assert_eq!(last_topic0(&s), IB20::SupplyCapUpdated::SIGNATURE_HASH);
-    assert_root("update_supply_cap", s, ROOT_UPDATE_SUPPLY_CAP);
-}
-
-#[test]
-fn golden_update_supply_cap_reverts_below_supply() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(500)));
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::updateSupplyCapCall { newSupplyCap: u(100) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::InvalidSupplyCap {
-            currentSupply: u(500),
-            proposedCap: u(100),
-        })
-    );
-}
-
-#[test]
-fn golden_update_name_emits_name_and_domain_changed() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::updateNameCall { newName: "New Name".into() }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.name().unwrap(), "New Name"));
-    let events = s.get_events(TOKEN);
-    assert_eq!(events[events.len() - 2].topics()[0], IB20::NameUpdated::SIGNATURE_HASH);
-    assert_eq!(events[events.len() - 1].topics()[0], IB20::EIP712DomainChanged::SIGNATURE_HASH);
-    assert_root("update_name", s, ROOT_UPDATE_NAME);
-}
-
-#[test]
-fn golden_update_symbol() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::updateSymbolCall { newSymbol: "USDX".into() }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.symbol().unwrap(), "USDX"));
-    assert_eq!(last_topic0(&s), IB20::SymbolUpdated::SIGNATURE_HASH);
-    assert_root("update_symbol", s, ROOT_UPDATE_SYMBOL);
-}
-
-#[test]
-fn golden_update_contract_uri() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::updateContractURICall { newURI: "ipfs://x".into() }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.contract_uri().unwrap(), "ipfs://x"));
-    assert_eq!(last_topic0(&s), IB20::ContractURIUpdated::SIGNATURE_HASH);
-    assert_root("update_contract_uri", s, ROOT_UPDATE_CONTRACT_URI);
-}
-
-// ============================================================================
-// roles
-// ============================================================================
-
-#[test]
-fn golden_grant_role() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::grantRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert!(t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
-    assert_eq!(last_topic0(&s), IB20::RoleGranted::SIGNATURE_HASH);
-    assert_root("grant_role", s, ROOT_GRANT_ROLE);
-}
-
-#[test]
-fn golden_revoke_role() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::revokeRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
-    assert_eq!(last_topic0(&s), IB20::RoleRevoked::SIGNATURE_HASH);
-    assert_root("revoke_role", s, ROOT_REVOKE_ROLE);
-}
-
-#[test]
-fn golden_revoke_last_admin_rejected() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::revokeRoleCall { role: B20TokenRole::DefaultAdmin.id(), account: ADMIN }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
-}
-
-#[test]
-fn golden_renounce_role() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::renounceRoleCall { role: B20TokenRole::Mint.id(), callerConfirmation: ALICE }
-            .abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
-    assert_eq!(last_topic0(&s), IB20::RoleRevoked::SIGNATURE_HASH);
-    assert_root("renounce_role", s, ROOT_RENOUNCE_ROLE);
-}
-
-#[test]
-fn golden_renounce_role_bad_confirmation() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::renounceRoleCall { role: B20TokenRole::Mint.id(), callerConfirmation: BOB }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::AccessControlBadConfirmation {}));
-}
-
-#[test]
-fn golden_renounce_last_admin() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let out =
-        op(&mut s, ADMIN, FakePolicyAccounting::new(), IB20::renounceLastAdminCall {}.abi_encode())
-            .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert!(!t.has_role(B20TokenRole::DefaultAdmin.id(), ADMIN).unwrap());
-        assert_eq!(t.role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(), U256::ZERO);
-    });
-    assert_eq!(last_topic0(&s), IB20::LastAdminRenounced::SIGNATURE_HASH);
-    assert_root("renounce_last_admin", s, ROOT_RENOUNCE_LAST_ADMIN);
-}
-
-#[test]
-fn golden_renounce_last_admin_reverts_when_not_sole() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN);
-        give_role(t, B20TokenRole::DefaultAdmin.id(), BOB);
-    });
-    let err =
-        op(&mut s, ADMIN, FakePolicyAccounting::new(), IB20::renounceLastAdminCall {}.abi_encode())
-            .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::NotSoleAdmin {}));
-}
-
-#[test]
-fn golden_set_role_admin() {
-    let mut s = fresh();
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::setRoleAdminCall {
-            role: B20TokenRole::Mint.id(),
-            newAdminRole: B20TokenRole::Metadata.id(),
-        }
-        .abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.role_admin(B20TokenRole::Mint.id()).unwrap(), B20TokenRole::Metadata.id())
-    });
-    assert_eq!(last_topic0(&s), IB20::RoleAdminChanged::SIGNATURE_HASH);
-    assert_root("set_role_admin", s, ROOT_SET_ROLE_ADMIN);
-}
-
-// ============================================================================
-// policy
-// ============================================================================
-
-#[test]
-fn golden_update_policy() {
-    let mut s = fresh();
-    let mut policy = FakePolicyAccounting::new();
-    policy.create_existing_policy(7);
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        policy,
-        IB20::updatePolicyCall { policyScope: B20PolicyType::TransferSender.id(), newPolicyId: 7 }
-            .abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.policy_id(B20PolicyType::TransferSender.id()).unwrap(), 7));
-    assert_eq!(last_topic0(&s), IB20::PolicyUpdated::SIGNATURE_HASH);
-    assert_root("update_policy", s, ROOT_UPDATE_POLICY);
-}
-
-#[test]
-fn golden_update_policy_reverts_missing_policy() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::updatePolicyCall { policyScope: B20PolicyType::TransferSender.id(), newPolicyId: 99 }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::PolicyNotFound { policyId: 99 }));
 }
 
 // ============================================================================
@@ -1146,38 +961,6 @@ fn dispatch_reverts_when_uninitialized() {
 // additional branch coverage: unprivileged auth guards + revert edges
 // ============================================================================
 
-#[test]
-fn golden_unpause_reverts_empty_feature_set() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::unpauseCall { features: vec![] }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::EmptyFeatureSet {}));
-}
-
-#[test]
-fn golden_unpause_unprivileged_requires_role() {
-    let mut s = fresh();
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::unpauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::Unpause.id(),
-        })
-    );
-}
-
 /// Asserts an unprivileged metadata/admin op reverts for a caller lacking `role`.
 #[track_caller]
 fn assert_unprivileged_requires_role(calldata: Vec<u8>, role: B256) {
@@ -1190,207 +973,6 @@ fn assert_unprivileged_requires_role(calldata: Vec<u8>, role: B256) {
             neededRole: role,
         })
     );
-}
-
-#[test]
-fn golden_update_supply_cap_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20::updateSupplyCapCall { newSupplyCap: u(1) }.abi_encode(),
-        B20TokenRole::DefaultAdmin.id(),
-    );
-}
-
-#[test]
-fn golden_update_name_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20::updateNameCall { newName: "x".into() }.abi_encode(),
-        B20TokenRole::Metadata.id(),
-    );
-}
-
-#[test]
-fn golden_update_symbol_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20::updateSymbolCall { newSymbol: "x".into() }.abi_encode(),
-        B20TokenRole::Metadata.id(),
-    );
-}
-
-#[test]
-fn golden_update_contract_uri_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20::updateContractURICall { newURI: "x".into() }.abi_encode(),
-        B20TokenRole::Metadata.id(),
-    );
-}
-
-#[test]
-fn golden_update_policy_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20::updatePolicyCall { policyScope: B20PolicyType::TransferSender.id(), newPolicyId: 1 }
-            .abi_encode(),
-        B20TokenRole::DefaultAdmin.id(),
-    );
-}
-
-#[test]
-fn golden_grant_role_unprivileged_no_admin_reverts() {
-    // No admin exists yet → the admin-availability guard reverts.
-    let mut s = fresh();
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::grantRoleCall { role: B20TokenRole::Mint.id(), account: BOB }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::DefaultAdmin.id(),
-        })
-    );
-}
-
-#[test]
-fn golden_grant_role_unprivileged_non_admin_caller_reverts() {
-    // An admin exists, but ALICE is not the role's admin → the role check reverts.
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::grantRoleCall { role: B20TokenRole::Mint.id(), account: BOB }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: B20TokenRole::DefaultAdmin.id(),
-        })
-    );
-}
-
-#[test]
-fn golden_revoke_role_unprivileged_non_admin_caller_reverts() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let err = op(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::revokeRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: BOB,
-            neededRole: B20TokenRole::DefaultAdmin.id(),
-        })
-    );
-}
-
-#[test]
-fn golden_set_role_admin_unprivileged_non_admin_caller_reverts() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let err = op(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::setRoleAdminCall {
-            role: B20TokenRole::Mint.id(),
-            newAdminRole: B20TokenRole::Metadata.id(),
-        }
-        .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: BOB,
-            neededRole: B20TokenRole::DefaultAdmin.id(),
-        })
-    );
-}
-
-#[test]
-fn golden_renounce_role_reverts_last_admin() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let err = op(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::renounceRoleCall { role: B20TokenRole::DefaultAdmin.id(), callerConfirmation: ADMIN }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::LastAdminCannotRenounce {}));
-}
-
-#[test]
-fn golden_grant_default_admin_bumps_member_count() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN));
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::grantRoleCall { role: B20TokenRole::DefaultAdmin.id(), account: ALICE }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert!(t.has_role(B20TokenRole::DefaultAdmin.id(), ALICE).unwrap());
-        assert_eq!(t.role_member_count(B20TokenRole::DefaultAdmin.id()).unwrap(), u(2));
-    });
-    assert_eq!(last_topic0(&s), IB20::RoleGranted::SIGNATURE_HASH);
-    assert_root("grant_default_admin", s, ROOT_GRANT_DEFAULT_ADMIN);
-}
-
-#[test]
-fn golden_grant_role_idempotent_when_already_held() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        give_role(t, B20TokenRole::DefaultAdmin.id(), ADMIN);
-        give_role(t, B20TokenRole::Mint.id(), ALICE);
-    });
-    // ALICE already holds MINT_ROLE → grant is a no-op (no event, count unchanged).
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::grantRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    // ALICE still holds MINT_ROLE; the grant emitted nothing (early return).
-    read(&mut s, |t| assert!(t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
-    assert_root("grant_idempotent", s, ROOT_GRANT_IDEMPOTENT);
-}
-
-#[test]
-fn golden_revoke_role_noop_when_not_held() {
-    let mut s = fresh();
-    // ALICE does not hold MINT_ROLE → revoke is a no-op; state stays at fresh.
-    let out = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::revokeRoleCall { role: B20TokenRole::Mint.id(), account: ALICE }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty());
-    read(&mut s, |t| assert!(!t.has_role(B20TokenRole::Mint.id(), ALICE).unwrap()));
-    assert_root("revoke_noop", s, ROOT_FRESH);
 }
 
 // ============================================================================
