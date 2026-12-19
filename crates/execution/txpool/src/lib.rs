@@ -29,6 +29,7 @@ mod validator;
 pub use validator::{BaseL1BlockInfo, BaseTransactionValidator, BaseTxPoolError};
 
 mod best;
+pub use best::CommitGate;
 
 mod conditions;
 pub use conditions::{ValidityBounds, ValidityConditions};
@@ -81,11 +82,11 @@ pub use ordering::{
 mod parking;
 pub use parking::{
     BestTransactionLane, BestTransactionLaneState, DormancyWake, ParkableBestTransactions,
-    ParkableTransactionPool, ParkedBestTransactions, WokenLane,
+    ParkableTransactionPool, ParkedBestTransactions, ReadyBucket, WokenLane,
 };
 
 mod pool;
-pub use pool::{AccountStateDiff, BaseTransactionPool};
+pub use pool::{AccountStateDiff, BaseTransactionPool, PendingDormancyFinish};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{
@@ -119,7 +120,7 @@ mod validity_budget;
 pub use validity_budget::{
     DEFAULT_VALIDITY_BUDGET_CUTOFF, LOCK_ACQUIRE_CAP, MAX_CANDIDATE_POPS, MAX_INNER_VALIDITY_SCANS,
     MAX_KEYS_AND_MASKS_SCANNED, MAX_NEW_PARKS_PER_BUILD, MAX_ROOTS_WOKEN, MAX_WAKE_DESCENDANTS,
-    MAX_WAKE_WORK, ValidityBudget, ValidityBudgetHandle,
+    MAX_WAKE_WORK, ValidityBudget, ValidityBudgetHandle, ValidityWorkTimer,
 };
 
 mod validity_limits;

@@ -265,7 +265,7 @@ impl ValidityBudget {
 
 /// Measures elapsed iterator work in bounded chunks for one iterator call.
 #[derive(Debug)]
-pub(crate) struct ValidityWorkTimer {
+pub struct ValidityWorkTimer {
     last_check: Instant,
     last_spent: Duration,
 }

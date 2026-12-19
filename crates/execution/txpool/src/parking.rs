@@ -109,9 +109,10 @@ where
     /// transactions added afterwards are not yielded, so a block build only
     /// sees transactions that arrived before it started. The exception is a
     /// lane a commit wakes from dormancy, which rejoins with its current run.
-    /// Wait time for the validity store's snapshot lock is capped at
-    /// `validity_budget.lock_acquire_cap()`; iteration charges `validity_budget`
-    /// and stops offering validity transactions once it is exhausted.
+    /// Each attempt to acquire the validity store's snapshot read lock waits at most
+    /// `validity_budget.lock_acquire_cap()` and charges its elapsed wait to
+    /// `validity_budget`; iteration charges `validity_budget` and stops offering
+    /// validity transactions once it is exhausted.
     fn best_transactions_with_attributes_and_parking(
         &self,
         attributes: BestTransactionsAttributes,
@@ -121,11 +122,13 @@ where
 
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
-    /// before it takes its snapshot. Waiting for the index, deferred finishes and the wakes the
-    /// start runs count against `budget`, the build's validity budget; wakes it cannot afford are
-    /// left to the next build, as a missed commit wake is. Returns `None` if the pool has no index
-    /// or another build owns it, when the index is not acquired within `budget`'s lock cap, or
-    /// when a discard the start owes the index runs out of budget before emptying it.
+    /// before it takes its snapshot. Waiting for the index is bounded by `budget`'s lock cap and
+    /// charged to `budget`; deferred finishes and the wakes the start runs use a fresh lifecycle
+    /// budget capped at the default cutoff, so they cannot spend the build's selection budget.
+    /// Wakes the lifecycle budget cannot afford are left to the next build, as a missed commit
+    /// wake is. Returns `None` if `budget` is exhausted, the pool has no index or another build
+    /// owns it, the index is not acquired within `budget`'s lock cap, or a discard the start owes
+    /// the index runs out of its lifecycle budget before emptying it.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
@@ -139,8 +142,9 @@ where
 
 type ReadyEntry<T> = (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>);
 
+/// Priority-ordered ready transactions with their lane state.
 #[derive(Debug)]
-struct ReadyBucket<T: BasePooledTx, P: Ord + Clone> {
+pub struct ReadyBucket<T: BasePooledTx, P: Ord + Clone> {
     map: HashMap<TxHash, ReadyEntry<T>>,
     heap: BinaryHeap<(BestTransactionPriority<P>, TxHash)>,
 }

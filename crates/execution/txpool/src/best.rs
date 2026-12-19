@@ -64,7 +64,7 @@ pub(crate) type LaneMember<T> = Option<Arc<ValidPoolTransaction<T>>>;
 /// Slots the builder reported as committed, shared with the parking adapter so bridged standard
 /// successors are released only after the validity member in front of them committed.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct CommitGate {
+pub struct CommitGate {
     committed: Arc<Mutex<Vec<(LaneId, u64)>>>,
     dirty: Arc<AtomicBool>,
     bridged_lanes: Arc<HashSet<LaneId>>,
