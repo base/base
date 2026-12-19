@@ -105,7 +105,7 @@ impl ProposerService {
             };
 
         if let Err(e) = driver_handle.start_proposer().await {
-            if cancel.is_cancelled() && driver_handle.panic_reason().is_none() {
+            if cancel.is_cancelled() {
                 info!("Shutdown signal received during startup, aborting initialization");
                 Self::log_health_shutdown_result(health_handle.await);
                 info!("Service stopped");
@@ -379,6 +379,14 @@ impl ProposerService {
         }
     }
 
+    fn log_shutdown_trigger(driver_handle: &dyn ProposerDriverControl) {
+        if let Some(reason) = driver_handle.panic_reason() {
+            error!(reason = %reason, "Proving pipeline panicked, stopping service...");
+        } else {
+            info!("Shutdown signal received, stopping service...");
+        }
+    }
+
     async fn run_until_shutdown<F, C>(
         cancel: &CancellationToken,
         ready: &AtomicBool,
@@ -396,20 +404,12 @@ impl ProposerService {
         let (health_exited, health_exit) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                if let Some(reason) = driver_handle.panic_reason() {
-                    error!(reason = %reason, "Proving pipeline panicked, stopping service...");
-                } else {
-                    info!("Shutdown signal received, stopping service...");
-                }
+                Self::log_shutdown_trigger(driver_handle);
                 (false, None)
             }
             result = &mut health_handle => {
                 if cancel.is_cancelled() {
-                    if let Some(reason) = driver_handle.panic_reason() {
-                        error!(reason = %reason, "Proving pipeline panicked, stopping service...");
-                    } else {
-                        info!("Shutdown signal received, stopping service...");
-                    }
+                    Self::log_shutdown_trigger(driver_handle);
                     Self::log_health_shutdown_result(result);
                     (true, None)
                 } else {
@@ -510,8 +510,8 @@ mod tests {
         proof_adapter::ProposerProofAdapter,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockProofRequester, MockRollupClient, test_anchor_root, test_fixed_interval_resolver,
-            test_proof_request, test_sync_status,
+            MockProofRequester, MockRollupClient, PanicOnDemandRollup, test_anchor_root,
+            test_fixed_interval_resolver, test_proof_request, test_sync_status,
         },
     };
 
@@ -1221,48 +1221,16 @@ mod tests {
         );
     }
 
-    /// Hand-rolled fake because the test toggles a panic in `sync_status` concurrently while
-    /// `SimpleTxManager` is holding an in-flight L1 transaction inside `ProvingPipeline`.
-    #[derive(Debug)]
-    struct PanicOnDemandRollup {
-        inner: MockRollupClient,
-        should_panic: AtomicBool,
-    }
-
-    #[async_trait]
-    impl base_proof_rpc::RollupProvider for PanicOnDemandRollup {
-        async fn sync_status(&self) -> base_proof_rpc::RpcResult<base_optimism_rpc::SyncStatus> {
-            if self.should_panic.load(Ordering::SeqCst) {
-                panic!("simulated recovery panic with in-flight tx");
-            }
-            self.inner.sync_status().await
-        }
-
-        async fn output_at_block(
-            &self,
-            block: u64,
-        ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
-            self.inner.output_at_block(block).await
-        }
-
-        async fn fresh_output_at_block(
-            &self,
-            block: u64,
-        ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
-            self.inner.fresh_output_at_block(block).await
-        }
-    }
-
     #[tokio::test]
     async fn run_until_shutdown_closes_real_tx_manager_and_errors_on_pipeline_panic() {
-        let rollup = Arc::new(PanicOnDemandRollup {
-            inner: MockRollupClient {
+        let rollup = Arc::new(PanicOnDemandRollup::toggleable(
+            MockRollupClient {
                 sync_status: test_sync_status(200, B256::ZERO),
                 output_roots: HashMap::new(),
                 max_safe_block: None,
             },
-            should_panic: AtomicBool::new(false),
-        });
+            "simulated recovery panic with in-flight tx",
+        ));
         let (tx_manager, driver, cancel) =
             spawn_real_tx_manager_pipeline(Arc::clone(&rollup)).await;
 

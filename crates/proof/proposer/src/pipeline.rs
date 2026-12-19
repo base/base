@@ -1,11 +1,10 @@
 //! Proving pipeline for the proposer.
 
 use std::{
-    any::Any,
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -18,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::{
-    Metrics,
+    Metrics, ProposerError,
     driver::{DriverConfig, RecoveredState},
     output_proposer::ProposalOutcome,
     proof_collector::{CollectorOutcome, ProofCollector},
@@ -84,31 +83,20 @@ where
         Self { config, proof_dispatcher, proof_recovery, proof_collector }
     }
 
-    /// Extracts a human-readable message from a caught panic payload.
-    pub fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
-        payload
-            .downcast_ref::<&'static str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("unknown panic payload")
-    }
-
     async fn run_isolated<Fut>(
         loop_name: &'static str,
         fut: Fut,
+        first_panic: &OnceLock<String>,
         on_panic: &(impl Fn(&str) + Sync),
-    ) -> Result<(), String>
-    where
+    ) where
         Fut: Future<Output = ()>,
     {
-        match AssertUnwindSafe(fut).catch_unwind().await {
-            Ok(()) => Ok(()),
-            Err(payload) => {
-                let panic = Self::panic_payload_message(payload.as_ref());
-                let summary = format!("{loop_name} loop panicked: {panic}");
-                error!(loop_name, panic = %panic, "Pipeline loop panicked");
+        if let Err(payload) = AssertUnwindSafe(fut).catch_unwind().await {
+            let panic = ProposerError::panic_payload_message(payload.as_ref());
+            let summary = format!("{loop_name} loop panicked: {panic}");
+            error!(loop_name, panic = %panic, "Pipeline loop panicked");
+            if first_panic.set(summary.clone()).is_ok() {
                 on_panic(&summary);
-                Err(summary)
             }
         }
     }
@@ -142,6 +130,7 @@ where
         loop {
             let dispatched_through = AtomicU64::new(0);
             let session_tip = Mutex::new(None::<u64>);
+            let first_panic = OnceLock::new();
             let (recovery_tx, recovery_rx) = watch::channel::<Option<RecoverySnapshot>>(None);
 
             let session_cancel = cancel.child_token();
@@ -153,10 +142,11 @@ where
             //
             // Unwind safety: each assertion is scoped to one pipeline session, and a caught panic
             // terminates `run` with `Err` rather than reusing loop-local session state.
-            let (recovery_outcome, dispatcher_outcome, collector_outcome) = tokio::join!(
+            tokio::join!(
                 Self::run_isolated(
                     "recovery",
                     self.recovery_loop(recovery_tx, &session_tip, &session_cancel),
+                    &first_panic,
                     &on_panic,
                 ),
                 Self::run_isolated(
@@ -166,6 +156,7 @@ where
                         &dispatched_through,
                         &session_cancel,
                     ),
+                    &first_panic,
                     &on_panic,
                 ),
                 Self::run_isolated(
@@ -176,14 +167,11 @@ where
                         &dispatched_through,
                         &session_tip,
                     ),
+                    &first_panic,
                     &on_panic,
                 ),
             );
-            if let Some(summary) = recovery_outcome
-                .err()
-                .or_else(|| dispatcher_outcome.err())
-                .or_else(|| collector_outcome.err())
-            {
+            if let Some(summary) = first_panic.into_inner() {
                 info!("Proving pipeline stopped after panic");
                 return Err(summary);
             }
