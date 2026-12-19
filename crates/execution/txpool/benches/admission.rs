@@ -21,6 +21,10 @@
 //! - `protocol`: Base transactions on the protocol nonce, in the protocol pool.
 //! - `sidecar`: Base transactions on a 2D nonce channel, in the sidecar.
 //!
+//! The `validity_balance_gate` group compares validity ingress with the minimum ETH/USDC balance
+//! gate turned `off` against `enforce` (ETH pass, USDC fallback pass, and rejection before pool
+//! admission).
+//!
 //! ```sh
 //! cargo bench -p base-execution-txpool --bench admission
 //! ```
@@ -37,8 +41,12 @@ use base_common_chains::ChainConfig;
 use base_common_consensus::{
     BasePooledTransaction as ConsensusPooledTransaction, TxBase, TxBaseConstants, TxBaseSigned,
 };
-use base_execution_txpool::{BasePooledTransaction, DEFAULT_PAYMENT_LIMIT};
+use base_execution_txpool::{
+    BASE_MAINNET_USDC_ADDRESS, BasePooledTransaction, DEFAULT_PAYMENT_LIMIT, ValidityBalanceConfig,
+    ValidityBalanceMode,
+};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use reth_provider::test_utils::ExtendedAccount;
 use reth_transaction_pool::{PoolTransaction, TransactionOrigin, TransactionPool};
 use support::{funded_signer, pool::build_pool, standard, validity};
 
@@ -152,6 +160,82 @@ fn admission_benches(c: &mut Criterion) {
                     )
                 },
                 BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("txpool/admission/validity_balance_gate");
+    group.sample_size(100);
+    let chain_id = ChainConfig::mainnet().chain_id;
+    let half_eth = U256::from(500_000_000_000_000_000u64);
+    let two_eth = U256::from(2_000_000_000_000_000_000u64);
+    let five_k_usdc = U256::from(5_000_000_000u64);
+    let gate_arms = [
+        ("off", ValidityBalanceConfig::default(), false, true),
+        (
+            "enforce_eth_pass",
+            ValidityBalanceConfig {
+                mode: ValidityBalanceMode::Enforce,
+                min_eth_wei: Some(half_eth),
+                min_usdc_units: Some(five_k_usdc),
+            },
+            false,
+            true,
+        ),
+        (
+            "enforce_usdc_pass",
+            ValidityBalanceConfig {
+                mode: ValidityBalanceMode::Enforce,
+                min_eth_wei: Some(two_eth),
+                min_usdc_units: Some(five_k_usdc),
+            },
+            true,
+            true,
+        ),
+        (
+            "enforce_reject",
+            ValidityBalanceConfig {
+                mode: ValidityBalanceMode::Enforce,
+                min_eth_wei: Some(two_eth),
+                min_usdc_units: Some(five_k_usdc),
+            },
+            false,
+            false,
+        ),
+    ];
+    for (arm, gate, seed_usdc, expect_admit) in gate_arms {
+        group.bench_function(BenchmarkId::from_parameter(arm), |b| {
+            b.iter_batched(
+                || {
+                    let _guard = runtime.enter();
+                    let (pool, client) = build_pool(QUEUED_LIMIT);
+                    let signer = funded_signer(&client);
+                    if seed_usdc {
+                        client.add_account(
+                            BASE_MAINNET_USDC_ADDRESS,
+                            ExtendedAccount::new(0, U256::ZERO).extend_storage([(
+                                ValidityBalanceConfig::usdc_balance_storage_key(signer.address()),
+                                five_k_usdc,
+                            )]),
+                        );
+                    }
+                    let tx = validity(&signer, 0, TIP);
+                    (pool, client, tx)
+                },
+                |(pool, client, tx)| {
+                    let check = gate.check(&client, chain_id, tx.sender());
+                    if expect_admit {
+                        check.unwrap();
+                        runtime
+                            .block_on(pool.add_transaction(TransactionOrigin::External, tx))
+                            .unwrap();
+                    } else {
+                        assert!(check.is_err());
+                    }
+                    black_box(pool)
+                },
+                BatchSize::PerIteration,
             );
         });
     }
