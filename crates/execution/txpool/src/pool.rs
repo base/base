@@ -2755,6 +2755,7 @@ where
             let build = dormancy.id();
             let (wake_pool, run_pool) = (self.clone(), self.clone());
             DormancyWakes {
+                build,
                 pending,
                 wake: Box::new(move |state: &EvmState| {
                     wake_pool.validity.pool.read().woken_by_commit(build, state)

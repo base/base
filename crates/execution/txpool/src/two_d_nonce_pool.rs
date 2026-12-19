@@ -3107,8 +3107,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.is_building() {
             return 0;
         }
-        let count = max.min(self.dormancy.pending.len());
-        let batch: Vec<_> = self.dormancy.pending.drain(..count).collect();
+        let batch: Vec<TxHash> = self.dormancy.pending.iter().take(max).copied().collect();
+        let count = batch.len();
+        for hash in &batch {
+            self.dormancy.pending.remove(hash);
+        }
         for hash in batch {
             self.wake(hash);
         }
@@ -3125,7 +3128,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// The number of dormant transactions waiting to be made ready, counting stale entries.
-    pub(crate) const fn pending_wakes_len(&self) -> usize {
+    pub(crate) fn pending_wakes_len(&self) -> usize {
         self.dormancy.pending.len()
     }
 

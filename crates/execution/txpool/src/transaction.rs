@@ -81,18 +81,30 @@ impl Clone for CoinbaseTipBacking {
 /// changes a block-number bound. A build on a tip of that generation or later can therefore
 /// rely on it for any condition the block has not written yet. Cloning resets it: a clone is
 /// not the instance the pool classified.
+///
+/// It also records the last build that was offered the transaction as woken, so a build offers a
+/// woken transaction once however many wakes find it.
 #[derive(Debug, Default)]
-pub struct ValidityClassification(AtomicU64);
+pub struct ValidityClassification {
+    eligible_since: AtomicU64,
+    offered_to: AtomicU64,
+}
 
 impl ValidityClassification {
     /// The generation the conditions hold from, or zero.
     pub fn eligible_since(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.eligible_since.load(Ordering::Acquire)
     }
 
     /// Records the generation the conditions hold from; zero clears it.
     pub fn set_eligible_since(&self, generation: u64) {
-        self.0.store(generation, Ordering::Release);
+        self.eligible_since.store(generation, Ordering::Release);
+    }
+
+    /// Records that build `build` offers the transaction as woken, and returns whether that is the
+    /// first time it does.
+    pub fn offer_to(&self, build: u64) -> bool {
+        self.offered_to.swap(build, Ordering::AcqRel) != build
     }
 }
 
