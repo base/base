@@ -268,6 +268,7 @@ where
 
                                     Metrics::l1_reorg_count().increment(1);
                                 }
+                                self.finalizer.clear();
                                 self.engine_client
                                     .reset_engine_forkchoice(reason)
                                     .await

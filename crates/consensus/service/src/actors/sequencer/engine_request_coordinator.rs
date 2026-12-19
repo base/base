@@ -757,6 +757,15 @@ where
                             gate.buffer_finalized(*finalized_l2_block_number);
                             continue;
                         }
+                        if *finalized_l2_block_number > safe_head_number {
+                            warn!(
+                                target: "engine",
+                                block_number = *finalized_l2_block_number,
+                                safe_head_number,
+                                "Skipping stale finalize request above current safe head"
+                            );
+                            continue;
+                        }
                         // Finalize the L2 block at the provided block number.
                         let task = EngineTask::Finalize(Box::new(FinalizeTask::new(
                             Arc::clone(self.processor.client()),
