@@ -21,7 +21,7 @@ use base_observability_events::{GlobalTransactionEventWriter, TransactionEventGa
 use base_shadow_indexer::{ShadowIndexerConfig, ShadowIndexerExtension};
 use base_txpool_rpc::{
     SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
-    TxPoolRpcExtension,
+    TxPoolRpcExtension, ValidityBalanceConfig,
 };
 use base_upgrade_signal::UpgradeSignalStartupMode;
 use clap::Args;
@@ -103,6 +103,7 @@ impl SequencerCommand {
             transaction_events.enabled.then(|| transaction_events.writer_config()),
             transaction_event_gate.clone(),
         )?;
+        let validity_balance = ValidityBalanceConfig::try_from(&builder.validity_balance)?;
         // Build the shadow-indexer config before `into_builder_config` consumes `builder`. The
         // config carries an `enabled` flag (false unless ENABLE_SHADOW_INDEXER is set), so the
         // ExEx is installed unconditionally and no-ops for non-shadow sequencers.
@@ -149,6 +150,7 @@ impl SequencerCommand {
                 SendRawTransactionValidityConfig {
                     max_validity_predicates: builder_api_config.max_validity_predicates,
                     validity_signature_mode: builder_api_config.validity_signature_mode,
+                    validity_balance,
                     ..Default::default()
                 },
             );

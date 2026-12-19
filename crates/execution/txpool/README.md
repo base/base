@@ -238,6 +238,27 @@ inclusion; dormancy only decides what the build sees.
 `txpool.validity.dormant_transactions` gauges the index after each seal or discard, and
 `txpool.validity.dormancy_discards` counts discards of a non-empty index.
 
+### Minimum balance gate
+
+`base_sendRawTransactionValidity` supports an optional minimum ETH or USDC balance
+gate at raw ingress (`--validity-min-balance-mode off|shadow|enforce`,
+`--validity-min-eth-wei`, `--validity-min-usdc-units`). The two thresholds are
+independent with OR semantics (no live price oracle): meeting either passes.
+
+ETH is read from the latest account state; USDC is read directly from Base
+`FiatTokenV2_2` storage slot `9` (`balanceAndBlacklistStates`) on Base mainnet
+and Base Sepolia without EVM execution. Accounts with Circle's blacklist flag
+(bit 255) set do not qualify. Only forwarding/sequencer and builder ingress
+nodes enforce the gate; query nodes proxy requests unchanged, and startup
+validation rejects active balance-gate flags on non-forwarding nodes or
+USDC-only configs on chains without a known USDC address.
+
+`txpool.validity_balance.accepted{mode,asset}`,
+`txpool.validity_balance.rejected{mode,reason}`, and
+`txpool.validity_balance.state_read_failed{mode}` record low-cardinality
+counters for `shadow` and `enforce` modes. RPC rejections carry the stable
+reason label in `data`.
+
 ## Usage
 
 Add the dependency to your `Cargo.toml`:

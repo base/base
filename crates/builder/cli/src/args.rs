@@ -9,7 +9,7 @@ use base_builder_core::{
     SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
-use base_execution_cli::ShadowIndexerArgs;
+use base_execution_cli::{ShadowIndexerArgs, ValidityBalanceArgs};
 use base_node_core::{HasRollupArgs, RollupArgs};
 use base_observability_events::{
     DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_QUEUE_CAPACITY, TransactionEventProducer,
@@ -183,6 +183,10 @@ pub struct Args {
     #[arg(long = "validity-signature-mode", default_value_t = ValiditySignatureMode::Off)]
     pub validity_signature_mode: ValiditySignatureMode,
 
+    /// Minimum ETH/USDC balance gate configuration for direct validity RPC ingress.
+    #[command(flatten)]
+    pub validity_balance: ValidityBalanceArgs,
+
     /// Hard cutoff, in milliseconds, on cumulative validity-predicate work per payload build:
     /// evaluating predicates and waking validity transactions after each commit. Once exceeded,
     /// further validity-gated transactions are deferred to a later build rather than evaluated.
@@ -263,6 +267,7 @@ impl Default for Args {
             resource_metering_schedule: None,
             validity_max_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
             validity_signature_mode: ValiditySignatureMode::Off,
+            validity_balance: ValidityBalanceArgs::default(),
             predicate_eval_hard_cutoff_ms: 10,
             predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             max_uncompressed_block_size: None,

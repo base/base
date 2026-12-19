@@ -11,8 +11,9 @@ use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
     BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    TransactionValidity, ValidityAuthorization, ValidityPoolFullReason, ValidityPredicate,
-    ValiditySignatureMetrics, ValiditySignatureMode, deserialize_bounded_predicates,
+    TransactionValidity, ValidityAuthorization, ValidityBalanceConfig, ValidityPoolFullReason,
+    ValidityPredicate, ValiditySignatureMetrics, ValiditySignatureMode,
+    deserialize_bounded_predicates,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -24,9 +25,9 @@ use jsonrpsee::{
     rpc_params,
     types::{ErrorCode, ErrorObjectOwned},
 };
-use reth_chainspec::ChainSpecProvider;
+use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_rpc_eth_types::EthApiError;
-use reth_storage_api::BlockReaderIdExt;
+use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
 use reth_transaction_pool::{
     BatchTxRequest, PoolTransaction, TransactionOrigin, TransactionPool, error::PoolError,
 };
@@ -287,13 +288,14 @@ pub struct SendRawTransactionValidityApiImpl<Provider> {
     max_validity_expiry_secs: u64,
     validity_signature_mode: ValiditySignatureMode,
     pool_full_diagnosis: bool,
+    validity_balance: ValidityBalanceConfig,
     sequencer_client: Option<SequencerClient>,
     transaction_sender: tokio::sync::mpsc::UnboundedSender<BatchTxRequest<BasePooledTransaction>>,
 }
 
 impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     /// Creates a validity transaction ingress backed by the shared pool sender and default limits.
-    pub const fn new(
+    pub fn new(
         provider: Provider,
         transaction_sender: tokio::sync::mpsc::UnboundedSender<
             BatchTxRequest<BasePooledTransaction>,
@@ -308,7 +310,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     }
 
     /// Creates a validity transaction ingress with a predicate limit and default expiry window.
-    pub const fn with_max_validity_predicates(
+    pub fn with_max_validity_predicates(
         provider: Provider,
         max_validity_predicates: usize,
         transaction_sender: tokio::sync::mpsc::UnboundedSender<
@@ -324,7 +326,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     }
 
     /// Creates a validity transaction ingress with explicit predicate and expiry limits.
-    pub const fn with_validity_limits(
+    pub fn with_validity_limits(
         provider: Provider,
         max_validity_predicates: usize,
         max_validity_expiry_secs: u64,
@@ -338,6 +340,7 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
             max_validity_expiry_secs,
             validity_signature_mode: ValiditySignatureMode::Off,
             pool_full_diagnosis: false,
+            validity_balance: ValidityBalanceConfig::default(),
             sequencer_client: None,
             transaction_sender,
         }
@@ -358,6 +361,13 @@ impl<Provider> SendRawTransactionValidityApiImpl<Provider> {
     #[must_use]
     pub const fn with_pool_full_diagnosis(mut self, enabled: bool) -> Self {
         self.pool_full_diagnosis = enabled;
+        self
+    }
+
+    /// Sets the minimum ETH/USDC balance gate configuration (default: off).
+    #[must_use]
+    pub const fn with_validity_balance_config(mut self, config: ValidityBalanceConfig) -> Self {
+        self.validity_balance = config;
         self
     }
 
@@ -463,7 +473,8 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
 #[async_trait]
 impl<Provider> SendRawTransactionValidityApiServer for SendRawTransactionValidityApiImpl<Provider>
 where
-    Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
+    Provider:
+        BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + StateProviderFactory + 'static,
 {
     async fn send_raw_transaction_validity(
         &self,
@@ -571,6 +582,22 @@ where
         ValiditySignatureMetrics::accepted("ingress", if signed { "signed" } else { "unsigned" })
             .increment(1);
 
+        self.validity_balance
+            .check(
+                &self.provider,
+                self.provider.chain_spec().chain().id(),
+                transaction.sender(),
+            )
+            .map_err(|error| {
+                let data = error.rejection_label();
+                let code = if data.is_some() {
+                    ErrorCode::InvalidParams.code()
+                } else {
+                    ErrorCode::InternalError.code()
+                };
+                ErrorObjectOwned::owned(code, error.to_string(), data)
+            })?;
+
         let tx_hash = *transaction.hash();
         let _ = transaction_event!(
             producer: TransactionEventProducer::BaseRethNode,
@@ -656,8 +683,8 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BaseL1BlockInfo, BaseOrdering, BaseTransactionPool, BaseTransactionValidator,
-        ValidityPoolLimits,
+        BASE_MAINNET_USDC_ADDRESS, BaseL1BlockInfo, BaseOrdering, BaseTransactionPool,
+        BaseTransactionValidator, ValidityBalanceMode, ValidityPoolLimits,
     };
     use base_observability_events::{
         TransactionEventBuilder, TransactionEventCapture, TransactionEventProducer,
@@ -897,7 +924,10 @@ mod tests {
 
     fn validity_rpc<Provider>(provider: Provider) -> SendRawTransactionValidityApiImpl<Provider>
     where
-        Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
+        Provider: BlockReaderIdExt
+            + ChainSpecProvider<ChainSpec: Upgrades>
+            + StateProviderFactory
+            + 'static,
     {
         let (processor, transaction_sender) =
             reth_transaction_pool::BatchTxProcessor::new(validity_pool(), 1);
@@ -2262,5 +2292,77 @@ mod tests {
             reject_at_full_validity_pool(false).await,
             json!({ "code": -32003, "message": "txpool is full" })
         );
+    }
+
+    #[tokio::test]
+    async fn balance_gate_enforces_eth_and_usdc_thresholds() {
+        let min_eth = U256::from(3_000_000_000_000_000_000u128);
+        let min_usdc = U256::from(5_000_000_000u64);
+        let provider = everest_provider();
+        let eth_sender = PrivateKeySigner::random();
+        let usdc_sender = PrivateKeySigner::random();
+        let unfunded_sender = PrivateKeySigner::random();
+
+        provider.add_account(eth_sender.address(), ExtendedAccount::new(0, min_eth));
+        let usdc_slot = ValidityBalanceConfig::usdc_balance_storage_key(usdc_sender.address());
+        provider.add_account(
+            BASE_MAINNET_USDC_ADDRESS,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage([(usdc_slot, min_usdc)]),
+        );
+
+        let config = ValidityBalanceConfig {
+            mode: ValidityBalanceMode::Enforce,
+            min_eth_wei: Some(min_eth),
+            min_usdc_units: Some(min_usdc),
+        };
+
+        // 1. Unfunded sender is rejected with insufficient_balance.
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let rpc = SendRawTransactionValidityApiImpl::new(provider.clone(), sender)
+            .with_validity_balance_config(config);
+        let (raw, options) = validity_request(signed_eip1559(&unfunded_sender, 0, 1));
+        let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams.code());
+        assert_eq!(
+            serde_json::from_str::<String>(error.data().unwrap().get()).unwrap(),
+            "insufficient_balance"
+        );
+        assert!(matches!(receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        // 2. Funded ETH sender passes and reaches the pool channel.
+        let (raw, options) = validity_request(signed_eip1559(&eth_sender, 0, 1));
+        let response = rpc.send_raw_transaction_validity(raw, options);
+        tokio::pin!(response);
+        let queued = tokio::select! {
+            result = &mut response => panic!("funded ETH sender failed before pool submit: {result:?}"),
+            request = receiver.recv() => request.expect("funded ETH sender should reach pool"),
+        };
+        drop(queued);
+
+        // 3. Funded USDC sender passes and reaches the pool channel.
+        let (raw, options) = validity_request(signed_eip1559(&usdc_sender, 0, 1));
+        let response = rpc.send_raw_transaction_validity(raw, options);
+        tokio::pin!(response);
+        let queued = tokio::select! {
+            result = &mut response => panic!("funded USDC sender failed before pool submit: {result:?}"),
+            request = receiver.recv() => request.expect("funded USDC sender should reach pool"),
+        };
+        drop(queued);
+
+        // 4. Shadow mode admits unfunded sender without rejecting.
+        let (shadow_sender, mut shadow_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let shadow_rpc = SendRawTransactionValidityApiImpl::new(provider, shadow_sender)
+            .with_validity_balance_config(ValidityBalanceConfig {
+                mode: ValidityBalanceMode::Shadow,
+                ..config
+            });
+        let (raw, options) = validity_request(signed_eip1559(&unfunded_sender, 1, 1));
+        let response = shadow_rpc.send_raw_transaction_validity(raw, options);
+        tokio::pin!(response);
+        let queued = tokio::select! {
+            result = &mut response => panic!("shadow mode rejected unfunded sender: {result:?}"),
+            request = shadow_receiver.recv() => request.expect("shadow mode should admit to pool"),
+        };
+        drop(queued);
     }
 }

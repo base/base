@@ -45,6 +45,12 @@ pub use validity_signing::{
 mod validity_authorization;
 pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationError};
 
+mod validity_balance;
+pub use validity_balance::{
+    BASE_MAINNET_USDC_ADDRESS, BASE_SEPOLIA_USDC_ADDRESS, USDC_BALANCE_SLOT, USDC_BLACKLIST_BIT,
+    ValidityBalanceConfig, ValidityBalanceError, ValidityBalanceMode,
+};
+
 mod validity;
 pub use validity::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, PredicateContext,
@@ -120,6 +126,9 @@ mod validity_admission;
 pub use validity_admission::ValidityPoolFullReason;
 
 mod metrics;
-pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics, ValiditySignatureMetrics};
+pub use metrics::{
+    GuardMetrics, ValidatorMetrics, ValidityBalanceMetrics, ValidityPoolMetrics,
+    ValiditySignatureMetrics,
+};
 
 pub mod estimated_da_size;
