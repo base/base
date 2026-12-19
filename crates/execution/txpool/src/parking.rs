@@ -356,7 +356,9 @@ where
     ordered_roots: OfferRoots<T>,
     /// Whether a root an offer ordered ahead of the build holds is still pending.
     still_pending: Option<StillPending<T>>,
-    /// Indexes of ordered roots found still pending, which are offered when reached.
+    /// Indexes of ordered roots found still pending, which are offered when reached. As for
+    /// pending wakes the build reads at its start, an offer stands for the build: a root found
+    /// pending once during the build is offered, as the snapshot it would have been read in.
     checked: HashSet<usize>,
     /// Roots offered so far, so a root woken twice is offered once; for transactions without a
     /// [`crate::ValidityClassification`], which records it instead.
@@ -575,12 +577,12 @@ where
         }
     }
 
-    /// Checks the next unchecked ordered roots at the top of `bucket`, up to
-    /// [`PENDING_CHECK_BATCH`], putting back those still pending.
+    /// Checks the unchecked ordered roots among the next [`PENDING_CHECK_BATCH`] entries at the
+    /// top of `bucket`, whose top is one, putting back those still pending and the rest.
     fn check_ordered(&mut self, bucket: usize) {
         let ordered = self.ordered_roots.len();
         let (mut unchecked, mut kept) = (Vec::new(), Vec::new());
-        while unchecked.len() < PENDING_CHECK_BATCH {
+        while unchecked.len() + kept.len() < PENDING_CHECK_BATCH {
             let Some(entry) = self.woken[bucket].pop() else { break };
             if entry.1 < ordered && !self.checked.contains(&entry.1) {
                 unchecked.push(entry);
