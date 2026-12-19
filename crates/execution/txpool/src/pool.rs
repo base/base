@@ -3589,6 +3589,9 @@ fn pooled_element<T: BasePooledTx>(
 }
 
 #[cfg(test)]
+pub use tests::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::HashSet,
@@ -12978,6 +12981,3 @@ mod tests {
         assert_eq!(pool.validity_readmission.read().horizon_of(&fallback), Some(110));
     }
 }
-
-#[cfg(test)]
-pub use tests::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
