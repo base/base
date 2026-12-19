@@ -41,7 +41,10 @@ pub use traffic::{
 };
 
 mod churn;
-pub use churn::{Churn, ChurnReport, LiveValidity, NonceReader, Recycle, ValidityHashes};
+pub use churn::{
+    Churn, ChurnReport, IncludedValidity, LiveValidity, NonceReader, Recycle, TOPUP_BATCH,
+    ValidityHashes, ValidityTracking,
+};
 
 mod process;
 pub use process::{ProcessSample, RSS_SAMPLE_INTERVAL, RssPoint, RssSampler};

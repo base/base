@@ -1,7 +1,7 @@
 //! Concurrent validity-pool churn: inserts, fee-bump replacements, and removals.
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -27,6 +27,22 @@ pub type ValidityHashes = Arc<RwLock<HashSet<B256>>>;
 
 /// Current pooled hash and fee-bump count of each initially loaded validity transaction.
 pub type LiveValidity = Arc<Mutex<Vec<Option<(B256, u32)>>>>;
+
+/// Validity transactions the driver saw included, for churn to send from their senders again.
+pub type IncludedValidity = Arc<Mutex<Vec<B256>>>;
+
+/// What the driver records of the validity transactions in each payload: which hashes the run
+/// admitted, and the included ones churn has yet to see.
+#[derive(Debug, Clone, Default)]
+pub struct ValidityTracking {
+    /// Every admitted validity hash.
+    pub admitted: ValidityHashes,
+    /// Included validity hashes not yet taken by churn.
+    pub included: IncludedValidity,
+}
+
+/// Recycled top-ups per `add_transactions` call; a slot's calls run concurrently.
+pub const TOPUP_BATCH: usize = 512;
 
 /// Reads an account's nonce on the canonical head.
 #[derive(Clone)]
@@ -86,6 +102,8 @@ pub struct Churn {
     pub live: LiveValidity,
     /// Nonces of recycled senders; required by `--churn-topup-recycle`.
     pub nonces: Option<NonceReader>,
+    /// Included validity transactions, whose senders `--churn-topup-recycle` frees at once.
+    pub included: IncludedValidity,
 }
 
 impl Churn {
@@ -117,11 +135,18 @@ impl Churn {
         let initial = self.validity_signers.len() as u64;
         // Senders of the initial load, admitted while `LOAD_BLOCK` was being built, by the last
         // block their transaction is includable in; those past it, or removed, can send again.
-        let mut recycle = Recycle::default();
+        let mut recycle = Recycle::new(self.validity_signers.len());
         if self.args.topup_recycle {
             for index in 0..self.validity_signers.len() {
                 recycle.schedule(self.workload.deadline(index as u64, LOAD_BLOCK), index);
             }
+            recycle.senders = self
+                .live
+                .lock()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| Some(((*entry)?.0, index)))
+                .collect();
         }
         loop {
             tokio::select! {
@@ -137,6 +162,9 @@ impl Churn {
                 target.saturating_sub(occupancy()).min(self.args.max_topup_per_slot)
             });
             recycle.release(current_block);
+            for hash in std::mem::take(&mut *self.included.lock()) {
+                recycle.included(&hash);
+            }
             let recycled = if self.args.topup_recycle && topup > 0 {
                 self.recycle(&pool, topup, current_block, &mut recycle, &mut report).await
             } else {
@@ -165,7 +193,12 @@ impl Churn {
             }
 
             for draw in 0..self.args.replace_per_slot as u64 {
-                self.replace(&pool, tick, draw, current_block, &mut report).await;
+                if let Some((index, replaced, replacement)) =
+                    self.replace(&pool, tick, draw, current_block, &mut report).await
+                {
+                    recycle.forget(&replaced);
+                    recycle.senders.insert(replacement, index);
+                }
             }
             let removals =
                 if self.validity_signers.is_empty() { 0 } else { self.args.remove_per_slot };
@@ -175,7 +208,8 @@ impl Churn {
                 match target {
                     Some((hash, _)) if !pool.remove_transactions(vec![hash]).is_empty() => {
                         report.removed += 1;
-                        recycle.free.push_back(index);
+                        recycle.forget(&hash);
+                        recycle.free(index);
                     }
                     _ => report.remove_skipped += 1,
                 }
@@ -212,14 +246,16 @@ impl Churn {
             let mut picked = Vec::with_capacity(count);
             let mut waiting = Vec::new();
             while picked.len() < count {
-                let Some(index) = recycle.free.pop_front() else { break };
+                let Some(index) = recycle.take() else { break };
                 if live[index].is_some_and(|(hash, _)| pool.contains(&hash)) {
                     waiting.push(index);
                 } else {
                     picked.push(index);
                 }
             }
-            recycle.free.extend(waiting);
+            for index in waiting {
+                recycle.free(index);
+            }
             picked
         };
         let this = self.clone();
@@ -247,17 +283,31 @@ impl Churn {
             }
         }
         let hashes: Vec<B256> = batch.iter().map(|tx| *tx.hash()).collect();
-        let results = pool.add_transactions(self.origin, batch).await;
+        // Admitted in concurrent batches, as the initial load is, so validation runs in parallel.
+        let mut chunks = Vec::new();
+        let mut batch = batch.into_iter().peekable();
+        while batch.peek().is_some() {
+            chunks.push(batch.by_ref().take(TOPUP_BATCH).collect::<Vec<_>>());
+        }
+        let results: Vec<_> = futures::future::join_all(
+            chunks.into_iter().map(|chunk| pool.add_transactions(self.origin, chunk)),
+        )
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
         let mut accepted = 0;
         let mut live = self.live.lock();
         for ((index, hash), result) in indices.into_iter().zip(hashes).zip(&results) {
             if report.rejections.record_pool_result(result) {
                 accepted += 1;
                 self.hashes.write().insert(hash);
-                live[index] = Some((hash, 0));
-                recycle.schedule(self.workload.deadline(index as u64, current_block), index);
+                if let Some((previous, _)) = live[index].replace((hash, 0)) {
+                    recycle.forget(&previous);
+                }
+                recycle.sent(index, hash, self.workload.deadline(index as u64, current_block));
             } else {
-                recycle.free.push_back(index);
+                recycle.free(index);
             }
         }
         accepted
@@ -278,6 +328,8 @@ impl Churn {
         self.ingress.admit(&tx, current_block)
     }
 
+    /// Replaces a drawn transaction of the initial load by a fee bump, returning the sender's index
+    /// with the replaced and the replacing hash when the pool accepted it.
     async fn replace<P>(
         &self,
         pool: &P,
@@ -285,21 +337,22 @@ impl Churn {
         draw: u64,
         current_block: u64,
         report: &mut ChurnReport,
-    ) where
+    ) -> Option<(usize, B256, B256)>
+    where
         P: TransactionPool<Transaction = BasePooledTransaction>,
     {
         if self.validity_signers.is_empty() {
-            return;
+            return None;
         }
         let index = self.pick(tick, draw, 0);
         let Some((hash, bump)) = self.live.lock()[index] else {
             report.replace_skipped += 1;
-            return;
+            return None;
         };
         let Some(pooled) = pool.get(&hash) else {
             self.live.lock()[index] = None;
             report.replace_skipped += 1;
-            return;
+            return None;
         };
         let tx = match self.admit(
             &self.validity_signers[index],
@@ -311,41 +364,91 @@ impl Churn {
             Ok(tx) => tx,
             Err((label, message)) => {
                 report.rejections.record(label, || message);
-                return;
+                return None;
             }
         };
         let replacement = *tx.hash();
         let result = pool.add_transaction(self.origin, tx).await;
-        if report.rejections.record_pool_result(&result) {
-            report.replaced += 1;
-            self.hashes.write().insert(replacement);
-            self.live.lock()[index] = Some((replacement, bump + 1));
+        if !report.rejections.record_pool_result(&result) {
+            return None;
         }
+        report.replaced += 1;
+        self.hashes.write().insert(replacement);
+        self.live.lock()[index] = Some((replacement, bump + 1));
+        Some((index, hash, replacement))
     }
 }
 
-/// Which senders of the initial load can send again: those whose transaction expired or was
-/// removed, and when the rest expire.
+/// Which senders of the initial load can send again: those whose transaction expired, was
+/// removed, or was included, and when the rest expire.
 #[derive(Debug, Default)]
 pub struct Recycle {
-    /// Senders by the last block their transaction is includable in.
-    pub expiries: BTreeMap<u64, Vec<usize>>,
-    /// Senders free to send again, oldest first.
-    pub free: VecDeque<usize>,
+    /// Senders by the last block their transaction is includable in, with the send it was for.
+    pub expiries: BTreeMap<u64, Vec<(usize, u32)>>,
+    /// Senders free to send again, oldest first, each once.
+    pub queue: VecDeque<usize>,
+    /// Whether each sender is queued.
+    pub queued: Vec<bool>,
+    /// How many times each sender has sent, so an expiry of an earlier send is ignored.
+    pub sends: Vec<u32>,
+    /// The sender of each pooled transaction of the initial load and its recycles, by hash.
+    pub senders: HashMap<B256, usize>,
 }
 
 impl Recycle {
-    /// Records that sender `index`'s transaction is includable through block `deadline`.
-    pub fn schedule(&mut self, deadline: u64, index: usize) {
-        self.expiries.entry(deadline).or_default().push(index);
+    /// No sender free yet, for `senders` senders.
+    pub fn new(senders: usize) -> Self {
+        Self { queued: vec![false; senders], sends: vec![0; senders], ..Default::default() }
     }
 
-    /// Frees the senders whose transaction cannot be included in `current_block` or later.
+    /// Records that sender `index`'s current transaction is includable through block `deadline`.
+    pub fn schedule(&mut self, deadline: u64, index: usize) {
+        self.expiries.entry(deadline).or_default().push((index, self.sends[index]));
+    }
+
+    /// Records that sender `index` sent `hash`, includable through block `deadline`.
+    pub fn sent(&mut self, index: usize, hash: B256, deadline: u64) {
+        self.sends[index] += 1;
+        self.senders.insert(hash, index);
+        self.schedule(deadline, index);
+    }
+
+    /// Frees the senders whose current transaction cannot be included in `current_block` or later.
     pub fn release(&mut self, current_block: u64) {
         let pending = self.expiries.split_off(&current_block);
-        for (_, indices) in std::mem::replace(&mut self.expiries, pending) {
-            self.free.extend(indices);
+        for (_, expired) in std::mem::replace(&mut self.expiries, pending) {
+            for (index, send) in expired {
+                if self.sends[index] == send {
+                    self.free(index);
+                }
+            }
         }
+    }
+
+    /// Frees the sender of `hash`, which a block included.
+    pub fn included(&mut self, hash: &B256) {
+        if let Some(index) = self.senders.remove(hash) {
+            self.free(index);
+        }
+    }
+
+    /// Forgets `hash`, which left the pool other than by inclusion.
+    pub fn forget(&mut self, hash: &B256) {
+        self.senders.remove(hash);
+    }
+
+    /// Queues sender `index` to send again, unless it is queued already.
+    pub fn free(&mut self, index: usize) {
+        if !std::mem::replace(&mut self.queued[index], true) {
+            self.queue.push_back(index);
+        }
+    }
+
+    /// The longest-free sender.
+    pub fn take(&mut self) -> Option<usize> {
+        let index = self.queue.pop_front()?;
+        self.queued[index] = false;
+        Some(index)
     }
 }
 
@@ -354,17 +457,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn senders_free_once_their_last_includable_block_is_past() {
-        let mut recycle = Recycle::default();
+    fn senders_free_once_their_transaction_expires_or_is_included() {
+        let mut recycle = Recycle::new(4);
         recycle.schedule(10, 1);
         recycle.schedule(12, 2);
         recycle.schedule(10, 3);
         recycle.release(10);
-        assert!(recycle.free.is_empty(), "still includable in block 10");
+        assert_eq!(recycle.take(), None, "still includable in block 10");
         recycle.release(11);
-        assert_eq!(recycle.free, VecDeque::from([1, 3]));
-        recycle.release(13);
-        assert_eq!(recycle.free, VecDeque::from([1, 3, 2]));
-        assert!(recycle.expiries.is_empty());
+        assert_eq!((recycle.take(), recycle.take()), (Some(1), Some(3)));
+
+        // Sender 1 sends again; its first deadline was already used, and a later expiry of the
+        // new send frees it, as does its inclusion, but only once.
+        let hash = B256::repeat_byte(7);
+        recycle.sent(1, hash, 20);
+        recycle.included(&hash);
+        recycle.release(21);
+        recycle.release(22);
+        assert_eq!((recycle.take(), recycle.take(), recycle.take()), (Some(1), Some(2), None));
+
+        // An expiry of a send the sender has since replaced is ignored.
+        recycle.sent(3, B256::repeat_byte(8), 30);
+        recycle.sent(3, B256::repeat_byte(9), 40);
+        recycle.release(31);
+        assert_eq!(recycle.take(), None);
+        recycle.release(41);
+        assert_eq!(recycle.take(), Some(3));
     }
 }

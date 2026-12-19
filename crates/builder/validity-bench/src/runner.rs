@@ -28,10 +28,10 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     BenchArgs, BenchGenesis, BenchNode, BuildRecord, Churn, DENIM_SLOT_MILLIS, FundedAccounts,
-    GateFlipper, GateKind, InjectPath, InsertOutcome, KeyRole, LoadReport, MachineInfo,
-    NonceReader, Occupancy, OrdinaryTraffic, Percentiles, PhaseReport, PoolInserter, ProcessSample,
-    RpcSubmitter, RssSampler, SeedStream, SetupReport, Summary, TxClass, ValidityIngress,
-    ValidityTx, Workload,
+    GateFlipper, GateKind, IncludedValidity, InjectPath, InsertOutcome, KeyRole, LoadReport,
+    MachineInfo, NonceReader, Occupancy, OrdinaryTraffic, Percentiles, PhaseReport, PoolInserter,
+    ProcessSample, RpcSubmitter, RssSampler, SeedStream, SetupReport, Summary, TxClass,
+    ValidityIngress, ValidityTracking, ValidityTx, Workload,
 };
 
 /// Worker threads of the runtime churn runs on.
@@ -270,6 +270,7 @@ impl ValidityBench {
             .thread_name("bench-churn")
             .enable_all()
             .build()?;
+        let included = IncludedValidity::default();
         let churn = (aborted.is_none() && Churn::enabled(&args.churn)).then(|| {
             let task = Churn {
                 workload: Arc::clone(&workload),
@@ -292,6 +293,7 @@ impl ValidityBench {
                             .unwrap_or_default()
                     }))
                 }),
+                included: Arc::clone(&included),
             };
             let occupancy = occupancy.clone();
             churn_runtime.spawn(task.run(
@@ -334,7 +336,10 @@ impl ValidityBench {
                     &pool,
                     &occupancy,
                     &mut flipper,
-                    &validity_hashes,
+                    &ValidityTracking {
+                        admitted: Arc::clone(&validity_hashes),
+                        included: Arc::clone(&included),
+                    },
                     boundary.into_std(),
                 )
                 .await;
@@ -488,7 +493,7 @@ impl ValidityBench {
         pool: &P,
         occupancy: &impl Fn() -> Occupancy,
         flipper: &mut GateFlipper,
-        validity_hashes: &RwLock<HashSet<B256>>,
+        validity: &ValidityTracking,
         boundary: Instant,
     ) -> Result<BuildRecord>
     where
@@ -506,8 +511,12 @@ impl ValidityBench {
         let payload = &envelope.execution_payload.payload_inner.payload_inner.payload_inner;
         let hashes: Vec<B256> = payload.transactions.iter().map(keccak256).collect();
         let validity_included = {
-            let set = validity_hashes.read();
-            hashes.iter().filter(|hash| set.contains(*hash)).count()
+            let set = validity.admitted.read();
+            let included: Vec<B256> =
+                hashes.iter().filter(|hash| set.contains(*hash)).copied().collect();
+            let count = included.len();
+            validity.included.lock().extend(included);
+            count
         };
         let flips_included = hashes.iter().filter(|hash| flipper.submitted.contains(hash)).count();
         let (tx_count, gas_used, gas_limit) =
