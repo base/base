@@ -1067,21 +1067,16 @@ impl<S: AssetAccounting, A: PolicyAccounting> Asset<S, A> for AssetV3 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec,
-        vec::Vec,
-    };
+    use alloc::{string::ToString, vec};
 
     use alloy_primitives::{Address, B256, LogData, U256, keccak256};
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
-    use k256::ecdsa::SigningKey;
 
     use crate::{
         Asset, AssetAccounting, AssetV3, B20AssetStorage, B20AssetToken, B20PolicyType,
         B20TokenRole, B20Variant, FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting,
-        PermitArgs, PolicyRegistryStorage, PolicyVersion, Token, TokenAccounting,
+        PolicyRegistryStorage, PolicyVersion, Token, TokenAccounting,
     };
 
     const TOKEN: Address = Address::repeat_byte(0x21);
@@ -1089,12 +1084,7 @@ mod tests {
     const ALICE: Address = Address::repeat_byte(0xA1);
     const BOB: Address = Address::repeat_byte(0xB0);
     const MEMO: B256 = B256::repeat_byte(0x77);
-    const CHAIN_ID: u64 = 8453;
     const LOGIC: AssetV3 = AssetV3;
-
-    // Anvil/Hardhat account 0 — well-known test key, never used in production.
-    const PRIVATE_KEY: [u8; 32] =
-        alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
 
     /// Accounting seeded with the asset metadata and WAD multiplier these tests assume.
     fn accounting() -> InMemoryTokenAccounting {
@@ -1136,10 +1126,6 @@ mod tests {
         B20Variant::compute_address_for_discriminant(ALICE, u8::MAX, B256::repeat_byte(0x42)).0
     }
 
-    fn last_event_sig(tok: &Tok) -> B256 {
-        tok.accounting().events.last().unwrap().topics()[0]
-    }
-
     fn last_event(tok: &Tok) -> LogData {
         tok.accounting().events.last().unwrap().clone()
     }
@@ -1150,34 +1136,6 @@ mod tests {
 
     fn set_now(tok: &mut Tok, now: U256) {
         tok.accounting_mut().timestamp = now;
-    }
-
-    fn anvil_owner() -> Address {
-        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
-        Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
-    }
-
-    /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
-    fn signed_permit(
-        tok: &Tok,
-        owner: Address,
-        spender: Address,
-        value: U256,
-        deadline: U256,
-    ) -> PermitArgs {
-        let domain_sep = LOGIC.domain_separator(tok, CHAIN_ID).unwrap();
-        let nonce = tok.accounting().nonce(owner).unwrap();
-        let mut args =
-            PermitArgs { owner, spender, value, deadline, v: 0, r: B256::ZERO, s: B256::ZERO };
-        let signing_hash = args.signing_hash(domain_sep, nonce);
-        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
-        let (sig, recid) = key.sign_prehash_recoverable(signing_hash.as_slice()).unwrap();
-        let bytes = sig.to_bytes();
-        args.r = B256::from_slice(&bytes[..32]);
-        args.s = B256::from_slice(&bytes[32..]);
-        args.v = if recid.is_y_odd() { 28 } else { 27 };
-        args
     }
 
     // --- transfer ---
@@ -1318,58 +1276,6 @@ mod tests {
             .unwrap();
     }
 
-    fn event_sigs(tok: &Tok) -> Vec<B256> {
-        tok.accounting().events.iter().map(|e| e.topics()[0]).collect()
-    }
-
-    #[test]
-    fn seize_moves_balance_and_emits_transfer_memo_event() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        let supply = tok.accounting().total_supply().unwrap();
-
-        LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(40u64), MEMO).unwrap();
-
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(40u64));
-        assert_eq!(tok.accounting().total_supply().unwrap(), supply, "seize is a transfer");
-        assert_eq!(
-            event_sigs(&tok),
-            vec![
-                IB20::Transfer::SIGNATURE_HASH,
-                IB20::Memo::SIGNATURE_HASH,
-                IB20::Seized::SIGNATURE_HASH,
-            ]
-        );
-    }
-
-    #[test]
-    fn seize_reverts_when_account_not_seizable() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        // SEIZE_EXEMPT_POLICY unset => ALWAYS_ALLOW => ALICE authorized (exempt) => not seizable.
-        let err =
-            LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotSeizable { account: ALICE }));
-    }
-
-    #[test]
-    fn seize_reverts_on_zero_receiver() {
-        let mut tok = token();
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        let err = LOGIC
-            .seize_with_memo(&mut tok, ADMIN, ALICE, Address::ZERO, U256::from(1u64), MEMO)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
-        );
-    }
-
     #[test]
     fn seize_reverts_on_token_receiver_before_sender_validation() {
         let mut tok = token();
@@ -1410,292 +1316,7 @@ mod tests {
         assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(10u64));
     }
 
-    #[test]
-    fn seize_reverts_on_zero_from() {
-        let mut tok = token();
-        // A non-default `SeizeExempt` (here ALWAYS_BLOCK via `make_seizable`) treats the zero
-        // address as seizable, so without the `from != 0` guard a zero-amount seize from the zero
-        // address would emit a misleading `Transfer(0x0, to, 0)` that indexers read as a mint.
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-
-        let err = LOGIC
-            .seize_with_memo(&mut tok, ADMIN, Address::ZERO, BOB, U256::ZERO, MEMO)
-            .unwrap_err();
-
-        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
-        assert!(
-            event_sigs(&tok).is_empty(),
-            "no misleading Transfer/Memo/Seized on a rejected zero-from seize"
-        );
-    }
-
-    #[test]
-    fn seize_reverts_on_self_seize() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(100u64));
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-
-        let err = LOGIC
-            .seize_with_memo(&mut tok, ADMIN, ALICE, ALICE, U256::from(1u64), MEMO)
-            .unwrap_err();
-
-        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: ALICE }));
-        assert_eq!(
-            tok.accounting().balance_of(ALICE).unwrap(),
-            U256::from(100u64),
-            "balance unchanged"
-        );
-        assert!(
-            event_sigs(&tok).is_empty(),
-            "no misleading Transfer/Memo/Seized on a rejected self-seize"
-        );
-    }
-
-    #[test]
-    fn seize_ignores_receiver_policy_on_to() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(50u64));
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        // A normal transfer to BOB would revert on this; seize does not consult it.
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::TransferReceiver.id(),
-                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            )
-            .unwrap();
-        LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(50u64), MEMO).unwrap();
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(50u64));
-    }
-
-    #[test]
-    fn seize_reverts_when_receiver_policy_forbids() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(50u64));
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::SeizeReceiver.id(),
-                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            )
-            .unwrap();
-        let err =
-            LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::PolicyForbids {
-                policyScope: B20PolicyType::SeizeReceiver.id(),
-                policyId: PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            })
-        );
-    }
-
-    #[test]
-    fn seize_unset_receiver_policy_allows_any_destination() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(50u64));
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        // SEIZE_RECEIVER_POLICY left unset => ALWAYS_ALLOW => any destination is allowed.
-        LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(50u64), MEMO).unwrap();
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(50u64));
-    }
-
-    #[test]
-    fn seize_succeeds_with_configured_receiver_policy_allow() {
-        let mut tok = token();
-        fund(&mut tok, ALICE, U256::from(50u64));
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::SeizeReceiver.id(),
-                PolicyRegistryStorage::ALWAYS_ALLOW_ID,
-            )
-            .unwrap();
-        LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(50u64), MEMO).unwrap();
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(50u64));
-    }
-
-    #[test]
-    fn seize_exempt_policy_beats_receiver_policy() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        // SEIZE_EXEMPT unset => ALICE not seizable; SEIZE_RECEIVER blocks BOB. Exempt check fires first.
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::SeizeReceiver.id(),
-                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            )
-            .unwrap();
-        let err =
-            LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotSeizable { account: ALICE }));
-    }
-
-    #[test]
-    fn seize_receiver_policy_beats_balance() {
-        let mut tok = token();
-        make_seizable(&mut tok);
-        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
-        // ALICE is seizable and has zero balance, but the receiver policy forbids BOB first.
-        tok.accounting_mut()
-            .set_policy_id(
-                B20PolicyType::SeizeReceiver.id(),
-                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            )
-            .unwrap();
-        let err =
-            LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::PolicyForbids {
-                policyScope: B20PolicyType::SeizeReceiver.id(),
-                policyId: PolicyRegistryStorage::ALWAYS_BLOCK_ID,
-            })
-        );
-    }
-
-    #[test]
-    fn seize_reverts_when_seize_paused() {
-        let mut tok = token();
-        make_seizable(&mut tok);
-        LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap();
-        let err =
-            LOGIC.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ContractPaused {
-                feature: IB20::PausableFeature::SEIZE
-            })
-        );
-    }
-
-    // --- pause ---
-
-    #[test]
-    fn paused_features_includes_seize() {
-        let mut tok = token();
-        LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap();
-        let features = LOGIC.paused_features(&tok).unwrap();
-        assert_eq!(features, vec![IB20::PausableFeature::SEIZE]);
-    }
-
-    // --- permit ---
-
-    #[test]
-    fn permit_sets_allowance_and_increments_nonce() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(500u64), U256::MAX);
-        LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
-        assert_eq!(tok.accounting().allowance(owner, BOB).unwrap(), U256::from(500u64));
-        assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
-    }
-
-    #[test]
-    fn permit_reverts_when_expired() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::from(10u64));
-        let err = LOGIC.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ExpiredSignature { deadline: U256::from(10u64) })
-        );
-    }
-
-    #[test]
-    fn permit_charges_metered_hashing_and_fixed_recovery() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(500u64), U256::MAX);
-
-        // `signed_permit` computes the domain separator during setup, so measure deltas.
-        let keccak_before = tok.accounting().keccak_charges.get();
-        let gas_before = tok.accounting().gas_deducted.get();
-
-        LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
-
-        // domain separator (name, version, encoded) + signing digest (struct hash, digest) = 5.
-        assert_eq!(tok.accounting().keccak_charges.get() - keccak_before, 5);
-        // Fixed ECRECOVER-comparable recovery charge, applied exactly once.
-        assert_eq!(tok.accounting().gas_deducted.get() - gas_before, PermitArgs::RECOVER_GAS);
-    }
-
-    #[test]
-    fn caught_revert_permit_loop_charges_each_iteration() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        // Realistic DoS shape: a valid, recoverable signature but an unrelated `owner`, so every
-        // call performs the full EIP-712 hashing and secp256k1 recovery and then reverts
-        // `InvalidSigner` (before the nonce is bumped, so the same args replays each iteration).
-        let mut args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::MAX);
-        args.owner = Address::repeat_byte(0xcc);
-
-        const ITERATIONS: u64 = 8;
-        let keccak_before = tok.accounting().keccak_charges.get();
-        let gas_before = tok.accounting().gas_deducted.get();
-        for _ in 0..ITERATIONS {
-            assert!(LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args.clone()).is_err());
-        }
-
-        // A caught-revert loop no longer runs for free: hashing and recovery metering scale
-        // linearly with the number of calls.
-        assert_eq!(tok.accounting().keccak_charges.get() - keccak_before, 5 * ITERATIONS);
-        assert_eq!(
-            tok.accounting().gas_deducted.get() - gas_before,
-            PermitArgs::RECOVER_GAS * ITERATIONS
-        );
-    }
-
     // --- asset: batch mint ---
-
-    #[test]
-    fn batch_mint_increases_balances() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        // The inner mints enforce the MintReceiver policy even when privileged.
-        LOGIC
-            .batch_mint(
-                &mut tok,
-                ALICE,
-                vec![ALICE, BOB],
-                vec![U256::from(100u64), U256::from(200u64)],
-                false,
-            )
-            .unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(100u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(200u64));
-        assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(300u64));
-    }
-
-    #[test]
-    fn batch_mint_rejects_empty() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        let err = LOGIC.batch_mint(&mut tok, ALICE, vec![], vec![], false).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::EmptyBatch {}));
-    }
-
-    #[test]
-    fn batch_mint_rejects_length_mismatch() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        let err = LOGIC
-            .batch_mint(&mut tok, ALICE, vec![ALICE], vec![U256::ONE, U256::ONE], false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20Asset::LengthMismatch {
-                leftLen: U256::ONE,
-                rightLen: U256::from(2u64),
-            })
-        );
-    }
 
     #[test]
     fn batch_mint_reverts_on_the_token_recipient() {
@@ -1734,87 +1355,6 @@ mod tests {
             err,
             BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
         );
-    }
-
-    /// PAUSE fires before the role check.
-    #[test]
-    fn batch_mint_paused_gets_pause_error() {
-        let mut tok = token();
-        LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::MINT], true).unwrap();
-        let err = LOGIC
-            .batch_mint(&mut tok, ALICE, vec![ALICE, BOB], vec![U256::ONE], false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ContractPaused {
-                feature: IB20::PausableFeature::MINT
-            })
-        );
-    }
-
-    // --- asset: extra metadata ---
-
-    #[test]
-    fn update_extra_metadata_roundtrip_and_clear() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Metadata.id(), ADMIN);
-        LOGIC
-            .update_extra_metadata(
-                &mut tok,
-                ADMIN,
-                "category".to_string(),
-                "real-world-asset".to_string(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(LOGIC.extra_metadata(&tok, "category").unwrap(), "real-world-asset");
-        assert_eq!(last_event_sig(&tok), IB20Asset::ExtraMetadataUpdated::SIGNATURE_HASH);
-        // Empty value clears the entry.
-        LOGIC
-            .update_extra_metadata(&mut tok, ADMIN, "category".to_string(), String::new(), false)
-            .unwrap();
-        assert_eq!(LOGIC.extra_metadata(&tok, "category").unwrap(), "");
-    }
-
-    #[test]
-    fn update_extra_metadata_rejects_empty_key() {
-        let mut tok = token();
-        let err = LOGIC
-            .update_extra_metadata(&mut tok, ADMIN, String::new(), "v".to_string(), true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMetadataKey {}));
-    }
-
-    // --- asset: announcements ---
-
-    #[test]
-    fn begin_announce_marks_id_and_emits() {
-        let mut tok = token();
-        let id = "2026-Q1-split".to_string();
-        assert!(!LOGIC.is_announcement_id_used(&tok, &id).unwrap());
-        LOGIC
-            .begin_announce(&mut tok, ADMIN, id.clone(), "split".to_string(), String::new(), true)
-            .unwrap();
-        assert!(LOGIC.is_announcement_id_used(&tok, &id).unwrap());
-        assert_eq!(last_event_sig(&tok), IB20Asset::Announcement::SIGNATURE_HASH);
-    }
-
-    #[test]
-    fn begin_announce_rejects_reused_id() {
-        let mut tok = token();
-        let id = "dup".to_string();
-        tok.accounting_mut().mark_announcement_id_used(&id).unwrap();
-        let err = LOGIC
-            .begin_announce(&mut tok, ADMIN, id.clone(), String::new(), String::new(), true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::AnnouncementIdAlreadyUsed { id }));
-    }
-
-    #[test]
-    fn end_announce_emits_end_event() {
-        let mut tok = token();
-        LOGIC.end_announce(&mut tok, "id".to_string()).unwrap();
-        assert_eq!(last_event_sig(&tok), IB20Asset::EndAnnouncement::SIGNATURE_HASH);
     }
 
     // --- ERC-8056 scheduled multiplier (V2 divergences) ---

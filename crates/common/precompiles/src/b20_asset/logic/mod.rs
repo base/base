@@ -88,10 +88,11 @@ mod tests {
 
     use crate::{
         AssetAccounting, AssetVersion, B20AssetStorage, B20AssetToken, B20PolicyType, B20TokenRole,
-        FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, PolicyRegistryStorage,
-        PolicyVersion, Token, TokenAccounting,
+        FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, PermitArgs,
+        PolicyRegistryStorage, PolicyVersion, Token, TokenAccounting,
         common::test_utils::fixtures::{
-            ADMIN, ALICE, BOB, MEMO, fund, grant, last_event_sig, make_seizable,
+            ADMIN, ALICE, BOB, CHAIN_ID, MEMO, anvil_owner, event_sigs, fund, grant,
+            last_event_sig, make_seizable, signed_permit,
         },
     };
 
@@ -168,6 +169,8 @@ mod tests {
             grant_role_unchecked_bumps_admin_count,
             update_policy_sets_new_id,
             policy_id_rejects_unsupported_scope,
+            permit_sets_allowance_and_increments_nonce,
+            permit_reverts_when_expired,
             mint_privileged_increases_supply_and_balance,
             mint_reverts_over_supply_cap,
             burn_requires_role_then_decreases_supply,
@@ -178,6 +181,15 @@ mod tests {
             scaled_balance_of_derives_from_balance,
             to_scaled_balance_overflows_when_product_exceeds_u256_max,
             update_multiplier_rejects_zero,
+            batch_mint_increases_balances,
+            batch_mint_rejects_empty,
+            batch_mint_rejects_length_mismatch,
+            batch_mint_paused_gets_pause_error,
+            update_extra_metadata_roundtrip_and_clear,
+            update_extra_metadata_rejects_empty_key,
+            begin_announce_marks_id_and_emits,
+            begin_announce_rejects_reused_id,
+            end_announce_emits_end_event,
             decimals_reads_storage,
             is_initialized_reflects_storage,
             operator_role_matches_solidity_hash,
@@ -188,13 +200,95 @@ mod tests {
             begin_announce_requires_operator_role,
         ],
         since_v2: [
+            seize_ignores_receiver_policy_on_to,
+            seize_reverts_when_receiver_policy_forbids,
+            seize_unset_receiver_policy_allows_any_destination,
+            seize_succeeds_with_configured_receiver_policy_allow,
             seize_requires_role,
+            seize_reverts_on_zero_receiver,
+            seize_moves_balance_and_emits_transfer_memo_event,
+            seize_reverts_when_account_not_seizable,
+            seize_reverts_on_zero_from,
+            seize_reverts_on_self_seize,
+            seize_exempt_policy_beats_receiver_policy,
+            seize_receiver_policy_beats_balance,
+            seize_reverts_when_seize_paused,
+            permit_charges_metered_hashing_and_fixed_recovery,
+            caught_revert_permit_loop_charges_each_iteration,
             update_multiplier_persists_and_emits,
             supports_interface_advertises_claimed_ids_only,
+            paused_features_includes_seize,
         ],
     }
 
     // --- seize ---
+
+    fn seize_ignores_receiver_policy_on_to(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(50u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        // A normal transfer to BOB would revert on this; seize does not consult it.
+        tok.accounting_mut()
+            .set_policy_id(
+                B20PolicyType::TransferReceiver.id(),
+                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            )
+            .unwrap();
+        logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(50u64), MEMO).unwrap();
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(50u64));
+    }
+
+    fn seize_reverts_when_receiver_policy_forbids(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(50u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        tok.accounting_mut()
+            .set_policy_id(
+                B20PolicyType::SeizeReceiver.id(),
+                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            )
+            .unwrap();
+        let err =
+            logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::SeizeReceiver.id(),
+                policyId: PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            })
+        );
+    }
+
+    fn seize_unset_receiver_policy_allows_any_destination(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(50u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        // SEIZE_RECEIVER_POLICY left unset => ALWAYS_ALLOW => any destination is allowed.
+        logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(50u64), MEMO).unwrap();
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(50u64));
+    }
+
+    fn seize_succeeds_with_configured_receiver_policy_allow(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(50u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        tok.accounting_mut()
+            .set_policy_id(
+                B20PolicyType::SeizeReceiver.id(),
+                PolicyRegistryStorage::ALWAYS_ALLOW_ID,
+            )
+            .unwrap();
+        logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(50u64), MEMO).unwrap();
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(50u64));
+    }
 
     fn seize_requires_role(version: AssetVersion) {
         let logic = version.implementation();
@@ -207,6 +301,151 @@ mod tests {
             BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
                 account: ADMIN,
                 neededRole: B20TokenRole::Seize.id(),
+            })
+        );
+    }
+
+    fn seize_reverts_on_zero_receiver(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        let err = logic
+            .seize_with_memo(&mut tok, ADMIN, ALICE, Address::ZERO, U256::from(1u64), MEMO)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO })
+        );
+    }
+
+    fn seize_moves_balance_and_emits_transfer_memo_event(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        let supply = tok.accounting().total_supply().unwrap();
+
+        logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(40u64), MEMO).unwrap();
+
+        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(60u64));
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(40u64));
+        assert_eq!(tok.accounting().total_supply().unwrap(), supply, "seize is a transfer");
+        assert_eq!(
+            event_sigs(&tok),
+            vec![
+                IB20::Transfer::SIGNATURE_HASH,
+                IB20::Memo::SIGNATURE_HASH,
+                IB20::Seized::SIGNATURE_HASH,
+            ]
+        );
+    }
+
+    fn seize_reverts_when_account_not_seizable(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        // SEIZE_EXEMPT_POLICY unset => ALWAYS_ALLOW => ALICE authorized (exempt) => not seizable.
+        let err =
+            logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotSeizable { account: ALICE }));
+    }
+
+    fn seize_reverts_on_zero_from(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        // A non-default `SeizeExempt` (here ALWAYS_BLOCK via `make_seizable`) treats the zero
+        // address as seizable, so without the `from != 0` guard a zero-amount seize from the zero
+        // address would emit a misleading `Transfer(0x0, to, 0)` that indexers read as a mint.
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+
+        let err = logic
+            .seize_with_memo(&mut tok, ADMIN, Address::ZERO, BOB, U256::ZERO, MEMO)
+            .unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
+        assert!(
+            event_sigs(&tok).is_empty(),
+            "no misleading Transfer/Memo/Seized on a rejected zero-from seize"
+        );
+    }
+
+    fn seize_reverts_on_self_seize(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        fund(&mut tok, ALICE, U256::from(100u64));
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+
+        let err = logic
+            .seize_with_memo(&mut tok, ADMIN, ALICE, ALICE, U256::from(1u64), MEMO)
+            .unwrap_err();
+
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: ALICE }));
+        assert_eq!(
+            tok.accounting().balance_of(ALICE).unwrap(),
+            U256::from(100u64),
+            "balance unchanged"
+        );
+        assert!(
+            event_sigs(&tok).is_empty(),
+            "no misleading Transfer/Memo/Seized on a rejected self-seize"
+        );
+    }
+
+    fn seize_exempt_policy_beats_receiver_policy(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        // SEIZE_EXEMPT unset => ALICE not seizable; SEIZE_RECEIVER blocks BOB. Exempt check fires first.
+        tok.accounting_mut()
+            .set_policy_id(
+                B20PolicyType::SeizeReceiver.id(),
+                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            )
+            .unwrap();
+        let err =
+            logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotSeizable { account: ALICE }));
+    }
+
+    fn seize_receiver_policy_beats_balance(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        make_seizable(&mut tok);
+        grant(&mut tok, B20TokenRole::Seize.id(), ADMIN);
+        // ALICE is seizable and has zero balance, but the receiver policy forbids BOB first.
+        tok.accounting_mut()
+            .set_policy_id(
+                B20PolicyType::SeizeReceiver.id(),
+                PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            )
+            .unwrap();
+        let err =
+            logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::PolicyForbids {
+                policyScope: B20PolicyType::SeizeReceiver.id(),
+                policyId: PolicyRegistryStorage::ALWAYS_BLOCK_ID,
+            })
+        );
+    }
+
+    fn seize_reverts_when_seize_paused(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        make_seizable(&mut tok);
+        logic.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap();
+        let err =
+            logic.seize_with_memo(&mut tok, ADMIN, ALICE, BOB, U256::from(1u64), MEMO).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::ContractPaused {
+                feature: IB20::PausableFeature::SEIZE
             })
         );
     }
@@ -331,6 +570,102 @@ mod tests {
         assert_eq!(
             err,
             BasePrecompileError::revert(IB20::UnsupportedPolicyType { policyScope: scope })
+        );
+    }
+
+    // --- permit ---
+
+    fn permit_sets_allowance_and_increments_nonce(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        let args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(500u64),
+            U256::MAX,
+        );
+        logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
+        assert_eq!(tok.accounting().allowance(owner, BOB).unwrap(), U256::from(500u64));
+        assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
+    }
+
+    fn permit_reverts_when_expired(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        let args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(1u64),
+            U256::from(10u64),
+        );
+        let err = logic.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::ExpiredSignature { deadline: U256::from(10u64) })
+        );
+    }
+
+    fn permit_charges_metered_hashing_and_fixed_recovery(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        let args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(500u64),
+            U256::MAX,
+        );
+
+        // `signed_permit` computes the domain separator during setup, so measure deltas.
+        let keccak_before = tok.accounting().keccak_charges.get();
+        let gas_before = tok.accounting().gas_deducted.get();
+
+        logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
+
+        // domain separator (name, version, encoded) + signing digest (struct hash, digest) = 5.
+        assert_eq!(tok.accounting().keccak_charges.get() - keccak_before, 5);
+        // Fixed ECRECOVER-comparable recovery charge, applied exactly once.
+        assert_eq!(tok.accounting().gas_deducted.get() - gas_before, PermitArgs::RECOVER_GAS);
+    }
+
+    fn caught_revert_permit_loop_charges_each_iteration(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let owner = anvil_owner();
+        // Realistic DoS shape: a valid, recoverable signature but an unrelated `owner`, so every
+        // call performs the full EIP-712 hashing and secp256k1 recovery and then reverts
+        // `InvalidSigner` (before the nonce is bumped, so the same args replays each iteration).
+        let mut args = signed_permit(
+            &tok,
+            logic.domain_separator(&tok, CHAIN_ID).unwrap(),
+            owner,
+            BOB,
+            U256::from(1u64),
+            U256::MAX,
+        );
+        args.owner = Address::repeat_byte(0xcc);
+
+        const ITERATIONS: u64 = 8;
+        let keccak_before = tok.accounting().keccak_charges.get();
+        let gas_before = tok.accounting().gas_deducted.get();
+        for _ in 0..ITERATIONS {
+            assert!(logic.permit(&mut tok, CHAIN_ID, U256::ZERO, args.clone()).is_err());
+        }
+
+        // A caught-revert loop no longer runs for free: hashing and recovery metering scale
+        // linearly with the number of calls.
+        assert_eq!(tok.accounting().keccak_charges.get() - keccak_before, 5 * ITERATIONS);
+        assert_eq!(
+            tok.accounting().gas_deducted.get() - gas_before,
+            PermitArgs::RECOVER_GAS * ITERATIONS
         );
     }
 
@@ -459,6 +794,132 @@ mod tests {
         assert_eq!(last_event_sig(&tok), IB20Asset::UIMultiplierUpdated::SIGNATURE_HASH);
     }
 
+    // --- asset: batch mint ---
+
+    fn batch_mint_increases_balances(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
+        // The inner mints enforce the MintReceiver policy even when privileged.
+        logic
+            .batch_mint(
+                &mut tok,
+                ALICE,
+                vec![ALICE, BOB],
+                vec![U256::from(100u64), U256::from(200u64)],
+                false,
+            )
+            .unwrap();
+        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(100u64));
+        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(200u64));
+        assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(300u64));
+    }
+
+    fn batch_mint_rejects_empty(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
+        let err = logic.batch_mint(&mut tok, ALICE, vec![], vec![], false).unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::EmptyBatch {}));
+    }
+
+    fn batch_mint_rejects_length_mismatch(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
+        let err = logic
+            .batch_mint(&mut tok, ALICE, vec![ALICE], vec![U256::ONE, U256::ONE], false)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20Asset::LengthMismatch {
+                leftLen: U256::ONE,
+                rightLen: U256::from(2u64),
+            })
+        );
+    }
+
+    /// PAUSE fires before the role check.
+    fn batch_mint_paused_gets_pause_error(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        logic.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::MINT], true).unwrap();
+        let err = logic
+            .batch_mint(&mut tok, ALICE, vec![ALICE, BOB], vec![U256::ONE], false)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::ContractPaused {
+                feature: IB20::PausableFeature::MINT
+            })
+        );
+    }
+
+    // --- asset: extra metadata ---
+
+    fn update_extra_metadata_roundtrip_and_clear(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        grant(&mut tok, B20TokenRole::Metadata.id(), ADMIN);
+        logic
+            .update_extra_metadata(
+                &mut tok,
+                ADMIN,
+                "category".to_string(),
+                "real-world-asset".to_string(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(logic.extra_metadata(&tok, "category").unwrap(), "real-world-asset");
+        assert_eq!(last_event_sig(&tok), IB20Asset::ExtraMetadataUpdated::SIGNATURE_HASH);
+        // Empty value clears the entry.
+        logic
+            .update_extra_metadata(&mut tok, ADMIN, "category".to_string(), String::new(), false)
+            .unwrap();
+        assert_eq!(logic.extra_metadata(&tok, "category").unwrap(), "");
+    }
+
+    fn update_extra_metadata_rejects_empty_key(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let err = logic
+            .update_extra_metadata(&mut tok, ADMIN, String::new(), "v".to_string(), true)
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMetadataKey {}));
+    }
+
+    // --- asset: announcements ---
+
+    fn begin_announce_marks_id_and_emits(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let id = "2026-Q1-split".to_string();
+        assert!(!logic.is_announcement_id_used(&tok, &id).unwrap());
+        logic
+            .begin_announce(&mut tok, ADMIN, id.clone(), "split".to_string(), String::new(), true)
+            .unwrap();
+        assert!(logic.is_announcement_id_used(&tok, &id).unwrap());
+        assert_eq!(last_event_sig(&tok), IB20Asset::Announcement::SIGNATURE_HASH);
+    }
+
+    fn begin_announce_rejects_reused_id(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        let id = "dup".to_string();
+        tok.accounting_mut().mark_announcement_id_used(&id).unwrap();
+        let err = logic
+            .begin_announce(&mut tok, ADMIN, id.clone(), String::new(), String::new(), true)
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::AnnouncementIdAlreadyUsed { id }));
+    }
+
+    fn end_announce_emits_end_event(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        logic.end_announce(&mut tok, "id".to_string()).unwrap();
+        assert_eq!(last_event_sig(&tok), IB20Asset::EndAnnouncement::SIGNATURE_HASH);
+    }
+
     // --- reads ---
 
     fn decimals_reads_storage(version: AssetVersion) {
@@ -494,6 +955,14 @@ mod tests {
         for id in [[0xde, 0xad, 0xbe, 0xef], [0xff, 0xff, 0xff, 0xff]] {
             assert!(!logic.supports_interface(FixedBytes::new(id)).unwrap());
         }
+    }
+
+    fn paused_features_includes_seize(version: AssetVersion) {
+        let logic = version.implementation();
+        let mut tok = token();
+        logic.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap();
+        let features = logic.paused_features(&tok).unwrap();
+        assert_eq!(features, vec![IB20::PausableFeature::SEIZE]);
     }
 
     // --- access control ---
