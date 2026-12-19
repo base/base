@@ -19,6 +19,7 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
 use base_common_consensus::TxBaseConstants;
+use rayon::prelude::*;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BestTransactions, LocalTransactionConfig, PoolConfig, PoolResult,
@@ -3142,9 +3143,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// The dormant transactions woken and waiting to be made ready, which the owning build offers.
     pub(crate) fn pending_wakes(&self) -> Vec<Arc<ValidPoolTransaction<T>>> {
-        self.dormancy
-            .pending
-            .iter()
+        // A burst can leave hundreds of thousands pending, so they are resolved in parallel.
+        let pending: Vec<TxHash> = self.dormancy.pending.iter().copied().collect();
+        pending
+            .par_iter()
             .filter(|hash| self.dormancy.contains(hash))
             .filter_map(|hash| self.hashes.get(hash).cloned())
             .collect()
