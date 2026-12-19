@@ -2202,6 +2202,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.fee_drop_recheck_lanes.iter().copied()
     }
 
+    /// Returns the lane's anchor nonce and current fee-drop flag when the lane
+    /// is queued-only: no pending transactions and its executable cursor at
+    /// the anchor. Lanes with a pending run or an ahead cursor cannot enter
+    /// the fee-drop index until their cursor moves back and sync refreshes it.
+    pub(crate) fn fee_drop_recheck_candidate(&self, lane_id: &LaneId) -> Option<(u64, bool)> {
+        let lane = self.lanes.get(lane_id)?;
+        (lane.pending_len == 0 && lane.next_nonce == lane.state_nonce)
+            .then_some((lane.state_nonce, lane.fee_drop_recheck_eligible))
+    }
+
     /// Flags whether a fee-blocked standard transaction sits at `lane_id`'s
     /// anchor. Only a lane that is also queued-only enters the fee-drop index.
     pub(crate) fn set_fee_drop_recheck_eligible(&mut self, lane_id: &LaneId, eligible: bool) {

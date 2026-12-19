@@ -2262,20 +2262,28 @@ where
     /// Recomputes whether `lane_id` belongs in the fee-drop recheck index:
     /// its validity lane is queued-only at `cursor.state_nonce`, and the
     /// standard store holds a consecutive run from there whose lowest fee cap
-    /// is below the current pending base fee. Runs under `protocol_admission_lock`.
+    /// is below the fee bound. Runs under `protocol_admission_lock`, and skips
+    /// lanes that currently have pending transactions or an ahead cursor.
     fn refresh_fee_drop_recheck_lane(&self, lane_id: LaneId) {
         if !lane_id.1.is_zero() {
             return;
         }
-        let Some(cursor) = self.validity.pool.read().lane_cursor(&lane_id) else {
+        let candidate = self.validity.pool.read().fee_drop_recheck_candidate(&lane_id);
+        let Some((state_nonce, eligible)) = candidate else {
             return;
         };
-        let sender = lane_id.0;
-        let pending_base_fee = self.protocol_pool.block_info().pending_basefee;
-        let eligible = self
-            .standard_lane_min_fee_cap(sender, cursor.state_nonce)
-            .is_some_and(|min_fee_cap| min_fee_cap < u128::from(pending_base_fee));
-        self.validity.pool.write().set_fee_drop_recheck_eligible(&lane_id, eligible);
+        let fee_bound = self
+            .protocol_pool
+            .block_info()
+            .pending_basefee
+            .max(self.validity_base_fee.load(Ordering::Acquire));
+        let eligible_now = self
+            .standard_lane_min_fee_cap(lane_id.0, state_nonce)
+            .is_some_and(|min_fee_cap| min_fee_cap < u128::from(fee_bound));
+        if eligible_now == eligible {
+            return;
+        }
+        self.validity.pool.write().set_fee_drop_recheck_eligible(&lane_id, eligible_now);
     }
 
     /// The lowest fee cap among the standard store's consecutive transactions
@@ -8186,6 +8194,25 @@ mod tests {
         assert!(is_pending(&pool, standard0));
         assert!(is_pending(&pool, validity1), "the validity successor follows it");
         assert_eq!(best_hashes(&pool), vec![standard0, validity1]);
+    }
+
+    #[tokio::test]
+    async fn fee_drop_promotes_validity_successor_behind_cheap_anchor_and_expensive_successor() {
+        let (pool, client) = build_integration_pool();
+        pool.set_block_info(BlockInfo { pending_basefee: 3_000, ..pool.block_info() });
+        let signer = funded_signer(&client);
+        let standard0 = add(&pool, signed_1559_with_fees(&signer, 0, 2_000, 2_000)).await;
+        let standard1 = add(&pool, signed_1559_with_fees(&signer, 1, 10_000, 10_000)).await;
+        let validity2 = add(&pool, validity_1559(&signer, 2, 10_000)).await;
+        assert!(is_queued(&pool, standard0));
+        assert!(is_queued(&pool, standard1));
+        assert!(is_queued(&pool, validity2));
+
+        pool.set_block_info(BlockInfo { pending_basefee: 100, ..pool.block_info() });
+        assert!(is_pending(&pool, standard0));
+        assert!(is_pending(&pool, standard1));
+        assert!(is_pending(&pool, validity2));
+        assert_eq!(best_hashes(&pool), vec![standard0, standard1, validity2]);
     }
 
     #[tokio::test]
