@@ -1045,7 +1045,10 @@ mod tests {
         index.park(hash, (), predicate.clone());
         index.park(B256::with_last_byte(3), (), predicate);
         let mut account = Account::default();
-        account.storage.insert(U256::ONE, EvmStorageSlot::new(U256::from(10), Default::default()));
+        account.storage.insert(
+            U256::ONE,
+            EvmStorageSlot::new_changed(U256::from(10), U256::from(1), Default::default()),
+        );
         let budget = ValidityBudget::new(Duration::from_secs(60));
         // Account and slot keys plus the bucket's mask charge exhaust a tiny cap.
         assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 2));
