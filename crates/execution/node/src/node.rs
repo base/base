@@ -22,6 +22,7 @@ use base_execution_payload_builder::{
     config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig, ResourceMeteringConfig},
 };
 use base_execution_rpc::{
+    BasePublicPoolApi, PublicPoolEthApiServer,
     config::{BaseEthConfigApiServer, BaseEthConfigHandler},
     eth::BaseEthApiBuilder,
     miner::{BaseMinerExtApi, MinerApiExtServer},
@@ -61,7 +62,7 @@ use reth_node_builder::{
 use reth_node_core::args::{DiscoveryArgs, NetworkArgs as RethNetworkArgs};
 use reth_primitives_traits::{SealedHeader, header::HeaderMut};
 use reth_provider::providers::ProviderFactoryBuilder;
-use reth_rpc_api::{DebugApiServer, eth::RpcTypes};
+use reth_rpc_api::{DebugApiServer, TxPoolApiServer, eth::RpcTypes};
 use reth_rpc_server_types::RethRpcModule;
 use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{
@@ -570,6 +571,18 @@ where
                     container;
 
                 modules.merge_if_module_configured(RethRpcModule::Eth, eth_config.into_rpc())?;
+
+                // Serve the pool-enumerating `eth` and `txpool` methods from the pool's public
+                // view, in place of reth's handlers.
+                let public_pool_api = BasePublicPoolApi::new(registry.eth_api().clone());
+                modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Eth,
+                    PublicPoolEthApiServer::into_rpc(public_pool_api.clone()),
+                )?;
+                modules.add_or_replace_if_module_configured(
+                    RethRpcModule::Txpool,
+                    TxPoolApiServer::into_rpc(public_pool_api),
+                )?;
 
                 debug!(target: "reth::cli", "Installing debug payload witness rpc endpoint");
                 modules.merge_if_module_configured(RethRpcModule::Debug, debug_ext.into_rpc())?;

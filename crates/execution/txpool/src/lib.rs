@@ -87,6 +87,9 @@ pub use parking::{
 mod pool;
 pub use pool::{AccountStateDiff, BaseTransactionPool};
 
+mod public_view;
+pub use public_view::PublicPoolView;
+
 mod state_diff_maintain;
 pub use state_diff_maintain::{
     InvalidationCause, StateDiffInvalidation, maintain_state_diff_invalidation,
