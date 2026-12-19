@@ -374,7 +374,8 @@ impl<C: Clock> BondManager<C> {
         let selector = claim_already_resolved_selector();
         let selector_hex = alloy_primitives::hex::encode(selector);
         let matches_text = |text: &str| {
-            text.contains("ClaimAlreadyResolved") || text.to_ascii_lowercase().contains(&selector_hex)
+            text.contains("ClaimAlreadyResolved")
+                || text.to_ascii_lowercase().contains(&selector_hex)
         };
         match error {
             ChallengeSubmitError::TxManager(TxManagerError::ExecutionReverted { reason, data }) => {
@@ -496,8 +497,10 @@ impl<C: Clock> BondManager<C> {
                     .increment(1);
             }
             Err(e) if Self::is_reverted_error(e) => {
-                ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_REVERTED)
-                    .increment(1);
+                ChallengerMetrics::claim_credit_tx_outcome_total(
+                    ChallengerMetrics::STATUS_REVERTED,
+                )
+                .increment(1);
             }
             Err(_) => {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
@@ -1137,7 +1140,12 @@ mod tests {
                     fixed_clock(1_000),
                     false,
                 );
-                assert!(mgr.try_resolve(addr(0), &*verifier_unresolved, &submitter).await.unwrap().is_none());
+                assert!(
+                    mgr.try_resolve(addr(0), &*verifier_unresolved, &submitter)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
 
                 // 2. Data-less ExecutionReverted when resolved_at > 0 -> already_resolved.
                 let resolved = game_state(claim_addr, Address::ZERO, 1_000, false);
@@ -1146,13 +1154,16 @@ mod tests {
                     reason: Some("execution reverted".into()),
                     data: None,
                 })]);
-                assert!(mgr.try_resolve(addr(0), &*verifier_resolved, &submitter).await.unwrap().is_none());
+                assert!(
+                    mgr.try_resolve(addr(0), &*verifier_resolved, &submitter)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
 
                 // 3. Mined revert while unresolved -> reverted.
-                let (submitter, _) = bond_submitter(vec![Ok(MockTxManager::receipt_with_status(
-                    false,
-                    B256::ZERO,
-                ))]);
+                let (submitter, _) =
+                    bond_submitter(vec![Ok(MockTxManager::receipt_with_status(false, B256::ZERO))]);
                 assert!(mgr.try_resolve(addr(0), &*verifier_unresolved, &submitter).await.is_err());
 
                 // 4. Non-revert tx error -> error.
@@ -1164,8 +1175,16 @@ mod tests {
                     Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
                     Err(TxManagerError::NonceTooLow),
                 ]);
-                assert!(BondManager::<FixedClock>::send_claim_credit(addr(0), "unlock", &submitter).await.is_err());
-                assert!(BondManager::<FixedClock>::send_claim_credit(addr(0), "unlock", &submitter).await.is_err());
+                assert!(
+                    BondManager::<FixedClock>::send_claim_credit(addr(0), "unlock", &submitter)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    BondManager::<FixedClock>::send_claim_credit(addr(0), "unlock", &submitter)
+                        .await
+                        .is_err()
+                );
             });
         });
 
