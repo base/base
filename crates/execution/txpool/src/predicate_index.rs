@@ -1050,8 +1050,9 @@ mod tests {
             EvmStorageSlot::new_changed(U256::from(10), U256::from(1), Default::default()),
         );
         let budget = ValidityBudget::new(Duration::from_secs(60));
-        // Account and slot keys plus the bucket's mask charge exhaust a tiny cap.
-        assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 2));
+        // Account and slot keys plus the overflow group leave one unit for the
+        // threshold mask, so the threshold mask charge exhausts the budget.
+        assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 3));
         let effects = index
             .affected_by_state_with_budget(&EvmState::from_iter([(address, account)]), &budget);
         assert!(effects.affected_transactions.is_empty());
