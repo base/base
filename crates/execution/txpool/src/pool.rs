@@ -2075,8 +2075,8 @@ where
         } else {
             let start = Instant::now();
             let mut snapshot = self.validity.pool.try_read_for(validity_budget.lock_acquire_cap());
-            validity_budget.charge_work(start.elapsed());
             if snapshot.is_none() {
+                validity_budget.charge_work(start.elapsed());
                 let remaining = validity_budget.cutoff().saturating_sub(validity_budget.spent());
                 if !validity_budget.is_exhausted() && !remaining.is_zero() {
                     let retry = Instant::now();
@@ -2218,7 +2218,7 @@ where
         budget: &ValidityBudget,
         missed: &AtomicBool,
     ) -> Vec<WokenLane<T>> {
-        if missed.load(Ordering::Relaxed) || !self.validity.dormant.load(Ordering::Relaxed) {
+        if missed.load(Ordering::Relaxed) {
             return Vec::new();
         }
         let allowance = budget.wake_work_remaining();
@@ -2227,6 +2227,10 @@ where
             return Vec::new();
         }
         let start = Instant::now();
+        if !self.validity.dormant.load(Ordering::Relaxed) {
+            budget.charge_wake_work(start.elapsed());
+            return Vec::new();
+        }
         let deadline = start + allowance;
         let lanes = self.woken_lanes_for_state(build, state, budget, missed, deadline);
         let elapsed = start.elapsed();
