@@ -892,6 +892,9 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     lanes_total: LaneTotals,
     /// Summed size of the nonce-free transactions.
     nonce_free_size: usize,
+    /// Nonce-free transactions with a last valid millisecond, by it, so expiry visits only those
+    /// that expired.
+    nonce_free_expiry: BTreeSet<(u64, B256)>,
 }
 
 /// A lane's pending and queued counts and summed sizes, kept so pool size reads are constant time.
@@ -978,6 +981,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             lane_totals: HashMap::default(),
             lanes_total: LaneTotals::default(),
             nonce_free_size: 0,
+            nonce_free_expiry: BTreeSet::new(),
         }
     }
 
@@ -2300,6 +2304,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         outcome.replaced
     }
 
+    /// The last millisecond a nonce-free transaction is valid at, if it has one.
+    fn last_valid_ms(transaction: &ValidPoolTransaction<T>) -> Option<u64> {
+        transaction.transaction.as_base_tx()?.tx().last_valid_ms()
+    }
+
     /// Puts an admitted nonce-free transaction under `replay_id`, in place of
     /// `replaced`, the one holding it.
     ///
@@ -2320,10 +2329,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.ready_nonce_free.insert(replay_id);
         self.usage.add(&transaction);
         if let Some(existing) = &replaced {
+            if let Some(last_valid) = Self::last_valid_ms(existing) {
+                self.nonce_free_expiry.remove(&(last_valid, replay_id));
+            }
             self.nonce_free_size -= existing.transaction.size();
             self.hashes.remove(existing.hash());
             self.usage.remove(existing);
             self.dormancy.remove(*existing.hash());
+        }
+        if let Some(last_valid) = Self::last_valid_ms(&transaction) {
+            self.nonce_free_expiry.insert((last_valid, replay_id));
         }
         self.sync_nonce_free_classification(replay_id);
         self.sync_ready_nonce_free(replay_id);
@@ -2728,14 +2743,31 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         now_ms: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        // Expired once `now_ms` passes the last valid millisecond.
         let expired: Vec<TxHash> = self
-            .nonce_free
-            .values()
-            .filter_map(|transaction| {
-                let signed = transaction.transaction.as_base_tx()?;
-                signed.tx().is_expired_at(now_ms).then_some(*transaction.hash())
-            })
+            .nonce_free_expiry
+            .range(..(now_ms, B256::ZERO))
+            .filter_map(|(_, replay_id)| self.nonce_free.get(replay_id).map(|tx| *tx.hash()))
             .collect();
+        #[cfg(test)]
+        {
+            let scanned: HashSet<TxHash> = self
+                .nonce_free
+                .values()
+                .filter(|transaction| {
+                    transaction
+                        .transaction
+                        .as_base_tx()
+                        .is_some_and(|signed| signed.tx().is_expired_at(now_ms))
+                })
+                .map(|transaction| *transaction.hash())
+                .collect();
+            assert_eq!(
+                expired.iter().copied().collect::<HashSet<_>>(),
+                scanned,
+                "expiry index drifted"
+            );
+        }
         self.remove_transactions(&expired)
     }
 
@@ -3091,6 +3123,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             && let Some(replay_id) = transaction.transaction.base_tx_replay_id()
         {
             let transaction = self.nonce_free.remove(&replay_id)?;
+            if let Some(last_valid) = Self::last_valid_ms(&transaction) {
+                self.nonce_free_expiry.remove(&(last_valid, replay_id));
+            }
             self.nonce_free_size -= transaction.transaction.size();
             self.ready_nonce_free.swap_remove(&replay_id);
             self.sync_nonce_free_classification(replay_id);
