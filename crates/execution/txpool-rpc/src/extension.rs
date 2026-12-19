@@ -94,10 +94,7 @@ impl BaseNodeExtension for SendRawTransactionValidityExtension {
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
             config
                 .validity_balance
-                .validate_for_node(
-                    ctx.provider().chain_spec().chain().id(),
-                    config.sequencer_url.is_some(),
-                )
+                .validate_for_node(ctx.provider().chain_spec().chain().id())
                 .map_err(|msg| eyre::eyre!(msg))?;
             let transaction_sender = ctx.registry.eth_api().eth_api().tx_batch_sender().clone();
             let mut api = SendRawTransactionValidityApiImpl::with_validity_limits(

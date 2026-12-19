@@ -119,24 +119,14 @@ impl ValidityBalanceConfig {
         Ok(())
     }
 
-    /// Validates the gate against the node it runs on.
+    /// Validates the gate against the chain it runs on.
     ///
-    /// Rejects an active gate on query nodes, which proxy to the sequencer before any local
-    /// check runs, and a USDC-only gate on chains without a known USDC address, which would
-    /// reject every submission.
-    pub fn validate_for_node(
-        &self,
-        chain_id: u64,
-        proxies_to_sequencer: bool,
-    ) -> Result<(), &'static str> {
+    /// Rejects a USDC-only gate on chains without a known USDC address, which would reject
+    /// every submission.
+    pub fn validate_for_node(&self, chain_id: u64) -> Result<(), &'static str> {
         self.validate()?;
         if self.mode == ValidityBalanceMode::Off {
             return Ok(());
-        }
-        if proxies_to_sequencer {
-            return Err(
-                "validity balance gate has no effect on query nodes that proxy to the sequencer; configure it on the sequencer",
-            );
         }
         if self.min_eth_wei.is_none() && Self::usdc_address(chain_id).is_none() {
             return Err(
@@ -261,29 +251,28 @@ mod tests {
     }
 
     #[test]
-    fn node_validation_rejects_invalid_thresholds_query_nodes_and_unknown_chains() {
+    fn node_validation_rejects_invalid_thresholds_and_unknown_chains() {
         let missing_thresholds = ValidityBalanceConfig {
             mode: ValidityBalanceMode::Enforce,
             min_eth_wei: None,
             min_usdc_units: None,
         };
-        assert!(missing_thresholds.validate_for_node(8453, false).is_err());
+        assert!(missing_thresholds.validate_for_node(8453).is_err());
 
         let usdc_only = ValidityBalanceConfig {
             mode: ValidityBalanceMode::Shadow,
             min_eth_wei: None,
             min_usdc_units: Some(U256::from(1)),
         };
-        assert!(usdc_only.validate_for_node(8453, false).is_ok());
-        assert!(usdc_only.validate_for_node(84532, false).is_ok());
-        assert!(usdc_only.validate_for_node(84538453, false).is_err());
-        assert!(usdc_only.validate_for_node(8453, true).is_err());
+        assert!(usdc_only.validate_for_node(8453).is_ok());
+        assert!(usdc_only.validate_for_node(84532).is_ok());
+        assert!(usdc_only.validate_for_node(84538453).is_err());
 
         let with_eth = ValidityBalanceConfig { min_eth_wei: Some(U256::from(1)), ..usdc_only };
-        assert!(with_eth.validate_for_node(84538453, false).is_ok());
+        assert!(with_eth.validate_for_node(84538453).is_ok());
 
         let off = ValidityBalanceConfig { mode: ValidityBalanceMode::Off, ..usdc_only };
-        assert!(off.validate_for_node(84538453, true).is_ok());
+        assert!(off.validate_for_node(84538453).is_ok());
     }
 
     #[test]

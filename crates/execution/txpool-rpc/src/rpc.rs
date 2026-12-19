@@ -583,11 +583,7 @@ where
             .increment(1);
 
         self.validity_balance
-            .check(
-                &self.provider,
-                self.provider.chain_spec().chain().id(),
-                transaction.sender(),
-            )
+            .check(&self.provider, self.provider.chain_spec().chain().id(), transaction.sender())
             .map_err(|error| {
                 let data = error.rejection_label();
                 let code = if data.is_some() {
