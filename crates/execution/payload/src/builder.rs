@@ -21,9 +21,8 @@ use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 use base_execution_txpool::{
-    BasePooledTx, Classification, DormancyAdvance, DormancyBuild, GuardMetrics,
-    ParkableTransactionPool, PoolStore, PredicateContext, UnixMillis,
-    estimated_da_size::DataAvailabilitySized,
+    BasePooledTx, DormancyAdvance, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
+    PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -1361,8 +1360,10 @@ where
                 continue;
             }
 
-            // A classified candidate needs no evaluation unless the block wrote something its
-            // conditions read, so it neither spends nor waits for the evaluation budget.
+            // A candidate the pool classified as satisfying its conditions on this build's parent
+            // needs no evaluation: the pool clears the classification of any transaction a write
+            // of this block, before selection or by a commit, may fail. So it neither spends nor
+            // waits for the evaluation budget.
             let classified = has_validity_predicates
                 && classification_generation.is_some_and(|generation| {
                     tx.validity_classification().is_some_and(|marker| {
@@ -1370,11 +1371,11 @@ where
                         since != 0 && since <= generation
                     })
                 })
-                && builder.evm_mut().db_mut().transition_state.as_ref().is_some_and(
-                    |transitions| {
-                        !Classification::written_in(tx.validity_conditions(), transitions)
-                    },
-                );
+                && tx
+                    .validity_conditions()
+                    .block()
+                    .first_unsatisfied(U256::from(block_number))
+                    .is_none();
             if classified {
                 evaluation_counters.increment(ValidityEvaluationOutcome::Classified, 1);
             }
@@ -2451,6 +2452,8 @@ mod tests {
         invalid: Arc<Mutex<Vec<(Address, u64)>>>,
         /// Reports a dormancy wake for every commit that writes this account.
         wake_on: Option<Address>,
+        /// Clears the classification of every candidate once a commit writes this account.
+        clear_on: Option<Address>,
     }
 
     impl TestParkableTransactions {
@@ -2470,12 +2473,19 @@ mod tests {
                 current: None,
                 invalid,
                 wake_on: None,
+                clear_on: None,
             }
         }
 
         /// Reports a dormancy wake for every commit that writes `account`.
         fn with_wake_on(mut self, account: Option<Address>) -> Self {
             self.wake_on = account;
+            self
+        }
+
+        /// Clears every candidate's classification once a commit writes `account`.
+        fn with_classification_cleared_on(mut self, account: Address) -> Self {
+            self.clear_on = Some(account);
             self
         }
     }
@@ -2522,6 +2532,15 @@ mod tests {
         }
 
         fn wake_by_state(&mut self, state: &EvmState) -> bool {
+            // As the pool does, a write to the watched account clears the classification of the
+            // transactions that read it.
+            if self.clear_on.is_some_and(|account| state.contains_key(&account)) {
+                for candidate in self.queued.iter().chain(&self.ready) {
+                    if let Some(marker) = candidate.transaction.validity_classification() {
+                        marker.set_eligible_since(0);
+                    }
+                }
+            }
             self.wake_on.is_some_and(|account| state.contains_key(&account))
         }
     }
@@ -3283,9 +3302,9 @@ mod tests {
     }
 
     /// A transaction the pool classified as satisfying its conditions on the build's parent is
-    /// taken without evaluating them, unless the block wrote a location they read before it was
-    /// reached; then it is evaluated on the block's state, where the earlier transfer has funded
-    /// the watched account and the condition fails.
+    /// taken without evaluating them, unless a commit before it wrote a location they read, which
+    /// clears the classification; then it is evaluated on the block's state, where the earlier
+    /// transfer has funded the watched account and the condition fails.
     #[rstest::rstest]
     #[case::unwritten(Address::repeat_byte(0x63), true, "classified")]
     #[case::written_earlier_in_the_block(Address::repeat_byte(0x62), false, "not_satisfied")]
@@ -3319,15 +3338,17 @@ mod tests {
         let handle = recorder.handle();
 
         let outcome = metrics::with_local_recorder(&recorder, || {
-            Builder::new(move |_, _| TestParkableTransactions::new(transactions))
-                .with_dormancy(|_, _, _| Some(DormancyBuild::new(1, 1, |_| {})))
-                .build(
-                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
-                    &provider,
-                    Some(state_root_handle()),
-                    pool_payload_context(DENIM_TIMESTAMP),
-                )
-                .expect("payload must build")
+            Builder::new(move |_, _| {
+                TestParkableTransactions::new(transactions).with_classification_cleared_on(watched)
+            })
+            .with_dormancy(|_, _, _| Some(DormancyBuild::new(1, 1, |_| {})))
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                pool_payload_context(DENIM_TIMESTAMP),
+            )
+            .expect("payload must build")
         });
 
         let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome

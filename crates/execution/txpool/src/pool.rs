@@ -226,7 +226,6 @@ pub struct BaseTransactionPool<
 /// `TwoDNoncePool::clear_eligibility_by_commit`.
 #[derive(Debug, Default)]
 struct BuildStale {
-    seen: alloy_primitives::map::HashSet<crate::ValidityPredicateKey>,
     cleared: Vec<(TxHash, u64)>,
 }
 
@@ -2772,9 +2771,8 @@ where
                 pending,
                 wake: Box::new(move |state: &EvmState| {
                     let validity = wake_pool.validity.pool.read();
-                    let mut stale = wake_pool.build_stale.lock();
-                    let BuildStale { seen, cleared } = &mut *stale;
-                    cleared.extend(validity.clear_eligibility_by_commit(build, state, seen));
+                    let cleared = validity.clear_eligibility_by_commit(build, state);
+                    wake_pool.build_stale.lock().cleared.extend(cleared);
                     validity.woken_by_commit(build, state)
                 }) as DormancyWake<T>,
                 run: Box::new(move |root: &Arc<ValidPoolTransaction<T>>| run_pool.woken_run(root))
@@ -2800,9 +2798,9 @@ where
         if pre_selection.is_some() {
             self.await_dormancy_tip(parent);
         }
-        let (build, generation) =
+        let (build, generation, cleared) =
             self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
-        *self.build_stale.lock() = BuildStale::default();
+        *self.build_stale.lock() = BuildStale { cleared };
         let (pool, sealing) = (Arc::clone(&self.validity.pool), Arc::clone(&self.sealing));
         let stale = Arc::clone(&self.build_stale);
         Some(DormancyBuild::new(build, generation, move |sealed| match sealed {
@@ -2967,6 +2965,17 @@ where
         // A build owning the dormancy index reads the validity pool on every commit, so the
         // classifier takes its write lock only between builds, and in short holds.
         let mut drained = 0;
+        for _ in 0..VALIDITY_WAKE_BATCH / VALIDITY_WRITE_CHUNK {
+            let mut validity = validity.write();
+            if validity.is_building() {
+                break;
+            }
+            let settled = validity.settle_demotions(VALIDITY_WRITE_CHUNK);
+            drained += settled;
+            if settled < VALIDITY_WRITE_CHUNK {
+                break;
+            }
+        }
         for _ in 0..VALIDITY_WAKE_BATCH / VALIDITY_WRITE_CHUNK {
             let taken = validity.write().drain_pending_wakes(VALIDITY_WRITE_CHUNK);
             drained += taken;

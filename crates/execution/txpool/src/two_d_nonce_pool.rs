@@ -32,8 +32,8 @@ use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     AccountWrite, BasePooledTx, BestTransactionPriority, Classification, DormancyAdvance,
-    SealedBuild, UnifiedTipPriority, ValidityConditions, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate, ValidityPredicateEvaluation, ValidityPredicateKey,
+    SealedBuild, UnifiedTipPriority, ValidityPoolFullReason, ValidityPoolMetrics,
+    ValidityPredicate, ValidityPredicateEvaluation,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
     ready_index::{ReadyId, ReadyIndex, ReadyIndexBest, ReadyRun},
@@ -900,6 +900,11 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// that expired.
     nonce_free_expiry: BTreeSet<(u64, B256)>,
 }
+
+/// What [`TwoDNoncePool::begin_build`] hands the owning build: its id, the classification
+/// generation of the tip it starts on, and the eligibility the writes before selection cleared,
+/// with the generation each was eligible from.
+pub(crate) type BuildStart = (u64, u64, Vec<(TxHash, u64)>);
 
 /// A lane's pending and queued counts and summed sizes, kept so pool size reads are constant time.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1860,16 +1865,39 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Demotes eligible `hashes` back to unknown after a tip move may have changed them.
     fn demote(&mut self, hashes: Vec<TxHash>) {
+        // Only the cheap part happens here, so a tip move that affects hundreds of thousands
+        // stays short: each is dropped from the eligible set and its marker cleared, which every
+        // later build and snapshot sees. Its watcher entries, ready index placement and queueing
+        // are settled by the classifier in bounded batches.
+        let Some(classification) = self.classification.as_mut() else { return };
         for hash in hashes {
-            let Some(transaction) = self.classified(&hash).cloned() else {
-                if let Some(classification) = self.classification.as_mut() {
-                    classification.forget(hash, ValidityConditions::empty());
-                }
-                continue;
-            };
-            self.forget_classification(&transaction);
-            self.track_classification(&transaction);
+            if classification.demote(hash)
+                && let Some(marker) =
+                    self.hashes.get(&hash).and_then(|tx| tx.transaction.validity_classification())
+            {
+                marker.set_eligible_since(0);
+            }
         }
+    }
+
+    /// Settles up to `max` demotions: removes their watcher entries, moves them to the ready
+    /// index's unclassified maps and queues them for the classifier. Returns how many it took.
+    pub(crate) fn settle_demotions(&mut self, max: usize) -> usize {
+        let Some(classification) = self.classification.as_mut() else { return 0 };
+        let batch = classification.unsettled(max);
+        let count = batch.len();
+        for (hash, flip) in batch {
+            let Some(transaction) = self.classified(&hash).cloned() else { continue };
+            let conditions = transaction.transaction.validity_conditions();
+            let queued = self
+                .classification
+                .as_mut()
+                .is_some_and(|classification| classification.settle(hash, conditions, flip));
+            if queued {
+                self.sync_ready_of(&transaction);
+            }
+        }
+        count
     }
 
     /// Records a tip move that changed `writes` for classification, moving the next build's
@@ -2926,7 +2954,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<BuildStart> {
         if self.dormancy.owner.is_some() {
             return None;
         }
@@ -2945,7 +2973,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.height = block_number;
         self.dormancy.build_parent = Some(parent);
         let generation = self.classification.as_ref().map_or(0, Classification::generation);
-        Some((self.dormancy.builds, generation))
+        // The writes made before selection may fail eligible transactions too.
+        let cleared = match (pre_selection.filter(|_| on_tip), self.classification.as_ref()) {
+            (Some(transitions), Some(classification)) => {
+                self.clear_eligibility(classification.affected_by_transitions(transitions))
+            }
+            _ => Vec::new(),
+        };
+        Some((self.dormancy.builds, generation, cleared))
     }
 
     /// Whether a build on `parent` can keep the dormancy index: `parent` is its tip, or there is no
@@ -3097,23 +3132,27 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             .collect()
     }
 
-    /// Clears the eligibility of the eligible transactions watching a location a commit of build
-    /// `build` wrote, for the locations not in `seen`, and returns each with the generation it was
-    /// eligible from. The build then treats them as unclassified, and once it evaluates no more
-    /// predicates, leaves them out without visiting each. Only the markers change, through their
-    /// atomics; [`Self::restore_eligibility`] restores those the next tip still holds eligible.
+    /// Clears the eligibility of the eligible transactions a commit of build `build` that wrote
+    /// `state` may fail, and returns each with the generation it was eligible from. The build
+    /// then treats them as unclassified, and once it evaluates no more predicates, leaves them
+    /// out without visiting each. Only the markers change, through their atomics;
+    /// [`Self::restore_eligibility`] restores those the next tip still holds eligible.
     pub(crate) fn clear_eligibility_by_commit(
         &self,
         build: u64,
         state: &EvmState,
-        seen: &mut alloy_primitives::map::HashSet<ValidityPredicateKey>,
     ) -> Vec<(TxHash, u64)> {
         let Some(classification) = self.classification.as_ref() else { return Vec::new() };
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        classification
-            .watchers_of_commit(state, seen)
+        self.clear_eligibility(classification.affected_by_commit(state))
+    }
+
+    /// Clears the eligibility markers of `hashes`, returning those it cleared with the generation
+    /// each was eligible from.
+    fn clear_eligibility(&self, hashes: Vec<TxHash>) -> Vec<(TxHash, u64)> {
+        hashes
             .into_iter()
             .filter_map(|hash| {
                 let marker = self.hashes.get(&hash)?.transaction.validity_classification()?;
