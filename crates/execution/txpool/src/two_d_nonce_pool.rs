@@ -31,8 +31,8 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    AccountWrite, BasePooledTx, BestTransactionPriority, Classification, DormancyAdvance,
-    PARALLEL_OFFER_MIN, SealedBuild, UnifiedTipPriority, ValidityPoolFullReason,
+    AccountWrite, BasePooledTx, BestTransactionPriority, BuildParks, Classification,
+    DormancyAdvance, PARALLEL_OFFER_MIN, SealedBuild, UnifiedTipPriority, ValidityPoolFullReason,
     ValidityPoolMetrics, ValidityPredicate, ValidityPredicateEvaluation,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
@@ -3053,16 +3053,18 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         true
     }
 
-    /// Ends build `build`, which sealed `block_hash`: the block becomes the
-    /// tip, and each of `parked` that is still pooled with the predicate it
-    /// failed, as a nonce-free transaction or the root of a lane anchored at
-    /// canonical state, becomes dormant. What the build carried is discarded
-    /// first when the index lost its tip mid-build. Ignored unless `build`
-    /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, sealed: SealedBuild) {
+    /// Ends build `build`, which sealed `block_hash`: the block becomes the tip, and the build's
+    /// parks are returned with it for [`Self::park_sealed`], which a close build may have tens of
+    /// thousands of. What the build carried is discarded first when the index lost its tip
+    /// mid-build, and then nothing is returned. Ignored unless `build` owns the index.
+    pub(crate) fn seal_build(
+        &mut self,
+        build: u64,
+        sealed: SealedBuild,
+    ) -> Option<(B256, BuildParks)> {
         let SealedBuild { block_hash, parked, writes, next_base_fee } = sealed;
         if self.dormancy.owner != Some(build) {
-            return;
+            return None;
         }
         self.dormancy.owner = None;
         let parent = self.dormancy.build_parent.take();
@@ -3071,7 +3073,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             // failed on a block that is not the tip, so they stay ready.
             Some(tip) if Some(tip.hash) != parent => {
                 ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
-                return;
+                return None;
             }
             Some(_) => {}
             None => self.discard_dormancy(),
@@ -3084,7 +3086,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         self.next_base_fee = next_base_fee.map(|base_fee| (block_hash, base_fee));
         self.classify_tip_move(&writes, old_height, self.dormancy.height + 1);
-        for (hash, predicate) in parked {
+        Some((block_hash, parked))
+    }
+
+    /// Makes dormant each of `parks`, which the build that sealed tip `tip` left, that is still
+    /// pooled with the predicate it failed, as a nonce-free transaction or the root of a lane
+    /// anchored at canonical state. Ignored once the tip moved past `tip`.
+    pub(crate) fn park_sealed(&mut self, tip: B256, parks: BuildParks) {
+        if self.dormancy_tip_hash() != Some(tip) {
+            return;
+        }
+        for (hash, predicate) in parks {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
             let height = self.dormancy.height;
             self.dormancy.park(hash, slot, predicate, height);

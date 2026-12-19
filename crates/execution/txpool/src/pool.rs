@@ -2863,10 +2863,19 @@ where
                 let cleared = std::mem::take(&mut stale.lock().cleared);
                 let applied =
                     std::thread::Builder::new().name("validity-seal".into()).spawn(move || {
-                        let mut validity = seal.write();
-                        validity.seal_build(build, sealed);
-                        validity.restore_eligibility(cleared);
-                        drop(validity);
+                        let sealed = seal.write().seal_build(build, sealed);
+                        // A build that closed a gate parks what it found failing, which can be
+                        // tens of thousands: they are made dormant in chunks, so readers of the
+                        // pool wait for one chunk at a time. No build starts until the seal is done.
+                        if let Some((tip, mut parks)) = sealed {
+                            while !parks.is_empty() {
+                                let rest =
+                                    parks.split_off(parks.len().min(VALIDITY_WRITE_CHUNK * 16));
+                                seal.write().park_sealed(tip, parks);
+                                parks = rest;
+                            }
+                        }
+                        seal.write().restore_eligibility(cleared);
                         done.store(false, AtomicOrdering::Release);
                     });
                 if let Err(error) = applied {
