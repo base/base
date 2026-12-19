@@ -37,6 +37,7 @@ pub(in crate::actors::sequencer) fn test_actor() -> SequencerActor<
             origin_selector: MockOriginSelector::new(),
             recovery_mode: recovery_mode.clone(),
             rollup_config: Arc::clone(&rollup_config),
+            pending_l1_origin_reset: None,
         },
         cancellation_token: CancellationToken::new(),
         conductor: None,
