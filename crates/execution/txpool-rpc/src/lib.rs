@@ -19,5 +19,6 @@ mod extension;
 pub use extension::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
     SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
-    TxPoolRpcExtension, ValidityBalanceConfig, ValidityBalanceMode, ValiditySignatureMode,
+    TxPoolRpcExtension, ValidityBalanceConfig, ValidityBalanceDelegation, ValidityBalanceMode,
+    ValiditySignatureMode,
 };

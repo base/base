@@ -253,8 +253,42 @@ nodes enforce the gate; query nodes proxy requests unchanged, and startup
 validation rejects active balance-gate flags on non-forwarding nodes or
 USDC-only configs on chains without a known USDC address.
 
-`txpool.validity_balance.accepted{mode,asset}`,
-`txpool.validity_balance.rejected{mode,reason}`, and
+#### Funding-EOA balance delegation
+
+A searcher who holds funds in one EOA and submits from multiple worker EOAs may
+attach an optional offline `balance_delegation` object to the RPC options:
+
+```json
+{
+  "validity": [...],
+  "balance_delegation": {
+    "funder": "0x...",
+    "valid_until": 1798000000,
+    "signature": { "r": "0x...", "s": "0x...", "yParity": "0x0" }
+  }
+}
+```
+
+The funding EOA signs the EIP-712 digest from
+`ValidityBalanceDelegation::signing_hash` under the shared domain
+`{ name: "Base Transaction Validity", version: "1", chainId }` where `chainId`
+is the node's chain ID (no verifying contract):
+
+```text
+ValidityBalanceDelegation(address sender,uint64 validUntil)
+```
+
+`valid_until` is an inclusive Unix timestamp in seconds and must be at least the
+latest block's timestamp and at most 30 days (`MAX_BALANCE_DELEGATION_SECS`)
+past the latest block's timestamp; callers signing against wall-clock time
+should leave a small margin below 30 days. A single funder may vouch for any
+number of worker senders. High-s signatures are rejected, and the recovered
+signer must match `funder`. Deploy upgraded sequencers before clients start
+sending `balance_delegation`, because older nodes reject unknown fields in
+`SendRawTransactionValidityOptions`.
+
+`txpool.validity_balance.accepted{mode,source,asset}`,
+`txpool.validity_balance.rejected{mode,source,reason}`, and
 `txpool.validity_balance.state_read_failed{mode}` record low-cardinality
 counters for `shadow` and `enforce` modes. RPC rejections carry the stable
 reason label in `data`.

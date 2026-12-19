@@ -39,6 +39,7 @@ pub use validity_signature_mode::ValiditySignatureMode;
 mod validity_signing;
 pub use validity_signing::{
     ValidityAuthorization as Eip712ValidityAuthorization,
+    ValidityBalanceDelegation as Eip712ValidityBalanceDelegation,
     ValidityPredicate as Eip712ValidityPredicate,
 };
 
@@ -47,8 +48,9 @@ pub use validity_authorization::{ValidityAuthorization, ValidityAuthorizationErr
 
 mod validity_balance;
 pub use validity_balance::{
-    BASE_MAINNET_USDC_ADDRESS, BASE_SEPOLIA_USDC_ADDRESS, USDC_BALANCE_SLOT, USDC_BLACKLIST_BIT,
-    ValidityBalanceConfig, ValidityBalanceError, ValidityBalanceMode,
+    BASE_MAINNET_USDC_ADDRESS, BASE_SEPOLIA_USDC_ADDRESS, MAX_BALANCE_DELEGATION_SECS,
+    USDC_BALANCE_SLOT, USDC_BLACKLIST_BIT, ValidityBalanceConfig, ValidityBalanceDelegation,
+    ValidityBalanceError, ValidityBalanceMode,
 };
 
 mod validity;

@@ -254,6 +254,7 @@ async fn test_send_raw_transaction_validity_accepted() -> eyre::Result<()> {
                         },
                     ],
                     validity_signature: None,
+                    balance_delegation: None,
                 },
             ),
         )
@@ -280,6 +281,7 @@ async fn test_send_raw_transaction_validity_enforces_configured_limit() -> eyre:
                 SendRawTransactionValidityOptions {
                     validity: vec![predicate; 2],
                     validity_signature: None,
+                    balance_delegation: None,
                 },
             ),
         )
@@ -365,7 +367,11 @@ async fn signed_predicates_at_both_builder_endpoints(
         };
         client.request::<_, ()>("base_insertValidatedTransaction", (tx,)).await
     } else {
-        let options = SendRawTransactionValidityOptions { validity, validity_signature: signature };
+        let options = SendRawTransactionValidityOptions {
+            validity,
+            validity_signature: signature,
+            balance_delegation: None,
+        };
         client
             .request::<_, TxHash>("base_sendRawTransactionValidity", (raw, options))
             .await

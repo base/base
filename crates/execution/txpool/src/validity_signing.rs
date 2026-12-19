@@ -1,4 +1,4 @@
-//! Wallet-facing EIP-712 types for validity predicate authorization.
+//! Wallet-facing EIP-712 types for validity predicate authorization and balance delegation.
 
 use alloy_sol_types::sol;
 
@@ -27,5 +27,14 @@ sol! {
         bytes32 transactionHash;
         /// Predicates sorted by their EIP-712 struct hashes, retaining duplicates.
         ValidityPredicate[] validity;
+    }
+
+    /// EIP-712 message authorizing `sender` to use the signer's balance for validity checks.
+    #[derive(Debug)]
+    struct ValidityBalanceDelegation {
+        /// Transaction sender authorized to submit validity transactions under the signer's balance.
+        address sender;
+        /// Inclusive Unix timestamp (seconds) through which the delegation remains valid.
+        uint64 validUntil;
     }
 }

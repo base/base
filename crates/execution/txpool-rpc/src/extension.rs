@@ -3,7 +3,7 @@
 use base_execution_rpc::SequencerClient;
 pub use base_execution_txpool::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, ValidityBalanceConfig,
-    ValidityBalanceMode, ValiditySignatureMode,
+    ValidityBalanceDelegation, ValidityBalanceMode, ValiditySignatureMode,
 };
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
@@ -60,7 +60,7 @@ pub struct SendRawTransactionValidityConfig {
     /// Explain pool-full (`-32003`) rejections in the error (default: off). Enable it only on
     /// nodes that do not build blocks: writers of the validity pool wait for the explanation.
     pub pool_full_diagnosis: bool,
-    /// Minimum ETH/USDC balance gate policy at raw ingress (default: off).
+    /// Minimum ETH/USDC balance gate and delegation policy at raw ingress (default: off).
     pub validity_balance: ValidityBalanceConfig,
     /// Upstream sequencer RPC for query nodes that proxy rather than build transactions.
     pub sequencer_url: Option<String>,

@@ -168,11 +168,21 @@ base_metrics::define_metrics! {
     struct = ValidityBalanceMetrics,
     #[describe("Validity submissions that passed the minimum ETH/USDC balance check at ingress")]
     #[label(name = "mode", default = ["shadow", "enforce"])]
+    #[label(name = "source", default = ["sender", "delegated"])]
     #[label(name = "asset", default = ["eth", "usdc"])]
     accepted: counter,
-    #[describe("Validity submissions that failed the minimum balance check at ingress")]
+    #[describe("Validity submissions that failed the minimum balance or delegation check at ingress")]
     #[label(name = "mode", default = ["shadow", "enforce"])]
-    #[label(name = "reason", default = ["insufficient_balance"])]
+    #[label(name = "source", default = ["sender", "delegated"])]
+    #[label(
+        name = "reason",
+        default = [
+            "delegation_expired",
+            "delegation_too_long",
+            "invalid_delegation",
+            "insufficient_balance"
+        ]
+    )]
     rejected: counter,
     #[describe("Validity balance checks that could not read local state; admitted in shadow mode")]
     #[label(name = "mode", default = ["shadow", "enforce"])]

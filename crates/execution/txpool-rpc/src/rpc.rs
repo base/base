@@ -11,8 +11,8 @@ use base_common_genesis::RollupConfig;
 use base_execution_rpc::SequencerClient;
 use base_execution_txpool::{
     BasePooledTransaction, DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    TransactionValidity, ValidityAuthorization, ValidityBalanceConfig, ValidityPoolFullReason,
-    ValidityPredicate, ValiditySignatureMetrics, ValiditySignatureMode,
+    TransactionValidity, ValidityAuthorization, ValidityBalanceConfig, ValidityBalanceDelegation,
+    ValidityPoolFullReason, ValidityPredicate, ValiditySignatureMetrics, ValiditySignatureMode,
     deserialize_bounded_predicates,
 };
 use base_observability_events::{
@@ -80,7 +80,7 @@ pub struct TransactionStatusResponse {
 /// aborts once the batch exceeds [`DEFAULT_MAX_VALIDITY_PREDICATES`], capping the
 /// allocation before the count is enforced by
 /// [`ValidityPredicate::validate_batch`].
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SendRawTransactionValidityOptions {
     /// Experimental predicates transported to builders alongside the transaction.
@@ -89,6 +89,9 @@ pub struct SendRawTransactionValidityOptions {
     /// EIP-712 signature authorizing these predicates for the signed transaction hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validity_signature: Option<Signature>,
+    /// Optional offline EIP-712 proof that a single funding EOA vouches for this sender's balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_delegation: Option<ValidityBalanceDelegation>,
 }
 
 /// RPC API for transaction status
@@ -583,7 +586,13 @@ where
             .increment(1);
 
         self.validity_balance
-            .check(&self.provider, self.provider.chain_spec().chain().id(), transaction.sender())
+            .check(
+                &self.provider,
+                self.provider.chain_spec().chain().id(),
+                transaction.sender(),
+                options.balance_delegation.as_ref(),
+                latest.map_or(0, |(_, timestamp)| timestamp),
+            )
             .map_err(|error| {
                 let data = error.rejection_label();
                 let code = if data.is_some() {
@@ -949,6 +958,7 @@ mod tests {
                     },
                 ],
                 validity_signature: None,
+                balance_delegation: None,
             },
         )
     }
@@ -1227,7 +1237,7 @@ mod tests {
         let rpc = validity_rpc(pre_everest_provider());
         let options = SendRawTransactionValidityOptions {
             validity: all_predicate_variants(),
-            validity_signature: None,
+            ..Default::default()
         };
 
         // Captures are shared across parallel tests; identify this transaction from its
@@ -1258,7 +1268,7 @@ mod tests {
         let raw = Bytes::from_static(&[0x02]);
         let options = SendRawTransactionValidityOptions {
             validity: all_predicate_variants(),
-            validity_signature: None,
+            ..Default::default()
         };
         let expected_hash = TxHash::repeat_byte(0x42);
         let mock = sequencer.mock(|when, then| {
@@ -1289,8 +1299,7 @@ mod tests {
     async fn proxy_preserves_sequencer_rejection() {
         let sequencer = MockServer::start();
         let raw = Bytes::from_static(&[0x02]);
-        let options =
-            SendRawTransactionValidityOptions { validity: vec![], validity_signature: None };
+        let options = SendRawTransactionValidityOptions::default();
         let mock = sequencer.mock(|when, then| {
             when.method(POST).path("/").json_body(json!({
                 "jsonrpc": "2.0", "id": 0, "method": "base_sendRawTransactionValidity",
@@ -1333,7 +1342,7 @@ mod tests {
         );
         let options = SendRawTransactionValidityOptions {
             validity: all_predicate_variants(),
-            validity_signature: None,
+            ..Default::default()
         };
 
         let error = rpc
@@ -1356,7 +1365,7 @@ mod tests {
         let rpc = validity_rpc(pre_everest_provider());
         let options = SendRawTransactionValidityOptions {
             validity: all_predicate_variants(),
-            validity_signature: None,
+            ..Default::default()
         };
 
         let error = rpc
@@ -1632,12 +1641,13 @@ mod tests {
             },
         );
         let rpc = validity_rpc(provider);
-        let mut options =
-            SendRawTransactionValidityOptions { validity: vec![], validity_signature: None };
-        options.validity = vec![ValidityPredicate::BlockNumber {
-            op: base_execution_txpool::ValidityOperator::Equal,
-            value: U256::from(101),
-        }];
+        let options = SendRawTransactionValidityOptions {
+            validity: vec![ValidityPredicate::BlockNumber {
+                op: base_execution_txpool::ValidityOperator::Equal,
+                value: U256::from(101),
+            }],
+            ..Default::default()
+        };
 
         let error = rpc
             .send_raw_transaction_validity(raw, options)
@@ -2291,19 +2301,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn balance_gate_enforces_eth_and_usdc_thresholds() {
+    async fn balance_gate_enforces_eth_usdc_and_single_eoa_delegation() {
         let min_eth = U256::from(3_000_000_000_000_000_000u128);
         let min_usdc = U256::from(5_000_000_000u64);
         let provider = everest_provider();
         let eth_sender = PrivateKeySigner::random();
-        let usdc_sender = PrivateKeySigner::random();
-        let unfunded_sender = PrivateKeySigner::random();
+        let usdc_funder = PrivateKeySigner::random();
+        let unfunded_worker = PrivateKeySigner::random();
 
         provider.add_account(eth_sender.address(), ExtendedAccount::new(0, min_eth));
-        let usdc_slot = ValidityBalanceConfig::usdc_balance_storage_key(usdc_sender.address());
+        let funder_usdc_slot =
+            ValidityBalanceConfig::usdc_balance_storage_key(usdc_funder.address());
         provider.add_account(
             BASE_MAINNET_USDC_ADDRESS,
-            ExtendedAccount::new(0, U256::ZERO).extend_storage([(usdc_slot, min_usdc)]),
+            ExtendedAccount::new(0, U256::ZERO).extend_storage([(funder_usdc_slot, min_usdc)]),
         );
 
         let config = ValidityBalanceConfig {
@@ -2312,11 +2323,11 @@ mod tests {
             min_usdc_units: Some(min_usdc),
         };
 
-        // 1. Unfunded sender is rejected with insufficient_balance.
+        // 1. Unfunded worker without delegation is rejected with insufficient_balance.
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let rpc = SendRawTransactionValidityApiImpl::new(provider.clone(), sender)
             .with_validity_balance_config(config);
-        let (raw, options) = validity_request(signed_eip1559(&unfunded_sender, 0, 1));
+        let (raw, options) = validity_request(signed_eip1559(&unfunded_worker, 0, 1));
         let error = rpc.send_raw_transaction_validity(raw, options).await.unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
         assert_eq!(
@@ -2325,7 +2336,7 @@ mod tests {
         );
         assert!(matches!(receiver.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
 
-        // 2. Funded ETH sender passes and reaches the pool channel.
+        // 2. Funded ETH sender passes without delegation and reaches the pool channel.
         let (raw, options) = validity_request(signed_eip1559(&eth_sender, 0, 1));
         let response = rpc.send_raw_transaction_validity(raw, options);
         tokio::pin!(response);
@@ -2335,24 +2346,32 @@ mod tests {
         };
         drop(queued);
 
-        // 3. Funded USDC sender passes and reaches the pool channel.
-        let (raw, options) = validity_request(signed_eip1559(&usdc_sender, 0, 1));
+        // 3. Unfunded worker passes with offline EIP-712 delegation from the USDC-funded single EOA.
+        let digest =
+            ValidityBalanceDelegation::signing_hash(8453, unfunded_worker.address(), 3_600);
+        let delegation = ValidityBalanceDelegation {
+            funder: usdc_funder.address(),
+            valid_until: 3_600,
+            signature: usdc_funder.sign_hash_sync(&digest).unwrap(),
+        };
+        let (raw, mut options) = validity_request(signed_eip1559(&unfunded_worker, 0, 1));
+        options.balance_delegation = Some(delegation);
         let response = rpc.send_raw_transaction_validity(raw, options);
         tokio::pin!(response);
         let queued = tokio::select! {
-            result = &mut response => panic!("funded USDC sender failed before pool submit: {result:?}"),
-            request = receiver.recv() => request.expect("funded USDC sender should reach pool"),
+            result = &mut response => panic!("delegated worker failed before pool submit: {result:?}"),
+            request = receiver.recv() => request.expect("delegated worker should reach pool"),
         };
         drop(queued);
 
-        // 4. Shadow mode admits unfunded sender without rejecting.
+        // 4. Shadow mode admits unfunded worker without rejecting.
         let (shadow_sender, mut shadow_receiver) = tokio::sync::mpsc::unbounded_channel();
         let shadow_rpc = SendRawTransactionValidityApiImpl::new(provider, shadow_sender)
             .with_validity_balance_config(ValidityBalanceConfig {
                 mode: ValidityBalanceMode::Shadow,
                 ..config
             });
-        let (raw, options) = validity_request(signed_eip1559(&unfunded_sender, 1, 1));
+        let (raw, options) = validity_request(signed_eip1559(&unfunded_worker, 1, 1));
         let response = shadow_rpc.send_raw_transaction_validity(raw, options);
         tokio::pin!(response);
         let queued = tokio::select! {
@@ -2360,5 +2379,51 @@ mod tests {
             request = shadow_receiver.recv() => request.expect("shadow mode should admit to pool"),
         };
         drop(queued);
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_balance_delegation_unchanged() {
+        let sequencer = MockServer::start();
+        let funder = PrivateKeySigner::random();
+        let worker = PrivateKeySigner::random();
+        let raw = signed_eip1559(&worker, 0, 1);
+        let digest = ValidityBalanceDelegation::signing_hash(8453, worker.address(), 3_600);
+        let signature = funder.sign_hash_sync(&digest).unwrap();
+        let (_, mut options) = validity_request(raw.clone());
+        options.balance_delegation = Some(ValidityBalanceDelegation {
+            funder: funder.address(),
+            valid_until: 3_600,
+            signature,
+        });
+        let expected_hash = TxHash::repeat_byte(0x55);
+        let mock = sequencer.mock(|when, then| {
+            when.method(POST).path("/").json_body(json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "base_sendRawTransactionValidity",
+                "params": [
+                    raw,
+                    {
+                        "validity": options.validity,
+                        "balance_delegation": {
+                            "funder": funder.address(),
+                            "valid_until": 3_600,
+                            "signature": signature,
+                        },
+                    }
+                ],
+            }));
+            then.status(200)
+                .header("content-type", "application/json")
+                .json_body(json!({"jsonrpc": "2.0", "id": 0, "result": expected_hash}));
+        });
+        let client = SequencerClient::new_http_with_headers(sequencer.base_url(), vec![]).unwrap();
+        let rpc = SendRawTransactionValidityApiImpl::new(
+            pre_everest_provider(),
+            test_transaction_sender(),
+        )
+        .with_sequencer_client(client);
+        assert_eq!(rpc.send_raw_transaction_validity(raw, options).await.unwrap(), expected_hash);
+        mock.assert();
     }
 }
