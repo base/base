@@ -10784,7 +10784,7 @@ mod tests {
             let cost = *incumbent.cost();
             let parked = add(&pool, incumbent).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
-            let snapshot = pool.validation_snapshot(PoolStore::Validity).unwrap();
+            let validation = pool.validation_snapshot(PoolStore::Validity).unwrap();
             let replacement = validity_1559(&signer, 0, fee);
             let hash = *replacement.hash();
             let validated = pool
@@ -10802,7 +10802,7 @@ mod tests {
                     PoolStore::Validity,
                     validated,
                     TransactionOrigin::External,
-                    snapshot,
+                    validation,
                 )
                 .unwrap_err();
             if underpriced {
