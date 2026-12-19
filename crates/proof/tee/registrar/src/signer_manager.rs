@@ -49,8 +49,6 @@ const DEBUG_MODE_PCR0_HASH: B256 =
 /// Runtime configuration for [`SignerManager`].
 #[derive(Debug, Clone, Copy)]
 pub struct SignerManagerConfig {
-    /// `TEEProverRegistry` contract address.
-    pub registry_address: Address,
     /// Maximum concurrent hint-generation tasks.
     pub max_concurrency: usize,
     /// Maximum number of transaction submission retries for transient errors.
@@ -106,7 +104,6 @@ pub struct SignerManager<R, C, T> {
     hint_semaphore: Arc<Semaphore>,
     cert_locks: Mutex<HashMap<B256, Weak<AsyncMutex<()>>>>,
     crl_http_client: Option<reqwest::Client>,
-    registry_address: Address,
     max_tx_retries: u32,
     tx_retry_delay: Duration,
     max_attestation_age: Duration,
@@ -137,16 +134,10 @@ impl<R, C, T> SignerManager<R, C, T> {
             hint_semaphore: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
             cert_locks: Mutex::new(HashMap::new()),
             crl_http_client,
-            registry_address: config.registry_address,
             max_tx_retries: config.max_tx_retries,
             tx_retry_delay: config.tx_retry_delay,
             max_attestation_age: config.max_attestation_age,
         })
-    }
-
-    /// Derives the deterministic attestation nonce for a signer.
-    pub fn attestation_nonce(&self, signer: Address) -> [u8; 32] {
-        Self::attestation_nonce_for(self.registry_address, signer)
     }
 
     /// Derives the deterministic attestation nonce for a registry/signer pair.
@@ -182,6 +173,42 @@ impl<R, C, T> SignerManager<R, C, T> {
     fn now() -> (u64, u64) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         (now.as_secs(), u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
+    }
+
+    fn ensure_attestation_fresh(&self, signer: Address, timestamp_ms: u64) -> Result<()> {
+        let (now_secs, now_ms) = Self::now();
+        let timestamp_secs = timestamp_ms / 1000;
+        // A same-second attestation is valid to submit because transaction execution will occur
+        // in a later block; the Registry remains the authority on its block-timestamp boundary.
+        if timestamp_secs > now_secs {
+            return Err(RegistrarError::FutureAttestationProof { signer, timestamp_ms });
+        }
+        if timestamp_secs.saturating_add(self.max_attestation_age.as_secs()) <= now_secs {
+            let age = Duration::from_millis(now_ms.saturating_sub(timestamp_ms));
+            warn!(
+                signer = %signer,
+                age_secs = age.as_secs(),
+                max_age_secs = self.max_attestation_age.as_secs(),
+                timestamp_ms,
+                "pre-submission freshness check failed"
+            );
+            return Err(RegistrarError::StaleAttestationProof {
+                signer,
+                age,
+                max_age: self.max_attestation_age,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl<R, C, T> SignerManager<R, C, T>
+where
+    R: TEEProverRegistryClient,
+{
+    /// Derives the deterministic attestation nonce for a signer.
+    pub fn attestation_nonce(&self, signer: Address) -> [u8; 32] {
+        Self::attestation_nonce_for(self.registry.address(), signer)
     }
 
     fn validate_plan(&self, expected_signer: Address, plan: &RegistrationPlan) -> Result<()> {
@@ -241,32 +268,6 @@ impl<R, C, T> SignerManager<R, C, T> {
         }
         self.ensure_attestation_fresh(expected_signer, plan.timestamp)
     }
-
-    fn ensure_attestation_fresh(&self, signer: Address, timestamp_ms: u64) -> Result<()> {
-        let (now_secs, now_ms) = Self::now();
-        let timestamp_secs = timestamp_ms / 1000;
-        // A same-second attestation is valid to submit because transaction execution will occur
-        // in a later block; the Registry remains the authority on its block-timestamp boundary.
-        if timestamp_secs > now_secs {
-            return Err(RegistrarError::FutureAttestationProof { signer, timestamp_ms });
-        }
-        if timestamp_secs.saturating_add(self.max_attestation_age.as_secs()) <= now_secs {
-            let age = Duration::from_millis(now_ms.saturating_sub(timestamp_ms));
-            warn!(
-                signer = %signer,
-                age_secs = age.as_secs(),
-                max_age_secs = self.max_attestation_age.as_secs(),
-                timestamp_ms,
-                "pre-submission freshness check failed"
-            );
-            return Err(RegistrarError::StaleAttestationProof {
-                signer,
-                age,
-                max_age: self.max_attestation_age,
-            });
-        }
-        Ok(())
-    }
 }
 
 impl<R, C, T> SignerManager<R, C, T>
@@ -323,13 +324,6 @@ where
         prepared_hints: Option<RegistrationHints>,
         signer_cancel: &CancellationToken,
     ) -> Result<()> {
-        if self.registry.address() != self.registry_address {
-            return Err(RegistrarError::Config(format!(
-                "registry client address {} does not match configured address {}",
-                self.registry.address(),
-                self.registry_address
-            )));
-        }
         self.validate_plan(signer_address, &plan)?;
         if signer_cancel.is_cancelled() {
             return Ok(());
@@ -640,7 +634,7 @@ where
         }
         let candidate = TxCandidate {
             tx_data: Bytes::from(ITEEProverRegistry::deregisterSignerCall { signer }.abi_encode()),
-            to: Some(self.registry_address),
+            to: Some(self.registry.address()),
             ..Default::default()
         };
         for retry in 0..=self.max_tx_retries {
@@ -913,10 +907,7 @@ where
         else {
             return Ok(None);
         };
-        let Some(revoked) = signer_cancel
-            .run_until_cancelled(self.cert_manager.is_revoked(cert.revocation_id))
-            .await
-            .transpose()?
+        let Some(revoked) = self.is_revoked_with_retry(cert.revocation_id, signer_cancel).await?
         else {
             return Ok(None);
         };
@@ -1009,7 +1000,7 @@ where
                 Bytes::copy_from_slice(&plan.signature),
                 Bytes::copy_from_slice(&hints.attestation_hints),
             ),
-            to: Some(self.registry_address),
+            to: Some(self.registry.address()),
             ..Default::default()
         };
         for retry in 0..=self.max_tx_retries {
@@ -1034,7 +1025,7 @@ where
             info!(
                 signer = %signer,
                 instance = %instance_id,
-                registry = %self.registry_address,
+                registry = %self.registry.address(),
                 "sending hinted registration transaction"
             );
             RegistrarMetrics::record_registration_stage(
@@ -1167,7 +1158,7 @@ where
                 tx_data: Bytes::from(
                     ITEEProverRegistry::deregisterSignerCall { signer }.abi_encode(),
                 ),
-                to: Some(self.registry_address),
+                to: Some(self.registry.address()),
                 ..Default::default()
             };
             match self.tx_manager.send(candidate).await {
@@ -1608,7 +1599,6 @@ mod tests {
             MockCertManager { chain: chain.clone() },
             ChainTxManager { chain: chain.clone() },
             SignerManagerConfig {
-                registry_address: TEST_REGISTRY_ADDRESS,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,
                 max_tx_retries,
                 tx_retry_delay,
@@ -2193,6 +2183,30 @@ mod tests {
         );
         assert!(!chain.0.lock().unwrap().registered.contains(&plan.signer));
         assert!(chain.sent().is_empty(), "exhausted retries must not submit registerSigner");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn validate_cached_cert_retries_transient_is_revoked_failures_inline() {
+        let plan = synthetic_plan(SIGNER_A);
+        let (manager, chain) = manager_with_plan(&plan);
+        chain.precache(&plan, 1);
+        chain.0.lock().unwrap().transient_is_revoked_failures = 1;
+
+        let valid = manager
+            .validate_cached_cert(&plan.certs[0], &CancellationToken::new())
+            .await
+            .expect("a single transient isRevoked failure in validate_cached_cert should retry");
+        assert_eq!(valid, Some(true));
+
+        chain.0.lock().unwrap().transient_is_revoked_failures = usize::MAX;
+        let err = manager
+            .validate_cached_cert(&plan.certs[0], &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, RegistrarError::Contract(error) if error.is_transient()),
+            "exhausted retries in validate_cached_cert must fail closed, got {err:?}"
+        );
     }
 
     #[tokio::test]

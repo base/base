@@ -155,7 +155,11 @@ pub struct CertManagerContractClient {
 impl CertManagerContractClient {
     /// Creates a client for the `CertManager` returned by `NitroValidator.certManager()`.
     pub fn new(address: Address, l1_rpc_url: url::Url) -> Self {
-        let provider = RootProvider::new_http(l1_rpc_url);
+        Self::from_provider(address, RootProvider::new_http(l1_rpc_url))
+    }
+
+    /// Creates a client for `CertManager` backed by an existing L1 provider.
+    pub const fn from_provider(address: Address, provider: RootProvider) -> Self {
         let contract = ICertManager::ICertManagerInstance::new(address, provider);
         Self { contract }
     }
@@ -361,5 +365,13 @@ mod tests {
         );
         assert_eq!(decode_cert_manager_authorization_error(&[0xde, 0xad, 0xbe, 0xef]), None);
         assert_eq!(decode_cert_manager_authorization_error(&[0x30, 0xcd]), None);
+    }
+
+    #[test]
+    fn from_provider_binds_expected_address() {
+        let address = Address::repeat_byte(0x24);
+        let provider = RootProvider::new_http("http://127.0.0.1:8545".parse().unwrap());
+        let client = CertManagerContractClient::from_provider(address, provider);
+        assert_eq!(client.address(), address);
     }
 }

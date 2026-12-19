@@ -117,9 +117,15 @@ pub(crate) struct Cli {
     )]
     tx_retry_delay: u64,
 
-    /// `NitroEnclaveVerifier` contract address for CRL checks. Providing this enables CRL checks.
-    #[arg(long, env = cli_env!("CRL_NITRO_VERIFIER_ADDRESS"))]
-    crl_nitro_verifier_address: Option<Address>,
+    /// Enables fail-closed AWS CRL checks and issuer/serial revocation transactions.
+    /// Disable with `--crl-checks-enabled=false`.
+    #[arg(
+        long,
+        env = cli_env!("CRL_CHECKS_ENABLED"),
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    crl_checks_enabled: bool,
 
     #[command(flatten)]
     health: HealthArgs,
@@ -159,7 +165,7 @@ impl Cli {
             instance_cache_ttl_cycles: self.instance_cache_ttl_cycles,
             max_tx_retries: self.max_tx_retries,
             tx_retry_delay: Duration::from_secs(self.tx_retry_delay),
-            crl_nitro_verifier_address: self.crl_nitro_verifier_address,
+            crl_checks_enabled: self.crl_checks_enabled,
             health_addr: self.health.socket_addr(),
             log_config: self.log.into(),
             metrics_config: self.metrics.into(),
@@ -251,20 +257,38 @@ mod tests {
     }
 
     #[test]
-    fn crl_address_enables_crl() {
-        let mut args = required_args();
-        args.extend(["--crl-nitro-verifier-address", "0x0000000000000000000000000000000000000099"]);
+    fn crl_checks_enabled_defaults_to_true() {
+        let config = Cli::parse_from(required_args()).config().unwrap();
 
-        let config = Cli::parse_from(args).config().unwrap();
-
-        assert!(config.crl_nitro_verifier_address.is_some());
+        assert!(config.crl_checks_enabled);
     }
 
     #[test]
-    fn crl_omitted_disables_crl() {
-        let config = Cli::parse_from(required_args()).config().unwrap();
+    fn crl_checks_enabled_can_be_disabled() {
+        let mut args = required_args();
+        args.extend(["--crl-checks-enabled=false"]);
 
-        assert!(config.crl_nitro_verifier_address.is_none());
+        let config = Cli::parse_from(args).config().unwrap();
+
+        assert!(!config.crl_checks_enabled);
+    }
+
+    #[test]
+    fn crl_checks_enabled_accepts_explicit_true() {
+        let mut args = required_args();
+        args.extend(["--crl-checks-enabled", "true"]);
+
+        let config = Cli::parse_from(args).config().unwrap();
+
+        assert!(config.crl_checks_enabled);
+    }
+
+    #[test]
+    fn removed_crl_nitro_verifier_address_flag_is_rejected() {
+        let mut args = required_args();
+        args.extend(["--crl-nitro-verifier-address", "0x0000000000000000000000000000000000000099"]);
+
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test]

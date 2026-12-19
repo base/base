@@ -113,6 +113,7 @@ impl<D, S, R, C, T> RegistrationDriver<D, S, R, C, T>
 where
     D: InstanceDiscovery,
     S: EnclaveEndpointClient,
+    R: TEEProverRegistryClient,
     T: TxManager,
 {
     /// Runs the registration loop until cancelled.
@@ -234,7 +235,15 @@ where
             return Ok(Some(InstanceObservation::Unreachable));
         }
 
-        let public_keys = self.signer_client.signer_public_key(&instance.endpoint).await?;
+        let Some(public_keys) = self
+            .config
+            .cancel
+            .run_until_cancelled(self.signer_client.signer_public_key(&instance.endpoint))
+            .await
+            .transpose()?
+        else {
+            return Ok(None);
+        };
         let addresses = public_keys
             .iter()
             .map(|key| ProverClient::derive_address(key))
@@ -272,21 +281,30 @@ where
             instance = %instance.instance_id,
             "requesting attestations with deterministic nonces"
         );
-        let all_attestations =
-            match self.signer_client.signer_attestation(&instance.endpoint, Some(nonces)).await {
-                Ok(attestations) => attestations,
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        instance = %instance.instance_id,
-                        "failed to fetch signer attestations after resolving signer addresses"
-                    );
-                    RegistrarMetrics::processing_errors_total().increment(1);
-                    return Ok(Some(InstanceObservation::AttestationsUnavailable {
-                        signers: addresses,
-                    }));
-                }
-            };
+        let Some(attestations_result) = self
+            .config
+            .cancel
+            .run_until_cancelled(
+                self.signer_client.signer_attestation(&instance.endpoint, Some(nonces)),
+            )
+            .await
+        else {
+            return Ok(None);
+        };
+        let all_attestations = match attestations_result {
+            Ok(attestations) => attestations,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    instance = %instance.instance_id,
+                    "failed to fetch signer attestations after resolving signer addresses"
+                );
+                RegistrarMetrics::processing_errors_total().increment(1);
+                return Ok(Some(InstanceObservation::AttestationsUnavailable {
+                    signers: addresses,
+                }));
+            }
+        };
 
         if all_attestations.len() != addresses.len() {
             warn!(
@@ -381,7 +399,15 @@ where
     async fn discover_and_resolve(
         &self,
     ) -> Result<Option<Vec<(ProverInstance, InstanceObservation)>>> {
-        let instances = self.discovery.discover_instances().await?;
+        let Some(instances) = self
+            .config
+            .cancel
+            .run_until_cancelled(self.discovery.discover_instances())
+            .await
+            .transpose()?
+        else {
+            return Ok(None);
+        };
         RegistrarMetrics::discovery_success_total().increment(1);
         let observations = self.observe_instances(instances).await;
         if self.config.cancel.is_cancelled() {
@@ -487,6 +513,9 @@ mod tests {
         fail_attestation: HashSet<Url>,
         fail_readyz: HashSet<Url>,
         block_readyz: HashMap<Url, Arc<Notify>>,
+        block_public_key: HashMap<Url, Arc<Notify>>,
+        block_attestation: HashMap<Url, Arc<Notify>>,
+        attestation_requested: Arc<Notify>,
         public_key_requested: Arc<Notify>,
         requested_public_keys: RequestedEndpoints,
         requested_nonces: RequestedNonces,
@@ -529,6 +558,9 @@ mod tests {
         async fn signer_public_key(&self, endpoint: &Url) -> Result<Vec<Vec<u8>>> {
             self.requested_public_keys.lock().unwrap().push(endpoint.clone());
             self.public_key_requested.notify_one();
+            if let Some(blocker) = self.block_public_key.get(endpoint) {
+                blocker.notified().await;
+            }
             self.keys.get(endpoint).cloned().ok_or_else(|| RegistrarError::ProverClient {
                 instance: endpoint.to_string(),
                 source: "unreachable".into(),
@@ -541,6 +573,10 @@ mod tests {
             nonces: Option<Vec<Vec<u8>>>,
         ) -> Result<Vec<Vec<u8>>> {
             self.requested_nonces.lock().unwrap().push(nonces);
+            self.attestation_requested.notify_one();
+            if let Some(blocker) = self.block_attestation.get(endpoint) {
+                blocker.notified().await;
+            }
             if self.fail_attestation.contains(endpoint) {
                 return Err(RegistrarError::ProverClient {
                     instance: endpoint.to_string(),
@@ -555,8 +591,13 @@ mod tests {
         }
     }
 
-    type TestDriver =
-        RegistrationDriver<Vec<ProverInstance>, MockEnclaveEndpointClient, (), (), MockTxManager>;
+    type TestDriver = RegistrationDriver<
+        Vec<ProverInstance>,
+        MockEnclaveEndpointClient,
+        MockTEEProverRegistryClient,
+        (),
+        MockTxManager,
+    >;
 
     const TEST_MAX_ATTESTATION_AGE: Duration = Duration::from_secs(3300);
 
@@ -568,14 +609,21 @@ mod tests {
         instances: D,
         signer_client: MockEnclaveEndpointClient,
         cancel: CancellationToken,
-    ) -> RegistrationDriver<D, MockEnclaveEndpointClient, (), (), MockTxManager> {
+    ) -> RegistrationDriver<
+        D,
+        MockEnclaveEndpointClient,
+        MockTEEProverRegistryClient,
+        (),
+        MockTxManager,
+    > {
+        let mut registry = MockTEEProverRegistryClient::new();
+        registry.expect_address().return_const(TEST_REGISTRY_ADDRESS);
         let signer_manager = Arc::new(
             SignerManager::new(
-                (),
+                registry,
                 (),
                 MockTxManager::default(),
                 SignerManagerConfig {
-                    registry_address: TEST_REGISTRY_ADDRESS,
                     max_concurrency: DEFAULT_MAX_CONCURRENCY,
                     max_tx_retries: DEFAULT_MAX_TX_RETRIES,
                     tx_retry_delay: Duration::from_secs(DEFAULT_TX_RETRY_DELAY_SECS),
@@ -624,7 +672,6 @@ mod tests {
                 CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
                 MockTxManager::default(),
                 SignerManagerConfig {
-                    registry_address: TEST_REGISTRY_ADDRESS,
                     max_concurrency: DEFAULT_MAX_CONCURRENCY,
                     max_tx_retries: DEFAULT_MAX_TX_RETRIES,
                     tx_retry_delay: Duration::from_secs(DEFAULT_TX_RETRY_DELAY_SECS),
@@ -772,7 +819,6 @@ mod tests {
             CertManagerContractClient::new(Address::ZERO, cert_manager_url),
             MockTxManager::default(),
             SignerManagerConfig {
-                registry_address: TEST_REGISTRY_ADDRESS,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,
                 max_tx_retries: DEFAULT_MAX_TX_RETRIES,
                 tx_retry_delay: Duration::from_secs(DEFAULT_TX_RETRY_DELAY_SECS),
@@ -1152,7 +1198,6 @@ mod tests {
             CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
             MockTxManager::default(),
             SignerManagerConfig {
-                registry_address: TEST_REGISTRY_ADDRESS,
                 max_concurrency: DEFAULT_MAX_CONCURRENCY,
                 max_tx_retries: DEFAULT_MAX_TX_RETRIES,
                 tx_retry_delay: Duration::from_secs(DEFAULT_TX_RETRY_DELAY_SECS),
@@ -1184,5 +1229,87 @@ mod tests {
             .find(|(key, _, _, _)| key.key().name() == "base_registrar.proof_tasks_spawned")
             .map(|(_, _, _, value)| value);
         assert_eq!(spawned, Some(&metrics_util::debugging::DebugValue::Counter(1)));
+    }
+
+    struct BlockingDiscovery {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl InstanceDiscovery for BlockingDiscovery {
+        async fn discover_instances(&self) -> Result<Vec<ProverInstance>> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_unblocks_in_flight_discovery() {
+        let cancel = CancellationToken::new();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let driver = cycle_driver(
+            BlockingDiscovery { started: Arc::clone(&started), release },
+            MockEnclaveEndpointClient::default(),
+            cancel.clone(),
+        );
+        let discovery = driver.discover_and_resolve();
+        tokio::pin!(discovery);
+
+        tokio::select! {
+            res = &mut discovery => panic!("discovery finished before cancellation: {res:?}"),
+            () = started.notified() => {}
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut discovery)
+            .await
+            .expect("in-flight discovery must unblock on cancellation")
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_unblocks_in_flight_signer_public_key() {
+        let cancel = CancellationToken::new();
+        let mut signer_client = MockEnclaveEndpointClient::from_keys(&[(EP1, &HARDHAT_KEY_0)]);
+        signer_client.block_public_key.insert(endpoint_url(EP1), Arc::new(Notify::new()));
+        let requested = Arc::clone(&signer_client.public_key_requested);
+        let driver =
+            cycle_driver(vec![healthy_prover_instance(EP1)], signer_client, cancel.clone());
+        let discovery = discover_once(&driver);
+        tokio::pin!(discovery);
+
+        tokio::select! {
+            res = &mut discovery => panic!("resolution finished before cancellation: {res:?}"),
+            () = requested.notified() => {}
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut discovery)
+            .await
+            .expect("in-flight signer_public_key must unblock on cancellation");
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancellation_unblocks_in_flight_signer_attestation() {
+        let cancel = CancellationToken::new();
+        let mut signer_client = MockEnclaveEndpointClient::from_keys(&[(EP1, &HARDHAT_KEY_0)]);
+        signer_client.block_attestation.insert(endpoint_url(EP1), Arc::new(Notify::new()));
+        let requested = Arc::clone(&signer_client.attestation_requested);
+        let driver =
+            cycle_driver(vec![healthy_prover_instance(EP1)], signer_client, cancel.clone());
+        let discovery = discover_once(&driver);
+        tokio::pin!(discovery);
+
+        tokio::select! {
+            res = &mut discovery => panic!("resolution finished before cancellation: {res:?}"),
+            () = requested.notified() => {}
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut discovery)
+            .await
+            .expect("in-flight signer_attestation must unblock on cancellation");
+        assert!(result.is_none());
     }
 }

@@ -101,7 +101,11 @@ pub struct TEEProverRegistryContractClient {
 impl TEEProverRegistryContractClient {
     /// Creates a new client for the given registry address and L1 RPC URL.
     pub fn new(address: Address, l1_rpc_url: url::Url) -> Self {
-        let provider = RootProvider::new_http(l1_rpc_url);
+        Self::from_provider(address, RootProvider::new_http(l1_rpc_url))
+    }
+
+    /// Creates a new client backed by an existing L1 provider.
+    pub const fn from_provider(address: Address, provider: RootProvider) -> Self {
         let contract = ITEEProverRegistry::ITEEProverRegistryInstance::new(address, provider);
         Self { contract }
     }
@@ -208,5 +212,13 @@ mod tests {
         assert_ne!(ITEEProverRegistry::isRegisteredSignerCall::SELECTOR, [0u8; 4]);
         assert_ne!(ITEEProverRegistry::signerImageHashCall::SELECTOR, [0u8; 4]);
         assert_ne!(ITEEProverRegistry::getRegisteredSignersCall::SELECTOR, [0u8; 4]);
+    }
+
+    #[test]
+    fn from_provider_binds_expected_address() {
+        let address = Address::repeat_byte(0x42);
+        let provider = RootProvider::new_http("http://127.0.0.1:8545".parse().unwrap());
+        let client = TEEProverRegistryContractClient::from_provider(address, provider);
+        assert_eq!(client.address(), address);
     }
 }
