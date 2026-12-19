@@ -39,10 +39,12 @@ mod proof_dispatcher;
 pub use proof_dispatcher::ProofDispatcher;
 
 mod proof_submitter;
-pub use proof_submitter::{ProofSubmitter, SubmitAction};
+pub use proof_submitter::{ProofSubmitter, SubmitAction, SubmitSuccess};
 
 mod driver;
-pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
+pub use driver::{
+    DriverConfig, PipelineHandle, PipelineSession, ProposerDriverControl, RecoveredState,
+};
 
 mod pipeline;
 pub use pipeline::{ProvingPipeline, RecoverySnapshot};
@@ -51,7 +53,7 @@ mod error;
 pub use error::ProposerError;
 
 mod admin;
-pub use admin::ProposerAdminApiServerImpl;
+pub use admin::{BoundAdminServer, ProposerAdminApiServerImpl};
 
 mod metrics;
 pub use metrics::Metrics;

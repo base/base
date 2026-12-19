@@ -7,10 +7,7 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -18,7 +15,7 @@ use alloy_primitives::{Address, B256};
 use async_trait::async_trait;
 use base_proof_rpc::RollupProvider;
 use eyre::Result;
-use tokio::{sync::Mutex as TokioMutex, task::JoinHandle};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
@@ -35,9 +32,6 @@ pub struct DriverConfig {
     pub poll_interval: Duration,
     /// Maximum number of concurrent RPC calls during the recovery scan.
     pub recovery_scan_concurrency: NonZeroUsize,
-    /// Optional maximum duration for a single inline submit (validation + L1
-    /// transaction). `None` disables the outer pipeline timeout.
-    pub submit_timeout: Option<Duration>,
     /// Game type ID for `AggregateVerifier` dispute games.
     ///
     /// The proposal intervals are deliberately absent: they change at the Denim
@@ -62,7 +56,6 @@ impl Default for DriverConfig {
         Self {
             poll_interval: Duration::from_secs(12),
             recovery_scan_concurrency: Self::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
-            submit_timeout: None,
             game_type: 0,
             proposer_address: Address::ZERO,
             anchor_state_registry_address: Address::ZERO,
@@ -104,6 +97,16 @@ pub trait ProposerDriverControl: Send + Sync {
     fn is_running(&self) -> bool;
 }
 
+/// Tracks an active or unjoined proving pipeline task inside [`PipelineHandle`].
+#[derive(Debug)]
+pub struct PipelineSession {
+    id: u64,
+    cancel: CancellationToken,
+    done: CancellationToken,
+    stopping: bool,
+    task: JoinHandle<()>,
+}
+
 /// Manages the lifecycle of a [`ProvingPipeline`], allowing it to be started
 /// and stopped at runtime (e.g. via the admin RPC).
 pub struct PipelineHandle<R>
@@ -111,10 +114,9 @@ where
     R: RollupProvider + 'static,
 {
     pipeline: Arc<ProvingPipeline<R>>,
-    /// Last started run, kept until joined even after it exits on its own.
-    session: TokioMutex<Option<(CancellationToken, JoinHandle<()>)>>,
+    /// Next session ID and active or unjoined run; locked only for brief state transitions, never across `.await`.
+    session: Mutex<(u64, Option<PipelineSession>)>,
     global_cancel: CancellationToken,
-    running: Arc<AtomicBool>,
 }
 
 impl<R> std::fmt::Debug for PipelineHandle<R>
@@ -123,7 +125,7 @@ where
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineHandle")
-            .field("running", &self.running.load(Ordering::Relaxed))
+            .field("running", &self.is_running())
             .finish_non_exhaustive()
     }
 }
@@ -134,12 +136,7 @@ where
 {
     /// Creates a new [`PipelineHandle`] wrapping the given proving pipeline.
     pub fn new(pipeline: ProvingPipeline<R>, global_cancel: CancellationToken) -> Self {
-        Self {
-            pipeline: Arc::new(pipeline),
-            session: TokioMutex::new(None),
-            global_cancel,
-            running: Arc::new(AtomicBool::new(false)),
-        }
+        Self { pipeline: Arc::new(pipeline), session: Mutex::new((1, None)), global_cancel }
     }
 }
 
@@ -149,62 +146,97 @@ where
     R: RollupProvider + 'static,
 {
     async fn start_proposer(&self) -> Result<(), String> {
-        let mut session = self.session.lock().await;
+        let stale_task = {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if self.global_cancel.is_cancelled() {
+                return Err("proposer is shutting down".into());
+            }
+            if let Some(session) = guard.1.as_ref()
+                && !session.done.is_cancelled()
+            {
+                if session.stopping {
+                    return Err("proposer is stopping".into());
+                }
+                return Err("proposer is already running".into());
+            }
 
-        if self.running.load(Ordering::Acquire) {
-            return Err("proposer is already running".into());
-        }
+            let stale_task = guard.1.take().map(|session| session.task);
 
-        // Drain any stale task from a self-terminated pipeline run so panics
-        // are surfaced and the JoinHandle resources are properly reclaimed.
-        if let Some((_, task)) = session.take()
+            let id = guard.0;
+            guard.0 += 1;
+            let cancel = self.global_cancel.child_token();
+            let done = CancellationToken::new();
+            let pipeline = Arc::clone(&self.pipeline);
+            let run_cancel = cancel.clone();
+            let done_guard = done.clone().drop_guard();
+            let handle = tokio::spawn(async move {
+                let _done_guard = done_guard;
+                pipeline.run(run_cancel).await;
+            });
+
+            guard.1 = Some(PipelineSession { id, cancel, done, stopping: false, task: handle });
+            stale_task
+        };
+
+        // Drain any stale task from a self-terminated pipeline run so panics are surfaced
+        // and JoinHandle resources are reclaimed.
+        if let Some(task) = stale_task
             && let Err(e) = task.await
         {
             error!(error = %e, "previous pipeline run panicked");
         }
-
-        self.running.store(true, Ordering::Release);
-
-        let cancel = self.global_cancel.child_token();
-        let pipeline = Arc::clone(&self.pipeline);
-
-        let running = Arc::clone(&self.running);
-        let run_cancel = cancel.clone();
-        let handle = tokio::spawn(async move {
-            pipeline.run(run_cancel).await;
-            running.store(false, Ordering::Release);
-        });
-
-        *session = Some((cancel, handle));
 
         info!("proving pipeline started");
         Ok(())
     }
 
     async fn stop_proposer(&self) -> Result<(), String> {
-        let mut session = self.session.lock().await;
-        let Some((cancel, task)) = session.take() else {
-            return Err("proposer is not running".into());
+        let (session_id, done) = {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = guard.1.as_mut() else {
+                return Err("proposer is not running".into());
+            };
+            let first_stop = !session.stopping;
+            session.stopping = true;
+            session.cancel.cancel();
+            if first_stop && !session.done.is_cancelled() {
+                info!("stopping proving pipeline, waiting for in-flight work to settle");
+            }
+            (session.id, session.done.clone())
         };
 
-        cancel.cancel();
-        if let Err(e) = task.await {
-            error!(error = %e, "proving pipeline task panicked");
-        }
+        done.cancelled().await;
 
-        self.running.store(false, Ordering::Release);
-        info!("proving pipeline stopped");
+        let task = {
+            let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.1.as_ref(), Some(session) if session.id == session_id) {
+                guard.1.take().map(|session| session.task)
+            } else {
+                None
+            }
+        };
+        if let Some(task) = task {
+            if let Err(e) = task.await {
+                error!(error = %e, "proving pipeline task panicked");
+            }
+            info!("proving pipeline stopped");
+        }
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.as_ref().is_some_and(|session| !session.done.is_cancelled())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
 
     use alloy_primitives::B256;
     use tokio_util::sync::CancellationToken;
@@ -213,13 +245,20 @@ mod tests {
     use crate::{
         ProofCollector, ProofDispatcher, ProofRecovery, ProofRecoveryConfig, ProofSubmitter,
         test_utils::{
-            MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockOutputProposer, MockProofRequester, MockRollupClient, test_anchor_root,
-            test_fixed_interval_resolver, test_sync_status,
+            BlockingOutputProposer, MockAggregateVerifier, MockAnchorStateRegistry,
+            MockDisputeGameFactory, MockL1, MockL2, MockOutputProposer, MockProofRequester,
+            MockRollupClient, test_anchor_root, test_fixed_interval_resolver, test_proof_request,
+            test_sync_status,
         },
     };
 
-    fn test_pipeline_handle(global_cancel: CancellationToken) -> PipelineHandle<MockRollupClient> {
+    fn build_pipeline_handle(
+        global_cancel: CancellationToken,
+        output_proposer: Arc<dyn crate::OutputProposer>,
+        proof_requester: Arc<dyn base_prover_service_client::ProofRequesterProvider>,
+        poll_interval: Duration,
+        block_interval: u64,
+    ) -> PipelineHandle<MockRollupClient> {
         let l1 = Arc::new(MockL1::new(1000));
         let l2 = Arc::new(MockL2);
         let rollup = Arc::new(MockRollupClient {
@@ -234,18 +273,10 @@ mod tests {
             });
         let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
             Arc::new(MockDisputeGameFactory::default());
-        let proof_requester: Arc<dyn base_prover_service_client::ProofRequesterProvider> =
-            Arc::new(MockProofRequester::default());
         let verifier: Arc<dyn base_proof_contracts::AggregateVerifierClient> =
             Arc::new(MockAggregateVerifier::default().client());
-        let output_proposer: Arc<dyn crate::OutputProposer> =
-            Arc::new(MockOutputProposer::default());
-        let config = DriverConfig {
-            poll_interval: Duration::from_secs(3600),
-            submit_timeout: Some(std::time::Duration::from_secs(60)),
-            ..Default::default()
-        };
-        let intervals = test_fixed_interval_resolver(512, 512);
+        let config = DriverConfig { poll_interval, ..Default::default() };
+        let intervals = test_fixed_interval_resolver(block_interval, block_interval);
 
         let proof_dispatcher = ProofDispatcher::new(
             Arc::clone(&proof_requester),
@@ -275,16 +306,53 @@ mod tests {
             Arc::clone(&intervals),
         ));
         let proof_collector = ProofCollector::new(
-            Arc::clone(&proof_requester),
-            Arc::clone(&rollup),
+            proof_requester,
+            rollup,
             proof_submitter,
             intervals,
-            config.submit_timeout,
             config.proposer_address,
         );
         let pipeline =
             ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
         PipelineHandle::new(pipeline, global_cancel)
+    }
+
+    fn test_pipeline_handle(global_cancel: CancellationToken) -> PipelineHandle<MockRollupClient> {
+        build_pipeline_handle(
+            global_cancel,
+            Arc::new(MockOutputProposer::default()),
+            Arc::new(MockProofRequester::default()),
+            Duration::from_secs(3600),
+            512,
+        )
+    }
+
+    async fn blocking_pipeline_handle()
+    -> (Arc<PipelineHandle<MockRollupClient>>, Arc<BlockingOutputProposer>) {
+        let target_block = 100;
+        let proof_requester = Arc::new(MockProofRequester::default());
+        let proof_request = base_proof_primitives::ProofRequest {
+            claimed_l2_output_root: B256::repeat_byte(target_block as u8),
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        base_prover_service_client::ProofRequesterProvider::prove_block_range(
+            proof_requester.as_ref(),
+            crate::ProposerProofAdapter::tee_prove_block_range_request(proof_request),
+        )
+        .await
+        .expect("test setup should dispatch root session");
+
+        let proposer = Arc::new(BlockingOutputProposer::default());
+        let handle = Arc::new(build_pipeline_handle(
+            CancellationToken::new(),
+            Arc::clone(&proposer) as Arc<dyn crate::OutputProposer>,
+            proof_requester,
+            Duration::from_millis(20),
+            target_block,
+        ));
+        (handle, proposer)
     }
 
     #[tokio::test]
@@ -347,6 +415,132 @@ mod tests {
         assert!(!handle.is_running());
 
         handle.stop_proposer().await.expect("stop should join the run that exited on its own");
+        assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pipeline_handle_stop_proposer_is_cancel_safe() {
+        let (handle, proposer) = blocking_pipeline_handle().await;
+
+        let entered = proposer.entered.notified();
+        handle.start_proposer().await.unwrap();
+        entered.await;
+
+        // Dropping the first stop_proposer call (e.g. HTTP client timeout) must keep the
+        // session handle intact so a subsequent stop_proposer still joins the task.
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(30), handle.stop_proposer()).await;
+        assert!(timed_out.is_err(), "stop_proposer must wait for in-flight tx");
+        assert!(handle.is_running());
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 0);
+
+        let retry_stop = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!retry_stop.is_finished(), "retried stop_proposer must still wait for the task");
+
+        // Concurrent start_proposer must fail fast instead of blocking behind the drain.
+        let start_err = tokio::time::timeout(Duration::from_millis(50), handle.start_proposer())
+            .await
+            .expect("start_proposer must not block while stopping")
+            .expect_err("start_proposer must reject while stopping");
+        assert!(start_err.contains("stopping"), "unexpected error: {start_err}");
+
+        proposer.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), retry_stop)
+            .await
+            .expect("retried stop_proposer should finish once tx settles")
+            .expect("stop task should not panic")
+            .expect("retried stop_proposer should succeed");
+
+        assert!(!handle.is_running());
+        assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pipeline_handle_start_proposer_recovers_after_dropped_stop() {
+        let (handle, proposer) = blocking_pipeline_handle().await;
+
+        let entered = proposer.entered.notified();
+        handle.start_proposer().await.unwrap();
+        entered.await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), handle.stop_proposer()).await.is_err()
+        );
+        let err = handle.start_proposer().await.unwrap_err();
+        assert!(err.contains("stopping"), "unexpected error: {err}");
+
+        // Once the in-flight tx finishes on its own, start_proposer must be able to drain
+        // the finished task and start a new run without requiring another stop_proposer.
+        proposer.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.is_running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("pipeline should finish after in-flight tx settles");
+
+        let second_entered = proposer.entered.notified();
+        handle.start_proposer().await.expect("start_proposer should succeed after drain finishes");
+        second_entered.await;
+
+        proposer.release.notify_one();
+        handle.stop_proposer().await.unwrap();
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_handle_start_proposer_rejects_after_global_cancel() {
+        let cancel = CancellationToken::new();
+        let handle = test_pipeline_handle(cancel.clone());
+        cancel.cancel();
+
+        let err = handle
+            .start_proposer()
+            .await
+            .expect_err("start_proposer must reject once shutdown has begun");
+        assert!(err.contains("shutting down"), "unexpected error: {err}");
+        assert!(!handle.is_running());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pipeline_handle_concurrent_stop_proposer_shares_drain() {
+        let (handle, proposer) = blocking_pipeline_handle().await;
+
+        let entered = proposer.entered.notified();
+        handle.start_proposer().await.unwrap();
+        entered.await;
+
+        let stop_one = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        let stop_two = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!stop_one.is_finished(), "first stop_proposer must wait for in-flight tx");
+        assert!(!stop_two.is_finished(), "second stop_proposer must share the same drain");
+
+        let start_err = handle.start_proposer().await.unwrap_err();
+        assert!(start_err.contains("stopping"), "unexpected error: {start_err}");
+
+        proposer.release.notify_one();
+        let (res_one, res_two) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(stop_one, stop_two)
+        })
+        .await
+        .expect("both concurrent stop_proposer calls should finish once tx settles");
+        res_one.expect("first stop task should not panic").expect("first stop should succeed");
+        res_two.expect("second stop task should not panic").expect("second stop should succeed");
+
+        assert!(!handle.is_running());
         assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
     }
 }
