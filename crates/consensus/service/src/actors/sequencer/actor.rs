@@ -236,6 +236,7 @@ where
     /// If EL sync or canonical catch-up is still in progress, the engine will defer the reset and
     /// return [`EngineClientError::ELSyncing`]. In that case we wait one block time and retry. This
     /// avoids aborting reth's in-progress EL sync and activating before canonical catch-up.
+    /// Regular sequencers use the same wait for transient forkchoice read failures.
     ///
     /// Admin API queries are serviced throughout — both during reset attempts and during the
     /// backoff sleep — so that control can reach the sequencer while EL sync is in progress.
@@ -278,6 +279,11 @@ where
                 Ok(()) => return Ok(()),
                 Err(EngineClientError::ELSyncing) => {
                     info!(target: "sequencer", "EL sync or canonical catch-up in progress; deferring initial engine reset");
+                }
+                Err(EngineClientError::TemporaryResetForkchoiceError(error))
+                    if self.mode == NodeOperatingMode::Sequencer =>
+                {
+                    warn!(target: "sequencer", %error, "Retrying initial engine reset after transient failure");
                 }
                 Err(err) => {
                     error!(target: "sequencer", error = ?err, "Failed to send reset request to engine");
@@ -618,6 +624,12 @@ where
                 build_ticker.reset_l1_origin_retry_budget();
                 pipeline.next_payload_to_seal = Some(payload);
             }
+            BuildOutcome::RetryL1OriginReset => {
+                pipeline.next_payload_to_seal = None;
+                build_ticker.reset_at(
+                    SystemTime::now() + Duration::from_secs(self.rollup_config.block_time),
+                );
+            }
             BuildOutcome::Deferred | BuildOutcome::AwaitingL1Origin => {
                 pipeline.next_payload_to_seal = None;
                 build_ticker.schedule_l1_origin_retry();
@@ -640,6 +652,12 @@ where
                 build_ticker.reset_l1_origin_retry_budget();
                 pipeline.next_payload_to_seal = Some(payload);
                 build_ticker.schedule_after_build(Some(target));
+            }
+            BuildOutcome::RetryL1OriginReset => {
+                pipeline.next_payload_to_seal = None;
+                build_ticker.reset_at(
+                    SystemTime::now() + Duration::from_secs(self.rollup_config.block_time),
+                );
             }
             BuildOutcome::Deferred | BuildOutcome::AwaitingL1Origin => {
                 pipeline.next_payload_to_seal = None;
@@ -1015,6 +1033,7 @@ mod tests {
                 origin_selector: MockOriginSelector::new(),
                 recovery_mode: recovery_mode.clone(),
                 rollup_config: Arc::clone(&config),
+                pending_l1_origin_reset: None,
             },
             cancellation_token: cancellation.clone(),
             conductor: None::<MockConductor>,
@@ -1169,6 +1188,7 @@ mod tests {
                 origin_selector,
                 recovery_mode: recovery_mode.clone(),
                 rollup_config: Arc::clone(&config),
+                pending_l1_origin_reset: None,
             },
             cancellation_token: cancellation.clone(),
             conductor: Some(conductor),
@@ -1498,6 +1518,38 @@ mod tests {
         // The offset counts from the parent's timestamp, 200 ms before the block's own.
         assert_eq!(offsets.len(), 1);
         assert!((before..=at_request).contains(&offsets[0]), "build start offset {offsets:?}");
+    }
+
+    #[rstest]
+    #[case::ticker_driven(false)]
+    #[case::eager(true)]
+    #[tokio::test(start_paused = true)]
+    async fn transient_l1_origin_reset_waits_one_block(#[case] eager: bool) {
+        let mut actor = test_actor();
+        Arc::make_mut(&mut actor.rollup_config).block_time = 2;
+        let block_time = Duration::from_secs(actor.rollup_config.block_time);
+        let mut ticker = ScheduledTicker::new(block_time);
+        let mut pipeline = BuildPipelineState::default();
+        let before = SystemTime::now();
+
+        if eager {
+            actor.apply_eager_build_outcome(
+                BuildOutcome::RetryL1OriginReset,
+                &mut pipeline,
+                &mut ticker,
+            );
+        } else {
+            actor.schedule_build_outcome(
+                BuildOutcome::RetryL1OriginReset,
+                &mut pipeline,
+                &mut ticker,
+            );
+        }
+
+        assert!(ticker.target().is_some_and(|target| target >= before + block_time));
+        assert!(ticker.tick().now_or_never().is_none());
+        tokio::time::advance(block_time).await;
+        ticker.tick().await;
     }
 
     /// Builds started outside the ticker, as after a shadow reset, report their start too.

@@ -34,7 +34,11 @@ pub enum EngineClientError {
     #[error(transparent)]
     InsertError(#[from] InsertTaskError),
 
-    /// An error occurred performing the reset.
+    /// A temporary failure reading the starting forkchoice. The caller may retry the reset.
+    #[error("Temporary forkchoice reset failure: {0}")]
+    TemporaryResetForkchoiceError(String),
+
+    /// The engine refused the reset or could not deliver its result. Do not retry.
     #[error("An error occurred performing the reset: {0}.")]
     ResetForkchoiceError(String),
 
