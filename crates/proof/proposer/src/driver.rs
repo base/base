@@ -7,7 +7,8 @@
 
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -15,6 +16,7 @@ use alloy_primitives::{Address, B256};
 use async_trait::async_trait;
 use base_proof_rpc::RollupProvider;
 use eyre::Result;
+use futures::FutureExt;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -95,6 +97,10 @@ pub trait ProposerDriverControl: Send + Sync {
     async fn stop_proposer(&self) -> Result<(), String>;
     /// Returns whether the proving pipeline is currently running.
     fn is_running(&self) -> bool;
+    /// Returns the panic summary if the proving pipeline terminated due to an uncaught panic.
+    fn panic_reason(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Tracks an active or unjoined proving pipeline task inside [`PipelineHandle`].
@@ -117,6 +123,8 @@ where
     /// Next session ID and active or unjoined run; locked only for brief state transitions, never across `.await`.
     session: Mutex<(u64, Option<PipelineSession>)>,
     global_cancel: CancellationToken,
+    /// First uncaught panic recorded from a pipeline task, if any.
+    panic_reason: Arc<OnceLock<String>>,
 }
 
 impl<R> std::fmt::Debug for PipelineHandle<R>
@@ -126,6 +134,7 @@ where
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipelineHandle")
             .field("running", &self.is_running())
+            .field("panicked", &self.panic_reason.get().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -136,7 +145,12 @@ where
 {
     /// Creates a new [`PipelineHandle`] wrapping the given proving pipeline.
     pub fn new(pipeline: ProvingPipeline<R>, global_cancel: CancellationToken) -> Self {
-        Self { pipeline: Arc::new(pipeline), session: Mutex::new((1, None)), global_cancel }
+        Self {
+            pipeline: Arc::new(pipeline),
+            session: Mutex::new((1, None)),
+            global_cancel,
+            panic_reason: Arc::new(OnceLock::new()),
+        }
     }
 }
 
@@ -148,6 +162,11 @@ where
     async fn start_proposer(&self) -> Result<(), String> {
         let stale_task = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = self.panic_reason.get() {
+                return Err(format!(
+                    "proving pipeline panicked; service is shutting down: {reason}"
+                ));
+            }
             if self.global_cancel.is_cancelled() {
                 return Err("proposer is shutting down".into());
             }
@@ -168,10 +187,25 @@ where
             let done = CancellationToken::new();
             let pipeline = Arc::clone(&self.pipeline);
             let run_cancel = cancel.clone();
+            let global_cancel = self.global_cancel.clone();
+            let panic_reason = Arc::clone(&self.panic_reason);
             let done_guard = done.clone().drop_guard();
             let handle = tokio::spawn(async move {
                 let _done_guard = done_guard;
-                pipeline.run(run_cancel).await;
+                let on_panic = |summary: &str| {
+                    let _ = panic_reason.set(summary.to_owned());
+                    global_cancel.cancel();
+                };
+                match AssertUnwindSafe(pipeline.run(run_cancel, on_panic)).catch_unwind().await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(summary)) => on_panic(&summary),
+                    Err(payload) => {
+                        let panic = ProvingPipeline::<R>::panic_payload_message(payload.as_ref());
+                        let summary = format!("proving pipeline panicked: {panic}");
+                        error!(panic = %panic, "Proving pipeline task panicked");
+                        on_panic(&summary);
+                    }
+                }
             });
 
             guard.1 = Some(PipelineSession { id, cancel, done, stopping: false, task: handle });
@@ -194,6 +228,9 @@ where
         let (session_id, done) = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = guard.1.as_mut() else {
+                if let Some(reason) = self.panic_reason.get() {
+                    return Err(reason.clone());
+                }
                 return Err("proposer is not running".into());
             };
             let first_stop = !session.stopping;
@@ -217,9 +254,13 @@ where
         };
         if let Some(task) = task {
             if let Err(e) = task.await {
+                let _ = self.panic_reason.set(format!("proving pipeline task panicked: {e}"));
                 error!(error = %e, "proving pipeline task panicked");
             }
             info!("proving pipeline stopped");
+        }
+        if let Some(reason) = self.panic_reason.get() {
+            return Err(reason.clone());
         }
         Ok(())
     }
@@ -227,6 +268,10 @@ where
     fn is_running(&self) -> bool {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         guard.1.as_ref().is_some_and(|session| !session.done.is_cancelled())
+    }
+
+    fn panic_reason(&self) -> Option<String> {
+        self.panic_reason.get().cloned()
     }
 }
 
@@ -252,20 +297,16 @@ mod tests {
         },
     };
 
-    fn build_pipeline_handle(
+    fn build_pipeline_handle<R: RollupProvider + 'static>(
         global_cancel: CancellationToken,
+        rollup: Arc<R>,
         output_proposer: Arc<dyn crate::OutputProposer>,
         proof_requester: Arc<dyn base_prover_service_client::ProofRequesterProvider>,
         poll_interval: Duration,
         block_interval: u64,
-    ) -> PipelineHandle<MockRollupClient> {
+    ) -> PipelineHandle<R> {
         let l1 = Arc::new(MockL1::new(1000));
         let l2 = Arc::new(MockL2);
-        let rollup = Arc::new(MockRollupClient {
-            sync_status: test_sync_status(200, B256::ZERO),
-            output_roots: HashMap::new(),
-            max_safe_block: None,
-        });
         let anchor_registry: Arc<dyn base_proof_contracts::AnchorStateRegistryClient> =
             Arc::new(MockAnchorStateRegistry {
                 anchor_root: test_anchor_root(0),
@@ -282,13 +323,13 @@ mod tests {
             Arc::clone(&proof_requester),
             Arc::<MockL1>::clone(&l1),
             l2,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn RollupProvider>,
             Arc::clone(&intervals),
             config.proposer_address,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn RollupProvider>,
             Arc::clone(&factory),
             verifier,
             Arc::clone(&intervals),
@@ -300,7 +341,7 @@ mod tests {
                 anchor_state_registry_address: config.anchor_state_registry_address,
                 scan_concurrency: config.recovery_scan_concurrency,
             },
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn RollupProvider>,
             anchor_registry,
             factory,
             Arc::clone(&intervals),
@@ -317,9 +358,18 @@ mod tests {
         PipelineHandle::new(pipeline, global_cancel)
     }
 
+    fn default_mock_rollup() -> Arc<MockRollupClient> {
+        Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        })
+    }
+
     fn test_pipeline_handle(global_cancel: CancellationToken) -> PipelineHandle<MockRollupClient> {
         build_pipeline_handle(
             global_cancel,
+            default_mock_rollup(),
             Arc::new(MockOutputProposer::default()),
             Arc::new(MockProofRequester::default()),
             Duration::from_secs(3600),
@@ -347,6 +397,7 @@ mod tests {
         let proposer = Arc::new(BlockingOutputProposer::default());
         let handle = Arc::new(build_pipeline_handle(
             CancellationToken::new(),
+            default_mock_rollup(),
             Arc::clone(&proposer) as Arc<dyn crate::OutputProposer>,
             proof_requester,
             Duration::from_millis(20),
@@ -542,5 +593,178 @@ mod tests {
 
         assert!(!handle.is_running());
         assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+    }
+
+    #[derive(Debug)]
+    struct PanickingRollup;
+
+    #[async_trait]
+    impl RollupProvider for PanickingRollup {
+        async fn sync_status(&self) -> base_proof_rpc::RpcResult<base_optimism_rpc::SyncStatus> {
+            panic!("simulated rollup panic");
+        }
+
+        async fn output_at_block(
+            &self,
+            _: u64,
+        ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
+            unimplemented!()
+        }
+
+        async fn fresh_output_at_block(
+            &self,
+            _: u64,
+        ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_handle_panic_cancels_global_token_and_blocks_restart() {
+        let cancel = CancellationToken::new();
+        let handle = build_pipeline_handle(
+            cancel.clone(),
+            Arc::new(PanickingRollup),
+            Arc::new(MockOutputProposer::default()),
+            Arc::new(MockProofRequester::default()),
+            Duration::from_secs(60),
+            512,
+        );
+
+        handle.start_proposer().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("pipeline panic must cancel global shutdown token");
+
+        // `panic_reason` must already be visible as soon as `global_cancel` fires, before
+        // `stop_proposer` is called, so `ProposerService` cannot race and exit with `Ok(())`.
+        let reason = handle
+            .panic_reason()
+            .expect("panic_reason must be recorded before global_cancel fires");
+        assert!(reason.contains("recovery loop panicked"), "unexpected reason: {reason}");
+        assert!(reason.contains("simulated rollup panic"), "unexpected reason: {reason}");
+
+        let stop_err = handle.stop_proposer().await.expect_err("stop must surface panic error");
+        assert!(stop_err.contains("simulated rollup panic"), "unexpected error: {stop_err}");
+        assert!(!handle.is_running());
+
+        // Subsequent stop calls also surface the panic rather than reporting "not running".
+        let second_stop_err =
+            handle.stop_proposer().await.expect_err("repeat stop must still surface panic");
+        assert!(
+            second_stop_err.contains("simulated rollup panic"),
+            "unexpected error: {second_stop_err}",
+        );
+
+        let restart_err =
+            handle.start_proposer().await.expect_err("cannot restart after pipeline panic");
+        assert!(restart_err.contains("panicked"), "unexpected error: {restart_err}");
+    }
+
+    #[derive(Debug)]
+    struct TogglePanicRollup {
+        inner: MockRollupClient,
+        should_panic: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl RollupProvider for TogglePanicRollup {
+        async fn sync_status(&self) -> base_proof_rpc::RpcResult<base_optimism_rpc::SyncStatus> {
+            if self.should_panic.load(Ordering::SeqCst) {
+                panic!("simulated mid-flight rollup panic");
+            }
+            self.inner.sync_status().await
+        }
+
+        async fn output_at_block(
+            &self,
+            block: u64,
+        ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
+            self.inner.output_at_block(block).await
+        }
+
+        async fn fresh_output_at_block(
+            &self,
+            block: u64,
+        ) -> base_proof_rpc::RpcResult<base_optimism_rpc::OutputAtBlock> {
+            self.inner.fresh_output_at_block(block).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pipeline_handle_concurrent_stop_surfaces_panic_to_all_callers() {
+        let target_block = 100;
+        let proof_requester = Arc::new(MockProofRequester::default());
+        let proof_request = base_proof_primitives::ProofRequest {
+            claimed_l2_output_root: B256::repeat_byte(target_block as u8),
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        base_prover_service_client::ProofRequesterProvider::prove_block_range(
+            proof_requester.as_ref(),
+            crate::ProposerProofAdapter::tee_prove_block_range_request(proof_request),
+        )
+        .await
+        .expect("test setup should dispatch root session");
+
+        let cancel = CancellationToken::new();
+        let rollup = Arc::new(TogglePanicRollup {
+            inner: MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            should_panic: std::sync::atomic::AtomicBool::new(false),
+        });
+        let proposer = Arc::new(BlockingOutputProposer::default());
+        let handle = Arc::new(build_pipeline_handle(
+            cancel.clone(),
+            Arc::clone(&rollup),
+            Arc::clone(&proposer) as Arc<dyn crate::OutputProposer>,
+            proof_requester,
+            Duration::from_millis(20),
+            target_block,
+        ));
+
+        let entered = proposer.entered.notified();
+        handle.start_proposer().await.unwrap();
+        entered.await;
+
+        rollup.should_panic.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), cancel.cancelled())
+            .await
+            .expect("recovery panic must cancel global token while tx is in flight");
+        assert!(handle.is_running(), "pipeline should remain running while in-flight tx drains");
+
+        let stop_one = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        let stop_two = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!stop_one.is_finished());
+        assert!(!stop_two.is_finished());
+
+        proposer.release.notify_one();
+        let (res_one, res_two) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(stop_one, stop_two)
+        })
+        .await
+        .expect("both concurrent stops should finish once tx drains");
+        let err_one = res_one
+            .expect("first stop task should not panic")
+            .expect_err("first stop must return panic error");
+        let err_two = res_two
+            .expect("second stop task should not panic")
+            .expect_err("second stop must also return panic error");
+
+        assert!(err_one.contains("simulated mid-flight rollup panic"), "got: {err_one}");
+        assert!(err_two.contains("simulated mid-flight rollup panic"), "got: {err_two}");
+        assert!(!handle.is_running());
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
     }
 }
