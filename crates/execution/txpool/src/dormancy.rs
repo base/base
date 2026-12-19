@@ -130,10 +130,10 @@ pub(crate) struct Dormancy {
     not_equal_heights: B256Set,
     /// The parent of the block the owning build builds.
     pub build_parent: Option<B256>,
-    /// Dormant transactions that may hold again and wait to be made ready, oldest first. They
-    /// stay in the index, and the owning build offers them, until a drain makes them ready;
-    /// entries no longer in the index are skipped.
-    pub pending: Vec<TxHash>,
+    /// Dormant transactions that may hold again and wait to be made ready, each once. They stay
+    /// in the index, and the owning build offers them, until a drain makes them ready; entries no
+    /// longer in the index are skipped.
+    pub pending: B256Set,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
     /// The build that owns the index.
