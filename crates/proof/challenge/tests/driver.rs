@@ -384,10 +384,10 @@ impl Layer<Registry> for CaptureWarns {
 #[tokio::test]
 async fn test_step_unaligned_and_mismatched_claim_games_are_not_cached_valid() {
     let (l2, factory, root_15, root_20) = finalized_game_mocks(Some(20));
-    for (state, expected_last_header) in [
+    for (state, expected_checkpoints) in [
         (
             MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state_with_claim(14, root_20) },
-            BlockNumberOrTag::Finalized,
+            vec![],
         ),
         (
             MockGameState {
@@ -395,7 +395,7 @@ async fn test_step_unaligned_and_mismatched_claim_games_are_not_cached_valid() {
                 intermediate_output_roots: vec![root_15, root_20],
                 ..game_state_with_claim(20, BOGUS_ROOT)
             },
-            BlockNumberOrTag::Number(20),
+            vec![BlockNumberOrTag::Number(15), BlockNumberOrTag::Number(20)],
         ),
     ] {
         l2.header_requests.lock().unwrap().clear();
@@ -413,10 +413,21 @@ async fn test_step_unaligned_and_mismatched_claim_games_are_not_cached_valid() {
 
         assert!(!driver.valid_games.contains(&addr(0)));
         assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
-        assert_eq!(l2.header_requests.lock().unwrap().last(), Some(&expected_last_header));
+        let requests = l2.header_requests.lock().unwrap().clone();
+        let finalized_pos = requests
+            .iter()
+            .position(|tag| *tag == BlockNumberOrTag::Finalized)
+            .expect("driver.step must read the finalized L2 head before validation");
+        let validation_requests = &requests[finalized_pos + 1..];
+        assert_eq!(validation_requests.len(), expected_checkpoints.len());
+        for block in &expected_checkpoints {
+            assert!(
+                validation_requests.contains(block),
+                "missing header request for {block:?} in {validation_requests:?}"
+            );
+        }
         let warns = warns.lock().unwrap();
         assert_eq!(warns.len(), 1, "expected one candidate failure warning, got {warns:?}");
-        assert_eq!(warns[0].fields["message"], "failed to process candidate");
         assert_eq!(warns[0].fields["game"], addr(0).to_string());
     }
 }

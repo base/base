@@ -203,10 +203,6 @@ impl ChallengerMetrics {
     /// `intermediate_block_interval`.
     pub const STRUCTURAL_ERROR_UNALIGNED_BLOCK_SPAN: &str = "unaligned_block_span";
 
-    /// Label value when checkpoint count arithmetic overflows `usize` (omitted from default
-    /// zero-initialization because `usize::try_from(u64)` cannot fail on 64-bit targets).
-    pub const STRUCTURAL_ERROR_ARITHMETIC_OVERFLOW: &str = "arithmetic_overflow";
-
     /// Label value when `intermediate_roots.len()` disagrees with the expected checkpoint count.
     pub const STRUCTURAL_ERROR_CHECKPOINT_COUNT_MISMATCH: &str = "checkpoint_count_mismatch";
 

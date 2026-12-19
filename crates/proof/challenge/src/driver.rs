@@ -227,8 +227,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
 
     /// Fetches intermediate roots and validates them against the local L2 node.
     ///
-    /// Returns `Ok(Some(result))` when validation completes, or `Ok(None)`
-    /// when a transient error means the game should be retried next tick.
+    /// Returns `Ok(Some(result))` when validation completes, `Ok(None)` when a block is not yet
+    /// available or a transient error means the game should be skipped until the next tick, or
+    /// `Err` on contract or structural validation errors (logged and retried next tick by `step`).
     async fn validate_game(
         &self,
         candidate: &CandidateGame,

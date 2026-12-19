@@ -366,11 +366,20 @@ impl<L2: L2Provider + ?Sized> OutputValidator<L2> {
         &self,
         params: IntermediateValidationParams<'_>,
     ) -> Result<ValidationResult, ValidatorError> {
-        if let Err((error, reason)) = Self::check_intermediate_params(&params) {
+        let result = self.validate_intermediate_roots_inner(params).await;
+        if let Err(error) = &result
+            && let Some(reason) = Self::structural_error_reason(error)
+        {
             ChallengerMetrics::structural_validation_errors_total(reason).increment(1);
-            return Err(error);
         }
+        result
+    }
 
+    async fn validate_intermediate_roots_inner(
+        &self,
+        params: IntermediateValidationParams<'_>,
+    ) -> Result<ValidationResult, ValidatorError> {
+        let last_intermediate_root = Self::check_intermediate_params(&params)?;
         let intermediate_block_interval = params.intermediate_block_interval.get();
 
         info!(
@@ -397,17 +406,9 @@ impl<L2: L2Provider + ?Sized> OutputValidator<L2> {
             });
         }
 
-        // `span > 0` and `span % intermediate_block_interval == 0` imply `expected_count >= 1`,
-        // so `intermediate_roots` is non-empty and its last entry corresponds to `l2_block_number`.
         // Checked after L2 validation so a game with a wrong intermediate root is still disputed
         // rather than failing open on a structural mismatch.
-        if let Some(&last_intermediate_root) = params.intermediate_roots.last()
-            && last_intermediate_root != params.claimed_root
-        {
-            ChallengerMetrics::structural_validation_errors_total(
-                ChallengerMetrics::STRUCTURAL_ERROR_CLAIMED_ROOT_MISMATCH,
-            )
-            .increment(1);
+        if last_intermediate_root != params.claimed_root {
             return Err(ValidatorError::ClaimedRootMismatch {
                 claimed_root: params.claimed_root,
                 last_intermediate_root,
@@ -421,53 +422,72 @@ impl<L2: L2Provider + ?Sized> OutputValidator<L2> {
         })
     }
 
+    /// Validates structural invariants of `params` before L2 RPC calls and returns the final
+    /// intermediate root (guaranteed to exist when `span > 0` and divisible by the interval).
     fn check_intermediate_params(
         params: &IntermediateValidationParams<'_>,
-    ) -> Result<(), (ValidatorError, &'static str)> {
+    ) -> Result<B256, ValidatorError> {
         let intermediate_block_interval = params.intermediate_block_interval.get();
 
         if params.starting_block_number >= params.l2_block_number {
-            return Err((
-                ValidatorError::InvalidBlockRange {
-                    starting_block_number: params.starting_block_number,
-                    l2_block_number: params.l2_block_number,
-                },
-                ChallengerMetrics::STRUCTURAL_ERROR_INVALID_BLOCK_RANGE,
-            ));
+            return Err(ValidatorError::InvalidBlockRange {
+                starting_block_number: params.starting_block_number,
+                l2_block_number: params.l2_block_number,
+            });
         }
 
         // Verify the game span aligns with the checkpoint interval so the last
         // intermediate root lands on `l2_block_number`.
         let span = params.l2_block_number - params.starting_block_number;
         if !span.is_multiple_of(intermediate_block_interval) {
-            return Err((
-                ValidatorError::UnalignedBlockSpan {
-                    starting_block_number: params.starting_block_number,
-                    l2_block_number: params.l2_block_number,
-                    intermediate_block_interval,
-                },
-                ChallengerMetrics::STRUCTURAL_ERROR_UNALIGNED_BLOCK_SPAN,
-            ));
+            return Err(ValidatorError::UnalignedBlockSpan {
+                starting_block_number: params.starting_block_number,
+                l2_block_number: params.l2_block_number,
+                intermediate_block_interval,
+            });
         }
 
         let expected_count = usize::try_from(span / intermediate_block_interval).map_err(|_| {
-            (
-                ValidatorError::ArithmeticOverflow { block_number: params.starting_block_number },
-                ChallengerMetrics::STRUCTURAL_ERROR_ARITHMETIC_OVERFLOW,
-            )
+            ValidatorError::ArithmeticOverflow { block_number: params.starting_block_number }
         })?;
 
         if params.intermediate_roots.len() != expected_count {
-            return Err((
-                ValidatorError::CheckpointCountMismatch {
-                    expected: expected_count,
-                    actual: params.intermediate_roots.len(),
-                },
-                ChallengerMetrics::STRUCTURAL_ERROR_CHECKPOINT_COUNT_MISMATCH,
-            ));
+            return Err(ValidatorError::CheckpointCountMismatch {
+                expected: expected_count,
+                actual: params.intermediate_roots.len(),
+            });
         }
 
-        Ok(())
+        let Some(&last_intermediate_root) = params.intermediate_roots.last() else {
+            return Err(ValidatorError::CheckpointCountMismatch {
+                expected: expected_count,
+                actual: 0,
+            });
+        };
+
+        Ok(last_intermediate_root)
+    }
+
+    const fn structural_error_reason(error: &ValidatorError) -> Option<&'static str> {
+        match error {
+            ValidatorError::InvalidBlockRange { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_INVALID_BLOCK_RANGE)
+            }
+            ValidatorError::UnalignedBlockSpan { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_UNALIGNED_BLOCK_SPAN)
+            }
+            ValidatorError::CheckpointCountMismatch { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_CHECKPOINT_COUNT_MISMATCH)
+            }
+            ValidatorError::ClaimedRootMismatch { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_CLAIMED_ROOT_MISMATCH)
+            }
+            ValidatorError::ArithmeticOverflow { .. } => Some("arithmetic_overflow"),
+            ValidatorError::BlockNotAvailable { .. }
+            | ValidatorError::HeaderHashMismatch { .. }
+            | ValidatorError::AccountProofFailed { .. }
+            | ValidatorError::Rpc(_) => None,
+        }
     }
 }
 
