@@ -333,7 +333,7 @@ mod tests {
     fn order_stays_bounded_and_partial_discards_charge_only_live_entries() {
         let mut dormancy = Dormancy::default();
         let predicate = predicate();
-        let repeated = B256::with_last_byte(1);
+        let repeated = B256::with_last_byte(9);
         let repeated_slot = DormantSlot::NonceFree(repeated);
         for _ in 0..1024 {
             dormancy.park(repeated, repeated_slot, predicate.clone());
