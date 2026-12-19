@@ -10642,6 +10642,28 @@ mod tests {
             )
         }
 
+        /// Attaches valid predicates and a sender signature so the transaction
+        /// can return after a departure.
+        fn signed_gated(
+            signer: &PrivateKeySigner,
+            transaction: BasePooledTransaction,
+            blocker: ValidityPredicate,
+        ) -> BasePooledTransaction {
+            let predicates: Vec<_> = expiry_predicates().into_iter().chain([blocker]).collect();
+            let unsigned = transaction.with_validity_predicates(predicates.clone());
+            let signature = signer
+                .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                    unsigned.chain_id().unwrap(),
+                    *unsigned.hash(),
+                    &predicates,
+                ))
+                .unwrap();
+            unsigned.with_validity(TransactionValidity {
+                validity: predicates,
+                validity_signature: Some(signature),
+            })
+        }
+
         /// The hash this node gives block `number`.
         fn block_hash(number: u64) -> B256 {
             B256::from(U256::from(number))
@@ -11008,7 +11030,7 @@ mod tests {
         async fn a_removed_dormant_transaction_leaves_the_index() {
             let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
-            let transaction = gated(signed_1559(&signer, 0), slot_is_one());
+            let transaction = signed_gated(&signer, signed_1559(&signer, 0), slot_is_one());
             let parked = add(&pool, transaction.clone()).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
