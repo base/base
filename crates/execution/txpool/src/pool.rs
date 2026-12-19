@@ -1793,10 +1793,16 @@ where
 
     /// Snapshots the merged best transactions; with `skip_dormant`, as the
     /// build owning the dormancy index takes it, without the dormant ones.
+    ///
+    /// Standard runs queued behind validity heads are bridged only for the
+    /// builder's parking snapshot (`bridge_descendants`), which evaluates each
+    /// head's predicates and parks it when they fail. Plain snapshots cannot
+    /// evaluate predicates, so they leave those queued runs out.
     fn merged_best_transactions(
         &self,
         attributes: BestTransactionsAttributes,
         skip_dormant: bool,
+        bridge_descendants: bool,
     ) -> MergeBestTransactions<T, O> {
         let base_fee = attributes.basefee;
         // The lane bookkeeping the merge relies on (anchors, shared lanes) and
@@ -1815,33 +1821,43 @@ where
                 sidecar.best_transactions(self.ordering.clone(), base_fee, false),
                 validity.best_transactions(self.ordering.clone(), base_fee, skip_dormant),
                 validity.lanes_ahead_of_state().clone(),
-                validity.shared_lanes_pending_end().collect(),
+                if bridge_descendants {
+                    validity.shared_lanes_pending_end().collect()
+                } else {
+                    HashMap::default()
+                },
                 Instant::now(),
             )
-        };
-        // A member admitted after the snapshot waits for the next build, as in every store.
-        let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
-        let read = move |lane_id: LaneId, nonce| {
-            let (sender, nonce_key) = lane_id;
-            if nonce_key.is_zero() {
-                protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
-            } else {
-                sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
-            }
-            .filter(|transaction| transaction.timestamp <= snapshot_at)
         };
         // Reth hands back a boxed iterator of a private type, so it is boxed
         // once more as a `MergeSource`: one allocation per build.
         let protocol = self.protocol_pool.best_transactions_with_attributes(attributes);
-        MergeBestTransactions::new(
+        let mut merged = MergeBestTransactions::new(
             Box::new(protocol),
             Box::new(sidecar),
             Box::new(validity),
             self.ordering.clone(),
             base_fee,
         )
-        .with_external_anchors(anchors)
-        .with_bridged_descendants(BridgedDescendants { next: bridged_next, read: Box::new(read) })
+        .with_external_anchors(anchors);
+        if bridge_descendants {
+            // A member admitted after the snapshot waits for the next build, as in every store.
+            let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
+            let read = move |lane_id: LaneId, nonce| {
+                let (sender, nonce_key) = lane_id;
+                if nonce_key.is_zero() {
+                    protocol_pool.get_transaction_by_sender_and_nonce(sender, nonce)
+                } else {
+                    sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
+                }
+                .filter(|transaction| transaction.timestamp <= snapshot_at)
+            };
+            merged = merged.with_bridged_descendants(BridgedDescendants {
+                next: bridged_next,
+                read: Box::new(read),
+            });
+        }
+        merged
     }
 
     /// Wakes the dormant transactions a commit of build `build` that wrote
@@ -2217,14 +2233,14 @@ where
             block_info.pending_basefee,
             block_info.pending_blob_fee.map(|fee| u64::try_from(fee).unwrap_or(u64::MAX)),
         );
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, false))
     }
 
     fn best_transactions_with_attributes(
         &self,
         best_transactions_attributes: BestTransactionsAttributes,
     ) -> Box<dyn BestTransactions<Item = Arc<ValidPoolTransaction<Self::Transaction>>>> {
-        Box::new(self.merged_best_transactions(best_transactions_attributes, false))
+        Box::new(self.merged_best_transactions(best_transactions_attributes, false, false))
     }
 
     fn pending_transactions(&self) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
@@ -2648,7 +2664,7 @@ where
         dormancy: Option<&DormancyBuild>,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         let base_fee = attributes.basefee;
-        let mut merged = self.merged_best_transactions(attributes, dormancy.is_some());
+        let mut merged = self.merged_best_transactions(attributes, dormancy.is_some(), true);
         // Snapshot every store, reth's included, so a transaction that arrives
         // mid-build waits for the next build instead of joining this one, unless
         // it follows a dormant transaction a commit wakes.

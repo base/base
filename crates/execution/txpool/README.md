@@ -167,10 +167,15 @@ validity transaction right behind reth's or the sidecar's pending run is pending
 pending validity transaction stays queued in reth until the nonce gap closes.
 `best_transactions` merges the three stores by priority but never yields a
 sender's nonce `n + 1` before `n`: a validity head continuing a standard run waits
-until the merge has yielded the transaction before it, and standard transactions
-queued right behind a validity run are released by the merge once that run has
-been yielded, so a predicate-delayed transaction does not keep its descendants out
-of the same block. The lanes that straddle stores are indexed incrementally
+until the merge has yielded the transaction before it. Only the builder's parking
+snapshot (`best_transactions_with_attributes_and_parking`) bridges standard
+transactions queued right behind a validity run and releases them once that run
+has been yielded, so a predicate-delayed transaction does not keep its descendants
+out of the same block after the builder has evaluated its predicates. Plain
+`best_transactions` snapshots, which forwarding readers use, leave those queued
+runs out: a reader that cannot evaluate validity predicates does not receive
+standard descendants behind an unevaluated validity head. The lanes that straddle
+stores are indexed incrementally
 (`TwoDNoncePool::lanes_ahead_of_state`, `shared_lanes_pending_end`), so building
 the iterator costs those lanes plus each store's own snapshot, not the pool sizes;
 `benches/best_transactions.rs` measures it on a large pool.
