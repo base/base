@@ -1750,6 +1750,7 @@ where
     /// [`BasePooledTx::pool_full_diagnosis`] has its capacity or per-sender slot
     /// rejection diagnosed under the store's lock, and the error carries the
     /// [`ValidityPoolFullReason`] instead of the bare capacity kind.
+    #[cfg(test)]
     fn add_validated_lane_transaction(
         &self,
         store: PoolStore,
