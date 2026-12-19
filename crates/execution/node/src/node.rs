@@ -16,6 +16,7 @@ use base_common_rpc_types_engine::{BasePayloadAttributes, ExecutionData, Payload
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::BaseBeaconConsensus;
 use base_execution_evm::{BaseEvmConfig, BaseRethReceiptBuilder};
+use base_execution_lookahead::DeadlineInspector;
 use base_execution_payload_builder::{
     Attributes, BaseBuiltPayload, BasePayloadBuilderAttributes,
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, PayloadPrimitives, RejectionCache,
@@ -35,7 +36,7 @@ use base_execution_txpool::{
 use reth_chain_state::CanonStateSubscriptions;
 use reth_chainspec::{BaseFeeParams, ChainSpecProvider, EthChainSpec, Hardforks};
 use reth_discv5::discv5::enr::{IP_ENR_KEY, IP6_ENR_KEY};
-use reth_evm::ConfigureEvm;
+use reth_evm::{ConfigureEvm, InspectorFor};
 use reth_network::{
     NetworkConfig, NetworkConfigBuilder, NetworkHandle, NetworkManager, NetworkPrimitives,
     PeersInfo, types::BasicNetworkPrimitives,
@@ -61,8 +62,10 @@ use reth_node_builder::{
 use reth_node_core::args::{DiscoveryArgs, NetworkArgs as RethNetworkArgs};
 use reth_primitives_traits::{SealedHeader, header::HeaderMut};
 use reth_provider::providers::ProviderFactoryBuilder;
+use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_api::{DebugApiServer, eth::RpcTypes};
 use reth_rpc_server_types::RethRpcModule;
+use reth_storage_api::EvmStateProvider;
 use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{
     EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionPool,
@@ -1073,6 +1076,10 @@ where
                 <Node::Types as NodeTypes>::ChainSpec,
             >,
         > + 'static,
+    DeadlineInspector: for<'a, 'b> InspectorFor<
+            Evm,
+            &'a mut State<StateProviderDatabase<&'b dyn EvmStateProvider>>,
+        >,
     Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = TxTy<Node::Types>>>
         + Unpin
         + 'static,
@@ -1102,6 +1109,7 @@ where
                     resource_metering: self.resource_metering,
                     rejection_cache: self.rejection_cache,
                     state_provider_metrics: ctx.config().engine.state_provider_metrics,
+                    lookahead: None,
                 },
             )
             .with_payload_ready(self.payload_ready);

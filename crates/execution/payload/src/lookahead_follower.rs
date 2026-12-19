@@ -328,6 +328,44 @@ where
     }
 }
 
+impl<T> PayloadTransactions for &mut LookaheadFollower<'_, T>
+where
+    T: PoolTransaction,
+{
+    type Transaction = Arc<ValidPoolTransaction<T>>;
+
+    fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
+        (**self).next(ctx)
+    }
+
+    fn mark_invalid(&mut self, sender: Address, nonce: u64) {
+        (**self).mark_invalid(sender, nonce);
+    }
+}
+
+impl<T> ParkablePayloadTransactions for &mut LookaheadFollower<'_, T>
+where
+    T: PoolTransaction,
+{
+    type Pooled = T;
+
+    fn park_current(&mut self) {
+        (**self).park_current();
+    }
+
+    fn mark_current_committed(&mut self) {
+        (**self).mark_current_committed();
+    }
+
+    fn promote(&mut self, transaction_hash: TxHash) -> bool {
+        (**self).promote(transaction_hash)
+    }
+
+    fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
+        (**self).discard_parked(transaction_hash)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};

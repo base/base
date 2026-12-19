@@ -39,6 +39,7 @@ reth-primitives-traits = { workspace = true, features = ["secp256k1", "rayon"] }
 base-protocol.workspace = true
 base-execution-rpc.workspace = true
 base-execution-txpool.workspace = true
+base-execution-lookahead.workspace = true
 base-execution-chainspec.workspace = true
 base-execution-payload-builder.workspace = true
 base-execution-trie = { workspace = true, features = ["metrics"] }
