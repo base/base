@@ -283,9 +283,11 @@ latest block's timestamp and at most 30 days (`MAX_BALANCE_DELEGATION_SECS`)
 past the latest block's timestamp; callers signing against wall-clock time
 should leave a small margin below 30 days. A single funder may vouch for any
 number of worker senders. High-s signatures are rejected, and the recovered
-signer must match `funder`. Deploy upgraded sequencers before clients start
-sending `balance_delegation`, because older nodes reject unknown fields in
-`SendRawTransactionValidityOptions`.
+signer must match `funder`. Upgrade every node serving
+`base_sendRawTransactionValidity` (including query/RPC nodes, forwarding nodes,
+and sequencers) before clients start sending `balance_delegation`, because older
+nodes deserialize `SendRawTransactionValidityOptions` with `deny_unknown_fields`
+before proxying and reject unknown fields.
 
 `txpool.validity_balance.accepted{mode,source,asset}`,
 `txpool.validity_balance.rejected{mode,source,reason}`, and
