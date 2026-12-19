@@ -2800,6 +2800,10 @@ pub const VALIDITY_CLASSIFIER_BATCH: usize = 4_096;
 /// milliseconds.
 pub const VALIDITY_WAKE_BATCH: usize = 2_048;
 
+/// Transactions the validity classifier wakes or merges per hold of the validity pool's write
+/// lock, which keeps each hold well under a millisecond.
+pub const VALIDITY_WRITE_CHUNK: usize = 256;
+
 /// How long the validity classifier sleeps when there is nothing to classify.
 pub const VALIDITY_CLASSIFIER_IDLE: Duration = Duration::from_millis(1);
 
@@ -2855,13 +2859,30 @@ where
         })
     }
 
+    /// Waits, up to a slot, while a build owns the dormancy index.
+    fn await_no_build(validity: &RwLock<TwoDNoncePool<T>>) {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while validity.read().is_building() && Instant::now() < deadline {
+            std::thread::sleep(VALIDITY_CLASSIFIER_IDLE);
+        }
+    }
+
     fn classify_validity_round(
         validity: &RwLock<TwoDNoncePool<T>>,
         client: &Client,
         workers: &rayon::ThreadPool,
         max: usize,
     ) -> usize {
-        let drained = validity.write().drain_pending_wakes(VALIDITY_WAKE_BATCH);
+        // A build owning the dormancy index reads the validity pool on every commit, so the
+        // classifier takes its write lock only between builds, and in short holds.
+        let mut drained = 0;
+        for _ in 0..VALIDITY_WAKE_BATCH / VALIDITY_WRITE_CHUNK {
+            let taken = validity.write().drain_pending_wakes(VALIDITY_WRITE_CHUNK);
+            drained += taken;
+            if taken < VALIDITY_WRITE_CHUNK {
+                break;
+            }
+        }
         let batch = validity.read().classification_batch(max);
         let Some(batch) = batch else {
             if drained > 0 {
@@ -2908,7 +2929,17 @@ where
                 })
                 .collect()
         });
-        validity.write().merge_classification(batch.generation, results);
+        let mut results = results.into_iter();
+        loop {
+            let chunk: Vec<_> = results.by_ref().take(VALIDITY_WRITE_CHUNK).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            // Results that wait for a build stay valid: merging checks them against every tip
+            // move since the batch.
+            Self::await_no_build(validity);
+            validity.write().merge_classification(batch.generation, chunk);
+        }
         count + drained
     }
 }

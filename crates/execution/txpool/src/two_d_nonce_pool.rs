@@ -3029,6 +3029,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Makes up to `max` pending wakes ready, oldest first, and returns how many it took. Runs off
     /// the build path; until then, the owning build offers them as woken.
     pub(crate) fn drain_pending_wakes(&mut self, max: usize) -> usize {
+        if self.is_building() {
+            return 0;
+        }
         let count = max.min(self.dormancy.pending.len());
         let batch: Vec<_> = self.dormancy.pending.drain(..count).collect();
         for hash in batch {
@@ -3039,6 +3042,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ValidityPoolMetrics::dormancy_pending_wakes().set(self.pending_wakes_len() as f64);
         }
         count
+    }
+
+    /// Whether a build owns the dormancy index.
+    pub(crate) const fn is_building(&self) -> bool {
+        self.dormancy.owner.is_some()
     }
 
     /// The number of dormant transactions waiting to be made ready, counting stale entries.
