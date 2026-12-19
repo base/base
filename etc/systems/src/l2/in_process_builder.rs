@@ -13,8 +13,8 @@ use alloy_rpc_types_engine::JwtSecret;
 use base_builder_core::{BuilderConfig, NativePayloadServiceBuilder};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
-    BasePooledTransaction, BuilderApiImpl, BuilderApiServer, DEFAULT_MAX_VALIDITY_PREDICATES,
-    ValiditySignatureMode,
+    BasePooledTransaction, BuilderApiImpl, BuilderApiServer, CanonicalBuilderHead,
+    DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
 };
 use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
 use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
@@ -196,7 +196,8 @@ impl InProcessBuilder {
                     DEFAULT_MAX_VALIDITY_PREDICATES,
                 )
                 .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
-                .with_validity_signature_mode(config.validity_signature_mode);
+                .with_validity_signature_mode(config.validity_signature_mode)
+                .with_builder_head(Arc::new(CanonicalBuilderHead::new(ctx.provider().clone())));
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())
         });

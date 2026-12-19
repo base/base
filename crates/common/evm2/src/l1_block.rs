@@ -135,7 +135,7 @@ impl L1Block {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
+    use core::convert::Infallible;
 
     use base_common_evm::{BaseSpecId, L1BlockInfo};
     use revm::database::InMemoryDB;

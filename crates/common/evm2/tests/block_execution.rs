@@ -18,7 +18,9 @@ use base_common_evm2::{
 };
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use evm2::{Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB};
+use evm2::{
+    Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError,
+};
 
 const SENDER: Address = Address::repeat_byte(0x11);
 const TARGET: Address = Address::repeat_byte(0x22);
@@ -373,7 +375,14 @@ fn rejects_base_tx_transaction_before_everest() {
     let err = executor
         .execute_transaction(&Recovered::new_unchecked(base_tx_envelope(signed), SENDER))
         .expect_err("Base transactions are not active before Everest");
-    assert!(format!("{err}").contains("not active before Everest"), "got: {err}");
+    if cfg!(feature = "std") {
+        assert!(format!("{err}").contains("not active before Everest"), "got: {err}");
+    } else {
+        assert!(
+            matches!(err, HandlerError::UnsupportedTransactionType(0x79)),
+            "no_std rejects Base tx as unsupported, got: {err}",
+        );
+    }
     assert!(executor.receipts().is_empty(), "a rejected transaction has no receipt");
 }
 

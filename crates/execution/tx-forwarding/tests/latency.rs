@@ -34,7 +34,8 @@ use alloy_signer_local::PrivateKeySigner;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_txpool::{
-    BuilderApiImpl, BuilderApiServer, TransactionValidity, ValidatedTransaction,
+    BuilderApiImpl, BuilderApiServer, CanonicalBuilderHead, TransactionValidity,
+    ValidatedTransaction,
 };
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, NodeHooks, test_utils::TestHarness};
 use base_test_utils::{Account, DEVNET_CHAIN_ID, build_test_genesis};
@@ -101,7 +102,8 @@ impl BaseNodeExtension for BuilderProbe {
                 true,
                 usize::MAX,
             )
-            .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps);
+            .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
+            .with_builder_head(Arc::new(CanonicalBuilderHead::new(ctx.provider().clone())));
             let mut module = RpcModule::new((api, probes));
             module.register_async_method(
                 "base_insertValidatedTransaction",

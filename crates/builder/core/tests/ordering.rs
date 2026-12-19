@@ -96,6 +96,7 @@ async fn predicates_delay_priority_without_blocking_nonce_descendants() -> eyre:
         .await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(4, ONE_ETH).await?;
+    let validity_expiry = driver.latest().await?.header.number + 2;
     let watched = Address::random();
     let parent_nonce =
         driver.provider().get_transaction_count(accounts[0].address()).pending().await?;
@@ -114,11 +115,17 @@ async fn predicates_delay_priority_without_blocking_nonce_descendants() -> eyre:
         raw: parent.encoded_2718().into(),
         metering: None,
         extensions: TransactionValidity {
-            validity: vec![ValidityPredicate::Balance {
-                address: watched,
-                op: ValidityOperator::Equal,
-                value: U256::from_limbs([1, 0, 0, 0]),
-            }],
+            validity: vec![
+                ValidityPredicate::BlockNumber {
+                    op: ValidityOperator::LessThanOrEqual,
+                    value: U256::from(validity_expiry),
+                },
+                ValidityPredicate::Balance {
+                    address: watched,
+                    op: ValidityOperator::Equal,
+                    value: U256::from_limbs([1, 0, 0, 0]),
+                },
+            ],
             validity_signature: None,
         },
     };
@@ -184,6 +191,7 @@ async fn nonce_predicate_promotes_after_watched_sender_executes() -> eyre::Resul
         .await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let validity_expiry = driver.latest().await?.header.number + 2;
     let watched_nonce = driver.provider().get_transaction_count(accounts[1].address()).await?;
     let gated = driver
         .create_transaction()
@@ -198,11 +206,17 @@ async fn nonce_predicate_promotes_after_watched_sender_executes() -> eyre::Resul
         raw: gated.encoded_2718().into(),
         metering: None,
         extensions: TransactionValidity {
-            validity: vec![ValidityPredicate::Nonce {
-                address: accounts[1].address(),
-                op: ValidityOperator::Equal,
-                value: U256::from(watched_nonce + 1),
-            }],
+            validity: vec![
+                ValidityPredicate::BlockNumber {
+                    op: ValidityOperator::LessThanOrEqual,
+                    value: U256::from(validity_expiry),
+                },
+                ValidityPredicate::Nonce {
+                    address: accounts[1].address(),
+                    op: ValidityOperator::Equal,
+                    value: U256::from(watched_nonce + 1),
+                },
+            ],
             validity_signature: None,
         },
     };
@@ -245,13 +259,20 @@ async fn zero_predicate_eval_cutoff_selects_no_validity_transactions() -> eyre::
             .await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(3, ONE_ETH).await?;
+    let validity_expiry = driver.latest().await?.header.number + 3;
 
     // Trivially satisfied for any real block number: proves deferral is due to the exhausted
     // budget, not an unsatisfied predicate.
-    let always_satisfied = vec![ValidityPredicate::BlockNumber {
-        op: ValidityOperator::GreaterThanOrEqual,
-        value: U256::ZERO,
-    }];
+    let always_satisfied = vec![
+        ValidityPredicate::BlockNumber {
+            op: ValidityOperator::GreaterThanOrEqual,
+            value: U256::ZERO,
+        },
+        ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThanOrEqual,
+            value: U256::from(validity_expiry),
+        },
+    ];
 
     let first = driver
         .create_transaction()
@@ -342,6 +363,7 @@ async fn gated_transaction_is_included_once_its_blocking_state_changes() -> eyre
         .await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let validity_expiry = driver.latest().await?.header.number + 2;
     let watched = Address::random();
 
     let gated = driver
@@ -361,11 +383,17 @@ async fn gated_transaction_is_included_once_its_blocking_state_changes() -> eyre
                 raw: gated.encoded_2718().into(),
                 metering: None,
                 extensions: TransactionValidity {
-                    validity: vec![ValidityPredicate::Balance {
-                        address: watched,
-                        op: ValidityOperator::Equal,
-                        value: U256::from(1),
-                    }],
+                    validity: vec![
+                        ValidityPredicate::BlockNumber {
+                            op: ValidityOperator::LessThanOrEqual,
+                            value: U256::from(validity_expiry),
+                        },
+                        ValidityPredicate::Balance {
+                            address: watched,
+                            op: ValidityOperator::Equal,
+                            value: U256::from(1),
+                        },
+                    ],
                     validity_signature: None,
                 },
             },),
