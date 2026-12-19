@@ -521,11 +521,31 @@ impl BaseProofsStore for InMemoryProofsStorage {
         Ok(inner.earliest_block)
     }
 
+    fn get_earliest_block_number_with_tx<'db>(
+        &self,
+        _tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.get_earliest_block_number()
+    }
+
     fn get_latest_block_number(&self) -> BaseProofsStorageResult<Option<(u64, B256)>> {
         let inner = self.inner.read();
         // Find the latest block number from trie_updates
         let latest_block = inner.trie_updates.keys().max().copied();
         Ok(latest_block.map_or(inner.earliest_block, |block| Some((block, B256::ZERO))))
+    }
+
+    fn get_latest_block_number_with_tx<'db>(
+        &self,
+        _tx: &Self::Tx<'db>,
+    ) -> BaseProofsStorageResult<Option<(u64, B256)>>
+    where
+        Self: 'db,
+    {
+        self.get_latest_block_number()
     }
 
     fn storage_trie_cursor<'tx>(

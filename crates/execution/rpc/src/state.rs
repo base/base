@@ -81,12 +81,15 @@ where
             return Err(ProviderError::StateForNumberNotFound(block_number));
         }
 
+        // Validate the window and store head against the snapshot used for subsequent reads.
+        let tx = self.preimage_store.ro_tx().map_err(|e| ProviderError::Database(e.into()))?;
+
         let (Some((latest_block_number, latest_block_hash)), Some((earliest_block_number, _))) = (
             self.preimage_store
-                .get_latest_block_number()
+                .get_latest_block_number_with_tx(&tx)
                 .map_err(|e| ProviderError::Database(e.into()))?,
             self.preimage_store
-                .get_earliest_block_number()
+                .get_earliest_block_number_with_tx(&tx)
                 .map_err(|e| ProviderError::Database(e.into()))?,
         ) else {
             // if no earliest block, db is empty, return error
@@ -110,6 +113,7 @@ where
             historical_provider,
             &self.preimage_store,
             block_number,
+            tx,
         );
 
         Ok(Box::new(external_overlay_provider))

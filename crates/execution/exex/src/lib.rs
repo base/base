@@ -356,8 +356,9 @@ where
         let persisted_header = provider
             .sealed_header(persisted)?
             .ok_or_else(|| eyre::eyre!("Missing header of persisted block {persisted}"))?;
+        let tx = self.storage.ro_tx()?;
         let stored_root =
-            StateRoot::overlay_root(&self.storage, persisted, HashedPostState::default())?;
+            StateRoot::overlay_root(&self.storage, &tx, persisted, HashedPostState::default())?;
         if stored_root != persisted_header.state_root() {
             error!(
                 target: "base::exex",

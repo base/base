@@ -210,15 +210,25 @@ fn old_storage_seek(
 }
 
 fn new_account(storage: &Storage, address: Address, max_block: u64) -> Option<Account> {
-    BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), storage, max_block)
-        .basic_account(&address)
-        .expect("read account")
+    BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        storage,
+        max_block,
+        storage.ro_tx().expect("ro tx"),
+    )
+    .basic_account(&address)
+    .expect("read account")
 }
 
 fn new_storage(storage: &Storage, address: Address, slot: B256, max_block: u64) -> Option<U256> {
-    BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), storage, max_block)
-        .storage(address, slot)
-        .expect("read storage")
+    BaseProofsStateProviderRef::new(
+        Box::<NoopProvider>::default(),
+        storage,
+        max_block,
+        storage.ro_tx().expect("ro tx"),
+    )
+    .storage(address, slot)
+    .expect("read storage")
 }
 
 fn validate_fixture(f: &Fixture) {
