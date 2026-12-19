@@ -123,6 +123,14 @@ impl LookaheadBreaker {
         }
     }
 
+    /// Returns a `HalfOpen` probe to `Open` with zero cooloff when a build ends inconclusively
+    /// (for example due to a stuck worker or drop cap) without a breaker-eligible failure.
+    pub const fn cancel_probe(&mut self) {
+        if matches!(self.state, BreakerState::HalfOpen) {
+            self.state = BreakerState::Open { remaining_builds: 0 };
+        }
+    }
+
     /// Returns `true` while the breaker is open or awaiting a probe outcome.
     pub const fn is_open(&self) -> bool {
         !matches!(self.state, BreakerState::Closed)

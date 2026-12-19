@@ -64,9 +64,13 @@ pub enum LookaheadWorkerFailure {
 
 #[derive(Debug)]
 struct PoolInner {
-    idle_slots: Mutex<Vec<usize>>,
+    state: Mutex<PoolState>,
     stuck_workers: AtomicUsize,
-    total_workers: usize,
+}
+
+#[derive(Debug)]
+struct PoolState {
+    idle_slots: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -78,17 +82,18 @@ struct SlotGuard {
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
+        let mut pool_state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.state.swap(SLOT_FINISHED, Ordering::AcqRel) == SLOT_STUCK {
             self.pool.stuck_workers.fetch_sub(1, Ordering::AcqRel);
         }
-        let mut idle = self.pool.idle_slots.lock().unwrap_or_else(|e| e.into_inner());
-        idle.push(self.slot);
+        pool_state.idle_slots.push(self.slot);
     }
 }
 
 /// Handle representing a single dispatched scout job.
 #[derive(Debug)]
 pub struct LookaheadWorkerHandle<R> {
+    pool: Arc<PoolInner>,
     state: Arc<AtomicU8>,
     summary_rx: Receiver<Result<R, LookaheadWorkerFailure>>,
 }
@@ -150,9 +155,8 @@ impl LookaheadExecutor {
 
         Self {
             inner: Arc::new(PoolInner {
-                idle_slots: Mutex::new(idle_slots),
+                state: Mutex::new(PoolState { idle_slots }),
                 stuck_workers: AtomicUsize::new(0),
-                total_workers,
             }),
             senders,
         }
@@ -165,8 +169,8 @@ impl LookaheadExecutor {
         F: FnOnce() -> R + Send + 'static,
     {
         let slot = {
-            let mut idle = self.inner.idle_slots.lock().unwrap_or_else(|e| e.into_inner());
-            idle.pop()
+            let mut pool_state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            pool_state.idle_slots.pop()
         };
         let Some(slot) = slot else {
             return Err(job);
@@ -177,11 +181,11 @@ impl LookaheadExecutor {
         let guard = SlotGuard { pool: Arc::clone(&self.inner), slot, state: Arc::clone(&state) };
 
         let wrapped: Job = Box::new(move || {
-            let _guard = guard;
             let outcome = match catch_unwind(AssertUnwindSafe(job)) {
                 Ok(value) => Ok(value),
                 Err(payload) => Err(LookaheadWorkerFailure::Panic(panic_message(payload))),
             };
+            drop(guard);
             let _ = summary_tx.send(outcome);
         });
 
@@ -189,13 +193,17 @@ impl LookaheadExecutor {
         // bounded(1) send cannot block.
         self.senders[slot].send(wrapped).expect("lookahead scout thread alive");
 
-        Ok(LookaheadWorkerHandle { state, summary_rx })
+        Ok(LookaheadWorkerHandle { pool: Arc::clone(&self.inner), state, summary_rx })
     }
 
     /// Marks an unfinished worker handle as abandoned/stuck until its job returns.
     ///
     /// Returns `true` if the worker was still running and transitioned to stuck.
     pub fn mark_stuck<R>(&self, handle: &LookaheadWorkerHandle<R>) -> bool {
+        if !Arc::ptr_eq(&handle.pool, &self.inner) {
+            return false;
+        }
+        let _pool_state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if handle
             .state
             .compare_exchange(SLOT_RUNNING, SLOT_STUCK, Ordering::AcqRel, Ordering::Acquire)
@@ -214,12 +222,12 @@ impl LookaheadExecutor {
 
     /// Returns the number of idle worker slots available for immediate dispatch.
     pub fn idle_workers(&self) -> usize {
-        self.inner.idle_slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).idle_slots.len()
     }
 
     /// Returns total worker threads owned by this executor (`1 + max_stuck_workers`).
     pub const fn total_workers(&self) -> usize {
-        self.inner.total_workers
+        self.senders.len()
     }
 }
 
