@@ -39,6 +39,8 @@ pub enum BuildOutcome<T> {
     Deferred,
     /// Sequencer drift requires advancing, but the next L1 origin is not ready yet.
     AwaitingL1Origin,
+    /// A transient engine reset failure requires retrying at block cadence.
+    RetryL1OriginReset,
 }
 
 /// A block that has been started on the execution layer but not yet sealed.
@@ -114,6 +116,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
             BuildOutcome::Ready(l1_origin) => l1_origin,
             BuildOutcome::Deferred => return Ok(BuildOutcome::Deferred),
             BuildOutcome::AwaitingL1Origin => return Ok(BuildOutcome::AwaitingL1Origin),
+            BuildOutcome::RetryL1OriginReset => return Ok(BuildOutcome::RetryL1OriginReset),
         };
         tracing::Span::current().record("l1_origin_num", l1_origin.number);
 
@@ -239,7 +242,8 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
             Ok(()) => {}
             Err(EngineClientError::TemporaryResetForkchoiceError(error)) => {
                 self.pending_l1_origin_reset = Some((unsafe_head.l1_origin.hash, reason));
-                warn!(target: "sequencer", %error, ?reason, "Transient engine reset failure, retrying on next tick");
+                warn!(target: "sequencer", %error, ?reason, "Transient engine reset failure, retrying after one block time");
+                return Ok(BuildOutcome::RetryL1OriginReset);
             }
             Err(error) => return Err(error.into()),
         }

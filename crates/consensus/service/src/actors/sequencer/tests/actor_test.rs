@@ -1355,13 +1355,8 @@ async fn shadow_funding_is_included_in_payload_attributes() {
     assert_eq!(deposit.mint, amount.to::<u128>());
 }
 
-#[rstest]
-#[case::reset(Ok(()))]
-#[case::transient_failure(Err(EngineClientError::TemporaryResetForkchoiceError("503".into())))]
 #[tokio::test]
-async fn test_orphaned_l1_origin_resets_once_without_starting_block_build(
-    #[case] reset: Result<(), EngineClientError>,
-) {
+async fn test_orphaned_l1_origin_resets_once_without_starting_block_build() {
     let unsafe_head = L2BlockInfo::default();
     let mut client = MockSequencerEngineClient::new();
     client.expect_get_unsafe_head().times(1).return_once(move || Ok(unsafe_head));
@@ -1369,7 +1364,7 @@ async fn test_orphaned_l1_origin_resets_once_without_starting_block_build(
         .expect_reset_engine_forkchoice()
         .with(mockall::predicate::eq(ResetReason::L1OriginOrphaned))
         .times(1)
-        .return_once(move |_| reset);
+        .return_once(|_| Ok(()));
     client.expect_start_build_block().times(0);
 
     let mut origin_selector = MockOriginSelector::new();
@@ -1430,7 +1425,7 @@ async fn deferred_orphan_reset_is_retried_before_building(#[case] head_changed: 
     actor.builder.origin_selector = origin_selector;
     actor.builder.engine_client = Arc::new(client);
 
-    assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
+    assert!(matches!(actor.builder.build(None).await.unwrap(), BuildOutcome::RetryL1OriginReset));
     let outcome = actor.builder.build(None).await.unwrap();
     if head_changed {
         assert!(matches!(outcome, crate::BuildOutcome::AwaitingL1Origin), "{outcome:?}");

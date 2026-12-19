@@ -68,7 +68,7 @@ where
 /// Backoff for one reset recovery. Ends when the pipeline accepts a reset that no step
 /// requested, or when a step produces attributes or waits for L1 data.
 #[derive(Debug, Default)]
-struct ResetRecovery {
+pub struct ResetRecovery {
     /// Retry deadline and the failed operation to repeat.
     retry: Option<(Instant, DerivationResetRetry)>,
     /// Retries scheduled during this recovery, including engine round trips.
@@ -101,7 +101,7 @@ impl ResetRecovery {
 
 /// Which side of a derivation reset needs another attempt.
 #[derive(Debug, Clone, Copy)]
-enum DerivationResetRetry {
+pub enum DerivationResetRetry {
     /// Reapply the same engine head after a temporary pipeline failure.
     Pipeline(ResetSignal),
     /// Request a fresh head, retaining the original reset reason across attempts.
