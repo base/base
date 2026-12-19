@@ -62,6 +62,11 @@ pub trait ParkablePayloadTransactions:
     /// Records that the block has `gas` left; candidates whose gas limit exceeds it need not be
     /// offered, since the block would reject them. The default ignores it.
     fn limit_gas(&mut self, _gas: u64) {}
+
+    /// Records that the build evaluates no more validity predicates; validity candidates the pool
+    /// has not classified eligible need not be offered, since the build would defer them. The
+    /// default ignores it.
+    fn skip_unclassified(&mut self) {}
 }
 
 impl<T> ParkablePayloadTransactions for NoopPayloadTransactions<Arc<ValidPoolTransaction<T>>>
@@ -182,5 +187,9 @@ where
 
     fn limit_gas(&mut self, gas: u64) {
         self.inner.limit_gas(gas);
+    }
+
+    fn skip_unclassified(&mut self) {
+        self.inner.skip_unclassified();
     }
 }

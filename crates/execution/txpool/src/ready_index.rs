@@ -28,7 +28,7 @@ use std::{
     collections::{BTreeSet, BinaryHeap},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
     time::Instant,
 };
@@ -71,6 +71,33 @@ pub(crate) const fn gas_bucket(gas_limit: u64) -> usize {
         bucket -= 1;
     }
     bucket
+}
+
+/// Maps per tier: one per gas bucket and classification.
+const SLOTS: usize = GAS_BUCKETS.len() * 2;
+
+/// The map of a head with `gas_limit` that is classified eligible or not: eligible heads and
+/// unknown ones live apart, so a build that can evaluate no more predicates skips the unknown
+/// ones without visiting them.
+const fn slot(gas_limit: u64, eligible: bool) -> usize {
+    gas_bucket(gas_limit) * 2 + if eligible { 0 } else { 1 }
+}
+
+/// Whether `slot` holds heads not classified eligible.
+const fn is_unknown(slot: usize) -> bool {
+    slot % 2 == 1
+}
+
+/// The smallest gas limit of the heads in `slot`.
+const fn slot_gas(slot: usize) -> u64 {
+    GAS_BUCKETS[slot / 2]
+}
+
+/// Whether a head is classified as satisfying its validity conditions.
+fn is_eligible<T: BasePooledTx>(head: &ValidPoolTransaction<T>) -> bool {
+    head.transaction
+        .validity_classification()
+        .is_some_and(|classification| classification.eligible_since() != 0)
 }
 
 /// What a ready entry stands for: a lane's pending run, or one nonce-free transaction.
@@ -200,8 +227,8 @@ pub struct ReadyIndex<T: BasePooledTx> {
 impl<T: BasePooledTx> Default for ReadyIndex<T> {
     fn default() -> Self {
         Self {
-            uncapped: vec![OrdMap::new(); GAS_BUCKETS.len()],
-            capped: vec![OrdMap::new(); GAS_BUCKETS.len()],
+            uncapped: vec![OrdMap::new(); SLOTS],
+            capped: vec![OrdMap::new(); SLOTS],
             entries: HashMap::default(),
             uncapped_thresholds: BTreeSet::new(),
             capped_thresholds: BTreeSet::new(),
@@ -267,7 +294,7 @@ impl<T: BasePooledTx> ReadyIndex<T> {
     /// same run in the same place.
     pub fn set(&mut self, run: ReadyRun<T>) {
         let placement = Placement::of(&run.head, self.base_fee);
-        let bucket = gas_bucket(run.head.transaction.gas_limit());
+        let bucket = slot(run.head.transaction.gas_limit(), is_eligible(&run.head));
         let threshold = Placement::threshold(&run.head);
         if let Some(existing) = self.entries.get(&run.id)
             && existing.run.same_members(&run)
@@ -323,12 +350,17 @@ impl<T: BasePooledTx> ReadyIndex<T> {
     /// A snapshot iterator yielding the ready runs in priority order at `base_fee`. A build
     /// stores its block's remaining gas in `gas_left`, if given, so the walk can drop buckets the
     /// block can no longer fit.
-    pub fn best(&self, base_fee: u64, gas_left: Option<Arc<AtomicU64>>) -> ReadyIndexBest<T> {
+    pub fn best(
+        &self,
+        base_fee: u64,
+        gas_left: Option<Arc<AtomicU64>>,
+        skip_unknown: Option<Arc<AtomicBool>>,
+    ) -> ReadyIndexBest<T> {
         let mut best = ReadyIndexBest {
             uncapped: self.uncapped.clone(),
             capped: self.capped.clone(),
-            uncapped_below: vec![None; GAS_BUCKETS.len()],
-            capped_below: vec![None; GAS_BUCKETS.len()],
+            uncapped_below: vec![None; SLOTS],
+            capped_below: vec![None; SLOTS],
             heads: BinaryHeap::new(),
             taken: BinaryHeap::new(),
             runs: Vec::new(),
@@ -337,10 +369,11 @@ impl<T: BasePooledTx> ReadyIndex<T> {
             ordering: UnifiedTipOrdering::default(),
             base_fee,
             gas_left,
+            skip_unknown,
         };
-        for bucket in 0..GAS_BUCKETS.len() {
-            best.load(Tier::Uncapped, bucket);
-            best.load(Tier::Capped, bucket);
+        for slot in 0..SLOTS {
+            best.load(Tier::Uncapped, slot);
+            best.load(Tier::Capped, slot);
         }
         best
     }
@@ -386,6 +419,8 @@ impl<T: BasePooledTx> Ord for MapHead<T> {
 #[derive(Debug)]
 struct Walk<T: BasePooledTx> {
     run: Arc<ReadyRun<T>>,
+    /// Whether the run's head was unclassified when the walk took it.
+    unknown: bool,
     /// Members yielded so far: `0` means the head is next.
     next: usize,
     invalidated: bool,
@@ -427,6 +462,8 @@ pub struct ReadyIndexBest<T: BasePooledTx> {
     base_fee: u64,
     /// The block's remaining gas, as the build last reported it.
     gas_left: Option<Arc<AtomicU64>>,
+    /// Set once the build evaluates no more predicates.
+    skip_unknown: Option<Arc<AtomicBool>>,
 }
 
 impl<T: BasePooledTx> ReadyIndexBest<T> {
@@ -498,6 +535,11 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
         }
     }
 
+    /// Whether the build evaluates no more predicates, so unclassified heads are left out.
+    fn skips_unknown(&self) -> bool {
+        self.skip_unknown.as_ref().is_some_and(|skip| skip.load(AtomicOrdering::Relaxed))
+    }
+
     /// The block's remaining gas, or unlimited when the build does not report it.
     fn gas_left(&self) -> u64 {
         self.gas_left.as_ref().map_or(u64::MAX, |gas| gas.load(AtomicOrdering::Relaxed))
@@ -506,15 +548,20 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
     /// The best map head the block can still fit, dropping the maps it cannot.
     fn best_head(&mut self) -> Option<&MapHead<T>> {
         let gas_left = self.gas_left();
-        while self.heads.peek().is_some_and(|head| GAS_BUCKETS[head.bucket] > gas_left) {
-            // Every head left in this map needs at least the bucket's gas: none can fit.
+        let skip_unknown = self.skips_unknown();
+        while self.heads.peek().is_some_and(|head| {
+            slot_gas(head.bucket) > gas_left || (skip_unknown && is_unknown(head.bucket))
+        }) {
+            // Every head left in this map needs at least its gas, or is unclassified once the
+            // build evaluates no more predicates: none can be taken.
             self.heads.pop();
         }
         self.heads.peek()
     }
 
-    /// Starts walking `run`: its head joins the taken heap at its real priority.
-    fn take(&mut self, run: Arc<ReadyRun<T>>) {
+    /// Starts walking `run`, taken from `slot`: its head joins the taken heap at its real
+    /// priority.
+    fn take(&mut self, run: Arc<ReadyRun<T>>, slot: usize) {
         let index = self.runs.len();
         // As in the full snapshot, only a lane with members behind its head can be held.
         let held = match run.id {
@@ -525,7 +572,8 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
             ReadyId::NonceFree(_) => false,
         };
         let priority = self.priority(&run.head);
-        self.runs.push(Walk { run, next: 0, invalidated: false, held, waiting: None });
+        let unknown = is_unknown(slot);
+        self.runs.push(Walk { run, unknown, next: 0, invalidated: false, held, waiting: None });
         self.offer(index, priority);
     }
 
@@ -567,12 +615,19 @@ impl<T: BasePooledTx> Iterator for ReadyIndexBest<T> {
             if !take_member {
                 let head = self.heads.pop().expect("best_head found a head");
                 self.load(head.tier, head.bucket);
-                self.take(head.run);
+                self.take(head.run, head.bucket);
                 continue;
             }
             let (priority, index, member) = self.taken.pop()?;
             let gas_left = self.gas_left();
+            let skip_unknown = self.skips_unknown();
             let walk = &mut self.runs[index];
+            // An unclassified head left once the build evaluates no more predicates, with its
+            // lane, as the build would defer it.
+            if member == 0 && walk.unknown && skip_unknown {
+                walk.invalidated = true;
+                continue;
+            }
             if walk.invalidated || walk.next != member {
                 continue;
             }

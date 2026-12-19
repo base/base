@@ -4,7 +4,7 @@ use std::{
     collections::{BinaryHeap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
 };
 
@@ -93,6 +93,11 @@ where
     /// Records that the block has `gas` left, so candidates whose gas limit exceeds it, which the
     /// block would reject, need not be offered. The default ignores it.
     fn limit_gas(&mut self, _gas: u64) {}
+
+    /// Records that the build evaluates no more validity predicates, so validity transactions the
+    /// pool has not classified eligible, which the build would defer, need not be offered. The
+    /// default ignores it.
+    fn skip_unclassified(&mut self) {}
 }
 
 /// The dormant transactions a commit that wrote the given state may satisfy: nonce-free
@@ -192,6 +197,9 @@ where
     unread_runs: HashMap<BestTransactionLane, Arc<ValidPoolTransaction<T>>>,
     /// The block's remaining gas, shared with the sources that skip what cannot fit.
     gas_left: Option<Arc<AtomicU64>>,
+    /// Set once the build evaluates no more predicates, shared with the sources that skip
+    /// unclassified validity transactions.
+    skip_unknown: Option<Arc<AtomicBool>>,
 }
 
 impl<T, I, O> std::fmt::Debug for ParkedBestTransactions<T, I, O>
@@ -234,7 +242,15 @@ where
             woken_seen: HashSet::default(),
             unread_runs: HashMap::default(),
             gas_left: None,
+            skip_unknown: None,
         }
+    }
+
+    /// Shares the flag [`ParkableBestTransactions::skip_unclassified`] sets with the sources
+    /// reading `skip_unknown`.
+    pub fn with_skip_unknown(mut self, skip_unknown: Option<Arc<AtomicBool>>) -> Self {
+        self.skip_unknown = skip_unknown;
+        self
     }
 
     /// Shares the block's remaining gas, as [`ParkableBestTransactions::limit_gas`] reports it,
@@ -584,6 +600,14 @@ where
         if let Some(gas_left) = &self.gas_left {
             gas_left.store(gas, AtomicOrdering::Relaxed);
         }
+    }
+
+    fn skip_unclassified(&mut self) {
+        if let Some(skip_unknown) = &self.skip_unknown {
+            skip_unknown.store(true, AtomicOrdering::Relaxed);
+        }
+        // Woken dormant transactions are unclassified.
+        self.woken.clear();
     }
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
