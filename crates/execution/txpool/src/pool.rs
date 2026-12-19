@@ -7864,7 +7864,10 @@ mod tests {
     /// `next_nonce` back behind a discarded channel transaction.
     #[tokio::test]
     async fn refused_cross_store_replacement_keeps_a_forward_sidecar_lane_anchor() {
-        const CAP: u32 = 2;
+        // Three self-paid Base transactions from the signer (sidecar0,
+        // sidecar1, validity2) consume payment slots; raise CAP so setup fits
+        // while the CAP sponsored transactions still fill the payer's limit.
+        const CAP: u32 = 3;
         let (pool, client) = build_integration_pool();
         let pool =
             pool.with_guard_limits(GuardLimits { payment_limit: CAP, ..GuardLimits::default() });
