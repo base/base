@@ -21,9 +21,13 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, DormancyBuild, GAS_BUCKETS, UnifiedTipOrdering,
+    BasePooledTx, BestTransactionPriority, DormancyBuild, GAS_BUCKETS, TopHeap, UnifiedTipOrdering,
     best::MergeBestTransactions, ready_index::gas_bucket,
 };
+
+/// The fewest woken roots whose priorities are computed in parallel. Below it, waking the thread
+/// pool costs more than it saves: a commit wakes this few at most, a burst hundreds of thousands.
+pub const PARALLEL_OFFER_MIN: usize = 4_096;
 
 /// A sequential transaction lane whose members must execute in nonce order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,6 +118,119 @@ pub type WokenRun<T> = Box<
         + Sync,
 >;
 
+/// How many roots [`WokenOffer::new`] keys on one thread at a time.
+pub const OFFER_CHUNK: usize = 1 << 14;
+
+/// How many roots an offer ordered ahead of a build heaps first. Ordered off the build's path, it
+/// heaps more than a build would, so a build popping many rarely refills.
+pub const OFFER_HEAPED: usize = 1 << 16;
+
+/// The roots of a [`WokenOffer`], shared so the pool, not the build, frees them.
+pub type OfferRoots<T> = Arc<Vec<Arc<ValidPoolTransaction<T>>>>;
+
+/// Whether a woken root an offer ordered ahead of the build holds is still woken and waiting.
+pub type StillPending = Box<dyn Fn(&TxHash) -> bool + Send + Sync>;
+
+/// The pending wakes ordered ahead of a build, off its path: their priorities at `base_fee`, in
+/// one heap per gas bucket, as [`ParkedBestTransactions`] keeps the roots it offers. It stands for
+/// the pending wakes of dormancy tip `tip` up to position `log_end` of the pool's pending log, at
+/// priority epoch `epoch`; a build on that tip and base fee in that epoch offers it, with what was
+/// woken since, instead of ordering every pending wake itself. Roots it holds that stopped being
+/// pending are left out as the build reaches them.
+pub struct WokenOffer<T: PoolTransaction, P: Ord + Clone> {
+    /// The base fee the priorities are at.
+    pub base_fee: u64,
+    /// The dormancy tip the wakes are pending on.
+    pub tip: B256,
+    /// The priority epoch the priorities were computed in.
+    pub epoch: u64,
+    /// The position in the pending log the offer covers wakes up to.
+    pub log_end: u64,
+    roots: OfferRoots<T>,
+    heaps: Vec<TopHeap<(BestTransactionPriority<P>, usize)>>,
+}
+
+impl<T: PoolTransaction, P: Ord + Clone> std::fmt::Debug for WokenOffer<T, P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WokenOffer")
+            .field("base_fee", &self.base_fee)
+            .field("tip", &self.tip)
+            .field("epoch", &self.epoch)
+            .field("log_end", &self.log_end)
+            .field("roots", &self.roots.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: BasePooledTx, P: Ord + Clone + Send + Sync> WokenOffer<T, P> {
+    /// Orders `roots` by their priority under `ordering` at `base_fee`, leaving out those that
+    /// cannot pay it, as a build offering them would.
+    pub fn new<O>(
+        ordering: &O,
+        base_fee: u64,
+        roots: Vec<Arc<ValidPoolTransaction<T>>>,
+        (tip, epoch, log_end): (B256, u64, u64),
+    ) -> Self
+    where
+        O: TransactionOrdering<Transaction = T, PriorityValue = P> + Sync,
+    {
+        // Roots that cannot pay the base fee are never heaped, so they are never reached. Each
+        // chunk of roots is keyed and split by gas bucket on its own thread, and the heaps keep
+        // the chunks, so no entry is copied twice.
+        let chunks: Vec<Vec<Vec<_>>> = roots
+            .par_chunks(OFFER_CHUNK)
+            .enumerate()
+            .map(|(chunk, roots)| {
+                let mut by_bucket: Vec<Vec<_>> =
+                    (0..GAS_BUCKETS.len()).map(|_| Vec::new()).collect();
+                for (offset, root) in roots.iter().enumerate() {
+                    if root.transaction.effective_tip_per_gas(base_fee).is_none() {
+                        continue;
+                    }
+                    let priority = BestTransactionPriority::new(ordering, root, base_fee);
+                    by_bucket[gas_bucket(root.transaction.gas_limit())]
+                        .push((priority, chunk * OFFER_CHUNK + offset));
+                }
+                by_bucket
+            })
+            .collect();
+        let mut by_bucket: Vec<Vec<Vec<_>>> = (0..GAS_BUCKETS.len()).map(|_| Vec::new()).collect();
+        for chunk in chunks {
+            for (bucket, entries) in chunk.into_iter().enumerate() {
+                if !entries.is_empty() {
+                    by_bucket[bucket].push(entries);
+                }
+            }
+        }
+        let heaps = by_bucket
+            .into_par_iter()
+            .map(|chunks| {
+                let mut heap = TopHeap::with_first_refill(OFFER_HEAPED);
+                if !chunks.is_empty() {
+                    heap.extend_chunks(chunks);
+                }
+                heap
+            })
+            .collect();
+        Self { base_fee, tip, epoch, log_end, roots: Arc::new(roots), heaps }
+    }
+
+    /// How many roots the offer holds.
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    /// The roots the offer holds.
+    pub const fn roots(&self) -> &OfferRoots<T> {
+        &self.roots
+    }
+
+    /// Whether the offer holds no roots.
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+}
+
 /// How a build offers dormant transactions that may hold again: those the pool already found
 /// woken when the build started, a commit wake, and the lookup of each one's lane.
 pub struct DormancyWakes<T: PoolTransaction> {
@@ -191,11 +308,19 @@ where
     run: Option<WokenRun<T>>,
     /// Woken dormant roots by priority, one heap per gas bucket. A root moves into the ready set
     /// with its lane only once it is the best candidate, so a wake costs a priority per root, not
-    /// its lane, and buckets the block can no longer fit are dropped whole.
-    woken: Vec<BinaryHeap<(BestTransactionPriority<O::PriorityValue>, usize)>>,
+    /// its lane, and buckets the block can no longer fit are dropped whole. The heaps order only
+    /// their best roots, since a build pops few of a large wake.
+    woken: Vec<TopHeap<(BestTransactionPriority<O::PriorityValue>, usize)>>,
     /// The bucket [`Self::best_woken_bucket`] last found, until a heap changes.
     woken_best: Option<Option<usize>>,
     woken_roots: Vec<Arc<ValidPoolTransaction<T>>>,
+    /// The roots an offer ordered ahead of the build brought, which the woken heaps index first,
+    /// ahead of `woken_roots`. They are checked as the build reaches them, since the offer was
+    /// ordered before the build started: one that stopped being pending, or was offered already,
+    /// is left out.
+    ordered_roots: OfferRoots<T>,
+    /// Whether a root an offer ordered ahead of the build holds is still pending.
+    still_pending: Option<StillPending>,
     /// Roots offered so far, so a root woken twice is offered once; for transactions without a
     /// [`crate::ValidityClassification`], which records it instead.
     woken_seen: HashSet<TxHash>,
@@ -246,9 +371,11 @@ where
             ready_heap: BinaryHeap::new(),
             wake: None,
             run: None,
-            woken: (0..GAS_BUCKETS.len()).map(|_| BinaryHeap::new()).collect(),
+            woken: (0..GAS_BUCKETS.len()).map(|_| TopHeap::new()).collect(),
             woken_best: None,
             woken_roots: Vec::new(),
+            ordered_roots: Arc::default(),
+            still_pending: None,
             woken_seen: HashSet::default(),
             build: 0,
             unread_runs: HashMap::default(),
@@ -271,6 +398,26 @@ where
         self
     }
 
+    /// Offers the pending wakes `offer` ordered ahead of the build, each still pending when the
+    /// build reaches it, as `still_pending` tells. Must come before
+    /// [`Self::with_dormancy_wakes`], which offers what was woken since.
+    pub fn with_woken_offer(
+        mut self,
+        offer: Option<WokenOffer<T, O::PriorityValue>>,
+        still_pending: StillPending,
+    ) -> Self {
+        let Some(offer) = offer else { return self };
+        debug_assert!(self.woken_roots.is_empty(), "an ordered offer comes first");
+        if !self.woken_roots.is_empty() || offer.base_fee != self.base_fee {
+            return self;
+        }
+        self.ordered_roots = offer.roots;
+        self.woken = offer.heaps;
+        self.woken_best = None;
+        self.still_pending = Some(still_pending);
+        self
+    }
+
     /// Offers the dormant transactions `wakes` holds and those each commit wakes.
     pub fn with_dormancy_wakes(mut self, wakes: Option<DormancyWakes<T>>) -> Self {
         if let Some(wakes) = wakes {
@@ -285,36 +432,42 @@ where
     /// Adds woken dormant roots, each once, to the woken heap. Roots that cannot pay the base fee
     /// are left out, as the merge leaves them out of the source.
     fn offer_woken(&mut self, roots: Vec<Arc<ValidPoolTransaction<T>>>) {
+        if roots.is_empty() {
+            return;
+        }
         let (ordering, base_fee, build) = (&self.ordering, self.base_fee, self.build);
-        // Priorities are computed in parallel: a large wake offers hundreds of thousands.
-        let offered: Vec<_> = roots
-            .into_par_iter()
-            .filter(|root| root.transaction.effective_tip_per_gas(base_fee).is_some())
-            .filter(|root| {
-                root.transaction
-                    .validity_classification()
-                    .is_none_or(|classification| classification.offer_to(build))
-            })
-            .map(|root| {
-                let priority = BestTransactionPriority::new(ordering, &root, base_fee);
-                (priority, gas_bucket(root.transaction.gas_limit()), root)
-            })
-            .collect();
+        let offer = |root: Arc<ValidPoolTransaction<T>>| {
+            root.transaction.effective_tip_per_gas(base_fee)?;
+            let classification = root.transaction.validity_classification();
+            if classification.is_some_and(|classification| !classification.offer_to(build)) {
+                return None;
+            }
+            let priority = BestTransactionPriority::new(ordering, &root, base_fee);
+            Some((
+                gas_bucket(root.transaction.gas_limit()),
+                priority,
+                classification.is_none(),
+                root,
+            ))
+        };
+        // A burst offers hundreds of thousands, whose priorities are computed in parallel; a
+        // commit's few are not worth waking the thread pool for.
+        let offered: Vec<_> = if roots.len() >= PARALLEL_OFFER_MIN {
+            roots.into_par_iter().filter_map(offer).collect()
+        } else {
+            roots.into_iter().filter_map(offer).collect()
+        };
         let mut by_bucket: Vec<Vec<_>> = (0..self.woken.len()).map(|_| Vec::new()).collect();
-        for (priority, bucket, root) in offered {
-            if root.transaction.validity_classification().is_none()
-                && !self.woken_seen.insert(*root.hash())
-            {
+        for (bucket, priority, unclassified, root) in offered {
+            if unclassified && !self.woken_seen.insert(*root.hash()) {
                 continue;
             }
-            by_bucket[bucket].push((priority, self.woken_roots.len()));
+            by_bucket[bucket].push((priority, self.ordered_roots.len() + self.woken_roots.len()));
             self.woken_roots.push(root);
         }
         self.woken_best = None;
         for (heap, added) in self.woken.iter_mut().zip(by_bucket) {
-            if heap.is_empty() {
-                *heap = BinaryHeap::from(added);
-            } else {
+            if !added.is_empty() {
                 heap.extend(added);
             }
         }
@@ -328,13 +481,32 @@ where
             return;
         };
         self.woken_best = None;
-        let root = Arc::clone(&self.woken_roots[index]);
+        let ordered = self.ordered_roots.len();
+        let root = match index.checked_sub(ordered) {
+            Some(index) => Arc::clone(&self.woken_roots[index]),
+            None => Arc::clone(&self.ordered_roots[index]),
+        };
+        if index < ordered && !self.offer_ordered_ahead(&root) {
+            return;
+        }
         let lane = BestTransactionLane::for_transaction(&root);
         if self.inject(Arc::clone(&root), Vec::new())
             && let Some(lane) = lane
             && self.run.is_some()
         {
             self.unread_runs.insert(lane, root);
+        }
+    }
+
+    /// Whether `root`, which an offer ordered ahead of the build holds, is offered now: it is
+    /// still pending and was not offered to this build already. Records the offer.
+    fn offer_ordered_ahead(&mut self, root: &Arc<ValidPoolTransaction<T>>) -> bool {
+        if !self.still_pending.as_ref().is_some_and(|still_pending| still_pending(root.hash())) {
+            return false;
+        }
+        match root.transaction.validity_classification() {
+            Some(classification) => classification.offer_to(self.build),
+            None => self.woken_seen.insert(*root.hash()),
         }
     }
 
@@ -682,7 +854,7 @@ where
             skip_unknown.store(true, AtomicOrdering::Relaxed);
         }
         // Woken dormant transactions are unclassified.
-        self.woken.iter_mut().for_each(BinaryHeap::clear);
+        self.woken.iter_mut().for_each(TopHeap::clear);
         self.woken_best = None;
     }
 
@@ -1115,5 +1287,61 @@ mod tests {
         best.park(&offered);
         assert!(best.next().is_none());
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// An offer ordered ahead of the build, together with what was woken since, yields what
+    /// offering the still-pending wakes at build start yields: roots that stopped being pending
+    /// are left out, a root in both is offered once, and the order holds across heap refills.
+    #[test]
+    fn an_offer_ordered_ahead_yields_what_offering_at_build_start_yields() {
+        let ordering = BaseOrdering::coinbase_tip();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut fee = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            u128::from(seed % 200)
+        };
+        let roots: Vec<_> = (0..2 * TopHeap::<u8>::HEAPED)
+            .map(|_| transaction(&PrivateKeySigner::random(), U256::from(1), 0, fee()))
+            .collect();
+        let since: Vec<_> = (0..40)
+            .map(|_| transaction(&PrivateKeySigner::random(), U256::from(1), 0, fee()))
+            .chain(roots.iter().step_by(97).cloned())
+            .collect();
+        let gone: HashSet<TxHash> = roots.iter().step_by(5).map(|root| *root.hash()).collect();
+        let head = transaction(&PrivateKeySigner::random(), U256::from(1), 0, 120);
+        let source = || StaticBestTransactions::new(vec![Arc::clone(&head)]);
+        // Each run is its own build, since offers are recorded on the shared transactions.
+        let wakes = |build, pending| DormancyWakes {
+            build,
+            pending,
+            wake: Box::new(|_: &EvmState| Vec::new()),
+            run: Box::new(|_: &Arc<ValidPoolTransaction<BasePooledTransaction>>| Some(Vec::new())),
+        };
+        let drain = |mut best: ParkedBestTransactions<_, _, _>| {
+            std::iter::from_fn(|| {
+                let transaction = best.next()?;
+                best.mark_committed(&transaction);
+                Some(*transaction.hash())
+            })
+            .collect::<Vec<_>>()
+        };
+
+        let offer = WokenOffer::new(&ordering, 20, roots.clone(), (B256::ZERO, 0, 0));
+        let pending = gone.clone();
+        let ordered = drain(
+            ParkedBestTransactions::new(source(), ordering.clone(), 20)
+                .with_woken_offer(Some(offer), Box::new(move |hash| !pending.contains(hash)))
+                .with_dormancy_wakes(Some(wakes(1, since.clone()))),
+        );
+        let still_pending =
+            roots.iter().filter(|root| !gone.contains(root.hash())).cloned().chain(since).collect();
+        let direct = drain(
+            ParkedBestTransactions::new(source(), ordering, 20)
+                .with_dormancy_wakes(Some(wakes(2, still_pending))),
+        );
+        assert!(direct.len() > TopHeap::<u8>::HEAPED, "offers enough to refill");
+        assert_eq!(ordered, direct);
     }
 }

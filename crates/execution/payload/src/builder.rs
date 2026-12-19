@@ -209,6 +209,7 @@ where
         begin_dormancy: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
+        Client::ChainSpec: EthChainSpec<Header = N::BlockHeader>,
         Txs: ParkablePayloadTransactions<
             Pooled: PoolTransaction<Consensus = N::SignedTx> + BasePooledTx,
         >,
@@ -308,7 +309,10 @@ where
 impl<Pool, Client, Evm, N, Attrs> PayloadBuilder for BasePayloadBuilder<Pool, Client, Evm, Attrs>
 where
     N: PayloadPrimitives,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: Upgrades> + BlockReader + Clone,
+    Client: StateProviderFactory
+        + ChainSpecProvider<ChainSpec: Upgrades + EthChainSpec<Header = N::BlockHeader>>
+        + BlockReader
+        + Clone,
     Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = N::SignedTx>>,
     Evm: ConfigureEvm<
             Primitives = N,
@@ -473,7 +477,7 @@ impl<Txs> Builder<'_, Txs> {
                 Primitives = N,
                 NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
             >,
-        ChainSpec: EthChainSpec + Upgrades,
+        ChainSpec: EthChainSpec<Header = N::BlockHeader> + Upgrades,
         N: PayloadPrimitives,
         Txs: ParkablePayloadTransactions<
             Pooled: PoolTransaction<Consensus = N::SignedTx> + BasePooledTx,
@@ -621,11 +625,19 @@ impl<Txs> Builder<'_, Txs> {
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
         let bundle = db.take_bundle();
-        if let Some(dormancy) = dormancy {
+        if let Some(mut dormancy) = dormancy {
             // The block's net changes on its parent move the validity pool's tip past it.
             let writes =
                 DormancyAdvance::committed(ctx.parent().hash(), sealed_block.num_hash(), &bundle)
                     .writes;
+            // As the pool computes it once the block is canonical, which can be after the next
+            // build starts.
+            if let Some(base_fee) = ctx
+                .chain_spec
+                .next_block_base_fee(sealed_block.header(), sealed_block.header().timestamp())
+            {
+                dormancy.set_next_base_fee(base_fee);
+            }
             dormancy.seal(sealed_block.hash(), writes);
         }
 

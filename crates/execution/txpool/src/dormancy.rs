@@ -29,6 +29,9 @@ pub struct SealedBuild {
     pub parked: BuildParks,
     /// Every account change the block made on its parent.
     pub writes: Vec<AccountWrite>,
+    /// The base fee of the block after the sealed one, as the pool will price at once the
+    /// sealed block is canonical, if the builder computed it.
+    pub next_base_fee: Option<u64>,
 }
 
 /// Ends a [`DormancyBuild`]: with what the sealed build left, or `None` when the build ends
@@ -42,6 +45,7 @@ pub struct DormancyBuild {
     id: u64,
     generation: u64,
     parked: BuildParks,
+    next_base_fee: Option<u64>,
     finish: Option<FinishBuild>,
 }
 
@@ -53,7 +57,13 @@ impl DormancyBuild {
         generation: u64,
         finish: impl FnOnce(Option<SealedBuild>) + Send + 'static,
     ) -> Self {
-        Self { id, generation, parked: Vec::new(), finish: Some(Box::new(finish)) }
+        Self {
+            id,
+            generation,
+            parked: Vec::new(),
+            next_base_fee: None,
+            finish: Some(Box::new(finish)),
+        }
     }
 
     /// The classification generation of the tip the build starts on. A transaction whose
@@ -73,6 +83,12 @@ impl DormancyBuild {
         self.parked.push((hash, predicate));
     }
 
+    /// Records the base fee of the block after the one the build seals, so the pool can prepare
+    /// the next build before the sealed block's canonical update sets it.
+    pub const fn set_next_base_fee(&mut self, base_fee: u64) {
+        self.next_base_fee = Some(base_fee);
+    }
+
     /// Records that the build sealed `block_hash`, which made `writes` on its parent. The block
     /// becomes the tip of the index, the build's parks become dormant on top of it, and
     /// classifications the writes may change are dropped.
@@ -82,6 +98,7 @@ impl DormancyBuild {
                 block_hash,
                 parked: std::mem::take(&mut self.parked),
                 writes,
+                next_base_fee: self.next_base_fee,
             }));
         }
     }
@@ -131,8 +148,8 @@ pub(crate) struct Dormancy {
     /// The parent of the block the owning build builds.
     pub build_parent: Option<B256>,
     /// Dormant transactions that may hold again and wait to be made ready, each once. They stay
-    /// in the index, and the owning build offers them, until a drain makes them ready; entries no
-    /// longer in the index are skipped.
+    /// in the index, and the owning build offers them, until a drain makes them ready or they are
+    /// parked again; entries no longer in the index are skipped.
     pub pending: B256Set,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
@@ -166,8 +183,10 @@ impl Dormancy {
         predicate: ValidityPredicate,
         height: u64,
     ) {
-        // Parked again under a new predicate, as a build re-parks a woken transaction.
+        // Parked again under a new predicate, as a build re-parks a woken transaction. The park
+        // supersedes a pending wake: it failed on the tip, after every write that woke it.
         self.remove(hash);
+        self.pending.remove(&hash);
         let release = match &predicate {
             ValidityPredicate::BlockNumber { op: ValidityOperator::NotEqual, .. } => {
                 Some(height.saturating_add(1))

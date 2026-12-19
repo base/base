@@ -66,6 +66,9 @@ pub use dormancy::{BuildParks, DormancyBuild, SealedBuild};
 mod classification;
 pub use classification::{CLASSIFICATION_HISTORY, Classification, WrittenKeys};
 
+mod top_heap;
+pub use top_heap::TopHeap;
+
 mod ready_index;
 pub use ready_index::{
     CappedKey, GAS_BUCKETS, ReadyId, ReadyIndex, ReadyIndexBest, ReadyRun, UncappedKey,
@@ -91,15 +94,16 @@ pub use ordering::{
 
 mod parking;
 pub use parking::{
-    BestTransactionLane, BestTransactionLaneState, DormancyWake, DormancyWakes,
-    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, WokenRun,
+    BestTransactionLane, BestTransactionLaneState, DormancyWake, DormancyWakes, OFFER_CHUNK,
+    OFFER_HEAPED, OfferRoots, PARALLEL_OFFER_MIN, ParkableBestTransactions,
+    ParkableTransactionPool, ParkedBestTransactions, StillPending, WokenOffer, WokenRun,
 };
 
 mod pool;
 pub use pool::{
-    AccountStateDiff, BaseTransactionPool, DORMANCY_SEAL_WAIT, DORMANCY_TIP_WAIT,
+    AccountStateDiff, BaseTransactionPool, DORMANCY_SEAL_WAIT, DORMANCY_TIP_WAIT, PendingOffer,
     VALIDITY_CLASSIFIER_BATCH, VALIDITY_CLASSIFIER_IDLE, VALIDITY_CLASSIFIER_THREADS,
-    VALIDITY_WAKE_BATCH,
+    VALIDITY_WAKE_BATCH, WOKEN_OFFER_MIN, WokenOfferSlot,
 };
 
 mod state_diff_maintain;
@@ -123,7 +127,7 @@ pub use wire::{
 };
 
 mod two_d_nonce_pool;
-pub use two_d_nonce_pool::SidecarSenderIds;
+pub use two_d_nonce_pool::{PENDING_LOG_LIMIT, SidecarSenderIds};
 
 mod store;
 pub use store::PoolStore;
