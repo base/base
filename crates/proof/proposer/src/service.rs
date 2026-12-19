@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::{
-    Metrics,
+    BoundAdminServer, Metrics,
     config::ProposerConfig,
     driver::{DriverConfig, PipelineHandle, ProposerDriverControl},
     output_proposer::{OutputProposer, ProposalSubmitter},
@@ -71,7 +71,6 @@ impl ProposerService {
     async fn run_with_cancel(config: ProposerConfig, cancel: &CancellationToken) -> Result<()> {
         let poll_interval = config.poll_interval;
         let game_type = config.game_type;
-        let admin_addr = config.admin_addr;
         info!(version = env!("CARGO_PKG_VERSION"), "Proposer starting");
         info!(
             dry_run = config.dry_run,
@@ -89,10 +88,10 @@ impl ProposerService {
         let health_server = HealthServer::bind(config.health_addr).await?;
         let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
 
-        let (driver_handle, tx_manager, balance_monitor) =
+        let (driver_handle, tx_manager, bound_admin, balance_monitor) =
             match cancel.run_until_cancelled(Self::init_components(config, cancel)).await {
-                Some(Ok(initialized)) => initialized,
-                None => {
+                Some(Ok(initialized)) if !cancel.is_cancelled() => initialized,
+                None | Some(Ok(_)) => {
                     info!("Shutdown signal received during startup, aborting initialization");
                     Self::log_health_shutdown_result(health_handle.await);
                     info!("Service stopped");
@@ -105,60 +104,26 @@ impl ProposerService {
                 }
             };
 
-        if cancel.is_cancelled() {
-            info!("Shutdown signal received during startup, aborting initialization");
-            Self::log_health_shutdown_result(health_handle.await);
-            info!("Service stopped");
-            return Ok(());
-        }
-
-        // Bind the admin socket before starting the pipeline so port conflicts fail fast
-        // without launching a proving session, then start serving only after the pipeline starts.
-        let bound_admin = if let Some(admin_addr) = admin_addr {
-            match crate::admin::ProposerAdminApiServerImpl::bind(
-                admin_addr,
-                Arc::clone(&driver_handle),
-            )
-            .await
-            {
-                Ok(server) => Some(server),
-                Err(err) => {
-                    cancel.cancel();
-                    if let Some(tx_manager) = tx_manager {
-                        tx_manager.close();
-                    }
-                    Self::log_health_shutdown_result(health_handle.await);
-                    return Err(err);
-                }
+        if let Err(e) = driver_handle.start_proposer().await {
+            if cancel.is_cancelled() {
+                info!("Shutdown signal received during startup, aborting initialization");
+                Self::log_health_shutdown_result(health_handle.await);
+                info!("Service stopped");
+                return Ok(());
             }
-        } else {
-            None
-        };
-
-        if let Err(e) = driver_handle.start_proposer().await
-            && !cancel.is_cancelled()
-        {
             cancel.cancel();
-            if let Some(tx_manager) = tx_manager {
-                tx_manager.close();
-            }
             Self::log_health_shutdown_result(health_handle.await);
             return Err(eyre::eyre!("failed to start proposer: {e}"));
         }
 
-        let admin_server = if cancel.is_cancelled() {
-            None
+        let (admin_server, balance_monitor_handle) = if cancel.is_cancelled() {
+            (None, None)
         } else {
-            bound_admin.map(|server| {
+            let admin_server = bound_admin.map(|server| {
                 info!("Admin RPC enabled");
                 server.start()
-            })
-        };
-
-        let balance_monitor_handle = if cancel.is_cancelled() {
-            None
-        } else {
-            balance_monitor.map(|(sender_addr, provider)| {
+            });
+            let balance_monitor_handle = balance_monitor.map(|(sender_addr, provider)| {
                 let (layer, mut rx) = BalanceMonitorLayer::new(
                     sender_addr,
                     cancel.clone(),
@@ -172,10 +137,7 @@ impl ProposerService {
                         Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
                     }
                 })
-            })
-        };
-
-        if !cancel.is_cancelled() {
+            });
             ready.store(true, Ordering::SeqCst);
             Metrics::record_startup();
             info!(
@@ -183,7 +145,8 @@ impl ProposerService {
                 game_type,
                 "Service is ready"
             );
-        }
+            (admin_server, balance_monitor_handle)
+        };
 
         Self::run_until_shutdown(
             cancel,
@@ -207,6 +170,7 @@ impl ProposerService {
     ) -> Result<(
         Arc<dyn ProposerDriverControl>,
         Option<SimpleTxManager<HttpProvider>>,
+        Option<BoundAdminServer>,
         Option<(Address, HttpProvider)>,
     )> {
         let l1_config = RpcClientConfig::new(config.l1_eth_rpc.clone())
@@ -386,7 +350,21 @@ impl ProposerService {
         let driver_handle: Arc<dyn ProposerDriverControl> =
             Arc::new(PipelineHandle::new(pipeline, cancel.clone()));
 
-        Ok((driver_handle, tx_manager, balance_monitor))
+        // Bind the admin socket before starting the pipeline so port conflicts fail fast
+        // without launching a proving session; serving starts only after `start_proposer`.
+        let bound_admin = if let Some(admin_addr) = config.admin_addr {
+            Some(
+                crate::admin::ProposerAdminApiServerImpl::bind(
+                    admin_addr,
+                    Arc::clone(&driver_handle),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        Ok((driver_handle, tx_manager, bound_admin, balance_monitor))
     }
 
     fn log_health_shutdown_result(result: std::result::Result<Result<()>, JoinError>) {
@@ -493,7 +471,11 @@ mod tests {
         MetricKind,
         debugging::{DebugValue, DebuggingRecorder},
     };
-    use tokio::{net::TcpListener, sync::Notify};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -782,7 +764,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct BlockingStopDriver {
         entered: Notify,
-        release: Notify,
+        released: CancellationToken,
     }
 
     #[async_trait]
@@ -793,7 +775,7 @@ mod tests {
 
         async fn stop_proposer(&self) -> Result<(), String> {
             self.entered.notify_one();
-            self.release.notified().await;
+            self.released.cancelled().await;
             Ok(())
         }
 
@@ -842,12 +824,71 @@ mod tests {
             .await
             .expect("admin server must stop accepting requests while driver is draining");
 
-        driver.release.notify_one();
+        driver.released.cancel();
         let result = tokio::time::timeout(Duration::from_secs(2), shutdown_task)
             .await
             .expect("shutdown should finish once driver stops")
             .expect("shutdown task should not panic");
         assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_unblocks_in_flight_admin_stop_proposer() {
+        let cancel = CancellationToken::new();
+        let ready = Arc::new(AtomicBool::new(true));
+        let driver = Arc::new(BlockingStopDriver::default());
+        let bound_admin = crate::admin::ProposerAdminApiServerImpl::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Arc::clone(&driver) as Arc<dyn ProposerDriverControl>,
+        )
+        .await
+        .expect("bind admin RPC server");
+        let admin_addr = bound_admin.local_addr();
+        let admin_server = bound_admin.start();
+
+        let entered = driver.entered.notified();
+        let rpc_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(admin_addr).await.expect("connect to admin server");
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"admin_stopProposer","params":[]}"#;
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: {admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(req.as_bytes()).await.expect("write admin RPC request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.expect("read admin RPC response");
+            response
+        });
+
+        // Wait until the admin RPC is actively blocked inside `stop_proposer`.
+        entered.await;
+
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let driver_for_close = Arc::clone(&driver);
+        let shutdown_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                driver.as_ref(),
+                move || driver_for_close.released.cancel(),
+                Some(admin_server),
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("shutdown must not deadlock with an in-flight admin_stopProposer RPC");
+        assert!(shutdown_result.is_ok(), "clean shutdown should return Ok: {shutdown_result:?}");
+
+        let response = tokio::time::timeout(Duration::from_secs(2), rpc_task)
+            .await
+            .expect("in-flight admin RPC should complete once tx manager closes")
+            .expect("admin RPC task should not panic");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "unexpected response: {response}");
+        assert!(response.contains(r#""result":null"#), "unexpected response body: {response}");
     }
 
     #[cfg(feature = "metrics")]

@@ -42,7 +42,9 @@ mod proof_submitter;
 pub use proof_submitter::{ProofSubmitter, SubmitAction, SubmitSuccess};
 
 mod driver;
-pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
+pub use driver::{
+    DriverConfig, PipelineHandle, PipelineSession, ProposerDriverControl, RecoveredState,
+};
 
 mod pipeline;
 pub use pipeline::{ProvingPipeline, RecoverySnapshot};
