@@ -3726,6 +3726,24 @@ mod tests {
     }
 
     #[test]
+    fn sender_slot_cap_admits_one_lane_head_past_the_cap() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
+            .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
+        let signer = signer();
+        for nonce_key in 1..=2 {
+            let queued = signed_channel_tx(&signer, U256::from(nonce_key), 1, 1_000);
+            pool.insert_validated(valid_pool_transaction(queued), 0).unwrap();
+        }
+
+        let first_head = signed_channel_tx(&signer, U256::from(1), 0, 1_000);
+        pool.insert_validated(valid_pool_transaction(first_head), 0).unwrap();
+        let second_head = signed_channel_tx(&signer, U256::from(2), 0, 1_000);
+        let error = pool.insert_validated(valid_pool_transaction(second_head), 0).unwrap_err();
+        assert!(matches!(error.kind, PoolErrorKind::SpammerExceededCapacity(_)));
+        assert_eq!(pool.len(), 3);
+    }
+
+    #[test]
     fn slots_are_released_when_a_cursor_advance_discards_transactions() {
         let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
             .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
