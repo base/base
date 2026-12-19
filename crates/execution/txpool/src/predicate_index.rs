@@ -30,7 +30,7 @@ const DEFAULT_WAKE_WORK_CUTOFF: Duration = Duration::from_millis(10);
 
 /// Charging mode for a state scan: either bounded by the selection budget or a
 /// commit wake that keeps running after selection exhaustion under the wake caps.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct WakeBudget<'a> {
     budget: &'a ValidityBudget,
     after_exhaustion: bool,
