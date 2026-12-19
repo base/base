@@ -13,7 +13,7 @@
 //! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
 //!    --test b20_policy_v1_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
 
-use IPolicyRegistry::PolicyType;
+use IPolicyRegistry::{IPolicyRegistryCalls as C, PolicyType};
 use alloy_primitives::{Bytes, b256};
 use alloy_sol_types::{SolCall, SolInterface};
 use base_common_genesis::BaseUpgrade;
@@ -47,14 +47,13 @@ const SUITE: Suite = Suite {
             "26874cf1f9e3b7a06e33cc25b500e0fe8fc03c084bb2d6eee390e6adb5cb879d"
         ),
         update_blocklist: b256!("a7935cb41217a504a2ca9bd9517aebaaef9d54fe58f685bd569a590749f3d569"),
+        composite: None,
     },
 };
 
 policy_golden_tests!(shared, SUITE);
 
-// ============================================================================
 // Version resolver
-// ============================================================================
 
 #[test]
 fn resolver_maps_forks_to_versions() {
@@ -63,9 +62,7 @@ fn resolver_maps_forks_to_versions() {
     assert_eq!(PolicyVersions::from_base_upgrade(BaseUpgrade::Cobalt), Some(PolicyVersion::V2));
 }
 
-// ============================================================================
 // evaluation reads (isAuthorized / built-ins / empty policies)
-// ============================================================================
 
 #[test]
 fn golden_is_authorized_builtins_and_malformed() {
@@ -77,9 +74,7 @@ fn golden_is_authorized_builtins_and_malformed() {
     assert!(!SUITE.is_authorized(&mut s, 2u64 << 56, ALICE));
 }
 
-// ============================================================================
 // composite policies (V2 ABI; unknown to V1)
-// ============================================================================
 
 #[test]
 fn golden_create_composite_selector_unknown_in_v1() {
@@ -271,81 +266,70 @@ fn golden_create_policy_with_accounts_composite_type_is_abi_decode_failure_in_v1
     }
 }
 
-// ============================================================================
-// gas: storage-access footprint per op
-// ============================================================================
-
-// ============================================================================
-// meta: op coverage checklist
-// ============================================================================
-
-/// Compile-time coverage checklist — never called; its exhaustive `match` (no `_` arm) names the
-/// golden `#[test]` fn(s) pinning each op. Adding an ABI op fails the build until a golden is added.
-#[allow(dead_code)]
-fn v1_op_coverage_checklist(call: IPolicyRegistry::IPolicyRegistryCalls) {
-    use IPolicyRegistry::IPolicyRegistryCalls as C;
-
-    fn covered(_goldens: &[fn()]) {}
-
+const _: fn(C) = |call| {
     match call {
-        C::createPolicy(_) => covered(&[
+        C::createPolicy(_) => common::covered(&[
             golden_create_blocklist,
             golden_create_allowlist,
             golden_create_reverts_zero_admin,
         ]),
-        C::createPolicyWithAccounts(_) => covered(&[
+        C::createPolicyWithAccounts(_) => common::covered(&[
             golden_create_with_accounts,
             golden_create_with_accounts_blocklist,
             golden_create_with_accounts_reverts_batch_too_large,
         ]),
-        C::updateAllowlist(_) => covered(&[
+        C::updateAllowlist(_) => common::covered(&[
             golden_update_allowlist,
             golden_update_allowlist_remove,
             golden_update_allowlist_reverts_incompatible_type,
             golden_update_allowlist_reverts_unauthorized,
             golden_update_allowlist_reverts_policy_not_found,
         ]),
-        C::updateBlocklist(_) => covered(&[
+        C::updateBlocklist(_) => common::covered(&[
             golden_update_blocklist,
             golden_update_blocklist_reverts_incompatible_type,
             golden_update_blocklist_reverts_batch_too_large,
         ]),
-        C::stageUpdateAdmin(_) => covered(&[
+        C::stageUpdateAdmin(_) => common::covered(&[
             golden_stage_and_finalize_update_admin,
             golden_stage_update_admin_reverts_unauthorized,
         ]),
-        C::finalizeUpdateAdmin(_) => covered(&[
+        C::finalizeUpdateAdmin(_) => common::covered(&[
             golden_stage_and_finalize_update_admin,
             golden_finalize_reverts_no_pending,
             golden_finalize_reverts_unauthorized,
         ]),
         C::renounceAdmin(_) => {
-            covered(&[golden_renounce_admin, golden_renounce_admin_reverts_unauthorized])
+            common::covered(&[golden_renounce_admin, golden_renounce_admin_reverts_unauthorized])
         }
-        C::isAuthorized(_) => covered(&[
+        C::isAuthorized(_) => common::covered(&[
             golden_is_authorized_builtins_and_malformed,
             golden_is_authorized_empty_policies,
         ]),
         C::policyExists(_) => {
-            covered(&[golden_reads_for_nonexistent_and_builtins, golden_create_blocklist])
+            common::covered(&[golden_reads_for_nonexistent_and_builtins, golden_create_blocklist])
         }
         C::policyAdmin(_) => {
-            covered(&[golden_reads_for_nonexistent_and_builtins, golden_create_allowlist])
+            common::covered(&[golden_reads_for_nonexistent_and_builtins, golden_create_allowlist])
         }
-        C::pendingPolicyAdmin(_) => covered(&[
+        C::pendingPolicyAdmin(_) => common::covered(&[
             golden_reads_for_nonexistent_and_builtins,
             golden_stage_and_finalize_update_admin,
         ]),
         // V2 ABI; unknown to V1. Goldens pin the UnknownFunctionSelector (old error) behavior.
-        C::createCompositePolicy(_) => covered(&[golden_create_composite_selector_unknown_in_v1]),
-        C::updateComposite(_) => covered(&[golden_update_composite_selector_unknown_in_v1]),
+        C::createCompositePolicy(_) => {
+            common::covered(&[golden_create_composite_selector_unknown_in_v1])
+        }
+        C::updateComposite(_) => common::covered(&[golden_update_composite_selector_unknown_in_v1]),
         C::compositePolicyChildIds(_) => {
-            covered(&[golden_composite_child_ids_selector_unknown_in_v1])
+            common::covered(&[golden_composite_child_ids_selector_unknown_in_v1])
         }
         C::MIN_COMPOSITE_CHILD_POLICIES(_) | C::MAX_COMPOSITE_CHILD_POLICIES(_) => {
-            covered(&[golden_min_max_composite_child_policies_selector_unknown_in_v1])
+            common::covered(&[golden_min_max_composite_child_policies_selector_unknown_in_v1])
         }
         // V3 ABI; unknown to V1.
-        C::invertedPolicyId(_) => covered(&[golden_inverted_policy_id_selector_unknown_in_v1]),
+        C::invertedPolicyId(_) => {
+            common::covered(&[golden_inverted_policy_id_selector_unknown_in_v1])
+        }
     }
-}
+};

@@ -49,6 +49,7 @@ jobs:
         with:
           native-deps: "true"
           foundry: "true"
+          sp1: "true"
           tools: cargo-nextest
       - name: Pick fuzz seed
         # Replay a specific seed via the workflow_dispatch input; otherwise generate
@@ -72,8 +73,15 @@ jobs:
         # base-test-utils embeds Foundry artifacts (contracts/out/*.json) at compile
         # time; they are gitignored build output, so generate them before building.
         run: cd crates/utilities/test-utils/contracts && forge soldeer install && forge build
+      - name: Build succinct proof ELFs
+        # The sync-parity devnet executes proof code, which cannot run against the
+        # empty fallback ELFs used by local compile-only builds.
+        run: just succinct build-elfs
       - name: Run fuzz sync-parity test
         # FUZZ_SEED is exported by the "Pick fuzz seed" step above.
+        env:
+          # Fail clearly if the preceding ELF build did not produce runnable artifacts.
+          BASE_SUCCINCT_ELF_REQUIRE: "1"
         run: |
           cargo nextest run -P ci --locked -p base-system-tests \
             --cargo-profile ci --no-capture -E 'test(fuzz_sync_parity)'

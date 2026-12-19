@@ -61,6 +61,14 @@ services:
     environment:
       - BASE_BATCHER_SEQUENCER_URLS=http://op-conductor-0:${CONDUCTOR0_RPC_PORT},http://op-conductor-1:${CONDUCTOR1_RPC_PORT},http://op-conductor-2:${CONDUCTOR2_RPC_PORT}
 
+  # HA enables the dedicated mempool/RPC node to fan validity txs across all three sequencers.
+  base-rpc:
+    profiles: !reset []
+
+  prometheus:
+    volumes: !override
+      - ../scripts/devnet/prometheus.ha.yml:/etc/prometheus/prometheus.yml:ro
+
   base-sequencer-1:
     <<: *sequencer-base
     container_name: base-sequencer-1

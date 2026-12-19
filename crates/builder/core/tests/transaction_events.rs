@@ -1,7 +1,6 @@
 //! Integration tests for AT builder audit-event emission.
 
 use alloy_eips::eip2718::Encodable2718;
-use alloy_network::TransactionResponse;
 use alloy_primitives::{Address, U256};
 use alloy_provider::Provider;
 use base_builder_core::{
@@ -26,14 +25,13 @@ fn validity_instance() -> LocalInstanceBuilder {
 }
 
 #[tokio::test]
-async fn expired_position_predicate_emits_builder_expired() -> eyre::Result<()> {
-    let capture = TransactionEventCapture::install();
+async fn expired_position_predicate_is_rejected_by_builder_rpc() -> eyre::Result<()> {
     let instance = validity_instance().build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(1, ONE_ETH).await?;
 
-    // A block-number upper bound on the already-mined head is admitted, then terminal on the
-    // next payload build.
+    // A block-number upper bound on the already-mined head is expired against the next
+    // build target and must be rejected before it enters the validity pool.
     let latest = driver.latest().await?;
     let expired = driver
         .create_transaction()
@@ -41,10 +39,9 @@ async fn expired_position_predicate_emits_builder_expired() -> eyre::Result<()> 
         .with_to(Address::random())
         .build()
         .await;
-    let expired_hash = expired.tx_hash();
-    driver
+    let result: Result<(), _> = driver
         .provider()
-        .raw_request::<_, ()>(
+        .raw_request(
             "base_insertValidatedTransaction".into(),
             (ValidatedTransaction {
                 sender: accounts[0].address(),
@@ -59,31 +56,10 @@ async fn expired_position_predicate_emits_builder_expired() -> eyre::Result<()> 
                 },
             },),
         )
-        .await?;
+        .await;
 
-    let block = driver.build_new_block().await?;
-    assert!(
-        !block
-            .transactions
-            .into_transactions()
-            .any(|transaction| transaction.tx_hash() == expired_hash),
-        "expired position predicates must never be included"
-    );
-
-    let expired_types: Vec<_> = capture
-        .events()
-        .into_iter()
-        .filter(|event| event.tx_hash == Some(expired_hash))
-        .map(|event| event.event_type)
-        .collect();
-    assert!(
-        expired_types.contains(&TransactionEventType::BuilderExpired),
-        "terminal position predicates must emit BUILDER_EXPIRED, got {expired_types:?}"
-    );
-    assert!(
-        !expired_types.contains(&TransactionEventType::BuilderRejected),
-        "expired transactions must not be labeled BUILDER_REJECTED, got {expired_types:?}"
-    );
+    let error = result.expect_err("expired position predicates must be rejected at insert");
+    assert!(error.to_string().contains("expired"), "unexpected error: {error}");
 
     Ok(())
 }
@@ -104,6 +80,7 @@ async fn accepted_transfer_gas(
     let instance = validity_instance().with_node_config(node_config).build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(1, ONE_ETH).await?;
+    let validity_expiry = driver.latest().await?.header.number + 1;
 
     let tx = driver
         .create_transaction()
@@ -122,11 +99,17 @@ async fn accepted_transfer_gas(
                 raw: tx.encoded_2718().into(),
                 metering: None,
                 extensions: TransactionValidity {
-                    validity: vec![ValidityPredicate::Balance {
-                        address: accounts[0].address(),
-                        op: ValidityOperator::GreaterThanOrEqual,
-                        value: U256::ZERO,
-                    }],
+                    validity: vec![
+                        ValidityPredicate::BlockNumber {
+                            op: ValidityOperator::LessThanOrEqual,
+                            value: U256::from(validity_expiry),
+                        },
+                        ValidityPredicate::Balance {
+                            address: accounts[0].address(),
+                            op: ValidityOperator::GreaterThanOrEqual,
+                            value: U256::ZERO,
+                        },
+                    ],
                     validity_signature: None,
                 },
             },),
@@ -196,6 +179,7 @@ async fn closed_gate_withholds_every_builder_event() -> eyre::Result<()> {
     let instance = validity_instance().build().await?;
     let driver = instance.driver().await?;
     let accounts = driver.fund_accounts(2, ONE_ETH).await?;
+    let validity_expiry = driver.latest().await?.header.number + 3;
 
     let mut hashes = Vec::new();
     for (account, open) in [(0, false), (1, true)] {
@@ -213,11 +197,17 @@ async fn closed_gate_withholds_every_builder_event() -> eyre::Result<()> {
             raw: tx.encoded_2718().into(),
             metering: None,
             extensions: TransactionValidity {
-                validity: vec![ValidityPredicate::Balance {
-                    address: accounts[account].address(),
-                    op: ValidityOperator::NotEqual,
-                    value: U256::ZERO,
-                }],
+                validity: vec![
+                    ValidityPredicate::BlockNumber {
+                        op: ValidityOperator::LessThanOrEqual,
+                        value: U256::from(validity_expiry),
+                    },
+                    ValidityPredicate::Balance {
+                        address: accounts[account].address(),
+                        op: ValidityOperator::NotEqual,
+                        value: U256::ZERO,
+                    },
+                ],
                 validity_signature: None,
             },
         };

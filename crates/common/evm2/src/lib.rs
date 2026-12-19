@@ -1,4 +1,7 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
 
 pub use base_common_genesis::BaseFeature;
 
@@ -29,11 +32,14 @@ pub use l1_block::L1Block;
 
 mod executor;
 pub use executor::{
-    BaseBlockExecutionCtx, BaseBlockExecutor, BaseExecutedTx, BlockExecutionResult,
-    BlockGasLimitExceeded, CumulativeGasOverflow, DaFootprintAboveGasLimit, PreExecutionError,
+    BaseBlockExecutionCtx, BaseBlockExecutor, BaseExecutedTx, BaseTxSimulationInBlock,
+    BlockExecutionResult, BlockGasLimitExceeded, CumulativeGasOverflow, DaFootprintAboveGasLimit,
+    PreExecutionError,
 };
 
+#[cfg(feature = "std")]
 mod base_tx;
+#[cfg(feature = "std")]
 pub use base_tx::{Evm2CallHost, TxBaseHandler, TxBasePrepared, TxBaseSettlement};
 
 mod registry;
