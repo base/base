@@ -265,25 +265,16 @@ including `ForkCondition::Never` for an unscheduled upgrade.
 
 Skip this section if the upgrade only affects protocol-level behavior (batch decoding, derivation rules, system config) without introducing new EVM opcodes, precompile addresses, or gas rule changes.
 
-### 9. Add the `BaseSpecId` variant
+### 9. Update the `BaseSpecId` / `into_eth_spec` mapping
 
-**File:** [`crates/common/evm2/src/spec.rs`](../../crates/common/evm2/src/spec.rs)
+**Files:** [`crates/common/chains/src/upgrade.rs`](../../crates/common/chains/src/upgrade.rs) and [`crates/common/evm2/src/spec.rs`](../../crates/common/evm2/src/spec.rs)
 
-```rust
-pub enum BaseSpecId {
-    // ... existing variants ...
-    JOVIAN,
-    AZUL,  // <-- add
-    OSAKA,
-}
-```
-
-Extend `BaseSpecId::into_eth_spec()` only when the new Base upgrade changes the paired Ethereum EL
-upgrade. `BaseSpecId` wraps `BaseUpgrade`, so new upgrades are added to `BaseUpgrade` first:
+`BaseSpecId(BaseUpgrade)` wraps `BaseUpgrade` directly and delegates `From<BaseSpecId> for evm2::SpecId` to `BaseUpgradeExt::into_eth_spec()`. Extend `BaseUpgradeExt::into_eth_spec()` only when the new Base upgrade changes the paired Ethereum EL upgrade:
 
 ```rust
 BaseUpgrade::Isthmus | BaseUpgrade::Jovian => SpecId::PRAGUE,
-BaseUpgrade::Azul | BaseUpgrade::Beryl => SpecId::OSAKA,
+// Azul, Beryl, Cobalt, Denim, Everest, Zenith, and newer upgrades inherit OSAKA until mapped.
+_ => SpecId::OSAKA,
 ```
 
 Add the new `BaseUpgrade` variant with its canonical string name:

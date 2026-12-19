@@ -1,9 +1,8 @@
 //! Production evm2-backed [`PrecompileStorageProvider`].
 //!
 //! [`Evm2PrecompileStorageProvider`] borrows the running evm2 [`Evm`] host for one native
-//! precompile call and implements [`PrecompileStorageProvider`] against its state journal, with
-//! the same gas accounting as the revm-backed
-//! [`EvmPrecompileStorageProvider`](crate::EvmPrecompileStorageProvider).
+//! precompile call and implements [`PrecompileStorageProvider`] against its state journal with
+//! Osaka storage gas accounting.
 
 use alloc::{borrow::Cow, string::ToString};
 use core::fmt::Display;

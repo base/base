@@ -80,11 +80,12 @@ base-common-precompiles = { workspace = true, features = ["evm2"] }
 use alloy_primitives::address;
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::BaseEvm2Precompiles;
-use evm2::Precompiles;
+use evm2::{Precompiles, SpecId};
 
 let activation_admin = address!("0000000000000000000000000000000000000001");
-let precompiles = BaseEvm2Precompiles::new(Precompiles::osaka(), BaseUpgrade::Beryl)
-    .with_activation_admin_address(Some(activation_admin));
+let precompiles =
+    BaseEvm2Precompiles::new(Precompiles::base(SpecId::OSAKA), BaseUpgrade::Beryl)
+        .with_activation_admin_address(Some(activation_admin));
 ```
 
 ## License

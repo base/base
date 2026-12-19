@@ -1,14 +1,13 @@
 //! Gas-free evm2-state-backed [`PrecompileStorageProvider`].
 //!
-//! [`Evm2JournalStorageProvider`] is the evm2 counterpart of the revm
-//! [`JournalStorageProvider`](crate::JournalStorageProvider): it reads and writes the live evm2
-//! [`Evm`] state without metering any gas. It exists for the *enshrined* Base transaction execution path,
-//! which runs around (not inside) an EVM call and meters its own gas via the Base transaction intrinsic
-//! schedule; the metered [`Evm2PrecompileStorageProvider`](crate::Evm2PrecompileStorageProvider)
-//! would double-count storage gas there.
+//! [`Evm2JournalStorageProvider`] reads and writes the live evm2 [`Evm`] state without metering
+//! any gas. It exists for the *enshrined* Base transaction execution path, which runs around (not
+//! inside) an EVM call and meters its own gas via the Base transaction intrinsic schedule; the
+//! metered [`Evm2PrecompileStorageProvider`](crate::Evm2PrecompileStorageProvider) would
+//! double-count storage gas there.
 //!
-//! Account and slot accesses warm exactly what the revm journal provider warms, so the calls that
-//! follow observe the same EIP-2929 warm set on both engines.
+//! Account and slot accesses warm the live EIP-2929 access set so the calls that follow observe
+//! consistent warmth.
 
 use alloc::{
     borrow::Cow,

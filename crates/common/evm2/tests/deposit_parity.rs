@@ -52,6 +52,7 @@ struct Outcome {
     success: bool,
     gas_used: u64,
     created: Option<Address>,
+    log_count: usize,
     accounts: BTreeMap<Address, AccountState>,
 }
 
@@ -127,6 +128,7 @@ fn run_evm2_with(fixture: &Fixture, upgrade: BaseUpgrade, balance_check: bool) -
         success: result.status,
         gas_used: result.tx_gas_used(),
         created: result.created_address,
+        log_count: result.logs.len(),
         accounts,
     }
 }
@@ -467,4 +469,86 @@ fn parity_warm_account_access() {
         true,
         Some(21105),
     );
+}
+
+#[test]
+fn parity_l1_info_system_deposit_executes_only_before_regolith() {
+    // Runtime code: PUSH1 0x2a, PUSH1 0x00, SSTORE, PUSH1 0x00, PUSH1 0x00, LOG0, STOP.
+    let l1_block = Address::repeat_byte(0x15);
+    const GAS_LIMIT: u64 = 150_000_000;
+    let fixture = Fixture {
+        seed: vec![Seed {
+            address: l1_block,
+            balance: U256::ZERO,
+            nonce: 1,
+            code: vec![0x60, 0x2a, 0x60, 0x00, 0x55, 0x60, 0x00, 0x60, 0x00, 0xa0, 0x00],
+        }],
+        to: TxKind::Call(l1_block),
+        mint: 0,
+        value: U256::ZERO,
+        gas_limit: GAS_LIMIT,
+        input: vec![],
+        is_system: true,
+        compare: vec![(SENDER, vec![]), (l1_block, vec![U256::ZERO])],
+    };
+
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        let outcome = run_evm2(&fixture, upgrade);
+        if upgrade == BaseUpgrade::Bedrock {
+            assert!(outcome.success, "Bedrock executes system deposits");
+            assert!(outcome.gas_used < GAS_LIMIT);
+            assert_eq!(outcome.log_count, 1);
+            assert_eq!(outcome.accounts[&l1_block].storage[&U256::ZERO], U256::from(0x2a));
+        } else {
+            assert!(!outcome.success, "Regolith+ rejects system deposits at {upgrade:?}");
+            assert_eq!(outcome.gas_used, GAS_LIMIT, "{upgrade:?}");
+            assert_eq!(outcome.log_count, 0, "{upgrade:?}");
+            assert_eq!(outcome.accounts[&l1_block].storage[&U256::ZERO], U256::ZERO, "{upgrade:?}");
+        }
+    }
+}
+
+/// Calldata of 1,000 non-zero bytes: 37,000 intrinsic gas (`21_000 + 1_000 * 16`), rising to a
+/// 61,000 EIP-7623 calldata floor (`21_000 + 4_000 * 10`) from Isthmus (Prague) onwards.
+fn calldata_heavy_input() -> Vec<u8> {
+    vec![0x01; 1_000]
+}
+
+#[test]
+fn parity_calldata_heavy_deposit_pays_the_calldata_floor() {
+    let fixture = Fixture {
+        seed: vec![],
+        to: TxKind::Call(Address::repeat_byte(0x22)),
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 100_000,
+        input: calldata_heavy_input(),
+        is_system: false,
+        compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
+    };
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        let expected_gas = if upgrade >= BaseUpgrade::Isthmus { 61_000 } else { 37_000 };
+        assert_deposit_for(&fixture, upgrade, true, Some(expected_gas));
+    }
+}
+
+#[test]
+fn parity_deposit_below_the_calldata_floor_fails() {
+    let fixture = Fixture {
+        seed: vec![],
+        to: TxKind::Call(Address::repeat_byte(0x22)),
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 50_000,
+        input: calldata_heavy_input(),
+        is_system: false,
+        compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
+    };
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        if upgrade >= BaseUpgrade::Isthmus {
+            assert_deposit_for(&fixture, upgrade, false, Some(50_000));
+        } else {
+            assert_deposit_for(&fixture, upgrade, true, Some(37_000));
+        }
+    }
 }

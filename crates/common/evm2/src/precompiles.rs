@@ -109,6 +109,7 @@ mod tests {
 
     use super::*;
 
+    const MODEXP_ADDRESS: Address = address!("0x0000000000000000000000000000000000000005");
     /// The RIP-7212 secp256r1 `P256VERIFY` precompile address.
     const P256_ADDRESS: Address = address!("0x0000000000000000000000000000000000000100");
     const BN254_PAIR_ADDRESS: Address = address!("0x0000000000000000000000000000000000000008");
@@ -156,34 +157,99 @@ mod tests {
     }
 
     #[test]
-    fn p256_present_at_azul_via_osaka() {
-        // Azul maps to Osaka, where `Precompiles::base` already installs the Osaka-priced P256.
-        let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(BaseUpgrade::Azul));
-        assert!(precompiles.as_map_mut().contains(&P256_ADDRESS), "P256 present at Azul");
+    fn p256_gas_reprices_at_azul() {
+        // 160 zero bytes is invalid signature input (returns empty output, succeeds, charges full
+        // verification gas): 3,450 under RIP-7212 (Fjord..=Jovian) and 6,900 under Osaka (Azul+).
+        for (upgrade, expected_gas) in [
+            (BaseUpgrade::Fjord, 3_450),
+            (BaseUpgrade::Jovian, 3_450),
+            (BaseUpgrade::Azul, 6_900),
+            (BaseUpgrade::Everest, 6_900),
+        ] {
+            let mut gas = GasTracker::new(10_000);
+            let mut evm = evm(upgrade);
+            let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(upgrade));
+            let msg = message(P256_ADDRESS, vec![0u8; 160]);
+            let output = precompiles.execute(&mut evm, &msg, &mut gas).unwrap().unwrap();
+            assert!(output.bytes().is_empty(), "{upgrade:?}");
+            assert_eq!(gas.spent(), expected_gas, "P256VERIFY gas at {upgrade:?}");
+        }
     }
 
     #[test]
-    fn bn254_pairing_granite_cap_halts_oversized_input() {
-        let mut gas = GasTracker::new(u64::MAX);
+    fn modexp_osaka_bounds_and_min_gas_activate_at_azul() {
+        // EIP-7883: minimum MODEXP gas rises from 200 (pre-Azul) to 500 (Azul+/Osaka).
+        for (upgrade, expected_min_gas) in [(BaseUpgrade::Jovian, 200), (BaseUpgrade::Azul, 500)] {
+            let mut gas = GasTracker::new(10_000);
+            let mut evm = evm(upgrade);
+            let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(upgrade));
+            let msg = message(MODEXP_ADDRESS, vec![0u8; 96]);
+            precompiles.execute(&mut evm, &msg, &mut gas).unwrap().unwrap();
+            assert_eq!(gas.spent(), expected_min_gas, "MODEXP min gas at {upgrade:?}");
+        }
+
+        // EIP-7823: base length 1,025 is rejected at Azul+ (Osaka 1,024-byte cap) but allowed at
+        // Jovian.
+        let mut oversized_base = vec![0u8; 96];
+        oversized_base[30..32].copy_from_slice(&1025u16.to_be_bytes());
+
+        let mut gas_jovian = GasTracker::new(10_000_000);
+        let mut evm_jovian = evm(BaseUpgrade::Jovian);
+        let mut precompiles_jovian =
+            BaseEvmTypes::precompiles(BaseSpecId::new(BaseUpgrade::Jovian));
+        let msg = message(MODEXP_ADDRESS, oversized_base.clone());
+        assert!(
+            precompiles_jovian.execute(&mut evm_jovian, &msg, &mut gas_jovian).unwrap().is_ok()
+        );
+
+        let mut gas_azul = GasTracker::new(10_000_000);
+        let mut evm_azul = evm(BaseUpgrade::Azul);
+        let mut precompiles_azul = BaseEvmTypes::precompiles(BaseSpecId::new(BaseUpgrade::Azul));
+        let msg = message(MODEXP_ADDRESS, oversized_base);
+        let err =
+            precompiles_azul.execute(&mut evm_azul, &msg, &mut gas_azul).unwrap().unwrap_err();
+        assert_eq!(err.as_halt(), Some(&PrecompileHalt::ModexpEip7823LimitSize));
+    }
+
+    #[test]
+    fn bn254_pairing_caps_enforce_exact_max_and_max_plus_one() {
+        // Largest valid 192-byte multiple <= GRANITE_MAX_INPUT_SIZE (112,687) is 112,512;
+        // JOVIAN_MAX_INPUT_SIZE (81,984) is itself a multiple of 192.
+        // With 0 gas, passing the cap check reaches inner gas metering (OutOfGas), whereas
+        // exceeding the cap halts immediately with Bn254PairLength.
+        for (upgrade, max_valid_len, cap) in [
+            (BaseUpgrade::Granite, (GRANITE_MAX_INPUT_SIZE / 192) * 192, GRANITE_MAX_INPUT_SIZE),
+            (BaseUpgrade::Jovian, JOVIAN_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE),
+        ] {
+            let mut evm = evm(upgrade);
+            let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(upgrade));
+
+            let mut gas = GasTracker::new(0);
+            let at_cap = message(BN254_PAIR_ADDRESS, vec![0u8; max_valid_len]);
+            let err = precompiles.execute(&mut evm, &at_cap, &mut gas).unwrap().unwrap_err();
+            assert_eq!(err.as_halt(), Some(&PrecompileHalt::OutOfGas), "at cap {upgrade:?}");
+
+            let mut gas = GasTracker::new(0);
+            let over = message(BN254_PAIR_ADDRESS, vec![0u8; cap + 1]);
+            let err = precompiles.execute(&mut evm, &over, &mut gas).unwrap().unwrap_err();
+            assert_eq!(
+                err.as_halt(),
+                Some(&PrecompileHalt::Bn254PairLength),
+                "over cap {upgrade:?}"
+            );
+        }
+
+        // Granite still accepts inputs strictly above the Jovian cap (Jovian + 192 bytes).
         let mut evm = evm(BaseUpgrade::Granite);
         let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(BaseUpgrade::Granite));
-        let over = message(BN254_PAIR_ADDRESS, vec![0u8; GRANITE_MAX_INPUT_SIZE + 1]);
-        let err = precompiles.execute(&mut evm, &over, &mut gas).unwrap().unwrap_err();
-        assert_eq!(err.as_halt(), Some(&PrecompileHalt::Bn254PairLength));
+        let mut gas = GasTracker::new(0);
+        let above_jovian = message(BN254_PAIR_ADDRESS, vec![0u8; JOVIAN_MAX_INPUT_SIZE + 192]);
+        let err = precompiles.execute(&mut evm, &above_jovian, &mut gas).unwrap().unwrap_err();
+        assert_eq!(err.as_halt(), Some(&PrecompileHalt::OutOfGas));
     }
 
     #[test]
-    fn bn254_pairing_jovian_cap_halts_oversized_input() {
-        let mut gas = GasTracker::new(u64::MAX);
-        let mut evm = evm(BaseUpgrade::Jovian);
-        let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(BaseUpgrade::Jovian));
-        let over = message(BN254_PAIR_ADDRESS, vec![0u8; JOVIAN_MAX_INPUT_SIZE + 1]);
-        let err = precompiles.execute(&mut evm, &over, &mut gas).unwrap().unwrap_err();
-        assert_eq!(err.as_halt(), Some(&PrecompileHalt::Bn254PairLength));
-    }
-
-    #[test]
-    fn bls_caps_halt_oversized_input_at_isthmus_and_jovian() {
+    fn bls_caps_enforce_exact_max_and_max_plus_one() {
         let cases = [
             (
                 BaseUpgrade::Isthmus,
@@ -223,12 +289,24 @@ mod tests {
             ),
         ];
         for (upgrade, address, max_len, expected_halt) in cases {
-            let mut gas = GasTracker::new(u64::MAX);
             let mut evm = evm(upgrade);
             let mut precompiles = BaseEvmTypes::precompiles(BaseSpecId::new(upgrade));
+
+            // Exact `max_len` passes the cap check and hits inner gas metering (OutOfGas).
+            let mut gas = GasTracker::new(0);
+            let at_cap = message(address, vec![0u8; max_len]);
+            let err = precompiles.execute(&mut evm, &at_cap, &mut gas).unwrap().unwrap_err();
+            assert_eq!(
+                err.as_halt(),
+                Some(&PrecompileHalt::OutOfGas),
+                "at cap {upgrade:?} at {address}"
+            );
+
+            // `max_len + 1` halts immediately with the expected length halt.
+            let mut gas = GasTracker::new(0);
             let over = message(address, vec![0u8; max_len + 1]);
             let err = precompiles.execute(&mut evm, &over, &mut gas).unwrap().unwrap_err();
-            assert_eq!(err.as_halt(), Some(&expected_halt), "{upgrade:?} at {address}");
+            assert_eq!(err.as_halt(), Some(&expected_halt), "over cap {upgrade:?} at {address}");
         }
     }
 
