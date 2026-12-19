@@ -104,7 +104,8 @@ mod pool;
 pub use pool::{
     AccountStateDiff, BaseTransactionPool, DORMANCY_SEAL_WAIT, DORMANCY_TIP_WAIT, PendingOffer,
     REMOVAL_CHUNK, VALIDITY_CLASSIFIER_BATCH, VALIDITY_CLASSIFIER_IDLE,
-    VALIDITY_CLASSIFIER_THREADS, VALIDITY_WAKE_BATCH, WOKEN_OFFER_MIN, WokenOfferSlot,
+    VALIDITY_CLASSIFIER_THREADS, VALIDITY_WAKE_BATCH, ValidityClassifier, WOKEN_OFFER_MIN,
+    WokenOfferSlot,
 };
 
 mod state_diff_maintain;

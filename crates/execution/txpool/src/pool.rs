@@ -63,6 +63,33 @@ use crate::{
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
 
+/// The running validity classifier from [`BaseTransactionPool::spawn_validity_classifier`]. It
+/// reads chain state, so the node stops it with [`Self::stop`] before closing its database;
+/// dropping the handle stops it too.
+#[derive(Debug)]
+pub struct ValidityClassifier {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ValidityClassifier {
+    /// Stops the classifier and waits for its current round to finish.
+    pub fn stop(&mut self) {
+        self.stop.store(true, AtomicOrdering::Release);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            warn!("validity classifier thread panicked");
+        }
+    }
+}
+
+impl Drop for ValidityClassifier {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Where the classifier leaves the offer it ordered ahead of the next owning build.
 pub type WokenOfferSlot<T, P> = Arc<Mutex<Option<WokenOffer<T, P>>>>;
 
@@ -3015,7 +3042,7 @@ where
     /// every newly ready validity transaction on the dormancy tip, off the build path: those that
     /// fail become dormant and those that hold are marked eligible, so builds neither walk nor
     /// re-evaluate them. It stops once the pool is dropped.
-    pub fn spawn_validity_classifier(&self, threads: usize) -> std::io::Result<()> {
+    pub fn spawn_validity_classifier(&self, threads: usize) -> std::io::Result<ValidityClassifier> {
         let validity = Arc::downgrade(&self.validity.pool);
         let client = self.validator().validator().client().clone();
         let (ordering, woken_offer) = (self.ordering.clone(), Arc::clone(&self.woken_offer));
@@ -3025,23 +3052,28 @@ where
             .thread_name(|index| format!("validity-classifier-{index}"))
             .build()
             .map_err(std::io::Error::other)?;
-        std::thread::Builder::new().name("validity-classifier".into()).spawn(move || {
-            while let Some(validity) = validity.upgrade() {
-                Self::free_retired_offers(&retired_offers);
-                let ordered = Self::order_woken_offer(&validity, &ordering, &woken_offer);
-                let classified = Self::classify_validity_round(
-                    &validity,
-                    &client,
-                    &workers,
-                    VALIDITY_CLASSIFIER_BATCH,
-                );
-                drop(validity);
-                if classified == 0 && !ordered {
-                    std::thread::sleep(VALIDITY_CLASSIFIER_IDLE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let thread =
+            std::thread::Builder::new().name("validity-classifier".into()).spawn(move || {
+                while !stopped.load(AtomicOrdering::Acquire)
+                    && let Some(validity) = validity.upgrade()
+                {
+                    Self::free_retired_offers(&retired_offers);
+                    let ordered = Self::order_woken_offer(&validity, &ordering, &woken_offer);
+                    let classified = Self::classify_validity_round(
+                        &validity,
+                        &client,
+                        &workers,
+                        VALIDITY_CLASSIFIER_BATCH,
+                    );
+                    drop(validity);
+                    if classified == 0 && !ordered {
+                        std::thread::sleep(VALIDITY_CLASSIFIER_IDLE);
+                    }
                 }
-            }
-        })?;
-        Ok(())
+            })?;
+        Ok(ValidityClassifier { stop, thread: Some(thread) })
     }
 
     /// Classifies up to `max` queued validity transactions on the dormancy tip and returns how

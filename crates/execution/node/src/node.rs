@@ -929,7 +929,14 @@ where
             .with_guard_limits(guard_limits)
             .with_validity_pool_limits(validity_pool_limits);
         spawn_maintenance_tasks(ctx, transaction_pool.clone(), &final_pool_config)?;
-        transaction_pool.spawn_validity_classifier(VALIDITY_CLASSIFIER_THREADS)?;
+        // The classifier reads chain state, so it stops before the node's database closes.
+        let mut classifier =
+            transaction_pool.spawn_validity_classifier(VALIDITY_CLASSIFIER_THREADS)?;
+        ctx.task_executor().spawn_with_graceful_shutdown_signal(async move |shutdown| {
+            let guard = shutdown.await;
+            let _ = tokio::task::spawn_blocking(move || classifier.stop()).await;
+            drop(guard);
+        });
         let state_diff_events = BroadcastStream::new(ctx.provider().subscribe_to_canonical_state());
         ctx.task_executor().spawn_critical_task(
             "mempool-invalidation",
