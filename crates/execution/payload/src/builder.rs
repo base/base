@@ -2506,6 +2506,8 @@ mod tests {
         invalid: Arc<Mutex<Vec<(Address, u64)>>>,
         /// Reports a dormancy wake for every commit that writes this account.
         wake_on: Option<Address>,
+        /// Sleeps this long in each `wake_by_state` call, modeling a slow wake.
+        wake_delay: Duration,
     }
 
     impl TestParkableTransactions {
@@ -2525,12 +2527,19 @@ mod tests {
                 current: None,
                 invalid,
                 wake_on: None,
+                wake_delay: Duration::ZERO,
             }
         }
 
         /// Reports a dormancy wake for every commit that writes `account`.
         fn with_wake_on(mut self, account: Option<Address>) -> Self {
             self.wake_on = account;
+            self
+        }
+
+        /// Makes each `wake_by_state` call sleep for `delay`.
+        fn with_wake_delay(mut self, delay: Duration) -> Self {
+            self.wake_delay = delay;
             self
         }
     }
@@ -2577,6 +2586,9 @@ mod tests {
         }
 
         fn wake_by_state(&mut self, state: &EvmState) -> bool {
+            if !self.wake_delay.is_zero() {
+                std::thread::sleep(self.wake_delay);
+            }
             self.wake_on.is_some_and(|account| state.contains_key(&account))
         }
     }
@@ -3423,6 +3435,54 @@ mod tests {
         };
         let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
         assert_eq!(included.collect::<Vec<_>>(), vec![*plain.hash()]);
+    }
+
+    /// A slow commit wake crosses `predicate_eval_duration`'s cutoff even while
+    /// the validity budget has no charged work: the duration gate must defer the
+    /// next validity candidate, and the same build includes it under a higher cutoff.
+    #[rstest::rstest]
+    #[case::under_cutoff(Duration::from_secs(60), true)]
+    #[case::duration_only_cutoff(Duration::from_millis(1), false)]
+    fn native_builder_duration_cutoff_defers_without_budget_exhaustion(
+        #[case] cutoff: Duration,
+        #[case] matching_included: bool,
+    ) {
+        let matching =
+            pool_transaction(0).with_validity_predicates(vec![ValidityPredicate::BlockNumber {
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let written = Address::repeat_byte(0x62);
+        let plain = pool_transaction_to(0, written, U256::ONE);
+        let plain_hash = *plain.hash();
+        let matching_hash = *matching.hash();
+        let provider = funded_provider(&[matching.sender(), plain.sender()]);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = cutoff;
+        let transactions = vec![plain, matching];
+        let expected =
+            if matching_included { vec![plain_hash, matching_hash] } else { vec![plain_hash] };
+
+        let outcome = Builder::new(move |_, _, _| {
+            TestParkableTransactions::new(transactions)
+                .with_wake_on(Some(written))
+                .with_wake_delay(Duration::from_millis(10))
+        })
+        .with_dormancy(|_, _, _, _| Some(DormancyBuild::new(1, |_| {})))
+        .build(
+            StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            &provider,
+            Some(state_root_handle()),
+            ctx,
+        )
+        .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
+        assert_eq!(included.collect::<Vec<_>>(), expected);
     }
 
     /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each
