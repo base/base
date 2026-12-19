@@ -11768,7 +11768,7 @@ mod tests {
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
             for block in 2..=9 {
-                let build = begin(&pool, block);
+                let mut build = begin(&pool, block);
                 let mut best = snapshot(&pool, &build);
                 assert!(
                     best.wake_by_state(&slot_written(SLOT)),
