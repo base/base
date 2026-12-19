@@ -20,7 +20,6 @@ use crate::{
     BasePooledTx, BestTransactionPriority, DEFAULT_VALIDITY_BUDGET_CUTOFF, DormancyBuild,
     UnifiedTipOrdering, ValidityBudget, ValidityBudgetHandle,
     best::{CommitGate, MergeBestTransactions},
-    validity_budget::ValidityWorkTimer,
 };
 
 /// A sequential transaction lane whose members must execute in nonce order.
@@ -401,18 +400,11 @@ where
         }
         loop {
             while self.source_head.is_none() {
-                let mut work = (!self.validity_budget.is_exhausted())
-                    .then(|| ValidityWorkTimer::new(&self.validity_budget));
                 let Some(transaction) = self.inner.next() else {
                     break;
                 };
                 let is_validity = !transaction.transaction.validity_conditions().is_empty();
                 if is_validity {
-                    if !self.validity_budget.is_exhausted()
-                        && let Some(timer) = work.as_mut()
-                    {
-                        timer.charge(&self.validity_budget);
-                    }
                     if self.validity_budget.is_exhausted() {
                         continue;
                     }
@@ -435,9 +427,6 @@ where
                             self.inner.mark_invalid(&transaction, kind);
                             *state =
                                 BestTransactionLaneState::Occupied(VecDeque::from([transaction]));
-                            if let Some(timer) = work.as_mut() {
-                                timer.charge(&self.validity_budget);
-                            }
                         }
                     }
                     continue;
@@ -620,11 +609,12 @@ where
         }
         if let Some(gate) = &self.commit_gate {
             gate.commit(transaction);
-            // Any commit the gate records, from a validity head or from a bridged standard
-            // successor, can release bridged successors that `inner` holds until its next poll. A
-            // source head pulled before this commit would otherwise be yielded ahead of them, so it
-            // competes from the ready heap instead and `inner` is polled.
-            if !transaction.transaction.is_base_tx_nonce_free()
+            // A commit in a lane with bridged descendants can release successors that `inner`
+            // holds until its next poll. A source head pulled before this commit would otherwise
+            // be yielded ahead of them, so it competes from the ready heap instead and `inner` is
+            // polled. Other commits leave the source head in place.
+            if let Some(committed_lane) = BestTransactionLane::for_transaction(transaction)
+                && gate.has_bridged_lane((committed_lane.sender, committed_lane.nonce_key))
                 && let Some((head, lane)) = self.source_head.take()
             {
                 if let Some(lane) = lane {
@@ -1172,27 +1162,35 @@ mod tests {
     }
 
     #[test]
-    fn slow_inner_iterator_charges_elapsed_work_to_budget() {
+    fn slow_standard_source_does_not_charge_validity_budget() {
         let validity_signer = PrivateKeySigner::random();
         let standard_signer = PrivateKeySigner::random();
         let validity =
             validity_transaction(&validity_signer, U256::ZERO, 0, 1_000, vec![balance_predicate()]);
         let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
         let budget = ValidityBudget::shared(Duration::from_millis(1));
-        let inner = StaticBestTransactions::delayed(
-            vec![Arc::clone(&validity), Arc::clone(&standard)],
-            Duration::from_millis(5),
-        );
-        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
+        let merged = MergeBestTransactions::new(
+            Box::new(StaticBestTransactions::delayed(
+                vec![Arc::clone(&standard)],
+                Duration::from_millis(5),
+            )),
+            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::new(vec![Arc::clone(&validity)])),
+            BaseOrdering::coinbase_tip(),
+            0,
+        )
+        .with_validity_budget(Arc::clone(&budget));
+        let mut best = ParkedBestTransactions::new(merged, BaseOrdering::coinbase_tip(), 0)
             .with_validity_budget(Arc::clone(&budget));
 
         assert_eq!(
             best.next().unwrap().hash(),
-            standard.hash(),
-            "standard transactions still progress after the budget is exhausted"
+            validity.hash(),
+            "time spent in a standard source must not exhaust the validity budget"
         );
-        assert!(budget.is_exhausted(), "slow iterator work charges the budget");
-        assert!(best.next().is_none(), "validity stays withheld after budget exhaustion");
+        assert!(!budget.is_exhausted());
+        assert_eq!(best.next().unwrap().hash(), standard.hash());
+        assert!(best.next().is_none());
     }
 
     #[test]

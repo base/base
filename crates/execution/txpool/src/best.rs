@@ -67,16 +67,29 @@ pub(crate) type LaneMember<T> = Option<Arc<ValidPoolTransaction<T>>>;
 pub(crate) struct CommitGate {
     committed: Arc<Mutex<Vec<(LaneId, u64)>>>,
     dirty: Arc<AtomicBool>,
+    bridged_lanes: Arc<HashSet<LaneId>>,
 }
 
 impl CommitGate {
+    pub(crate) fn set_bridged_lanes(&mut self, lanes: impl IntoIterator<Item = LaneId>) {
+        self.bridged_lanes = Arc::new(lanes.into_iter().collect());
+    }
+
+    pub(crate) fn has_bridged_lane(&self, lane_id: LaneId) -> bool {
+        self.bridged_lanes.contains(&lane_id)
+    }
+
     pub(crate) fn commit<T: BasePooledTx>(&self, transaction: &ValidPoolTransaction<T>) {
         if transaction.transaction.is_base_tx_nonce_free() {
             return;
         }
         let nonce_key = transaction.transaction.base_tx_nonce_channel_key().unwrap_or(U256::ZERO);
+        let lane_id = (transaction.sender(), nonce_key);
+        if !self.has_bridged_lane(lane_id) {
+            return;
+        }
         let mut committed = self.committed.lock();
-        committed.push(((transaction.sender(), nonce_key), transaction.nonce()));
+        committed.push((lane_id, transaction.nonce()));
         self.dirty.store(true, AtomicOrdering::Release);
     }
 
@@ -106,6 +119,7 @@ struct Head<T: BasePooledTx, P: Ord + Clone> {
 struct Source<T: BasePooledTx, P: Ord + Clone> {
     best: BoxedBest<T>,
     head: Option<Head<T, P>>,
+    drained: bool,
 }
 
 /// A ready lane's front in [`HeldLanes::ready`]; the priority carries the
@@ -262,7 +276,8 @@ where
         ordering: O,
         base_fee: u64,
     ) -> Self {
-        let sources = [protocol, sidecar, validity].map(|best| Source { best, head: None });
+        let sources =
+            [protocol, sidecar, validity].map(|best| Source { best, head: None, drained: false });
         Self {
             sources,
             ordering,
@@ -309,6 +324,7 @@ where
     /// Registers queued standard transactions sitting right behind validity
     /// runs, to be yielded once the run in front of them has been.
     pub(crate) fn with_bridged_descendants(mut self, bridged: BridgedDescendants<T>) -> Self {
+        self.commit_gate.set_bridged_lanes(bridged.next.keys().copied());
         self.bridged_runs = bridged;
         self
     }
@@ -366,7 +382,7 @@ where
     fn fill_heads(&mut self) {
         let validity_index = PoolStore::Validity.index();
         for index in 0..self.sources.len() {
-            while self.sources[index].head.is_none() {
+            while self.sources[index].head.is_none() && !self.sources[index].drained {
                 let budget =
                     (index == validity_index).then_some(self.validity_budget.as_deref()).flatten();
                 if budget.is_some_and(|budget| budget.is_exhausted()) {
@@ -374,6 +390,7 @@ where
                 }
                 let mut work = budget.map(ValidityWorkTimer::new);
                 let Some(transaction) = self.sources[index].best.next() else {
+                    self.sources[index].drained = true;
                     if let (Some(budget), Some(timer)) = (budget, work.as_mut()) {
                         timer.charge(budget);
                     }
@@ -443,6 +460,9 @@ where
 
     /// Releases bridged standard successors for slots the builder committed.
     fn release_committed_bridged(&mut self) {
+        if self.bridged_runs.next.is_empty() {
+            return;
+        }
         let committed = self.commit_gate.take();
         if committed.is_empty() {
             return;
@@ -512,7 +532,9 @@ where
                 // The validity iterator held the rest of the lane while its
                 // head waited; with the head out, let it offer them again.
                 if !self.deferred.holds(&lane_id) {
-                    self.sources[PoolStore::Validity.index()].best.release_lane(&lane_id);
+                    let validity = &mut self.sources[PoolStore::Validity.index()];
+                    validity.best.release_lane(&lane_id);
+                    validity.drained = false;
                 }
                 Some(transaction)
             }
@@ -572,6 +594,7 @@ where
         self.invalid_lanes.insert(lane_id);
         self.yielded.remove(&lane_id);
         self.sources[owner].best.mark_invalid(transaction, kind);
+        self.sources[owner].drained = false;
         for source in &mut self.sources {
             if source.head.as_ref().is_some_and(|head| Self::in_lane(&head.transaction, &lane_id))
                 && let Some(head) = source.head.take()
@@ -582,7 +605,9 @@ where
         }
         if let Some(front) = self.deferred.drop_lane(&lane_id).as_ref().and_then(VecDeque::front) {
             let kind = Self::predecessor_invalid(front.nonce());
-            self.sources[PoolStore::Validity.index()].best.mark_invalid(front, kind);
+            let validity = &mut self.sources[PoolStore::Validity.index()];
+            validity.best.mark_invalid(front, kind);
+            validity.drained = false;
         }
         self.bridged.drop_lane(&lane_id);
     }
