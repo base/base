@@ -169,8 +169,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
 
         for candidate in candidates {
             let index = candidate.index;
+            let game = candidate.factory.proxy;
             if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
-                warn!(error = %e, game_index = index, "failed to process candidate");
+                warn!(game = %game, game_index = index, error = %e, "failed to process candidate");
             }
         }
 
@@ -257,9 +258,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                     );
                     Ok(None)
                 }
-                ValidatorError::CheckpointCountMismatch { .. }
-                | ValidatorError::InvalidBlockRange { .. } => Err(e.into()),
-                _ => {
+                ValidatorError::InvalidBlockRange { .. }
+                | ValidatorError::UnalignedBlockSpan { .. }
+                | ValidatorError::ClaimedRootMismatch { .. }
+                | ValidatorError::CheckpointCountMismatch { .. }
+                | ValidatorError::ArithmeticOverflow { .. } => Err(e.into()),
+                ValidatorError::HeaderHashMismatch { .. }
+                | ValidatorError::AccountProofFailed { .. }
+                | ValidatorError::Rpc(_) => {
                     warn!(
                         game = %game_address,
                         error = %e,
