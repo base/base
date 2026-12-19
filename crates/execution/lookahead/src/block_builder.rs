@@ -580,7 +580,7 @@ mod tests {
             deadline: Duration::from_millis(5),
             ..LookaheadConfig::default()
         };
-        let policy = DeadlinePolicy::new(config);
+        let policy = DeadlinePolicy::from_config(&config);
         let consumer = Arc::new(RecordingConsumer { want_slots: true, ..Default::default() });
         let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
         let progress = Arc::new(LookaheadProgress::new());
@@ -689,7 +689,7 @@ mod tests {
             deadline: Duration::from_millis(5),
             ..LookaheadConfig::default()
         };
-        let policy = DeadlinePolicy::new(config);
+        let policy = DeadlinePolicy::from_config(&config);
         let consumer = Arc::new(RecordingConsumer::default());
         let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
         let progress = Arc::new(LookaheadProgress::new());
