@@ -5875,6 +5875,34 @@ mod tests {
     /// pool base fee, are walked at several build base fees. Both iterators receive the same
     /// invalidations, holds and releases, keyed on what they yield, and must yield the same
     /// transactions in the same order.
+    /// A backed coinbase tip is never capped, so it stays uncapped once a base fee as high as its
+    /// fee cap leaves it no margin; it still pays that base fee, and the walk must reach it.
+    #[test]
+    fn a_backed_coinbase_tip_at_its_fee_cap_is_walked() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default()).with_ready_index();
+        let tipper = signer();
+        let coinbase = valid_pool_transaction(signed_coinbase_tip_tx(
+            &tipper,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            5_000_000,
+            0,
+            50,
+        ));
+        let (hash, cost) = (*coinbase.hash(), *coinbase.transaction.cost());
+        pool.insert_validated(coinbase, 0).unwrap();
+        pool.apply_balance_updates([(tipper.address(), cost)]);
+        for base_fee in [10, 50, 51] {
+            pool.set_base_fee(base_fee);
+            let walked: Vec<TxHash> = pool
+                .best_transactions(BaseOrdering::default(), base_fee, true, None, None)
+                .map(|transaction| *transaction.hash())
+                .collect();
+            let expected = if base_fee <= 50 { vec![hash] } else { Vec::new() };
+            assert_eq!(walked, expected, "at base fee {base_fee}");
+        }
+    }
+
     #[test]
     fn ready_index_walk_matches_the_full_snapshot() {
         let mut with_nonce_free = 0;

@@ -10,14 +10,21 @@
 //! one of two tiers of [`UnifiedTipOrdering`](crate::UnifiedTipOrdering) priority:
 //!
 //! - **Uncapped**: a head whose priority fee fits under its fee cap at the base fee, or a backed
-//!   coinbase tip that can pay it, keyed by that bid, which is its priority.
-//! - **Capped**: every other head, keyed by its fee cap. Its priority is `max_fee - base_fee`, so
-//!   the order of fee caps is the order of priorities, and a fee cap below the base fee has none.
+//!   coinbase tip, keyed by that bid, which is its priority when it can pay the base fee.
+//! - **Capped**: a head the base fee caps, keyed by its fee cap. Its priority is
+//!   `max_fee - base_fee`, so the order of fee caps is the order of priorities.
 //!
-//! A change of the pool's base fee moves only the heads whose tier it changes, which an index by
-//! the base fee at which each head switches finds directly. [`ReadyIndexBest`] merges the maps by
-//! key at that base fee, which yields exactly the order a full snapshot sorted by priority would;
-//! a build at any other base fee takes the full snapshot instead.
+//! A head whose fee cap is below the base fee has no priority in either tier and is never walked:
+//! a capped map's walk stops at the first such key, and the uncapped tier is split further by fee
+//! cap band, so a walk leaves out whole bands below the base fee and skips the rest of such heads
+//! without ordering them. A priced-out head therefore stays where it is, and a base fee that
+//! swings across the fee cap many heads share moves none of them.
+//!
+//! A change of the pool's base fee moves only the heads whose tier it changes: those it caps or
+//! uncaps while they can pay, which indexes by the base fee at which each head switches, and by
+//! its fee cap, find directly. [`ReadyIndexBest`] merges the maps by key at that base fee, which
+//! yields exactly the order a full snapshot sorted by priority would; a build at any other base
+//! fee takes the full snapshot instead.
 //!
 //! Each tier is further split by the head's gas limit into [`GAS_BUCKETS`]. A build tells the
 //! walk how much gas its block has left; a bucket whose smallest gas limit exceeds that holds
@@ -25,7 +32,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
@@ -129,12 +136,14 @@ impl<T: BasePooledTx> ReadyRun<T> {
     }
 }
 
-/// An uncapped head's key: the bid it cannot exceed at any base fee.
+/// An uncapped head's key: the bid it cannot exceed at any base fee. The fee cap only lets a walk
+/// skip a head that cannot pay without reading it; the hash before it already orders the keys.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UncappedKey {
     bid: UnifiedTipPriority,
     timestamp: Reverse<Instant>,
     hash: TxHash,
+    max_fee: u128,
 }
 
 /// A capped head's key: its fee cap, which orders `max_fee - b` at every base fee `b`.
@@ -169,15 +178,21 @@ impl Placement {
     }
 
     /// The placement of a head at the pool's `base_fee`, mirroring
-    /// [`UnifiedTipOrdering`](crate::UnifiedTipOrdering): uncapped, keyed by its bid, up to its
-    /// threshold, and capped, keyed by its fee cap, above it. A capped head's key orders its
-    /// priority `max_fee - base_fee` exactly, and one whose fee cap is below the base fee has none.
+    /// [`UnifiedTipOrdering`](crate::UnifiedTipOrdering): capped, keyed by its fee cap, while the
+    /// base fee is above its threshold and its fee cap still pays it, or always without a
+    /// threshold, and uncapped, keyed by its bid, otherwise. A capped head's key orders its
+    /// priority `max_fee - base_fee` exactly; a head whose fee cap is below the base fee has none
+    /// and is placed uncapped, where walks leave it out.
     fn of<T: BasePooledTx>(head: &ValidPoolTransaction<T>, base_fee: u64) -> Self {
         let transaction = &head.transaction;
         let predicates = transaction.validity_conditions().len();
         let timestamp = Reverse(head.timestamp);
         let hash = *head.hash();
-        if Self::threshold(head).is_some_and(|threshold| u128::from(base_fee) <= threshold) {
+        let max_fee = transaction.max_fee_per_gas();
+        let base_fee = u128::from(base_fee);
+        let capped = Self::threshold(head)
+            .is_none_or(|threshold| threshold < base_fee && base_fee <= max_fee);
+        if !capped {
             let priority_fee = || {
                 UnifiedTipPriority::new(
                     U256::from(transaction.max_priority_fee_per_gas().unwrap_or_default()),
@@ -191,9 +206,8 @@ impl Placement {
                 .map_or_else(priority_fee, |tip| {
                     UnifiedTipPriority::new(tip, transaction.gas_limit(), predicates)
                 });
-            return Self::Uncapped(UncappedKey { bid, timestamp, hash });
+            return Self::Uncapped(UncappedKey { bid, timestamp, hash, max_fee });
         }
-        let max_fee = transaction.max_fee_per_gas();
         let predicates = Reverse(u32::try_from(predicates).unwrap_or(u32::MAX));
         Self::Capped(CappedKey { max_fee, predicates, timestamp, hash })
     }
@@ -206,19 +220,57 @@ struct Indexed<T: BasePooledTx> {
     placement: Placement,
     bucket: usize,
     threshold: Option<u128>,
+    max_fee: u128,
 }
 
 type Uncapped<T> = OrdMap<UncappedKey, Arc<ReadyRun<T>>>;
 type Capped<T> = OrdMap<CappedKey, Arc<ReadyRun<T>>>;
 
+/// Fee cap bands per doubling of the fee cap.
+const BANDS_PER_DOUBLING: u32 = 16;
+
+/// The fee cap band of `max_fee`: fee caps below [`BANDS_PER_DOUBLING`] each have their own, and
+/// above, each doubling is split into [`BANDS_PER_DOUBLING`] equal steps.
+const fn cap_band(max_fee: u128) -> u32 {
+    if max_fee < BANDS_PER_DOUBLING as u128 {
+        return max_fee as u32;
+    }
+    let exponent = 127 - max_fee.leading_zeros();
+    let step = ((max_fee >> (exponent - 4)) & 0xf) as u32;
+    exponent * BANDS_PER_DOUBLING + step
+}
+
+/// Whether every fee cap in `band` is below `base_fee`.
+const fn band_priced_out(band: u32, base_fee: u128) -> bool {
+    let next = band + 1;
+    // The smallest fee cap of the next band.
+    let floor = if next <= BANDS_PER_DOUBLING {
+        next as u128
+    } else if next < 4 * BANDS_PER_DOUBLING {
+        BANDS_PER_DOUBLING as u128
+    } else {
+        let (exponent, step) = (next / BANDS_PER_DOUBLING, next % BANDS_PER_DOUBLING);
+        (BANDS_PER_DOUBLING as u128 + step as u128) << (exponent - 4)
+    };
+    floor <= base_fee
+}
+
+/// The lowest id, to bound ranges over sets keyed by fee and id.
+const LOWEST_ID: ReadyId = ReadyId::Lane((Address::ZERO, U256::ZERO));
+
 /// The validity pool's ready runs, ordered by priority upper bounds; see the module docs.
 #[derive(Debug)]
 pub struct ReadyIndex<T: BasePooledTx> {
-    uncapped: Vec<Uncapped<T>>,
+    /// Uncapped maps per slot, by fee cap band.
+    uncapped: Vec<BTreeMap<u32, Uncapped<T>>>,
     capped: Vec<Capped<T>>,
     entries: HashMap<ReadyId, Indexed<T>>,
-    /// Uncapped entries by threshold, to cap those a rising base fee passes.
-    uncapped_thresholds: BTreeSet<(u128, ReadyId)>,
+    /// Uncapped entries with a threshold, by it and their fee cap, to cap those a rising base fee
+    /// passes while they can still pay it.
+    uncapped_thresholds: BTreeSet<(u128, u128, ReadyId)>,
+    /// Uncapped entries with a threshold, by their fee cap and it, to cap those a falling base
+    /// fee lets pay again above their threshold.
+    uncapped_caps: BTreeSet<(u128, u128, ReadyId)>,
     /// Capped entries with a threshold, to uncap those a falling base fee reaches.
     capped_thresholds: BTreeSet<(u128, ReadyId)>,
     base_fee: u64,
@@ -227,10 +279,11 @@ pub struct ReadyIndex<T: BasePooledTx> {
 impl<T: BasePooledTx> Default for ReadyIndex<T> {
     fn default() -> Self {
         Self {
-            uncapped: vec![OrdMap::new(); SLOTS],
+            uncapped: vec![BTreeMap::new(); SLOTS],
             capped: vec![OrdMap::new(); SLOTS],
             entries: HashMap::default(),
             uncapped_thresholds: BTreeSet::new(),
+            uncapped_caps: BTreeSet::new(),
             capped_thresholds: BTreeSet::new(),
             base_fee: 0,
         }
@@ -261,21 +314,28 @@ impl<T: BasePooledTx> ReadyIndex<T> {
         self.base_fee
     }
 
-    /// Re-places the runs whose tier changes at the pool's new `base_fee`: those a rise caps and
-    /// those a fall uncaps. Each run crosses at most once per direction of change.
+    /// Re-places the runs whose tier changes at the pool's new `base_fee`: those a rise caps
+    /// while they can still pay it, those a fall uncaps, and those a fall lets pay again above
+    /// their threshold. A run a rise prices out stays where it is, since walks leave it out.
     pub fn set_base_fee(&mut self, base_fee: u64) {
-        let previous = std::mem::replace(&mut self.base_fee, base_fee);
-        let base_fee = u128::from(base_fee);
-        let crossing: Vec<ReadyId> = if base_fee > u128::from(previous) {
+        let (previous, current) =
+            (u128::from(std::mem::replace(&mut self.base_fee, base_fee)), u128::from(base_fee));
+        let crossing: Vec<ReadyId> = if current > previous {
             self.uncapped_thresholds
-                .range(..(base_fee, ReadyId::Lane((Address::ZERO, U256::ZERO))))
-                .map(|(_, id)| *id)
+                .range((previous, 0, LOWEST_ID)..(current, 0, LOWEST_ID))
+                .filter(|(_, max_fee, _)| *max_fee >= current)
+                .map(|(.., id)| *id)
                 .collect()
+        } else if current < previous {
+            let uncapped = self.capped_thresholds.range((current, LOWEST_ID)..).map(|(_, id)| *id);
+            let paying_again = self
+                .uncapped_caps
+                .range((current, 0, LOWEST_ID)..(previous, 0, LOWEST_ID))
+                .filter(|(_, threshold, _)| *threshold < current)
+                .map(|(.., id)| *id);
+            uncapped.chain(paying_again).collect()
         } else {
-            self.capped_thresholds
-                .range((base_fee, ReadyId::Lane((Address::ZERO, U256::ZERO)))..)
-                .map(|(_, id)| *id)
-                .collect()
+            return;
         };
         for id in crossing {
             self.replace(id);
@@ -285,37 +345,61 @@ impl<T: BasePooledTx> ReadyIndex<T> {
     /// Moves the run of `id` to its placement at the index's base fee, keeping the run itself.
     fn replace(&mut self, id: ReadyId) {
         let base_fee = self.base_fee;
-        let Some(indexed) = self.entries.get_mut(&id) else { return };
+        let Some(indexed) = self.entries.get(&id) else { return };
         let placement = Placement::of(&indexed.run.head, base_fee);
         if placement == indexed.placement {
             return;
         }
-        let run = Arc::clone(&indexed.run);
-        match std::mem::replace(&mut indexed.placement, placement.clone()) {
+        let Some(mut indexed) = self.entries.remove(&id) else { return };
+        let previous = std::mem::replace(&mut indexed.placement, placement);
+        self.unplace(id, &indexed, previous);
+        self.place(id, &indexed);
+        self.entries.insert(id, indexed);
+    }
+
+    /// Adds `indexed`'s run to the map and threshold indexes of its placement.
+    fn place(&mut self, id: ReadyId, indexed: &Indexed<T>) {
+        match &indexed.placement {
             Placement::Uncapped(key) => {
-                self.uncapped[indexed.bucket].remove(&key);
+                self.uncapped[indexed.bucket]
+                    .entry(cap_band(key.max_fee))
+                    .or_default()
+                    .insert(key.clone(), Arc::clone(&indexed.run));
                 if let Some(threshold) = indexed.threshold {
-                    self.uncapped_thresholds.remove(&(threshold, id));
+                    self.uncapped_thresholds.insert((threshold, indexed.max_fee, id));
+                    self.uncapped_caps.insert((indexed.max_fee, threshold, id));
+                }
+            }
+            Placement::Capped(key) => {
+                self.capped[indexed.bucket].insert(key.clone(), Arc::clone(&indexed.run));
+                if let Some(threshold) = indexed.threshold {
+                    self.capped_thresholds.insert((threshold, id));
+                }
+            }
+        }
+    }
+
+    /// Removes `indexed`'s run, placed at `placement`, from the map and threshold indexes.
+    fn unplace(&mut self, id: ReadyId, indexed: &Indexed<T>, placement: Placement) {
+        match placement {
+            Placement::Uncapped(key) => {
+                let band = cap_band(key.max_fee);
+                let maps = &mut self.uncapped[indexed.bucket];
+                if let Some(map) = maps.get_mut(&band) {
+                    map.remove(&key);
+                    if map.is_empty() {
+                        maps.remove(&band);
+                    }
+                }
+                if let Some(threshold) = indexed.threshold {
+                    self.uncapped_thresholds.remove(&(threshold, indexed.max_fee, id));
+                    self.uncapped_caps.remove(&(indexed.max_fee, threshold, id));
                 }
             }
             Placement::Capped(key) => {
                 self.capped[indexed.bucket].remove(&key);
                 if let Some(threshold) = indexed.threshold {
                     self.capped_thresholds.remove(&(threshold, id));
-                }
-            }
-        }
-        match placement {
-            Placement::Uncapped(key) => {
-                self.uncapped[indexed.bucket].insert(key, run);
-                if let Some(threshold) = indexed.threshold {
-                    self.uncapped_thresholds.insert((threshold, id));
-                }
-            }
-            Placement::Capped(key) => {
-                self.capped[indexed.bucket].insert(key, run);
-                if let Some(threshold) = indexed.threshold {
-                    self.capped_thresholds.insert((threshold, id));
                 }
             }
         }
@@ -336,41 +420,17 @@ impl<T: BasePooledTx> ReadyIndex<T> {
         }
         let id = run.id;
         self.remove(&id);
-        let run = Arc::new(run);
-        match &placement {
-            Placement::Uncapped(key) => {
-                self.uncapped[bucket].insert(key.clone(), Arc::clone(&run));
-                if let Some(threshold) = threshold {
-                    self.uncapped_thresholds.insert((threshold, id));
-                }
-            }
-            Placement::Capped(key) => {
-                self.capped[bucket].insert(key.clone(), Arc::clone(&run));
-                if let Some(threshold) = threshold {
-                    self.capped_thresholds.insert((threshold, id));
-                }
-            }
-        }
-        self.entries.insert(id, Indexed { run, placement, bucket, threshold });
+        let max_fee = run.head.transaction.max_fee_per_gas();
+        let indexed = Indexed { run: Arc::new(run), placement, bucket, threshold, max_fee };
+        self.place(id, &indexed);
+        self.entries.insert(id, indexed);
     }
 
     /// Removes the ready run of `id`, if any.
     pub fn remove(&mut self, id: &ReadyId) {
         let Some(indexed) = self.entries.remove(id) else { return };
-        match indexed.placement {
-            Placement::Uncapped(key) => {
-                self.uncapped[indexed.bucket].remove(&key);
-                if let Some(threshold) = indexed.threshold {
-                    self.uncapped_thresholds.remove(&(threshold, *id));
-                }
-            }
-            Placement::Capped(key) => {
-                self.capped[indexed.bucket].remove(&key);
-                if let Some(threshold) = indexed.threshold {
-                    self.capped_thresholds.remove(&(threshold, *id));
-                }
-            }
-        }
+        let placement = indexed.placement.clone();
+        self.unplace(*id, &indexed, placement);
     }
 
     /// Whether `id` holds exactly the members of `run`.
@@ -387,8 +447,21 @@ impl<T: BasePooledTx> ReadyIndex<T> {
         gas_left: Option<Arc<AtomicU64>>,
         skip_unknown: Option<Arc<AtomicBool>>,
     ) -> ReadyIndexBest<T> {
+        // Bands whose every fee cap is below the base fee cannot pay it, so they are left out.
+        let (uncapped_slots, uncapped) = self
+            .uncapped
+            .iter()
+            .enumerate()
+            .flat_map(|(slot, bands)| {
+                bands
+                    .iter()
+                    .filter(|(band, _)| !band_priced_out(**band, u128::from(base_fee)))
+                    .map(move |(_, map)| (slot, map.clone().into_iter()))
+            })
+            .unzip();
         let mut best = ReadyIndexBest {
-            uncapped: self.uncapped.iter().cloned().map(IntoIterator::into_iter).collect(),
+            uncapped,
+            uncapped_slots,
             capped: self.capped.iter().cloned().map(IntoIterator::into_iter).collect(),
             heads: BinaryHeap::new(),
             taken: BinaryHeap::new(),
@@ -400,8 +473,10 @@ impl<T: BasePooledTx> ReadyIndex<T> {
             gas_left,
             skip_unknown,
         };
+        for map in 0..best.uncapped.len() {
+            best.load(Tier::Uncapped, map);
+        }
         for slot in 0..SLOTS {
-            best.load(Tier::Uncapped, slot);
             best.load(Tier::Capped, slot);
         }
         best
@@ -420,7 +495,10 @@ enum Tier {
 struct MapHead<T: BasePooledTx> {
     bound: BestTransactionPriority<UnifiedTipPriority>,
     tier: Tier,
+    /// The slot of the map the head came from.
     bucket: usize,
+    /// The map among the walk's maps of its tier.
+    map: usize,
     run: Arc<ReadyRun<T>>,
 }
 
@@ -440,7 +518,7 @@ impl<T: BasePooledTx> PartialOrd for MapHead<T> {
 
 impl<T: BasePooledTx> Ord for MapHead<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.bound, self.tier, self.bucket).cmp(&(&other.bound, other.tier, other.bucket))
+        (&self.bound, self.tier, self.map).cmp(&(&other.bound, other.tier, other.map))
     }
 }
 
@@ -472,8 +550,10 @@ impl<T: BasePooledTx> Walk<T> {
 /// release, and an invalidated lane yields nothing more. Lanes whose head the block's remaining
 /// gas cannot fit are left out, as the block would reject them.
 pub struct ReadyIndexBest<T: BasePooledTx> {
-    /// Each map of the snapshot, walked from its best key down.
+    /// Each map of the snapshot, walked from its best key down: the uncapped tier's per slot and
+    /// fee cap band, with the slot of each, and the capped tier's per slot.
     uncapped: Vec<ConsumingIter<UncappedKey, Arc<ReadyRun<T>>, DefaultSharedPtr>>,
+    uncapped_slots: Vec<usize>,
     capped: Vec<ConsumingIter<CappedKey, Arc<ReadyRun<T>>, DefaultSharedPtr>>,
     /// The next head of every map that has one.
     heads: BinaryHeap<MapHead<T>>,
@@ -529,8 +609,12 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
         BestTransactionPriority::from_parts(priority, key.timestamp.0, key.hash)
     }
 
-    /// Loads the next head of one map into `heads`.
-    fn load(&mut self, tier: Tier, bucket: usize) {
+    /// Loads the next head of map `map` of `tier` into `heads`.
+    fn load(&mut self, tier: Tier, map: usize) {
+        let bucket = match tier {
+            Tier::Uncapped => self.uncapped_slots[map],
+            Tier::Capped => map,
+        };
         let skip_unknown = self.skips_unknown();
         // An unclassified map is left out once the build evaluates no more predicates.
         if skip_unknown && is_unknown(bucket) {
@@ -540,14 +624,20 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
         let skipped = |run: &Arc<ReadyRun<T>>| skip_unknown && !is_eligible(&run.head);
         match tier {
             Tier::Uncapped => {
-                let next = self.uncapped[bucket].by_ref().rev().find(|(_, run)| !skipped(run));
+                // A head whose fee cap is below the base fee cannot pay it: the merge would reject
+                // it, so it is passed over without being ordered.
+                let base_fee = u128::from(self.base_fee);
+                let next = self.uncapped[map]
+                    .by_ref()
+                    .rev()
+                    .find(|(key, run)| key.max_fee >= base_fee && !skipped(run));
                 if let Some((key, run)) = next {
                     let bound = Self::uncapped_bound(&key);
-                    self.heads.push(MapHead { bound, tier, bucket, run });
+                    self.heads.push(MapHead { bound, tier, bucket, map, run });
                 }
             }
             Tier::Capped => {
-                let next = self.capped[bucket].by_ref().rev().find(|(_, run)| !skipped(run));
+                let next = self.capped[map].by_ref().rev().find(|(_, run)| !skipped(run));
                 match next {
                     // A fee cap below the base fee cannot pay it, and every key left in the map
                     // is lower, so the rest of the map is underpriced: the merge rejects those
@@ -555,7 +645,7 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
                     Some((key, _)) if key.max_fee < u128::from(self.base_fee) => {}
                     Some((key, run)) => {
                         let bound = self.capped_bound(&key);
-                        self.heads.push(MapHead { bound, tier, bucket, run });
+                        self.heads.push(MapHead { bound, tier, bucket, map, run });
                     }
                     None => {}
                 }
@@ -642,7 +732,7 @@ impl<T: BasePooledTx> Iterator for ReadyIndexBest<T> {
             };
             if !take_member {
                 let head = self.heads.pop().expect("best_head found a head");
-                self.load(head.tier, head.bucket);
+                self.load(head.tier, head.map);
                 self.take(head.run, head.bucket);
                 continue;
             }
