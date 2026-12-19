@@ -63,6 +63,9 @@ pub use common::{
 mod observer;
 pub use observer::{EndGuard, NoopPrecompileCallObserver, PrecompileCallObserver};
 
+mod beryl_metrics;
+pub use beryl_metrics::BerylPrecompileMetricsObserver;
+
 mod metrics;
 pub use metrics::{
     CALLDATA_WORD_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric, PrecompileCallOutcome,

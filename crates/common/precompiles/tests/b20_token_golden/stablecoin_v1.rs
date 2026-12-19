@@ -1,23 +1,5 @@
 //! Golden tests pinning Stablecoin **V1** behavior of the B-20 precompile (BOP-425).
-//!
-//! Every op (mutations, computed reads, direct/const reads) is driven through the
-//! **version-resolver-gated** dispatch path (`BaseUpgrade::Beryl` -> `StablecoinVersion::V1`)
-//! against the real EVM-backed `B20StablecoinStorage` over `HashMapStorageProvider`, with an
-//! `FakePolicyAccounting` for deterministic allow/block decisions. Each case asserts:
-//!   1. exact returned ABI bytes (or the typed revert),
-//!   2. resulting state (balances / supply / roles / allowances / storage),
-//!   3. emitted events, and
-//!   4. a per-case keccak storage **hash** snapshot (the frozen-manifest baseline).
-//!
-//! Because the per-op suite resolves the version via `StablecoinVersions::from_base_upgrade`,
-//! it breaks if dispatch ever routes to the wrong version. Privileged behavior is exercised via
-//! `route` with `privileged = true`; the guard envelope (nonpayable / uninitialized / pre-Beryl)
-//! via the full `dispatch_with_observer`.
-//!
-//! ## Blessing storage hashes
-//! State-root constants below are pinned. To (re)generate them after an intentional change, run:
-//! `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils \
-//!    --test b20_stablecoin_v1_golden -- --nocapture` and copy the printed `GOLDEN_ROOT` values.
+//! See the crate docs for storage features and how to refresh intentional changes.
 
 use alloy_primitives::{Address, B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolError, SolEvent, SolValue};
@@ -30,12 +12,61 @@ use base_common_precompiles::{
 };
 use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
 
-mod common;
-use common::{
-    ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-    assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0, ok_true,
-    signed_permit, u,
+use crate::{
+    common::{
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0,
+        ok_true, signed_permit, u,
+    },
+    stablecoin::StablecoinVariant,
+    token::{Roots, Suite},
 };
+
+/// Stablecoin V1 storage roots at Beryl. After an intentional change, refresh them with
+/// `BLESS_GOLDEN=1 cargo test -p base-common-precompiles --features test-utils --test
+/// b20_token_golden stablecoin_v1 -- --nocapture` and review the printed `GOLDEN_ROOT` values.
+const ROOTS: Roots = Roots {
+    transfer_priv: b256!("55bdd0b008a5e28bd9dee4572766a7bce75b0147fb614c9b4874963fc18ef390"),
+    transfer_unpriv: b256!("dc5dfb01848c6061b25b98deee929c2bc9dd05191e1892186254aedef4445ace"),
+};
+
+const SUITE: Suite<StablecoinVariant> = Suite {
+    upgrade: BaseUpgrade::Beryl,
+    variant: StablecoinVariant,
+    name: "USD Coin",
+    symbol: "USDC",
+    roots: ROOTS,
+};
+
+#[test]
+fn golden_transfer_privileged() {
+    SUITE.golden_transfer_privileged();
+}
+
+#[test]
+fn golden_transfer_unprivileged_allowed() {
+    SUITE.golden_transfer_unprivileged_allowed();
+}
+
+#[test]
+fn golden_transfer_unprivileged_blocked_sender_reverts() {
+    SUITE.golden_transfer_unprivileged_blocked_sender_reverts();
+}
+
+#[test]
+fn golden_transfer_reverts_zero_receiver() {
+    SUITE.golden_transfer_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_transfer_reverts_insufficient_balance() {
+    SUITE.golden_transfer_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_transfer_reverts_when_paused() {
+    SUITE.golden_transfer_reverts_when_paused();
+}
 
 // --- fixtures ---------------------------------------------------------------
 
@@ -47,10 +78,6 @@ const LOGIC: StablecoinV1 = StablecoinV1;
 // --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
 
 const ROOT_FRESH: B256 = b256!("7f52ac593dc5c5de5e040f65148db8c081010c85db757516d9eb2c19e8903951");
-const ROOT_TRANSFER_PRIV: B256 =
-    b256!("55bdd0b008a5e28bd9dee4572766a7bce75b0147fb614c9b4874963fc18ef390");
-const ROOT_TRANSFER_UNPRIV: B256 =
-    b256!("dc5dfb01848c6061b25b98deee929c2bc9dd05191e1892186254aedef4445ace");
 const ROOT_TRANSFER_WITH_MEMO: B256 =
     b256!("8c9923a10e52e0dd795aed030a844bcff443ee66d4908caf897a525e1de4f867");
 const ROOT_TRANSFER_FROM_FINITE: B256 =
@@ -174,136 +201,6 @@ fn resolver_activates_v1_at_beryl() {
 // ============================================================================
 // transfer
 // ============================================================================
-
-#[test]
-fn golden_transfer_privileged() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(100)));
-
-    let out = op_privileged(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: BOB, amount: u(30) }.abi_encode(),
-    )
-    .unwrap();
-
-    assert_eq!(out, ok_true());
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(ALICE).unwrap(), u(70));
-        assert_eq!(t.balance_of(BOB).unwrap(), u(30));
-    });
-    assert_eq!(last_topic0(&s), IB20::Transfer::SIGNATURE_HASH);
-    assert_root("transfer_privileged", s, ROOT_TRANSFER_PRIV);
-}
-
-#[test]
-fn golden_transfer_unprivileged_allowed() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
-        t.set_policy_id(B20PolicyType::TransferReceiver.id(), POLICY_ID).unwrap();
-    });
-    // Authorize sender + receiver under the configured policy => guards pass.
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(POLICY_ID, ALICE);
-    policy.allow(POLICY_ID, BOB);
-    let out = op(&mut s, ALICE, policy, IB20::transferCall { to: BOB, amount: u(10) }.abi_encode())
-        .unwrap();
-
-    assert_eq!(out, ok_true());
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(ALICE).unwrap(), u(90));
-        assert_eq!(t.balance_of(BOB).unwrap(), u(10));
-    });
-    assert_root("transfer_unprivileged", s, ROOT_TRANSFER_UNPRIV);
-}
-
-#[test]
-fn golden_transfer_unprivileged_blocked_sender_reverts() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        // Configure a real sender policy that authorizes nobody => sender blocked.
-        t.set_policy_id(B20PolicyType::TransferSender.id(), POLICY_ID).unwrap();
-    });
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: BOB, amount: u(10) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::TransferSender.id(),
-            policyId: POLICY_ID,
-        })
-    );
-}
-
-#[test]
-fn golden_transfer_reverts_zero_receiver() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(10)));
-    let err = op_privileged(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: Address::ZERO, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO }));
-}
-
-#[test]
-fn golden_transfer_reverts_insufficient_balance() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(10)));
-    let err = op_privileged(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: BOB, amount: u(50) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::InsufficientBalance {
-            sender: ALICE,
-            balance: u(10),
-            needed: u(50),
-        })
-    );
-}
-
-#[test]
-fn golden_transfer_reverts_when_paused() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(10)));
-    op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::TRANSFER] }.abi_encode(),
-    )
-    .unwrap();
-    let err = op_privileged(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: BOB, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::ContractPaused {
-            feature: IB20::PausableFeature::TRANSFER
-        })
-    );
-}
 
 #[test]
 fn golden_transfer_with_memo_emits_transfer_then_memo() {

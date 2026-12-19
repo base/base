@@ -7,6 +7,8 @@
 //! change is committed through; and [`IrregularStateChange`], which commits an edit through it
 //! (the evm2 analogue of the reference's `DatabaseCommit::commit`).
 
+use alloc::vec::Vec;
+
 use alloy_primitives::{Address, U256};
 use base_common_genesis::{BaseFeature, BaseUpgrade, UpgradeConfig};
 use evm2::{

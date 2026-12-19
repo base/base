@@ -2278,7 +2278,7 @@
   "templating": {
     "list": [
       {
-        "allValue": "l2_builder|l2_sequencer|l2_client|l2_base_rpc|l2_shadow_validator",
+        "allValue": "l2_builder|l2_sequencer|l2_client|l2_base_rpc",
         "current": {
           "selected": true,
           "text": [
@@ -2292,7 +2292,7 @@
           "type": "prometheus",
           "uid": "PBFA97CFB590B2093"
         },
-        "definition": "label_values(up{job=~\"l2_builder|l2_sequencer|l2_client|l2_base_rpc|l2_shadow_validator\"}, job)",
+        "definition": "label_values(up{job=~\"l2_builder|l2_sequencer|l2_client|l2_base_rpc\"}, job)",
         "hide": 0,
         "includeAll": true,
         "label": "Node role",
@@ -2300,7 +2300,7 @@
         "name": "node_job",
         "options": [],
         "query": {
-          "query": "label_values(up{job=~\"l2_builder|l2_sequencer|l2_client|l2_base_rpc|l2_shadow_validator\"}, job)",
+          "query": "label_values(up{job=~\"l2_builder|l2_sequencer|l2_client|l2_base_rpc\"}, job)",
           "refId": "PrometheusVariableQueryEditor-VariableQuery"
         },
         "refresh": 1,

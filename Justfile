@@ -107,10 +107,6 @@ test: install-nextest build::contracts build::elfs
 check-snapshot-manifests:
     cargo test --locked -p base --test snapshot_defaults -- --ignored --nocapture
 
-# Runs one real-devnet acceptance scenario (requires Docker and no existing devnet)
-acceptance scenario="smoke":
-    cargo run --locked -p base-acceptance-cli -- run acceptance/scenarios/{{ scenario }}.toml --output target/acceptance/{{ scenario }}-$(date +%s)
-
 # Runs tests only for crates affected by changes vs main (excludes system tests)
 test-affected base="main": install-nextest build::contracts build::elfs
     #!/usr/bin/env bash
@@ -200,7 +196,7 @@ watch-test: build::contracts
 watch-check:
     cargo watch -x "fmt --all -- --check" -x "clippy --all-features --all-targets -- -D warnings" -x test
 
-# Runs all benchmarks (excludes b20_zk_proving, which requires a live local L2/rollup/prover-service stack)
+# Runs all benchmarks
 benches:
     @just bench-proof-mpt
     @just bench-protocol
@@ -237,10 +233,6 @@ bench-execution-trie-witness-reads:
 # Runs execution trie deep history read benchmarks
 bench-execution-trie-deep-history-reads:
     cargo bench -p base-execution-trie --bench deep_history_reads
-
-# Runs the B-20 ZK proving system benchmark (requires a live local L2/rollup/prover-service stack)
-bench-b20-zk-proving:
-    cargo bench -p base-system-tests --bench b20_zk_proving
 
 # Runs the end-to-end validity transaction pool benchmark on a local node (crates/builder/validity-bench/README.md)
 validity-bench *args:

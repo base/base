@@ -22,7 +22,7 @@
 # economic response (fewer reverting arbs at high tips) is measured on mainnet, not here.
 #
 # Usage (from the repository root):
-#   L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS=2 L2_BASE_EVEREST_BLOCK=3000 just devnet up-single everest
+#   L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS=2 L2_BASE_EVEREST_BLOCK=3000 just devnet up everest
 #   ./etc/scripts/devnet/gas-limit-billing-demo.sh
 #
 # The devnet runs 200 ms blocks from Denim (block 25), so block 3000 is about 10 minutes out.
@@ -110,7 +110,7 @@ run_phase() {
 
 echo "=== Gas-limit billing demo ==="
 echo "rpc=$RPC chain_id=$(cast chain-id --rpc-url "$RPC") prometheus=$PROMETHEUS_URL out=$OUT_DIR"
-echo "predicate cutoff: ${L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS:-10 (builder default; set L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS before 'just devnet up-single everest' to lower it)} ms"
+echo "predicate cutoff: ${L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS:-10 (builder default; set L2_BUILDER_PREDICATE_EVAL_HARD_CUTOFF_MS before 'just devnet up everest' to lower it)} ms"
 
 echo ""
 echo "Building the load tester (so the metered phase is not spent compiling)..."

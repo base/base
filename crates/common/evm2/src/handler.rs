@@ -73,8 +73,7 @@ impl BaseTxHandlerHooks {
     /// charged its whole balance instead of the transaction failing; this mirrors the revm reference, which rejects such a caller with `LackOfFundForMaxFee`.
     ///
     /// With balance checks disabled (simulation) the caller only has to cover the L1 and operator
-    /// fees, as in revm. A no-op for deposits (funded on L1 and exempt) and when fee charging is
-    /// disabled.
+    /// fees, as in revm. A no-op for deposits (funded on L1 and exempt).
     fn ensure_can_pay_fees(
         host: &mut Evm<'_, BaseEvmTypes>,
         envelope: &BaseTxEnvelope,
@@ -85,9 +84,6 @@ impl BaseTxHandlerHooks {
         let Some(tx) = envelope.as_standard() else {
             return Ok(());
         };
-        if !host.feature(EvmFeatures::FEE_CHARGE) {
-            return Ok(());
-        }
         let fees = l1_fee.saturating_add(operator_fee);
         let required = if host.feature(EvmFeatures::BALANCE_CHECK) {
             U256::from(tx.gas_limit())
@@ -122,17 +118,20 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         caller: Address,
         upfront_fee: U256,
     ) -> HandlerResult<()> {
+        if !host.feature(EvmFeatures::BALANCE_CHECK) && host.feature(EvmFeatures::BALANCE_TOP_UP) {
+            return Err(HandlerError::Fatal(AnyError::from(
+                "BALANCE_TOP_UP must be disabled with BALANCE_CHECK",
+            )));
+        }
+        if !host.feature(EvmFeatures::FEE_CHARGE) {
+            return Ok(());
+        }
         // Charge the upfront gas cost, the L1 data fee, and the operator fee (on the gas limit)
         // from the caller. Both fees are stashed for settlement so it charges/refunds against the
         // exact amounts collected here, without recomputing them.
         L1Block::ensure_fee_params(host)?;
         let l1_fee = Self::l1_fee(host, envelope);
         let operator_fee = Self::operator_fee(host, envelope, envelope.gas_limit());
-        if !host.feature(EvmFeatures::BALANCE_CHECK) && host.feature(EvmFeatures::BALANCE_TOP_UP) {
-            return Err(HandlerError::Fatal(AnyError::from(
-                "BALANCE_TOP_UP must be disabled with BALANCE_CHECK",
-            )));
-        }
         let ext = host.ext_mut();
         ext.l1_fee = l1_fee;
         ext.operator_fee = operator_fee;
@@ -147,7 +146,7 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         )?;
         // With balance checks disabled and fees charged, revm keeps the caller able to send
         // `value` after the charge (it is not consensus critical; simulation relies on it).
-        if host.feature(EvmFeatures::FEE_CHARGE) && !host.feature(EvmFeatures::BALANCE_CHECK) {
+        if !host.feature(EvmFeatures::BALANCE_CHECK) {
             let value = envelope.as_standard().map_or(U256::ZERO, |tx| tx.value());
             let mut account = host.state_mut().account(&caller)?;
             if account.balance() < value {

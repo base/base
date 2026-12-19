@@ -156,8 +156,3 @@ sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "chrono", "j
 
 # misc
 anyhow.workspace = true
-indicatif.workspace = true
-
-[[bench]]
-name = "b20_zk_proving"
-harness = false
