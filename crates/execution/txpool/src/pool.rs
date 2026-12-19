@@ -89,6 +89,11 @@ pub enum ValidityDeparture {
 /// per-block cost stays bounded however many Base transactions are resident.
 const GUARD_RECONCILE_BATCH: usize = 1024;
 
+/// Error returned when a remembered validity hash is resubmitted without a
+/// verified sender signature.
+const VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE: &str =
+    "validity transaction resubmission requires a sender signature";
+
 /// A per-account canonical state delta used for mempool invalidation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountStateDiff {
@@ -977,17 +982,15 @@ where
         let Some(signature) = transaction.validity_signature() else {
             return false;
         };
-        if signature.normalize_s().is_some() {
-            return false;
-        }
-        let Some(chain_id) = alloy_consensus::Transaction::chain_id(transaction) else {
-            return false;
-        };
         let predicates: Vec<_> = transaction.validity_conditions().submitted().cloned().collect();
-        let digest = ValidityAuthorization::signing_hash(chain_id, hash, &predicates);
-        signature
-            .recover_address_from_prehash(&digest)
-            .is_ok_and(|signer| signer == transaction.sender())
+        ValidityAuthorization::verify_signature(
+            transaction.sender(),
+            alloy_consensus::Transaction::chain_id(transaction),
+            hash,
+            &predicates,
+            &signature,
+        )
+        .is_ok()
     }
 
     fn validity_horizon(
@@ -1733,6 +1736,16 @@ where
         // a finite 2D-nonce-channel transaction has no time-based expiry, so
         // without this it would linger indefinitely.
         let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
+        // Verify a remembered hash's sender signature before taking the global
+        // admission lock so a bogus signature cannot stall unrelated admissions.
+        let validity_signature_verified = store == PoolStore::Validity
+            && self.validity_readmission_non_empty.load(Ordering::Acquire)
+            && validated.as_valid_transaction().is_some_and(|transaction| {
+                Self::has_verified_validity_signature(
+                    transaction.transaction(),
+                    *transaction.transaction().hash(),
+                )
+            });
         let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
@@ -1743,26 +1756,10 @@ where
             }
             if store == PoolStore::Validity
                 && self.validity_readmission_non_empty.load(Ordering::Acquire)
+                && self.validity_readmission.read().contains(&hash)
+                && !validity_signature_verified
             {
-                let live = self.validity.pool.read().len();
-                let readmission = self.validity_readmission.read();
-                let remembered = readmission.contains(&hash);
-                let has_capacity = readmission.has_admission_capacity(live);
-                drop(readmission);
-                if remembered
-                    && !Self::has_verified_validity_signature(transaction.transaction(), hash)
-                {
-                    return Err(PoolError::other(
-                        hash,
-                        "validity transaction resubmission refused",
-                    ));
-                }
-                if !has_capacity {
-                    return Err(PoolError::other(
-                        hash,
-                        "validity transaction readmission capacity reached",
-                    ));
-                }
+                return Err(PoolError::other(hash, VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE));
             }
             if let Some(bound) = block_expiry_bound {
                 let canonical_head = self
@@ -2298,9 +2295,8 @@ where
                 guard.fallback_block_numbers(finalized.number)
             };
             let safe_finalized = guard.safe_finalized();
-            let empty = guard.is_empty();
+            self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
             drop(guard);
-            self.validity_readmission_non_empty.store(!empty, Ordering::Release);
             (outcome, tip, lookups, safe_finalized)
         };
         if outcome.applied && !outcome.pending {
@@ -3383,43 +3379,40 @@ where
                 guard.release(transaction.hash());
             }
         }
-        let live_snapshot = if non_contiguous_commit {
-            let validity = self.validity.pool.read();
-            Some(
-                validity
-                    .all_transactions_iter()
-                    .map(|transaction| {
-                        (*transaction.hash(), self.validity_horizon(transaction, block_number))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            None
-        };
-        let has_live_snapshot = live_snapshot.as_ref().is_some_and(|live| !live.is_empty());
-        if self.validity_readmission_non_empty.load(Ordering::Acquire) || has_live_snapshot {
-            let mut validity_guard = self.validity_readmission.write();
-            if reorg {
-                validity_guard
-                    .reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
-            } else if let Some(live) = live_snapshot {
-                let jump_tip = BlockNumHash::new(block_number, block_hash);
-                validity_guard.snapshot_unverified_jump(jump_tip, live.into_iter());
-                validity_guard.reset_headers_to_tip(Some(jump_tip));
-            } else {
-                validity_guard.note_commit_header(block_number, block_hash, parent_hash);
-            }
-            for hash in &mined_transactions {
-                if validity_guard.contains(hash) {
-                    validity_guard.insert_mined(*hash, block_number, block_hash);
-                }
-            }
-            validity_guard.demote_pending_through(block_number);
-            self.validity_readmission_non_empty
-                .store(!validity_guard.is_empty(), Ordering::Release);
-        }
         {
             let mut mined_fence = self.protocol_admission_lock.lock();
+            // Collect the live snapshot under admission serialization so a
+            // concurrent admission cannot land between the snapshot and the
+            // guard update.
+            let validity_live = self.validity.pool.read();
+            let has_live_snapshot = non_contiguous_commit && validity_live.len() > 0;
+            if self.validity_readmission_non_empty.load(Ordering::Acquire) || has_live_snapshot {
+                let mut validity_guard = self.validity_readmission.write();
+                if reorg {
+                    validity_guard
+                        .reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
+                } else if non_contiguous_commit {
+                    let jump_tip = BlockNumHash::new(block_number, block_hash);
+                    validity_guard.snapshot_unverified_jump(
+                        jump_tip,
+                        validity_live.all_transactions_iter().map(|transaction| {
+                            (*transaction.hash(), self.validity_horizon(transaction, block_number))
+                        }),
+                    );
+                    validity_guard.reset_headers_to_tip(Some(jump_tip));
+                } else {
+                    validity_guard.note_commit_header(block_number, block_hash, parent_hash);
+                }
+                for hash in &mined_transactions {
+                    if validity_guard.contains(hash) {
+                        validity_guard.insert_mined(*hash, block_number, block_hash);
+                    }
+                }
+                validity_guard.demote_pending_through(block_number);
+                self.validity_readmission_non_empty
+                    .store(!validity_guard.is_empty(), Ordering::Release);
+            }
+            drop(validity_live);
             // Reth's update is done, so lift this update's fence. Mined hashes are
             // not remembered past it: a reorg may make them admissible again.
             for hash in &mined_transactions {
@@ -13263,7 +13256,7 @@ mod tests {
             .add_transaction(TransactionOrigin::External, resubmission)
             .await
             .expect_err("a remembered validity hash must be refused");
-        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
         assert_gone(&pool, hash);
 
         let predicates = expiry_predicates();
@@ -13285,31 +13278,95 @@ mod tests {
             .add_transaction(TransactionOrigin::External, mislabeled)
             .await
             .expect_err("a remembered validity hash requires its sender's signature");
-        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
         assert_gone(&pool, hash);
     }
 
     #[tokio::test]
-    async fn validity_admission_refuses_when_readmission_budget_is_full() {
+    async fn full_readmission_guard_does_not_stall_unrelated_admission() {
         let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        let other = PrivateKeySigner::random();
+        fund(&client, other.address());
         {
             let mut guard = pool.validity_readmission.write();
-            for i in 0..crate::MAX_TIER2_UNMINED as u64 {
+            for i in 0..crate::MAX_TIER2_UNMINED as u64 - 1 {
                 let mut bytes = [0u8; 32];
                 bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
                 guard.insert_tier2_unmined(TxHash::from(bytes), 1_000_000);
             }
         }
         pool.validity_readmission_non_empty.store(true, Ordering::Release);
+
+        let first = add(&pool, validity_1559(&sender, 0, 1_000)).await;
+        let second_tx = validity_1559(&other, 0, 1_000);
+        let second = *second_tx.hash();
+        pool.add_transaction(TransactionOrigin::External, second_tx).await.unwrap();
+        assert_store(&pool, first, PoolStore::Validity);
+        assert_store(&pool, second, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn unsigned_retry_after_block_expiry_reports_missing_sender_signature() {
+        let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
-        let transaction = validity_1559(&signer, 0, 1_000);
-        let hash = *transaction.hash();
+        let predicates = expiry_predicates();
+        let unsigned = || {
+            signed_1559_with_fees(&signer, 0, 1_000, 1_000)
+                .with_validity_predicates(predicates.clone())
+        };
+        let hash = *unsigned().hash();
+        add(&pool, unsigned()).await;
+        pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::Tier2Unmined)
+        );
+
         let error = pool
-            .add_transaction(TransactionOrigin::External, transaction)
+            .add_transaction(TransactionOrigin::External, unsigned())
             .await
-            .expect_err("the non-mined budget is fail-closed");
-        assert!(error.to_string().contains("capacity reached"), "{error:?}");
+            .expect_err("an unsigned retry must require a sender signature");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
         assert_gone(&pool, hash);
+
+        let signature = signer
+            .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                test_chain_id(),
+                hash,
+                &predicates,
+            ))
+            .unwrap();
+        let signed = unsigned().with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signature),
+        });
+        pool.add_transaction(TransactionOrigin::External, signed).await.unwrap();
+        assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn saturated_abandoned_tier_keeps_new_feed_gap_departures() {
+        let (pool, client) = build_integration_pool();
+        let numbered = |i: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&i.to_be_bytes());
+            TxHash::from(bytes)
+        };
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard
+                .abandon_unsettled((1..=crate::MAX_ABANDONED as u64).map(|i| (numbered(i), 1_000)));
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        let signer = funded_signer(&client);
+        let live = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+
+        pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.tier_of(&live), Some(crate::Tier::Abandoned));
+        assert_eq!(guard.tier_len(crate::Tier::Abandoned), crate::MAX_ABANDONED);
+        assert!(!guard.contains(&numbered(1)));
     }
 
     #[tokio::test]
@@ -13373,6 +13430,53 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_contiguous_commit_snapshot_waits_for_admission_lock() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let mined_signer = PrivateKeySigner::random();
+        fund(&client, mined_signer.address());
+        let mined = add(&pool, validity_1559(&mined_signer, 0, 1_000)).await;
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reth_pool = pool.protocol_pool.inner().get_pool_data();
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                canonical_update(&pool, 2, Vec::new(), vec![mined], PoolUpdateKind::Commit)
+            })
+        };
+        while in_validity_pool(&pool, mined) {
+            assert!(
+                Instant::now() < deadline,
+                "the canonical update did not prune its mined transaction"
+            );
+            std::thread::yield_now();
+        }
+        while pool.protocol_admission_lock.is_locked() {
+            assert!(Instant::now() < deadline, "the early canonical section did not finish");
+            std::thread::yield_now();
+        }
+        let admission = pool.protocol_admission_lock.lock();
+        drop(reth_pool);
+        while pool.validator().validator().block_timestamp_ms() <= INTEGRATION_POOL_NOW_MS + 1_000 {
+            assert!(Instant::now() < deadline, "the canonical update did not publish block 2");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            None,
+            "the live snapshot must wait for admission serialization"
+        );
+        drop(admission);
+        maintenance.join().unwrap();
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::UnverifiedJump)
+        );
+    }
+
     #[tokio::test]
     async fn note_deep_commit_tip_does_not_roll_back_or_clear_headers() {
         let (pool, _) = build_integration_pool();
@@ -13387,6 +13491,20 @@ mod tests {
         let guard = pool.validity_readmission.read();
         assert_eq!(guard.tip(), Some(BlockNumHash::new(20, block_hash)));
         assert!(guard.has_headers());
+    }
+
+    #[tokio::test]
+    async fn settlement_clears_non_empty_flag_when_guard_empties() {
+        let (pool, client) = build_finalized_integration_pool();
+        client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_tier2_unmined(B256::repeat_byte(0x05), 1);
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        pool.settle_validity_finality();
+        assert!(pool.validity_readmission.read().is_empty());
+        assert!(!pool.validity_readmission_non_empty.load(Ordering::Acquire));
     }
 
     #[tokio::test]

@@ -36,9 +36,8 @@ pub const MAX_ABANDONED: usize = 16_384;
 pub const MAX_PENDING_MINED_RACE: usize = 16_384;
 /// Maximum logical entries in the `Tier2Unmined` tier.
 ///
-/// This is also the global fail-closed budget for live validity transactions
-/// plus all non-mined guard tiers. It exceeds the default validity pool cap
-/// (10,000 transactions) and covers roughly 3.6 hours at a 200 ms cadence.
+/// Exceeding the cap evicts the oldest entry; admission is never refused
+/// globally, so a stalled finality window cannot block unrelated senders.
 pub const MAX_TIER2_UNMINED: usize = 65_536;
 /// Maximum single-block canonical headers retained for in-memory settlement.
 ///
@@ -207,19 +206,6 @@ impl ValidityReadmissionGuard {
     /// Returns the highest finalized height whose canonical hashes were verified.
     pub const fn safe_finalized(&self) -> Option<u64> {
         self.safe_finalized
-    }
-
-    /// Returns whether a new validity admission fits the bounded non-mined budget.
-    ///
-    /// The live validity pool and the non-mined guard tiers share
-    /// [`MAX_TIER2_UNMINED`] slots, so departures cannot overflow and churn older
-    /// remembered hashes out of the guard.
-    pub const fn has_admission_capacity(&self, live: usize) -> bool {
-        let reserved = self.tier_len[Tier::Tier2Unmined.index()]
-            + self.tier_len[Tier::PendingMinedRace.index()]
-            + self.tier_len[Tier::UnverifiedJump.index()]
-            + self.tier_len[Tier::Abandoned.index()];
-        reserved.saturating_add(live) < MAX_TIER2_UNMINED
     }
 
     /// Returns whether any entry is recorded in the `UnverifiedJump` tier.
@@ -392,10 +378,10 @@ impl ValidityReadmissionGuard {
     }
 
     fn enforce_abandoned_cap(&mut self) {
-        // Drop the newest entry on overflow so old remembered hashes are not
-        // flushed by a burst of new departures.
+        // Evict the oldest entry on overflow so newly reorged-out or feed-gap
+        // entries stay remembered and admission is never refused globally.
         while self.tier_len[Tier::Abandoned.index()] > MAX_ABANDONED {
-            let idx = self.tails[Tier::Abandoned.index()];
+            let idx = self.heads[Tier::Abandoned.index()];
             if idx == NONE {
                 break;
             }
@@ -405,10 +391,10 @@ impl ValidityReadmissionGuard {
     }
 
     fn enforce_tier2_cap(&mut self) {
-        // Admission reserves this budget fail-closed; if the cap is still
-        // exceeded, drop the newest entry rather than flushing older hashes.
+        // Evict the oldest entry on overflow so newer departures are protected
+        // without a fail-closed global admission budget.
         while self.tier_len[Tier::Tier2Unmined.index()] > MAX_TIER2_UNMINED {
-            let idx = self.tails[Tier::Tier2Unmined.index()];
+            let idx = self.heads[Tier::Tier2Unmined.index()];
             if idx == NONE {
                 break;
             }
@@ -1141,18 +1127,57 @@ mod tests {
     }
 
     #[test]
-    fn admission_capacity_reserves_live_and_non_mined_entries() {
+    fn tier2_overflow_evicts_oldest_and_keeps_newest() {
         let mut guard = ValidityReadmissionGuard::new();
-        assert!(guard.has_admission_capacity(0));
         for i in 0..MAX_TIER2_UNMINED as u64 {
             guard.insert_tier2_unmined(hash(i), 100_000);
         }
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
-        assert!(!guard.has_admission_capacity(0));
-        // Overflow protects the older entries instead of flushing them.
         guard.insert_tier2_unmined(hash(u64::MAX), 100_000);
-        assert!(guard.contains(&hash(0)));
-        assert!(!guard.contains(&hash(u64::MAX)));
+        assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
+        assert!(!guard.contains(&hash(0)));
+        assert!(guard.contains(&hash(u64::MAX)));
+    }
+
+    #[test]
+    fn frozen_finality_churn_keeps_tier2_bounded_and_newest() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.insert_tier2_unmined(hash(0), 100_000);
+        guard.note_commit_header(10, block_hash(0xaa), BlockHash::ZERO);
+        assert!(guard.settle_fast(tip(10, 0xaa)).applied);
+        assert_eq!(guard.safe_finalized(), Some(10));
+
+        let last = MAX_TIER2_UNMINED as u64 + 100;
+        for i in 1..=last {
+            guard.insert_tier2_unmined(hash(i), 100_000);
+        }
+        assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
+        assert!(!guard.contains(&hash(0)));
+        assert!(guard.contains(&hash(last)));
+    }
+
+    #[test]
+    fn abandoned_overflow_evicts_oldest_and_keeps_mismatched_mined() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.abandon_unsettled((1..=MAX_ABANDONED as u64).map(|i| (hash(i), 100)));
+        guard.insert_mined(hash(999_999), 10, block_hash(0xaa));
+        guard.apply_fallback_lookups(10, &[(10, Some(block_hash(0xbb)))]);
+        assert_eq!(guard.tier_of(&hash(999_999)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_len(Tier::Abandoned), MAX_ABANDONED);
+        assert!(!guard.contains(&hash(1)));
+    }
+
+    #[test]
+    fn abandoned_overflow_keeps_new_pending_and_unverified_promotions() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.abandon_unsettled((1..=MAX_ABANDONED as u64).map(|i| (hash(i), 100)));
+        guard.insert_pending_mined_race(hash(1_000_001), 100, 10);
+        guard.insert_unverified_jump(hash(1_000_002), 100, tip(10, 0x01));
+        guard.abandon_unsettled(std::iter::empty::<(TxHash, u64)>());
+        assert_eq!(guard.tier_of(&hash(1_000_001)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_of(&hash(1_000_002)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_len(Tier::Abandoned), MAX_ABANDONED);
+        assert!(!guard.contains(&hash(1)));
     }
 
     #[test]
