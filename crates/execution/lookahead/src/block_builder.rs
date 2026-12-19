@@ -179,7 +179,10 @@ where
         F: FnOnce(&<B::Executor as BlockExecutor>::Result) -> CommitChanges,
     {
         let _progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
-        let limits = self.policy.before_execute(meta.tx_hash, meta.sender, meta.gas_limit);
+        let mut limits = self.policy.before_execute(meta.tx_hash, meta.sender, meta.gas_limit);
+        if !self.mode.is_enforce() {
+            limits.interruptible = false;
+        }
 
         let interrupted_handle = {
             let inspector = self.inner.evm_mut().components_mut().1;
@@ -277,17 +280,15 @@ where
                 LookaheadExecOutcome::Dropped(reason)
             }
             (None, Some(gas_output)) => {
-                self.cumulative_gas_used =
-                    self.cumulative_gas_used.saturating_add(gas_output.tx_gas_used());
-                self.cumulative_da_bytes = self.cumulative_da_bytes.saturating_add(meta.da_bytes);
-                self.accepted_count = self.accepted_count.saturating_add(1);
+                let next_gas = self.cumulative_gas_used.saturating_add(gas_output.tx_gas_used());
+                let next_da = self.cumulative_da_bytes.saturating_add(meta.da_bytes);
 
                 if let (Some(feed), Some(tx_item)) = (&self.feed, feed_tx) {
                     let item = AcceptedTx {
                         tx: tx_item,
                         position: next_position,
-                        cumulative_gas_used: self.cumulative_gas_used,
-                        cumulative_da_bytes: self.cumulative_da_bytes,
+                        cumulative_gas_used: next_gas,
+                        cumulative_da_bytes: next_da,
                     };
                     let failed = match &self.stop_token {
                         Some(token) => feed.send_accepted_with_stop(item, token).is_err(),
@@ -298,6 +299,9 @@ where
                     }
                 }
 
+                self.cumulative_gas_used = next_gas;
+                self.cumulative_da_bytes = next_da;
+                self.accepted_count = self.accepted_count.saturating_add(1);
                 LookaheadExecOutcome::Committed(gas_output)
             }
             (None, None) => LookaheadExecOutcome::RejectedByCommitCondition,
