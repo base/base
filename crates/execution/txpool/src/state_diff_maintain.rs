@@ -78,7 +78,14 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             None => break,
         };
 
-        pool.advance_dormancy(&dormancy_advance(&notification));
+        // Moving the tip waits for a seal and takes the validity pool's write lock, so it runs off
+        // the runtime's workers; notifications still apply one at a time, in order.
+        let (advancing, advance) = (pool.clone(), dormancy_advance(&notification));
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || advancing.advance_dormancy(&advance)).await
+        {
+            warn!(error = %error, "dormancy advance task failed");
+        }
 
         if matches!(&notification, CanonStateNotification::Reorg { .. }) {
             // The committed segment omits state changes caused solely by rolling
