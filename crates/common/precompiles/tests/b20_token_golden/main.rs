@@ -17,6 +17,7 @@ mod asset;
 mod asset_v1;
 mod asset_v2;
 mod asset_v3;
+mod coverage;
 mod stablecoin;
 mod stablecoin_v1;
 mod stablecoin_v2;

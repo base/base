@@ -16,11 +16,11 @@ use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvid
 use crate::{
     asset::{AssetVariant, operator_role, warp},
     common::{
-        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, POLICY_ID_2, TOKEN, allow0,
-        anvil_owner, assert_token_root as assert_root, bless_or_assert_gas, fund, give_role,
-        last_topic0, seize_receiver_policy, signed_permit, storage_at, u,
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, last_topic0,
+        seize_receiver_policy, signed_permit, storage_at, u,
     },
-    token::{Roots, Suite},
+    token::{Roots, Suite, make_seizable},
 };
 
 /// Asset V3 storage roots at Denim. After an intentional change, refresh them with
@@ -409,6 +409,59 @@ fn golden_revoke_role_noop_when_not_held() {
     SUITE.golden_revoke_role_noop_when_not_held();
 }
 #[test]
+fn golden_seize_moves_balance_emits_transfer_memo_seized() {
+    SUITE.golden_seize_moves_balance_emits_transfer_memo_seized(ROOT_SEIZE);
+}
+#[test]
+fn golden_seize_reverts_missing_role() {
+    SUITE.golden_seize_reverts_missing_role();
+}
+
+#[test]
+fn golden_seize_reverts_zero_receiver() {
+    SUITE.golden_seize_reverts_zero_receiver();
+}
+
+#[test]
+fn golden_seize_reverts_account_not_seizable() {
+    SUITE.golden_seize_reverts_account_not_seizable();
+}
+
+#[test]
+fn golden_seize_reverts_insufficient_balance() {
+    SUITE.golden_seize_reverts_insufficient_balance();
+}
+
+#[test]
+fn golden_seize_reverts_when_paused() {
+    SUITE.golden_seize_reverts_when_paused();
+}
+
+#[test]
+fn golden_seize_enforces_receiver_policy() {
+    SUITE.golden_seize_enforces_receiver_policy();
+}
+
+#[test]
+fn golden_seize_privileged_still_enforces_role_and_seizable() {
+    SUITE.golden_seize_privileged_still_enforces_role_and_seizable();
+}
+
+#[test]
+fn golden_read_seize_role_and_policy_constants() {
+    SUITE.golden_read_seize_role_and_policy_constants();
+}
+
+#[test]
+fn golden_read_is_paused_and_paused_features_includes_seize() {
+    SUITE.golden_read_is_paused_and_paused_features_includes_seize();
+}
+
+#[test]
+fn golden_transfer_unprivileged_zero_receiver_storage_access() {
+    SUITE.golden_transfer_unprivileged_zero_receiver_storage_access();
+}
+#[test]
 fn golden_transfer_with_memo_emits_transfer_then_memo() {
     SUITE.golden_transfer_with_memo_emits_transfer_then_memo();
 }
@@ -426,6 +479,50 @@ fn golden_mint_with_memo() {
 #[test]
 fn golden_burn_with_memo() {
     SUITE.golden_burn_with_memo();
+}
+#[test]
+fn golden_transfer_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_transfer_reverts_token_receiver() {
+    SUITE.golden_transfer_reverts_token_receiver();
+}
+
+#[test]
+fn golden_transfer_with_memo_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_with_memo_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_transfer_from_self_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_from_self_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy() {
+    SUITE.golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy();
+}
+
+#[test]
+fn golden_transfer_from_reverts_token_receiver_before_sender_validation() {
+    SUITE.golden_transfer_from_reverts_token_receiver_before_sender_validation();
+}
+
+#[test]
+fn golden_mint_reverts_token_receiver() {
+    SUITE.golden_mint_reverts_token_receiver();
+}
+
+#[test]
+fn golden_seize_reverts_token_receiver_before_sender_validation() {
+    SUITE.golden_seize_reverts_token_receiver_before_sender_validation();
+}
+
+#[test]
+fn golden_seize_recovers_a_balance_from_token_source() {
+    SUITE.golden_seize_recovers_a_balance_from_token_source();
 }
 
 // --- fixtures ---------------------------------------------------------------
@@ -505,7 +602,6 @@ crate::token_golden_harness! {
     upgrade: BaseUpgrade::Denim,
     policy: PolicyVersion::V3,
 }
-crate::unprivileged_revert_gas_harness!(B20AssetStorage);
 
 /// The V2 EIP-712 domain separator for the token at [`TOKEN`] on [`CHAIN_ID`].
 fn domain_separator(storage: &mut HashMapStorageProvider) -> B256 {
@@ -517,13 +613,6 @@ fn domain_separator(storage: &mut HashMapStorageProvider) -> B256 {
         );
         LOGIC.domain_separator(&token, CHAIN_ID).unwrap()
     })
-}
-
-/// Configures `from` as seizable (not authorized by `SeizeExempt`) and `to` as an authorized
-/// `SeizeReceiver`, using two distinct policy ids so the two scopes are independently exercised.
-fn make_seizable(token: &mut B20AssetStorage<'_>) {
-    token.set_policy_id(B20PolicyType::SeizeExempt.id(), POLICY_ID).unwrap();
-    token.set_policy_id(B20PolicyType::SeizeReceiver.id(), POLICY_ID_2).unwrap();
 }
 
 /// Asserts an unprivileged metadata/admin op reverts for a caller lacking `role`.
@@ -550,265 +639,8 @@ fn resolver_resolves_v3_from_denim() {
 }
 
 // ============================================================================
-// transfer
-// ============================================================================
-
-#[test]
-fn golden_transfer_unprivileged_enforces_executor_policy() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
-    });
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: BOB, amount: u(10) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::TransferExecutor.id(),
-            policyId: POLICY_ID,
-        })
-    );
-}
-
-#[test]
-fn golden_transfer_reverts_token_receiver() {
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(10)));
-    let err = op_privileged(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: TOKEN, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
-    read(&mut s, |t| assert_eq!(t.balance_of(ALICE).unwrap(), u(10)));
-}
-
-#[test]
-fn golden_transfer_with_memo_unprivileged_enforces_executor_policy() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
-    });
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferWithMemoCall { to: BOB, amount: u(10), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::TransferExecutor.id(),
-            policyId: POLICY_ID,
-        })
-    );
-}
-
-// ============================================================================
-// transferFrom
-// ============================================================================
-
-#[test]
-fn golden_transfer_from_self_unprivileged_enforces_executor_policy() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, ALICE, u(10)).unwrap();
-        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
-    });
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: ALICE, to: BOB, amount: u(10) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::TransferExecutor.id(),
-            policyId: POLICY_ID,
-        })
-    );
-}
-
-#[test]
-fn golden_transfer_from_with_memo_self_unprivileged_enforces_executor_policy() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, ALICE, u(10)).unwrap();
-        t.set_policy_id(B20PolicyType::TransferExecutor.id(), POLICY_ID).unwrap();
-    });
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferFromWithMemoCall { from: ALICE, to: BOB, amount: u(10), memo: MEMO }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::TransferExecutor.id(),
-            policyId: POLICY_ID,
-        })
-    );
-}
-
-#[test]
-fn golden_transfer_from_reverts_token_receiver_before_sender_validation() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromCall { from: Address::ZERO, to: TOKEN, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
-}
-
-// ============================================================================
-// mint (behavior-preserving: V1 roots reused)
-// ============================================================================
-
-#[test]
-fn golden_mint_reverts_token_receiver() {
-    let mut s = fresh();
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::mintCall { to: TOKEN, amount: u(1) }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
-}
-
-// ============================================================================
 // seizeWithMemo (new at V2)
 // ============================================================================
-
-#[test]
-fn golden_seize_moves_balance_emits_transfer_memo_seized() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        make_seizable(t);
-    });
-    let out = op(
-        &mut s,
-        ADMIN,
-        seize_receiver_policy(BOB),
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(40), memo: MEMO }.abi_encode(),
-    )
-    .unwrap();
-
-    assert!(out.is_empty(), "seizeWithMemo is a void admin op (no bool return)");
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(ALICE).unwrap(), u(60));
-        assert_eq!(t.balance_of(BOB).unwrap(), u(40));
-    });
-    let events = s.get_events(TOKEN);
-    assert_eq!(events[events.len() - 3].topics()[0], IB20::Transfer::SIGNATURE_HASH);
-    assert_eq!(events[events.len() - 2].topics()[0], IB20::Memo::SIGNATURE_HASH);
-    assert_eq!(
-        events[events.len() - 1],
-        IB20::Seized { caller: ADMIN, from: ALICE, to: BOB, amount: u(40) }.encode_log_data()
-    );
-    assert_root("seize", s, ROOT_SEIZE);
-}
-
-#[test]
-fn golden_seize_reverts_missing_role() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        make_seizable(t);
-    });
-    let err = op(
-        &mut s,
-        ADMIN,
-        seize_receiver_policy(BOB),
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ADMIN,
-            neededRole: B20TokenRole::Seize.id(),
-        })
-    );
-}
-
-#[test]
-fn golden_seize_reverts_zero_receiver() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        make_seizable(t);
-    });
-    let err = op(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::seizeWithMemoCall { from: ALICE, to: Address::ZERO, amount: u(1), memo: MEMO }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: Address::ZERO }));
-}
-
-#[test]
-fn golden_seize_reverts_token_receiver_before_sender_validation() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Seize.id(), ADMIN));
-    let err = op(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::seizeWithMemoCall { from: Address::ZERO, to: TOKEN, amount: u(1), memo: MEMO }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidReceiver { receiver: TOKEN }));
-}
-
-#[test]
-fn golden_seize_recovers_a_balance_from_token_source() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, TOKEN, u(10));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        make_seizable(t);
-    });
-    op(
-        &mut s,
-        ADMIN,
-        seize_receiver_policy(BOB),
-        IB20::seizeWithMemoCall { from: TOKEN, to: BOB, amount: u(10), memo: MEMO }.abi_encode(),
-    )
-    .unwrap();
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(TOKEN).unwrap(), U256::ZERO);
-        assert_eq!(t.balance_of(BOB).unwrap(), u(10));
-    });
-}
 
 #[test]
 fn golden_seize_reverts_zero_from() {
@@ -828,172 +660,6 @@ fn golden_seize_reverts_zero_from() {
     )
     .unwrap_err();
     assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
-}
-
-#[test]
-fn golden_seize_reverts_account_not_seizable() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        // ALICE authorized under SeizeExempt => not seizable.
-        t.set_policy_id(B20PolicyType::SeizeExempt.id(), POLICY_ID).unwrap();
-    });
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(POLICY_ID, ALICE);
-    let err = op(
-        &mut s,
-        ADMIN,
-        policy,
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::AccountNotSeizable { account: ALICE }));
-}
-
-#[test]
-fn golden_seize_reverts_insufficient_balance() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(10));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        make_seizable(t);
-    });
-    let err = op(
-        &mut s,
-        ADMIN,
-        seize_receiver_policy(BOB),
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(50), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::InsufficientBalance {
-            sender: ALICE,
-            balance: u(10),
-            needed: u(50),
-        })
-    );
-}
-
-#[test]
-fn golden_seize_reverts_when_paused() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        make_seizable(t);
-    });
-    op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::SEIZE] }.abi_encode(),
-    )
-    .unwrap();
-    let err = op(
-        &mut s,
-        ADMIN,
-        seize_receiver_policy(BOB),
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::ContractPaused { feature: IB20::PausableFeature::SEIZE })
-    );
-}
-
-#[test]
-fn golden_seize_enforces_receiver_policy() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        make_seizable(t);
-    });
-    // No FakePolicyAccounting authorization for BOB under POLICY_ID_2 (SeizeReceiver) => blocked.
-    let err = op(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::PolicyForbids {
-            policyScope: B20PolicyType::SeizeReceiver.id(),
-            policyId: POLICY_ID_2,
-        })
-    );
-}
-
-#[test]
-fn golden_seize_privileged_still_enforces_role_and_seizable() {
-    // seize_with_memo never accepts a `privileged` bypass: factory-privileged dispatch still
-    // enforces both the role and the seizability guard.
-    let mut s = fresh();
-    seed(&mut s, |t| fund(t, ALICE, u(100)));
-    let err = op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::seizeWithMemoCall { from: ALICE, to: BOB, amount: u(1), memo: MEMO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ADMIN,
-            neededRole: B20TokenRole::Seize.id(),
-        })
-    );
-}
-
-#[test]
-fn golden_read_seize_role_and_policy_constants() {
-    let mut s = fresh();
-    let cases: Vec<(Vec<u8>, B256)> = vec![
-        (IB20::SEIZE_ROLECall {}.abi_encode(), B20TokenRole::Seize.id()),
-        (IB20::SEIZE_EXEMPT_POLICYCall {}.abi_encode(), B20PolicyType::SeizeExempt.id()),
-        (IB20::SEIZE_RECEIVER_POLICYCall {}.abi_encode(), B20PolicyType::SeizeReceiver.id()),
-    ];
-    for (calldata, expected) in cases {
-        let out = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap();
-        assert_eq!(out, Bytes::from(expected.abi_encode()));
-    }
-    assert_root("read_seize_constants", s, ROOT_FRESH);
-}
-
-// ============================================================================
-// pause / unpause (behavior-preserving: V1 roots reused)
-// ============================================================================
-
-#[test]
-fn golden_read_is_paused_and_paused_features_includes_seize() {
-    let mut s = fresh();
-    op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::SEIZE] }.abi_encode(),
-    )
-    .unwrap();
-
-    let paused_seize = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::isPausedCall { feature: IB20::PausableFeature::SEIZE }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(paused_seize, Bytes::from(true.abi_encode()));
-
-    let features =
-        op(&mut s, ALICE, FakePolicyAccounting::new(), IB20::pausedFeaturesCall {}.abi_encode())
-            .unwrap();
-    assert_eq!(features, Bytes::from(vec![IB20::PausableFeature::SEIZE].abi_encode()));
 }
 
 // ============================================================================
@@ -2207,21 +1873,6 @@ fn golden_announce_unprivileged_requires_role() {
 // schedule-independent signal instead: the SLOAD / SSTORE / KECCAK256 op counts a
 // call performs. These are the storage-access footprint that drives real gas, so a
 // change here (e.g. an extra SLOAD in V2) is caught even when bytes/state/events match.
-
-#[test]
-fn golden_transfer_unprivileged_zero_receiver_storage_access() {
-    let actual = gas_unprivileged_revert(
-        |t| fund(t, ALICE, u(10)),
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::transferCall { to: Address::ZERO, amount: u(1) }.abi_encode(),
-    );
-    // Pause SLOAD only — no transfer_policy_ids SLOAD before InvalidReceiver.
-    bless_or_assert_gas(
-        &[("transfer_unprivileged_zero_receiver", actual)],
-        &[("transfer_unprivileged_zero_receiver", (1, 0, 0))],
-    );
-}
 
 #[test]
 fn golden_gas_footprints() {
