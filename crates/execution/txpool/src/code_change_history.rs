@@ -35,6 +35,21 @@ impl CodeChangeHistory {
         self.code_epoch
     }
 
+    /// Number of accounts currently retained in the recent code-change history.
+    pub fn len(&self) -> usize {
+        self.recent_code_changes.len()
+    }
+
+    /// Whether the recent code-change history currently retains no accounts.
+    pub fn is_empty(&self) -> bool {
+        self.recent_code_changes.is_empty()
+    }
+
+    /// Allocated entry capacity of the retained code-change map.
+    pub fn capacity(&self) -> usize {
+        self.recent_code_changes.capacity()
+    }
+
     /// Records a batch of accounts whose code changed and advances the code
     /// epoch. Pruning is batched so the map holds at most two windows; a hard
     /// entry cap fails closed by dropping the history and recording the
@@ -99,10 +114,10 @@ mod tests {
         let other = Address::repeat_byte(0x42);
 
         history.apply_code_changes([]);
-        assert_eq!(history.code_epoch, 0, "an empty batch changes nothing");
+        assert_eq!(history.epoch(), 0, "an empty batch changes nothing");
 
         history.apply_code_changes([sender]);
-        assert_eq!(history.code_epoch, 1);
+        assert_eq!(history.epoch(), 1);
         assert!(history.sender_code_changed_since(sender, 0));
         assert!(!history.sender_code_changed_since(other, 0));
         assert!(
@@ -113,15 +128,16 @@ mod tests {
         for i in 1..=(3 * RECENT_CODE_CHANGE_BATCHES) {
             history.apply_code_changes([Address::repeat_byte(i as u8)]);
         }
-        assert!(history.recent_code_changes.len() <= 2 * RECENT_CODE_CHANGE_BATCHES);
+        assert!(history.len() <= 2 * RECENT_CODE_CHANGE_BATCHES);
         assert!(
             history.sender_code_changed_since(sender, 2),
             "a validation older than the retained window is rejected conservatively"
         );
 
-        let before_forget = history.code_epoch;
+        let before_forget = history.epoch();
         history.forget_code_changes();
-        assert!(history.recent_code_changes.is_empty());
+        assert!(history.is_empty());
+        assert!(history.epoch() > before_forget);
         assert!(history.sender_code_changed_since(other, before_forget));
     }
 
@@ -132,9 +148,9 @@ mod tests {
         let addresses = (0..=cap).map(|i| Address::from_word(B256::from(U256::from(i as u64 + 1))));
         history.apply_code_changes(addresses);
 
-        assert_eq!(history.code_epoch, 1);
-        assert!(history.recent_code_changes.is_empty(), "overflow drops the history");
-        assert!(history.recent_code_changes.capacity() < cap, "capacity shrinks after overflow");
+        assert_eq!(history.epoch(), 1);
+        assert!(history.is_empty(), "overflow drops the history");
+        assert!(history.capacity() < cap, "capacity shrinks after overflow");
         assert!(history.sender_code_changed_since(Address::repeat_byte(0xEE), 0));
         assert!(!history.sender_code_changed_since(Address::repeat_byte(0xEE), 1));
     }
@@ -146,14 +162,17 @@ mod tests {
             (0..MAX_RECENT_CODE_CHANGES)
                 .map(|i| Address::from_word(B256::from(U256::from(i as u64 + 1)))),
         );
-        let peak_capacity = history.recent_code_changes.capacity();
+        let peak_capacity = history.capacity();
         assert!(peak_capacity >= MAX_RECENT_CODE_CHANGES);
 
         for _ in 0..(2 * RECENT_CODE_CHANGE_BATCHES) {
             history.apply_code_changes([Address::repeat_byte(0xF0)]);
         }
 
-        assert!(history.recent_code_changes.len() <= 1);
-        assert!(history.recent_code_changes.capacity() < peak_capacity);
+        assert!(history.len() <= 1);
+        assert!(history.capacity() < peak_capacity);
+        let latest_epoch = history.epoch();
+        assert!(history.sender_code_changed_since(Address::repeat_byte(0xF0), latest_epoch - 1));
+        assert!(!history.sender_code_changed_since(Address::repeat_byte(0xF1), latest_epoch - 1));
     }
 }
