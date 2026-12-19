@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_eips::BlockNumberOrTag;
 use base_common_consensus::BaseTxEnvelope;
@@ -11,12 +11,23 @@ use base_consensus_engine::{
     ForkchoiceCheckpointReader, InsertTask, InsertTaskResult, NoopForkchoiceCheckpointReader,
 };
 use base_protocol::{BaseTimeUpdateTx, L2BlockInfo};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 
 use crate::{
     CheckpointWriter, EngineActorRequest, EngineClientError, EngineDerivationClient, EngineError,
     NoopCheckpointWriter, actors::sequencer::CanonicalReconciliationInputs,
 };
+
+/// Attempts an internal engine reset makes before a transient failure stops the engine.
+const INTERNAL_RESET_ATTEMPTS: u32 = 5;
+/// Delay before the first internal reset retry. Later retries double it.
+const INTERNAL_RESET_FIRST_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long consecutive transient reset failures stay retryable. A miss that never clears,
+/// such as a gap in the execution client's data, then stops the node instead of stalling it.
+const TRANSIENT_RESET_BUDGET: Duration = Duration::from_secs(5 * 60);
+/// Longest pause between transient reset failures that still counts them as one run. Callers
+/// retry within 10 s, so a longer pause means the node recovered without another reset.
+const TRANSIENT_RESET_MAX_GAP: Duration = Duration::from_secs(60);
 
 /// Requires that the implementor handles engine requests via the provided channel.
 /// Note: this exists to facilitate unit testing rather than consolidate multiple implementations
@@ -75,6 +86,8 @@ where
     /// When set, engine resets are skipped and the bootstrapped L2 unsafe head is retained
     /// instead of consulting L1 (there is no L1-info deposit to reconstruct the safe head from).
     skip_reset: bool,
+    /// When the current run of consecutive transient reset failures began and last failed.
+    transient_reset_failures: Option<(Instant, Instant)>,
 }
 
 impl<EngineClient_, DerivationClient> EngineProcessor<EngineClient_, DerivationClient>
@@ -154,6 +167,7 @@ where
             el_sync_complete: false,
             engine,
             skip_reset: false,
+            transient_reset_failures: None,
             last_finalized_head_checkpointed: L2BlockInfo::default(),
             last_safe_head_checkpointed: L2BlockInfo::default(),
             last_safe_head_sent: L2BlockInfo::default(),
@@ -172,17 +186,50 @@ where
 
         // Reset the engine, consulting the checkpoint reader if reth has pruned the labeled
         // safe / finalized block bodies (so the L1 info deposit cannot be reconstructed).
-        let l2_safe_head = self
+        let started = Instant::now();
+        let result = self
             .engine
             .reset_with_checkpoint_reader(
                 Arc::clone(&self.client),
                 Arc::clone(&self.rollup),
                 self.checkpoint_reader.as_ref(),
             )
-            .await?;
+            .await;
+        match &result {
+            Err(error) if error.is_transient() => {
+                // Measure the gap from this attempt's start, so a slow RPC cannot split a run.
+                let first = self
+                    .transient_reset_failures
+                    .filter(|(_, last)| {
+                        started.saturating_duration_since(*last) <= TRANSIENT_RESET_MAX_GAP
+                    })
+                    .map_or(started, |(first, _)| first);
+                self.transient_reset_failures = Some((first, Instant::now()));
+            }
+            _ => self.transient_reset_failures = None,
+        }
+        let l2_safe_head = result?;
 
         self.checkpoint_forkchoice_state_if_updated().await;
         Ok(l2_safe_head)
+    }
+
+    /// Converts a failed reset into the response for its caller. Transient failures stay
+    /// retryable until they have persisted for [`TRANSIENT_RESET_BUDGET`]. Exhausting the
+    /// budget ends the run, so a caller that survives the terminal error, such as an admin
+    /// reset, does not make every later transient failure terminal.
+    pub fn reset_error_response(&mut self, error: &EngineError) -> EngineClientError {
+        if !matches!(error, EngineError::EngineReset(reset) if reset.is_transient()) {
+            return EngineClientError::ResetForkchoiceError(error.to_string());
+        }
+        if self
+            .transient_reset_failures
+            .is_some_and(|(first, _)| first.elapsed() < TRANSIENT_RESET_BUDGET)
+        {
+            return EngineClientError::TemporaryResetForkchoiceError(error.to_string());
+        }
+        self.transient_reset_failures = None;
+        EngineClientError::ResetForkchoiceError(error.to_string())
     }
 
     /// Propagates a completed engine reset to derivation.
@@ -206,8 +253,25 @@ where
     }
 
     /// Resets the inner [`Engine`] and propagates the reset to the derivation actor.
+    ///
+    /// Internal resets have no caller that could retry them, so transient forkchoice reads are
+    /// retried here a few times with doubling delays before the engine stops.
     async fn reset(&mut self) -> Result<(), EngineError> {
-        let l2_safe_head = self.reset_engine_state().await?;
+        let mut delay = INTERNAL_RESET_FIRST_RETRY_DELAY;
+        let mut attempt = 1;
+        let l2_safe_head = loop {
+            match self.reset_engine_state().await {
+                Err(EngineError::EngineReset(error))
+                    if error.is_transient() && attempt < INTERNAL_RESET_ATTEMPTS =>
+                {
+                    warn!(target: "engine", %error, attempt, "Transient engine reset failure, retrying");
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                    attempt += 1;
+                }
+                result => break result?,
+            }
+        };
         self.notify_derivation_of_reset(l2_safe_head).await
     }
 
@@ -2108,6 +2172,164 @@ mod tests {
             .drain()
             .await
             .expect("validator restart must not crash when reth pruned historical block bodies");
+    }
+
+    #[rstest]
+    #[case::missing_latest(true, false)]
+    #[case::invalid_genesis(false, false)]
+    #[case::closed_notification(false, true)]
+    #[tokio::test]
+    async fn reset_response_preserves_retryability(
+        #[case] retryable: bool,
+        #[case] closed: bool,
+        #[values(false, true)] sequencer: bool,
+    ) {
+        let mut client = test_engine_client_builder();
+        if !retryable {
+            client = client.with_l2_block(BlockNumberOrTag::Latest.into(), Default::default());
+        }
+        let mut derivation = MockEngineDerivationClient::new();
+        derivation.expect_send_new_engine_safe_head().returning(|_| Ok(()));
+        derivation.expect_notify_sync_completed().returning(|_| Ok(()));
+        if closed {
+            derivation
+                .expect_send_signal()
+                .once()
+                .returning(|_| Err(crate::DerivationClientError::RequestError("closed".into())));
+        }
+        let head = test_block_info(1);
+        let state = TestEngineStateBuilder::new()
+            .with_unsafe_head(head)
+            .with_safe_head(head)
+            .with_finalized_head(head)
+            .with_el_sync_finished(true)
+            .build();
+        let engine = Engine::new(state, watch::channel(state).0, watch::channel(0).0);
+        let new = if closed { EngineProcessor::new_skip_reset } else { EngineProcessor::new };
+        let processor =
+            new(Arc::new(client.build()), Arc::new(RollupConfig::default()), derivation, engine);
+        let (tx, rx) = mpsc::channel(1);
+        let handle = if sequencer {
+            SequencerEngineRequestCoordinator::new(
+                processor,
+                NodeOperatingMode::Sequencer,
+                false,
+                true,
+                watch::channel(head).0,
+            )
+            .start(rx)
+        } else {
+            ValidatorEngineRequestHandler::new(processor).start(rx)
+        };
+        let (result_tx, mut result_rx) = mpsc::channel(1);
+        tx.send(EngineActorRequest::ResetRequest(Box::new(ResetRequest {
+            result_tx,
+            origin: crate::ResetOrigin::Derivation,
+            reason: crate::ResetReason::DerivationPipeline,
+        })))
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), result_rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        if retryable {
+            assert!(
+                matches!(error, EngineClientError::TemporaryResetForkchoiceError(_)),
+                "{error:?}"
+            );
+        } else {
+            assert!(matches!(error, EngineClientError::ResetForkchoiceError(_)), "{error:?}");
+        }
+        drop(tx);
+        assert!(matches!(handle.await.unwrap(), Err(crate::EngineError::ChannelClosed)));
+    }
+
+    #[rstest]
+    #[case::transient(true, Duration::from_millis(1500))]
+    #[case::terminal(false, Duration::ZERO)]
+    #[tokio::test(start_paused = true)]
+    async fn internal_reset_retries_only_transient_failures(
+        #[case] transient: bool,
+        #[case] elapsed: Duration,
+    ) {
+        let mut client = test_engine_client_builder();
+        if !transient {
+            client = client.with_l2_block(BlockNumberOrTag::Latest.into(), Default::default());
+        }
+        let head = test_block_info(1);
+        let state = TestEngineStateBuilder::new()
+            .with_unsafe_head(head)
+            .with_safe_head(head)
+            .with_finalized_head(head)
+            .with_el_sync_finished(true)
+            .build();
+        let engine = Engine::new(state, watch::channel(state).0, watch::channel(0).0);
+        let mut processor = EngineProcessor::new(
+            Arc::new(client.build()),
+            Arc::new(RollupConfig::default()),
+            MockEngineDerivationClient::new(),
+            engine,
+        );
+        let start = tokio::time::Instant::now();
+        let error = processor
+            .handle_engine_task_error_severity(EngineTaskErrorSeverity::Reset, "reorg".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, crate::EngineError::EngineReset(reset) if reset.is_transient() == transient),
+            "{error:?}"
+        );
+        // Four retries wait 100, 200, 400, and 800 ms.
+        assert_eq!(start.elapsed(), elapsed);
+    }
+
+    /// A missing block that never returns must eventually stop the node instead of stalling it,
+    /// but an old, isolated transient failure must not count against a new run.
+    #[tokio::test(start_paused = true)]
+    async fn persistent_transient_reset_failure_becomes_terminal() {
+        let head = test_block_info(1);
+        let state = TestEngineStateBuilder::new()
+            .with_unsafe_head(head)
+            .with_safe_head(head)
+            .with_finalized_head(head)
+            .with_el_sync_finished(true)
+            .build();
+        let engine = Engine::new(state, watch::channel(state).0, watch::channel(0).0);
+        // The client has no latest block, so every reset fails with `BlockNotFound`.
+        let mut processor = EngineProcessor::new(
+            Arc::new(test_engine_client_builder().build()),
+            Arc::new(RollupConfig::default()),
+            MockEngineDerivationClient::new(),
+            engine,
+        );
+        // A failure after a long quiet period starts a new run instead of ending the old one.
+        // Retries within the gap then exhaust the budget 5 minutes after that run began.
+        let mut waits = vec![(Duration::ZERO, true), (Duration::from_secs(10 * 60), true)];
+        waits.extend((0..29).map(|_| (Duration::from_secs(10), true)));
+        // The terminal answer ends the run, so a caller that survives it starts a fresh budget.
+        waits.extend([
+            (Duration::from_secs(9), true),
+            (Duration::from_secs(1), false),
+            (Duration::from_secs(1), true),
+        ]);
+        for (wait, transient) in waits {
+            tokio::time::advance(wait).await;
+            let error = processor.reset_engine_state().await.unwrap_err();
+            let response = processor.reset_error_response(&error);
+            if transient {
+                assert!(
+                    matches!(response, EngineClientError::TemporaryResetForkchoiceError(_)),
+                    "{response:?}"
+                );
+            } else {
+                assert!(
+                    matches!(response, EngineClientError::ResetForkchoiceError(_)),
+                    "{response:?}"
+                );
+            }
+        }
     }
 
     /// Verifies the engine actor reset boundary rejects an orphaned L1 origin even when the

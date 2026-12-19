@@ -13,7 +13,10 @@ mod extension;
 pub use extension::TxForwardingExtension;
 
 mod forwarder;
-pub use forwarder::{ForwardRequest, InsertValidatedTransaction};
+pub use forwarder::{
+    FORWARDING_ZSTD_LEVEL, ForwardRequest, ForwardingClient, InsertValidatedTransaction,
+    ZstdRequest, ZstdRequestLayer,
+};
 
 mod reader;
 pub use reader::ReaderPool;

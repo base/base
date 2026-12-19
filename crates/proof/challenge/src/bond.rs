@@ -1,6 +1,10 @@
 //! Stateless bond claiming for resolving, unlocking, and withdrawing dispute-game credits.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
@@ -40,16 +44,6 @@ pub struct BondManagerConfig {
     pub metrics_enabled: bool,
 }
 
-impl BondAction {
-    const fn game_address(self) -> Address {
-        match self {
-            Self::Resolve(game_address)
-            | Self::Unlock(game_address)
-            | Self::WithdrawIfReady { game_address, .. } => game_address,
-        }
-    }
-}
-
 /// Scans recent dispute games and claims any bonds that are ready onchain.
 pub struct BondManager<C: Clock> {
     claim_addresses: HashSet<Address>,
@@ -59,6 +53,7 @@ pub struct BondManager<C: Clock> {
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     l2_provider: Arc<dyn L2Provider>,
     last_scan: Option<Duration>,
+    pending_actions: VecDeque<BondAction>,
     lookback: u64,
     discovery_interval: Duration,
     metrics_enabled: bool,
@@ -88,13 +83,14 @@ impl<C: Clock> BondManager<C> {
             factory_client,
             l2_provider,
             last_scan: None,
+            pending_actions: VecDeque::new(),
             lookback: config.lookback,
             discovery_interval: config.discovery_interval,
             metrics_enabled: config.metrics_enabled,
         }
     }
 
-    /// Scans the recent lookback window from scratch and advances ready bond claims.
+    /// Scans the recent lookback window when due and advances at most one bond transaction.
     pub async fn discover_claimable_games<T: TxManager>(
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
@@ -106,42 +102,40 @@ impl<C: Clock> BondManager<C> {
         }
 
         let now = self.clock.now();
-        if !self.scan_due(now) {
-            return Ok(());
-        }
+        if self.scan_due(now) {
+            let game_count = self.factory_client.game_count().await?;
+            if game_count == 0 {
+                self.pending_actions.clear();
+                self.last_scan = Some(now);
+                debug!("no games found, skipping bond discovery scan");
+                return Ok(());
+            }
 
-        let game_count = self.factory_client.game_count().await?;
-        if game_count == 0 {
+            let start_index = game_count.saturating_sub(self.lookback);
+            info!(
+                start = start_index,
+                end = game_count,
+                lookback = self.lookback,
+                "scanning recent games for claimable bonds"
+            );
+
+            ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
+            let actions = self.bond_actions(start_index..game_count, verifier_client).await;
+            let action_count = actions.len();
+            self.pending_actions = actions.into();
             self.last_scan = Some(now);
-            debug!("no games found, skipping bond discovery scan");
-            return Ok(());
-        }
 
-        let start_index = game_count.saturating_sub(self.lookback);
-        info!(
-            start = start_index,
-            end = game_count,
-            lookback = self.lookback,
-            "scanning recent games for claimable bonds"
-        );
-
-        ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
-        let actions = self.bond_actions(start_index..game_count, verifier_client).await;
-        let action_count = actions.len();
-        let mut finality_metric_records = Vec::new();
-
-        for action in actions {
-            if let Some(record) = self.process_action(action, verifier_client, submitter).await {
-                finality_metric_records.push(record);
+            if action_count > 0 {
+                ChallengerMetrics::bond_discovery_games_found_total()
+                    .increment(action_count as u64);
+                info!(actions = action_count, "bond discovery complete");
             }
         }
 
-        self.record_finality_metrics(finality_metric_records, verifier_client).await;
-        self.last_scan = Some(now);
-
-        if action_count > 0 {
-            ChallengerMetrics::bond_discovery_games_found_total().increment(action_count as u64);
-            info!(actions = action_count, "bond discovery complete");
+        while let Some(action) = self.pending_actions.pop_front() {
+            if self.process_action(action, verifier_client, submitter).await {
+                break;
+            }
         }
 
         Ok(())
@@ -159,7 +153,7 @@ impl<C: Clock> BondManager<C> {
     ) -> Vec<BondAction> {
         stream::iter(range)
             .map(|i| self.evaluate_game_for_bonds(i, verifier_client))
-            .buffer_unordered(GameScanner::SCAN_CONCURRENCY)
+            .buffered(GameScanner::SCAN_CONCURRENCY)
             .filter_map(std::future::ready)
             .collect()
             .await
@@ -274,38 +268,49 @@ impl<C: Clock> BondManager<C> {
         }
     }
 
+    /// Processes one queued bond action, returning `true` when this step's single-transaction
+    /// budget has been consumed (a transaction was attempted or an RPC error occurred).
     async fn process_action<T: TxManager>(
         &mut self,
         action: BondAction,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
-    ) -> Option<(Address, u64)> {
-        let game_address = action.game_address();
-        let result = match action {
-            BondAction::Resolve(game_address) => self
-                .try_resolve(game_address, submitter)
-                .await
-                .map(Some)
-                .map_err(|e| eyre::eyre!(e)),
-            BondAction::Unlock(game_address) => {
-                Self::send_claim_credit(game_address, "unlock", submitter)
-                    .await
-                    .map(|()| None)
-                    .map_err(|e| eyre::eyre!(e))
+    ) -> bool {
+        match action {
+            BondAction::Resolve(game_address) => {
+                match self.try_resolve(game_address, submitter).await {
+                    Ok(confirmed_at) => {
+                        if self.metrics_enabled {
+                            self.record_finality_metric(
+                                game_address,
+                                verifier_client,
+                                confirmed_at,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                    }
+                }
+                true
             }
-            BondAction::WithdrawIfReady { game_address, bond_recipient } => self
+            BondAction::Unlock(game_address) => {
+                if let Err(e) = Self::send_claim_credit(game_address, "unlock", submitter).await {
+                    warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                }
+                true
+            }
+            BondAction::WithdrawIfReady { game_address, bond_recipient } => match self
                 .try_withdraw_if_ready(game_address, bond_recipient, verifier_client, submitter)
                 .await
-                .map(|()| None),
-        };
-
-        match result {
-            Ok(Some(confirmed_at)) if self.metrics_enabled => Some((game_address, confirmed_at)),
-            Ok(_) => None,
-            Err(e) => {
-                warn!(game = %game_address, error = %e, "failed to advance bond claim");
-                None
-            }
+            {
+                Ok(submitted) => submitted,
+                Err(e) => {
+                    warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                    true
+                }
+            },
         }
     }
 
@@ -332,18 +337,19 @@ impl<C: Clock> BondManager<C> {
         }
     }
 
-    async fn record_finality_metrics(
+    async fn record_finality_metric(
         &self,
-        records: Vec<(Address, u64)>,
+        game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
+        confirmed_at: u64,
     ) {
-        let collection = stream::iter(records).for_each_concurrent(
-            GameScanner::SCAN_CONCURRENCY,
-            |(game_address, confirmed_at)| async move {
-                self.record_finality_time(game_address, verifier_client, confirmed_at).await;
-            },
-        );
-        if tokio::time::timeout(FINALITY_METRIC_TIMEOUT, collection).await.is_err() {
+        if tokio::time::timeout(
+            FINALITY_METRIC_TIMEOUT,
+            self.record_finality_time(game_address, verifier_client, confirmed_at),
+        )
+        .await
+        .is_err()
+        {
             warn!(
                 timeout_secs = FINALITY_METRIC_TIMEOUT.as_secs(),
                 "timed out collecting finality metrics"
@@ -395,7 +401,7 @@ impl<C: Clock> BondManager<C> {
         bond_recipient: Address,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<bool> {
         let (weth_client, delay) =
             self.weth_client_and_delay(verifier_client, game_address).await?;
 
@@ -403,7 +409,7 @@ impl<C: Clock> BondManager<C> {
             weth_client.withdrawal_timestamp(game_address, bond_recipient).await?;
         if delay_started_at == 0 {
             debug!(game = %game_address, recipient = %bond_recipient, "bond marked unlocked without DelayedWETH withdrawal state");
-            return Ok(());
+            return Ok(false);
         }
 
         let ready_at = delay_started_at.saturating_add(delay.as_secs());
@@ -416,12 +422,12 @@ impl<C: Clock> BondManager<C> {
                 remaining_secs = ready_at.saturating_sub(now),
                 "waiting for DelayedWETH delay"
             );
-            return Ok(());
+            return Ok(false);
         }
 
         Self::send_claim_credit(game_address, "withdraw", submitter).await?;
         ChallengerMetrics::bonds_completed_total().increment(1);
-        Ok(())
+        Ok(true)
     }
 
     async fn send_claim_credit<T: TxManager>(
@@ -475,7 +481,10 @@ mod tests {
         io::{ErrorKind, Read, Write},
         net::TcpListener,
         pin::Pin,
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
         thread,
     };
 
@@ -711,7 +720,7 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[tokio::test(start_paused = true)]
-    async fn scan_advances_all_bonds_before_waiting_for_finality_metrics() {
+    async fn scan_submits_one_bond_before_waiting_for_finality_metric() {
         let claim_addr = claim_addr();
         let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
         let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
@@ -741,14 +750,23 @@ mod tests {
             Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
         ]);
 
-        let scan =
-            tokio::spawn(async move { mgr.discover_claimable_games(&*verifier, &submitter).await });
+        let scan = tokio::spawn(async move {
+            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            (mgr, verifier, submitter)
+        });
         tokio::task::yield_now().await;
 
-        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
 
         tokio::time::advance(FINALITY_METRIC_TIMEOUT).await;
-        scan.await.unwrap().unwrap();
+        let (mut mgr, verifier, submitter) = scan.await.unwrap();
+
+        let second_scan =
+            tokio::spawn(async move { mgr.discover_claimable_games(&*verifier, &submitter).await });
+        tokio::task::yield_now().await;
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        tokio::time::advance(FINALITY_METRIC_TIMEOUT).await;
+        second_scan.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -820,5 +838,225 @@ mod tests {
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
         assert_eq!(tx_manager.recorded_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scan_caps_to_one_tx_per_call_and_drains_queue_across_calls() {
+        let claim_addr = claim_addr();
+        let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), state.clone()),
+            (addr(1), state.clone()),
+            (addr(2), state),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 0),
+            factory_game(1, 0),
+            factory_game(2, 0),
+        ]));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
+            Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x02))),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(2_000_000_000),
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
+
+        // Clearing the factory proves subsequent calls drain the queued actions without rescanning.
+        factory.games.lock().unwrap().clear();
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(1)));
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 3);
+        assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(2)));
+
+        // Queue is drained and scan interval has not elapsed.
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn scan_skips_unready_withdrawal_and_advances_next_ready_bond() {
+        let claim_addr = claim_addr();
+        let unready = game_state(claim_addr, Address::ZERO, 2_000_000_000, true);
+        let resolvable = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), unready),
+            (addr(1), resolvable.clone()),
+            (addr(2), resolvable),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 0),
+            factory_game(1, 0),
+            factory_game(2, 0),
+        ]));
+        let (rpc_url, handle) =
+            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: rpc_url,
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(150),
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        handle.join().unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(1)));
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(2)));
+    }
+
+    #[tokio::test]
+    async fn scan_refreshes_stale_queue_when_discovery_interval_elapses() {
+        struct StepClock(Arc<AtomicU64>);
+        impl Clock for StepClock {
+            fn now(&self) -> Duration {
+                Duration::from_secs(self.0.load(Ordering::Relaxed))
+            }
+            fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(std::future::pending())
+            }
+            fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
+                Box::pin(futures::stream::pending())
+            }
+            fn wall_clock_unix_secs(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let claim_addr = claim_addr();
+        let state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), state.clone()),
+            (addr(1), state),
+        ])));
+        let factory =
+            Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 0), factory_game(1, 0)]));
+        let clock_secs = Arc::new(AtomicU64::new(1_000));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            StepClock(Arc::clone(&clock_secs)),
+        );
+
+        // First call queues both games and resolves addr(0), leaving addr(1) queued.
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
+
+        // Mark both games already claimed externally and advance past discovery_interval.
+        {
+            let mut games = verifier.games.lock().unwrap();
+            for g in games.values_mut() {
+                g.resolved_at = 1_001;
+                g.bond_unlocked = true;
+                g.bond_claimed = true;
+            }
+        }
+        clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
+
+        // Fresh scan replaces the stale queue instead of submitting a stale resolve for addr(1).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_action_consumes_step_budget_and_advances_next_call() {
+        let claim_addr = claim_addr();
+        let resolve_state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let unlock_state = game_state(claim_addr, Address::repeat_byte(0xDD), 100, false);
+        let withdraw_state = game_state(claim_addr, Address::repeat_byte(0xDD), 100, true);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), resolve_state.clone()),
+            (addr(1), unlock_state),
+            (addr(2), withdraw_state),
+            (addr(3), resolve_state),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 0),
+            factory_game(1, 0),
+            factory_game(2, 0),
+            factory_game(3, 0),
+        ]));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(1_000),
+        );
+
+        // Call 1: failed Resolve for addr(0) consumes the step budget without trying addr(1).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
+        assert!(verifier.delayed_weth_reads.lock().unwrap().is_empty());
+
+        // Remove addr(2) so try_withdraw_if_ready hits an RPC error on delayed_weth().
+        verifier.games.lock().unwrap().remove(&addr(2));
+
+        // Call 2: failed Unlock for addr(1) consumes the step budget without trying addr(2).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(1)));
+        assert!(verifier.delayed_weth_reads.lock().unwrap().is_empty());
+
+        // Call 3: failed WithdrawIfReady for addr(2) consumes the step budget without trying addr(3).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(*verifier.delayed_weth_reads.lock().unwrap(), vec![addr(2)]);
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+
+        // Call 4: next call advances addr(3).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 3);
+        assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(3)));
     }
 }

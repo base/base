@@ -50,7 +50,7 @@ See the [docs](https://docs.base.org/base-chain/node-operators/run-a-base-node) 
 
 | Devnet | Use it for | Start |
 | --- | --- | --- |
-| Docker devnet | A fresh L1 and L2 stack: sequencing, derivation, batching, hardfork activation | `just devnet up-single` |
+| Docker devnet | A fresh L1 and L2 stack: sequencing, derivation, batching, hardfork activation | `just devnet up` |
 | Snapshot devnet | Real Base Mainnet state and contracts, acting as any account, 200ms blocks; no L1 | `just devnet snapshot download --dir <dir>`, then `just devnet snapshot run --dir <dir>` |
 
 Start with the [Run a Local Devnet](https://docs.base.org/build-on-base/run-a-local-devnet) guide. [docs/guides/DEVNET.md](docs/guides/DEVNET.md) covers every local environment in this repository.

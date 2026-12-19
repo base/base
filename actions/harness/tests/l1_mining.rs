@@ -3,7 +3,7 @@
 use alloy_consensus::{Transaction, transaction::SignerRecoverable};
 use alloy_primitives::{Address, B256, Bytes};
 use alloy_signer_local::PrivateKeySigner;
-use base_action_harness::{Action, ActionTestHarness, L1MinerConfig, L1TxBuilder};
+use base_action_harness::{ActionTestHarness, L1MinerConfig, L1TxBuilder};
 
 fn test_signer() -> PrivateKeySigner {
     PrivateKeySigner::from_bytes(&B256::repeat_byte(0x11)).expect("valid test signer")
@@ -105,15 +105,6 @@ fn explicit_safe_finalized_pointer_control() {
     h.l1.reorg_to(3).unwrap();
     assert_eq!(h.l1.safe_number(), 3, "safe clamped to reorg target");
     assert_eq!(h.l1.finalized_number(), 3, "finalized clamped to safe after reorg");
-}
-
-/// The Action trait impl returns the mined block number.
-#[test]
-fn action_impl_returns_block_number() {
-    let mut h = ActionTestHarness::default();
-    assert_eq!(h.l1.act().unwrap(), 1);
-    assert_eq!(h.l1.act().unwrap(), 2);
-    assert_eq!(h.l1.act().unwrap(), 3);
 }
 
 /// Signed transactions submitted before mining appear in the block body.

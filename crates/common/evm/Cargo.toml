@@ -6,7 +6,6 @@ edition.workspace = true
 # Compiled into the SP1 guest ELFs by SP1 rustc 1.96; see etc/just/succinct.just.
 rust-version = "1.96"
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 exclude.workspace = true
 
@@ -40,10 +39,6 @@ auto_impl.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
 
-# metrics
-base-metrics = { workspace = true, optional = true }
-metrics = { workspace = true, optional = true }
-
 # reth
 reth-evm = { workspace = true, optional = true }
 
@@ -56,6 +51,7 @@ alloy-sol-types = { workspace = true, default-features = false }
 alloy-primitives = { workspace = true, default-features = false }
 revm = { workspace = true, features = ["optional_fee_charge"] }
 base-precompile-storage = { workspace = true, features = ["test-utils"] }
+base-common-precompiles = { workspace = true, features = ["test-metrics-counter"] }
 serde_json = { workspace = true, default-features = false, features = ["alloc", "preserve_order"] }
 
 [features]
@@ -71,7 +67,6 @@ std = [
 	"base-common-genesis/std",
 	"base-common-l1-fees/std",
 	"base-common-precompiles/std",
-	"base-metrics?/std",
 	"base-precompile-storage/std",
 	"dep:base-execution-base-tx",
 	"revm/std",
@@ -89,14 +84,7 @@ serde = [
 	"revm/serde",
 ]
 reth = [ "dep:reth-evm", "std" ]
-metrics = [
-	"base-common-precompiles/metrics",
-	"base-metrics/metrics",
-	"dep:base-metrics",
-	"dep:metrics",
-	"reth-evm?/metrics",
-	"std",
-]
+metrics = [ "base-common-precompiles/metrics", "reth-evm?/metrics", "std" ]
 bn = [ "base-common-precompiles/bn", "revm/bn" ]
 blst = [ "base-common-precompiles/blst", "revm/blst" ]
 c-kzg = [ "base-common-precompiles/c-kzg", "revm/c-kzg" ]

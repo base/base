@@ -5,7 +5,7 @@ use std::sync::Arc;
 use alloy_primitives::TxHash;
 use base_bundles::MeterBundleResponse;
 use base_execution_txpool::{
-    BuilderApiImpl, BuilderApiServer, InsertMetering, TransactionValidity,
+    BuilderApiImpl, BuilderApiServer, CanonicalBuilderHead, InsertMetering, TransactionValidity,
 };
 pub use base_execution_txpool::{DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode};
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
@@ -84,6 +84,7 @@ impl BaseNodeExtension for BuilderApiExtension {
             )
             .with_price_bumps(ctx.pool().protocol_pool().config().price_bumps)
             .with_validity_signature_mode(config.validity_signature_mode)
+            .with_builder_head(Arc::new(CanonicalBuilderHead::new(ctx.provider().clone())))
             .with_metering_cache(Arc::new(InsertMeteringAdapter(Arc::clone(&metering_provider))));
             ctx.modules.merge_configured(api.into_rpc())?;
             Ok(())

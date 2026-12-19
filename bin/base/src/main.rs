@@ -20,6 +20,7 @@ fn main() {
     base_reth_cli::init_reth!();
     base_reth_cli::init_snapshots!();
     base_reth_cli::init_engine!();
+    base_reth_cli::init_rpc!();
 
     base_cli_utils::run_cli_main!(cli::BaseCli);
 }

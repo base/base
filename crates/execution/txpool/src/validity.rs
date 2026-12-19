@@ -284,8 +284,10 @@ impl ValidityPredicate {
     /// Upper-bound operators (`<`, `<=`, and `=`) establish a finite last
     /// satisfiable block. Lower bounds and `!=` leave future blocks
     /// satisfiable and therefore do not provide the required expiry.
-    pub fn validate_has_block_expiry(predicates: &[Self]) -> Result<(), ValidityPredicateError> {
-        if predicates.iter().any(|predicate| {
+    pub fn validate_has_block_expiry<'a>(
+        predicates: impl IntoIterator<Item = &'a Self>,
+    ) -> Result<(), ValidityPredicateError> {
+        if predicates.into_iter().any(|predicate| {
             matches!(
                 predicate,
                 Self::BlockNumber {
@@ -300,6 +302,32 @@ impl ValidityPredicate {
         } else {
             Err(ValidityPredicateError::MissingBlockExpiry)
         }
+    }
+
+    /// Returns the tightest upper bound among the batch's `block_number` predicates and its index.
+    ///
+    /// Upper bounds (`<`, `<=`, and `=`) establish a finite last satisfiable block. Lower bounds
+    /// (`>`, `>=`) and `!=` leave future blocks satisfiable and do not establish expiry.
+    fn tightest_block_bound<'a>(
+        predicates: impl IntoIterator<Item = &'a Self>,
+    ) -> Option<(usize, U256)> {
+        let mut upper = None;
+        for (index, predicate) in predicates.into_iter().enumerate() {
+            let Self::BlockNumber { op, value } = predicate else { continue };
+            // `< 0` can never hold because block numbers are non-negative, so it
+            // has an effective upper bound of zero.
+            let bound = match op {
+                ValidityOperator::LessThan => value.checked_sub(U256::from(1)).unwrap_or_default(),
+                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
+                ValidityOperator::NotEqual
+                | ValidityOperator::GreaterThan
+                | ValidityOperator::GreaterThanOrEqual => continue,
+            };
+            if upper.as_ref().is_none_or(|(_, upper_bound)| bound < *upper_bound) {
+                upper = Some((index, bound));
+            }
+        }
+        upper
     }
 
     /// Validates that a batch has a `block_number` upper bound and that its
@@ -323,33 +351,16 @@ impl ValidityPredicate {
     /// A bound equal to `current_block` is deliberately accepted: the block
     /// being built can still include the transaction. `block_interval_millis`
     /// must be the active full-block cadence.
-    pub fn validate_block_expiry_bounds(
-        predicates: &[Self],
+    pub fn validate_block_expiry_bounds<'a>(
+        predicates: impl IntoIterator<Item = &'a Self>,
         current_block: u64,
         max_expiry_secs: u64,
         block_interval_millis: u64,
     ) -> Result<(), ValidityPredicateError> {
-        let current = U256::from(current_block);
-        let mut upper = None;
-        for (index, predicate) in predicates.iter().enumerate() {
-            let Self::BlockNumber { op, value } = predicate else { continue };
-            // `< 0` can never hold because block numbers are non-negative, so it
-            // has an effective upper bound of zero.
-            let bound = match op {
-                ValidityOperator::LessThan => value.checked_sub(U256::from(1)).unwrap_or_default(),
-                ValidityOperator::LessThanOrEqual | ValidityOperator::Equal => *value,
-                ValidityOperator::NotEqual
-                | ValidityOperator::GreaterThan
-                | ValidityOperator::GreaterThanOrEqual => continue,
-            };
-            if upper.as_ref().is_none_or(|(_, upper_bound)| bound < *upper_bound) {
-                upper = Some((index, bound));
-            }
-        }
-        let Some((index, bound)) = upper else {
+        let Some((index, bound)) = Self::tightest_block_bound(predicates) else {
             return Err(ValidityPredicateError::MissingBlockExpiry);
         };
-        if bound < current {
+        if bound < U256::from(current_block) {
             return Err(ValidityPredicateError::ExpiredBlockBound { index, bound, current_block });
         }
         let max_expiry_blocks =
@@ -362,6 +373,29 @@ impl ValidityPredicate {
                 maximum_block,
                 max_expiry_secs,
             });
+        }
+        Ok(())
+    }
+
+    /// Validates that a batch has a `block_number` upper bound and that it has
+    /// not already expired at `current_block`.
+    ///
+    /// `current_block` is the in-progress build target — one past the latest
+    /// committed block. A batch must contain at least one [`Self::BlockNumber`]
+    /// predicate with an upper bound (`<`, `<=`, or `=`). The tightest such
+    /// bound must not precede `current_block`; a bound equal to `current_block`
+    /// is accepted because the block being built can still include the
+    /// transaction. Unlike [`Self::validate_block_expiry_bounds`], this checks
+    /// only the lower edge and applies no wall-clock lifetime window.
+    pub fn validate_block_expiry_floor<'a>(
+        predicates: impl IntoIterator<Item = &'a Self>,
+        current_block: u64,
+    ) -> Result<(), ValidityPredicateError> {
+        let Some((index, bound)) = Self::tightest_block_bound(predicates) else {
+            return Err(ValidityPredicateError::MissingBlockExpiry);
+        };
+        if bound < U256::from(current_block) {
+            return Err(ValidityPredicateError::ExpiredBlockBound { index, bound, current_block });
         }
         Ok(())
     }
@@ -1562,6 +1596,85 @@ mod tests {
             ValidityPredicate::validate_block_expiry_bounds(&predicates, 100, 60, 2_000),
             Err(ValidityPredicateError::MissingBlockExpiry)
         );
+    }
+
+    #[test]
+    fn validate_block_expiry_floor_accepts_bounds_at_or_above_the_current_block() {
+        let accepted = [
+            (ValidityOperator::Equal, 100),
+            (ValidityOperator::LessThanOrEqual, 100),
+            (ValidityOperator::LessThan, 101),
+            (ValidityOperator::LessThanOrEqual, 10_000),
+        ];
+        for (op, value) in accepted {
+            let predicates = vec![block_number(op, value)];
+            assert_eq!(
+                ValidityPredicate::validate_block_expiry_floor(&predicates, 100),
+                Ok(()),
+                "expected {op:?} {value} to be accepted",
+            );
+        }
+    }
+
+    #[test]
+    fn validate_block_expiry_floor_rejects_bounds_before_the_current_block() {
+        let expired = [
+            (ValidityOperator::LessThan, 100),
+            (ValidityOperator::LessThanOrEqual, 99),
+            (ValidityOperator::Equal, 99),
+            (ValidityOperator::LessThan, 0),
+        ];
+        for (op, value) in expired {
+            let predicates = vec![block_number(op, value)];
+            assert!(
+                matches!(
+                    ValidityPredicate::validate_block_expiry_floor(&predicates, 100),
+                    Err(ValidityPredicateError::ExpiredBlockBound {
+                        index: 0,
+                        current_block: 100,
+                        ..
+                    })
+                ),
+                "expected {op:?} {value} to be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn validate_block_expiry_floor_requires_an_upper_bound() {
+        let predicates = vec![
+            block_number(ValidityOperator::NotEqual, 0),
+            block_number(ValidityOperator::GreaterThan, 0),
+            block_number(ValidityOperator::GreaterThanOrEqual, 0),
+            ValidityPredicate::Balance {
+                address: Address::repeat_byte(0x11),
+                op: ValidityOperator::Equal,
+                value: U256::ZERO,
+            },
+        ];
+
+        assert_eq!(
+            ValidityPredicate::validate_block_expiry_floor(&predicates, 100),
+            Err(ValidityPredicateError::MissingBlockExpiry)
+        );
+    }
+
+    #[test]
+    fn validate_block_expiry_floor_uses_the_tightest_upper_bound() {
+        let accepted = vec![
+            block_number(ValidityOperator::LessThanOrEqual, 150),
+            block_number(ValidityOperator::LessThanOrEqual, 100),
+        ];
+        assert_eq!(ValidityPredicate::validate_block_expiry_floor(&accepted, 100), Ok(()));
+
+        let expired = vec![
+            block_number(ValidityOperator::LessThanOrEqual, 150),
+            block_number(ValidityOperator::LessThanOrEqual, 99),
+        ];
+        assert!(matches!(
+            ValidityPredicate::validate_block_expiry_floor(&expired, 100),
+            Err(ValidityPredicateError::ExpiredBlockBound { index: 1, .. })
+        ));
     }
 
     #[test]

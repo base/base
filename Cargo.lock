@@ -2904,31 +2904,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-acceptance"
-version = "0.0.0"
-dependencies = [
- "chrono",
- "clap",
- "eyre",
- "humantime",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "toml 1.1.3+spec-1.1.0",
-]
-
-[[package]]
-name = "base-acceptance-cli"
-version = "0.0.0"
-dependencies = [
- "base-acceptance",
- "clap",
- "tokio",
-]
-
-[[package]]
 name = "base-action-harness"
 version = "0.0.0"
 dependencies = [
@@ -3565,10 +3540,8 @@ dependencies = [
  "base-common-l1-fees",
  "base-common-precompiles",
  "base-execution-base-tx",
- "base-metrics",
  "base-precompile-storage",
  "k256 0.13.4",
- "metrics",
  "reth-evm",
  "revm",
  "rstest",
@@ -3590,10 +3563,14 @@ dependencies = [
  "base-common-chains",
  "base-common-consensus",
  "base-common-evm",
+ "base-common-flz",
  "base-common-genesis",
  "base-common-l1-fees",
  "base-common-precompiles",
+ "base-execution-base-tx",
+ "base-precompile-storage",
  "evm2",
+ "k256 0.13.4",
  "revm",
 ]
 
@@ -3674,11 +3651,14 @@ dependencies = [
  "base-common-base-tx",
  "base-common-chains",
  "base-common-genesis",
+ "base-metrics",
  "base-precompile-abi",
  "base-precompile-macros",
  "base-precompile-storage",
  "criterion",
+ "evm2",
  "k256 0.13.4",
+ "metrics",
  "revm",
  "rstest",
 ]
@@ -4111,6 +4091,7 @@ dependencies = [
  "lru 0.18.5",
  "metrics",
  "reqwest 0.13.4",
+ "rstest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4555,6 +4536,7 @@ dependencies = [
  "base-common-chains",
  "base-common-consensus",
  "base-common-evm",
+ "base-common-flz",
  "base-common-rpc-types-engine",
  "base-execution-base-tx",
  "base-execution-chainspec",
@@ -4768,9 +4750,11 @@ dependencies = [
  "jsonrpsee",
  "metrics",
  "metrics-util",
+ "mockall",
  "moka",
  "parking_lot",
  "reth-chainspec",
+ "reth-errors",
  "reth-eth-wire-types",
  "reth-evm",
  "reth-execution-types",
@@ -4959,6 +4943,8 @@ dependencies = [
  "alloy-rpc-client",
  "alloy-rpc-types-engine",
  "alloy-rpc-types-eth 2.5.0",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
  "alloy-sol-types",
  "base-bundles",
  "base-common-chains",
@@ -5189,11 +5175,13 @@ dependencies = [
 name = "base-precompile-storage"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.5.0",
  "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
  "base-precompile-macros",
  "derive_more 2.1.1",
+ "evm2",
  "proptest",
  "revm",
  "rstest",
@@ -5419,26 +5407,29 @@ name = "base-proof-rpc"
 version = "0.0.0"
 dependencies = [
  "alloy-eips 2.5.0",
+ "alloy-json-rpc 2.5.0",
  "alloy-network 2.5.0",
  "alloy-primitives",
  "alloy-provider",
  "alloy-rpc-client",
  "alloy-rpc-types-eth 2.5.0",
  "alloy-transport",
- "alloy-transport-http",
  "async-trait",
  "backon",
  "base-common-network",
  "base-common-rpc-types",
  "base-optimism-rpc",
  "base-retry",
+ "derive_more 2.1.1",
  "metrics",
  "metrics-util",
  "moka",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tower 0.5.3",
  "tracing",
  "url",
 ]
@@ -5483,8 +5474,10 @@ name = "base-proof-tee-nitro-enclave"
 version = "0.0.0"
 dependencies = [
  "alloy-chains",
+ "alloy-consensus 2.5.0",
  "alloy-eips 2.5.0",
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-signer 2.5.0",
  "alloy-signer-local 2.5.0",
  "async-trait",
@@ -5496,6 +5489,7 @@ dependencies = [
  "base-proof-client",
  "base-proof-preimage",
  "base-proof-primitives",
+ "base-protocol",
  "bincode 2.0.1",
  "eyre",
  "hex",
@@ -6320,7 +6314,6 @@ dependencies = [
  "eyre",
  "futures",
  "hex",
- "indicatif 0.18.6",
  "jsonrpsee",
  "libp2p",
  "prometheus-scraper",
@@ -6448,9 +6441,12 @@ dependencies = [
  "base-txpool-tracing",
  "eyre",
  "futures",
+ "http 1.4.2",
+ "http-body-util",
  "jsonrpsee",
  "metrics",
  "mockall",
+ "reth-rpc-layer",
  "reth-tasks",
  "reth-transaction-pool",
  "rstest",
@@ -6459,8 +6455,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tower 0.5.3",
  "tracing",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -9653,6 +9651,7 @@ dependencies = [
  "aurora-engine-modexp",
  "auto_impl",
  "bitflags 2.13.1",
+ "blst",
  "c-kzg",
  "derive-where",
  "evm2-macros",
@@ -9665,6 +9664,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "sha2 0.11.0",
+ "substrate-bn",
  "thiserror 2.0.21",
  "triomphe",
  "typeid",
@@ -22818,7 +22818,6 @@ dependencies = [
  "serde_spanned 1.1.1",
  "toml_datetime 1.1.1+spec-1.1.0",
  "toml_parser",
- "toml_writer",
  "winnow 1.0.4",
 ]
 

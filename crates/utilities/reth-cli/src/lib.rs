@@ -13,6 +13,9 @@ pub use version::Version;
 mod engine;
 pub use engine::Engine;
 
+mod rpc;
+pub use rpc::Rpc;
+
 mod keccak;
 pub use keccak::{
     KECCAK_CACHE_ENTRIES, KECCAK_CACHE_ENTRIES_ENV, KeccakCache, MIN_KECCAK_CACHE_ENTRIES,

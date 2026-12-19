@@ -94,12 +94,16 @@ pub type TestPipeline = DerivationPipeline<TestAttributesQueue, TestL2ChainProvi
 
 /// Constructs a [`DerivationPipeline`] using test providers and sources.
 pub fn new_test_pipeline() -> TestPipeline {
+    // A reset fetches the initial origin again by number.
+    let origin = BlockInfo::default();
+    let mut chain = TestChainProvider::default();
+    chain.insert_block(origin.number, origin);
     PipelineBuilder::new()
         .rollup_config(Arc::new(RollupConfig::default()))
-        .origin(BlockInfo::default())
+        .origin(origin)
         .dap_source(TestDAP::default())
         .builder(TestAttributesBuilder::default())
-        .chain_provider(TestChainProvider::default())
+        .chain_provider(chain)
         .l2_chain_provider(TestL2ChainProvider::default())
         .build_polled()
 }
