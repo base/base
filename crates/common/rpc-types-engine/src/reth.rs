@@ -48,8 +48,9 @@ impl ExecutionPayload for ExecutionData {
         self.payload.as_v2().map(|p| &p.withdrawals)
     }
 
+    /// Base does not use block access lists. Returning `None` keeps reth on serial execution.
     fn block_access_list(&self) -> Option<&Bytes> {
-        self.block_access_list.as_ref()
+        None
     }
 
     fn parent_beacon_block_root(&self) -> Option<B256> {

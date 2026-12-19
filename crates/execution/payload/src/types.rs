@@ -23,12 +23,9 @@ where
         block: SealedBlock<
             <<Self::BuiltPayload as BuiltPayload>::Primitives as NodePrimitives>::Block,
         >,
-        bal: Option<Bytes>,
+        _bal: Option<Bytes>,
     ) -> Self::ExecutionData {
-        ExecutionData::from_block_unchecked_with_extras(
-            block.hash(),
-            &block.into_block().into_ethereum_block(),
-            bal,
-        )
+        // Base does not use block access lists: a caller-supplied one is dropped, never executed.
+        ExecutionData::from_block_unchecked(block.hash(), &block.into_block().into_ethereum_block())
     }
 }

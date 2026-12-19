@@ -89,6 +89,9 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
         NodeConfig::new(chain_spec).with_network(network).with_rpc(rpc).with_unused_ports();
     // The next payload's parent header is read back from the database.
     node_config.engine.persistence_threshold = 0;
+    // Start with reth's parallel block access list execution on (`disabled = false`, reth's
+    // default), so the assertion after launch proves the runner turns it off.
+    node_config.engine.bal_parallel_execution_disabled = false;
     let data_path = tempdir_path();
     node_config = node_config.with_datadir_args(DatadirArgs {
         datadir: MaybePlatformPath::<DataDirPath>::from(data_path.clone()),
@@ -107,6 +110,7 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
             NodeBuilder::new(node_config).with_database(db).with_launch_context(runtime.clone()),
         )
         .await?;
+    assert!(launched.handle.node.config.tree_config().disable_bal_parallel_execution());
     let http_addr = launched
         .handle
         .node

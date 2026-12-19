@@ -609,14 +609,9 @@ impl<Txs> Builder<'_, Txs> {
                 }
             }
         });
-        let BlockBuilderOutcome {
-            execution_result,
-            hashed_state,
-            trie_updates,
-            block,
-            block_access_list,
-        } = debug_span!("finish_payload", block_num)
-            .in_scope(|| builder.finish(state_provider, state_root))?;
+        let BlockBuilderOutcome { execution_result, hashed_state, trie_updates, block, .. } =
+            debug_span!("finish_payload", block_num)
+                .in_scope(|| builder.finish(state_provider, state_root))?;
 
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
@@ -637,13 +632,8 @@ impl<Txs> Builder<'_, Txs> {
 
         let no_tx_pool = ctx.attributes().no_tx_pool();
 
-        let payload = BaseBuiltPayload::new(
-            ctx.payload_id(),
-            sealed_block,
-            info.total_fees,
-            Some(executed),
-            block_access_list.map(|bal| alloy_rlp::encode(bal).into()),
-        );
+        let payload =
+            BaseBuiltPayload::new(ctx.payload_id(), sealed_block, info.total_fees, Some(executed));
         // `no_tx_pool` builds replay consensus input; the payload-builder cutover also sends one
         // to the unselected builder for every block. Only the builder that composed the block
         // records its inclusion.
