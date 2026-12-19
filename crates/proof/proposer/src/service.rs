@@ -112,8 +112,30 @@ impl ProposerService {
             return Ok(());
         }
 
-        if !cancel.is_cancelled()
-            && let Err(e) = driver_handle.start_proposer().await
+        // Bind the admin socket before starting the pipeline so port conflicts fail fast
+        // without launching a proving session, then start serving only after the pipeline starts.
+        let bound_admin = if let Some(admin_addr) = admin_addr {
+            match crate::admin::ProposerAdminApiServerImpl::bind(
+                admin_addr,
+                Arc::clone(&driver_handle),
+            )
+            .await
+            {
+                Ok(server) => Some(server),
+                Err(err) => {
+                    cancel.cancel();
+                    if let Some(tx_manager) = tx_manager {
+                        tx_manager.close();
+                    }
+                    Self::log_health_shutdown_result(health_handle.await);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(e) = driver_handle.start_proposer().await
             && !cancel.is_cancelled()
         {
             cancel.cancel();
@@ -124,27 +146,13 @@ impl ProposerService {
             return Err(eyre::eyre!("failed to start proposer: {e}"));
         }
 
-        let admin_server = if !cancel.is_cancelled()
-            && let Some(admin_addr) = admin_addr
-        {
-            info!("Admin RPC enabled");
-            let driver = Arc::clone(&driver_handle);
-            match crate::admin::ProposerAdminApiServerImpl::spawn(admin_addr, driver).await {
-                Ok(server) => Some(server),
-                Err(err) => {
-                    cancel.cancel();
-                    if let Some(tx_manager) = tx_manager {
-                        tx_manager.close();
-                    }
-                    if let Err(e) = driver_handle.stop_proposer().await {
-                        info!(reason = %e, "Proposer driver was already stopped");
-                    }
-                    Self::log_health_shutdown_result(health_handle.await);
-                    return Err(err);
-                }
-            }
-        } else {
+        let admin_server = if cancel.is_cancelled() {
             None
+        } else {
+            bound_admin.map(|server| {
+                info!("Admin RPC enabled");
+                server.start()
+            })
         };
 
         let balance_monitor_handle = if cancel.is_cancelled() {

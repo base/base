@@ -7,6 +7,7 @@
 //! transaction to settle before returning (without closing `SimpleTxManager`, so
 //! `admin_startProposer` can reuse it). It is cancel-safe and can be retried if a client times out
 //! while waiting for settlement.
+//! While a stop is draining, `admin_startProposer` fails fast instead of blocking.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -20,23 +21,51 @@ use tracing::info;
 
 use crate::driver::ProposerDriverControl;
 
+/// Bound admin JSON-RPC server ready to start accepting requests.
+#[derive(Debug)]
+pub struct BoundAdminServer {
+    server: Server,
+    module: RpcModule<()>,
+    local_addr: SocketAddr,
+}
+
+impl BoundAdminServer {
+    /// Returns the local address the server is bound to.
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Starts accepting JSON-RPC requests.
+    pub fn start(self) -> ServerHandle {
+        info!(addr = %self.local_addr, "admin RPC server listening");
+        self.server.start(self.module)
+    }
+}
+
 /// Admin JSON-RPC server backed by a [`ProposerDriverControl`] handle.
 #[derive(Debug)]
 pub struct ProposerAdminApiServerImpl;
 
 impl ProposerAdminApiServerImpl {
-    /// Bind and start the admin server on the given socket address.
-    pub async fn spawn(
+    /// Bind the admin server on the given socket address without accepting requests yet.
+    pub async fn bind(
         addr: SocketAddr,
         driver: Arc<dyn ProposerDriverControl>,
-    ) -> eyre::Result<ServerHandle> {
+    ) -> eyre::Result<BoundAdminServer> {
         let server =
             Server::builder().build(addr).await.wrap_err("failed to bind admin RPC server")?;
         let local_addr =
             server.local_addr().wrap_err("failed to get admin server local address")?;
         let module = Self::module(driver)?;
-        info!(addr = %local_addr, "admin RPC server listening");
-        Ok(server.start(module))
+        Ok(BoundAdminServer { server, module, local_addr })
+    }
+
+    /// Bind and start the admin server on the given socket address.
+    pub async fn spawn(
+        addr: SocketAddr,
+        driver: Arc<dyn ProposerDriverControl>,
+    ) -> eyre::Result<ServerHandle> {
+        Self::bind(addr, driver).await.map(BoundAdminServer::start)
     }
 
     /// Build the admin RPC module.
@@ -123,5 +152,17 @@ mod tests {
         let _: () = module.call("admin_stopProposer", params.clone()).await.unwrap();
         let running: bool = module.call("admin_proposerRunning", params).await.unwrap();
         assert!(!running);
+    }
+
+    #[tokio::test]
+    async fn bind_rejects_occupied_port_before_start() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let driver: Arc<dyn ProposerDriverControl> = Arc::new(MockDriver::default());
+
+        let err = ProposerAdminApiServerImpl::bind(addr, driver)
+            .await
+            .expect_err("binding an occupied admin port should fail fast");
+        assert!(err.to_string().contains("failed to bind admin RPC server"), "got: {err}");
     }
 }

@@ -51,7 +51,7 @@ mod error;
 pub use error::ProposerError;
 
 mod admin;
-pub use admin::ProposerAdminApiServerImpl;
+pub use admin::{BoundAdminServer, ProposerAdminApiServerImpl};
 
 mod metrics;
 pub use metrics::Metrics;

@@ -1611,6 +1611,7 @@ mod tests {
         entered.await;
         rollup.panic_next_sync_status.store(true, Ordering::SeqCst);
         panicked.await;
+        let sync_calls_at_panic = rollup.sync_status_calls.load(Ordering::SeqCst);
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
@@ -1620,6 +1621,19 @@ mod tests {
             "recovery panic must not drop or restart the collector's in-flight L1 tx",
         );
 
+        // Release the in-flight tx without cancelling externally: recovery's drop guard
+        // must cancel the panicked session so the pipeline restarts cleanly after backoff.
+        let restarted = proposer.entered.notified();
+        proposer.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), restarted)
+            .await
+            .expect("pipeline should restart a fresh session after recovery panic");
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+        assert!(
+            rollup.sync_status_calls.load(Ordering::SeqCst) > sync_calls_at_panic,
+            "restarted session must run a fresh recovery poll after backoff",
+        );
+
         cancel.cancel();
         proposer.release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), handle)
@@ -1627,7 +1641,7 @@ mod tests {
             .expect("pipeline should exit promptly once in-flight tx completes")
             .expect("pipeline task should not panic");
 
-        assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
-        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(proposer.started.load(Ordering::SeqCst), 2);
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 2);
     }
 }

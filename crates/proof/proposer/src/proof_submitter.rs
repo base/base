@@ -549,9 +549,9 @@ mod tests {
         (aggregate_proposal, intermediate_roots)
     }
 
-    fn submitter(
-        output_proposer: Arc<MockOutputProposer>,
-        factory: impl DisputeGameFactoryClient + 'static,
+    fn submitter_with(
+        output_proposer: Arc<dyn OutputProposer>,
+        factory: Arc<dyn DisputeGameFactoryClient>,
         verifier: MockAggregateVerifier,
     ) -> ProofSubmitter {
         ProofSubmitter::new(
@@ -561,11 +561,19 @@ mod tests {
                 output_roots: Default::default(),
                 max_safe_block: None,
             }),
-            Arc::new(factory),
+            factory,
             Arc::new(verifier.client()),
             test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
             &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
         )
+    }
+
+    fn submitter(
+        output_proposer: Arc<MockOutputProposer>,
+        factory: impl DisputeGameFactoryClient + 'static,
+        verifier: MockAggregateVerifier,
+    ) -> ProofSubmitter {
+        submitter_with(output_proposer, Arc::new(factory), verifier)
     }
 
     #[tokio::test]
@@ -1116,17 +1124,10 @@ mod tests {
             game_address,
         ]));
         *factory.init_bond.lock().unwrap() = U256::from(100_u64);
-        let submitter = ProofSubmitter::new(
+        let submitter = submitter_with(
             Arc::clone(&output) as Arc<dyn OutputProposer>,
-            Arc::new(MockRollupClient {
-                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
-                output_roots: Default::default(),
-                max_safe_block: None,
-            }),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default().client()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+            MockAggregateVerifier::default(),
         );
 
         let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
@@ -1222,17 +1223,10 @@ mod tests {
     async fn submit_lets_in_flight_propose_output_complete_when_cancelled() {
         let output = Arc::new(BlockingOutputProposer::default());
         let factory = Arc::new(MockDisputeGameFactory::default());
-        let submitter = ProofSubmitter::new(
+        let submitter = submitter_with(
             Arc::clone(&output) as Arc<dyn OutputProposer>,
-            Arc::new(MockRollupClient {
-                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
-                output_roots: Default::default(),
-                max_safe_block: None,
-            }),
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default().client()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+            MockAggregateVerifier::default(),
         );
         let cancel = CancellationToken::new();
         let entered = output.entered.notified();
@@ -1275,17 +1269,10 @@ mod tests {
     async fn submit_lets_in_flight_verify_proposal_proof_complete_when_cancelled() {
         let game_address = Address::repeat_byte(0xAA);
         let output = Arc::new(BlockingOutputProposer::default());
-        let submitter = ProofSubmitter::new(
+        let submitter = submitter_with(
             Arc::clone(&output) as Arc<dyn OutputProposer>,
-            Arc::new(MockRollupClient {
-                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
-                output_roots: Default::default(),
-                max_safe_block: None,
-            }),
             Arc::new(MockDisputeGameFactory::with_uuid_game_responses([game_address])),
-            Arc::new(MockAggregateVerifier::default().client()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+            MockAggregateVerifier::default(),
         );
         let cancel = CancellationToken::new();
         let entered = output.entered.notified();
@@ -1364,17 +1351,10 @@ mod tests {
         *output.result_error.lock().unwrap() = Some(ProposerError::Submission(
             ProofSubmissionError::TxManager(TxManagerError::ChannelClosed),
         ));
-        let submitter = ProofSubmitter::new(
+        let submitter = submitter_with(
             Arc::clone(&output) as Arc<dyn OutputProposer>,
-            Arc::new(MockRollupClient {
-                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
-                output_roots: Default::default(),
-                max_safe_block: None,
-            }),
             Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockAggregateVerifier::default().client()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+            MockAggregateVerifier::default(),
         );
         let cancel = CancellationToken::new();
         let entered = output.entered.notified();
@@ -1409,17 +1389,10 @@ mod tests {
         let output = Arc::new(MockOutputProposer::default());
         let failing_factory =
             Arc::new(MockDisputeGameFactory { games_should_fail: true, ..Default::default() });
-        let submitter = ProofSubmitter::new(
+        let submitter = submitter_with(
             Arc::clone(&output) as Arc<dyn OutputProposer>,
-            Arc::new(MockRollupClient {
-                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
-                output_roots: Default::default(),
-                max_safe_block: None,
-            }),
             Arc::clone(&failing_factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default().client()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+            MockAggregateVerifier::default(),
         );
         let (aggregate_proposal, _) = proof_result(TEST_BLOCK_INTERVAL);
         let cancel = CancellationToken::new();
@@ -1438,18 +1411,12 @@ mod tests {
 
         let cancel_mid_retry = CancellationToken::new();
         let factory = Arc::new(MockDisputeGameFactory::default());
-        let submitter = ProofSubmitter::new(
-            Arc::clone(&output) as Arc<dyn OutputProposer>,
-            Arc::new(MockRollupClient {
-                sync_status: test_sync_status(TEST_BLOCK_INTERVAL, B256::ZERO),
-                output_roots: Default::default(),
-                max_safe_block: None,
-            }),
+        let submitter = submitter_with(
+            output,
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
-            Arc::new(MockAggregateVerifier::default().client()),
-            test_fixed_interval_resolver(TEST_BLOCK_INTERVAL, TEST_BLOCK_INTERVAL),
-            &DriverConfig { game_type: TEST_GAME_TYPE, ..Default::default() },
+            MockAggregateVerifier::default(),
         );
+        let first_lookup = factory.games_called.notified();
         let lookup_task = tokio::spawn({
             let cancel = cancel_mid_retry.clone();
             async move {
@@ -1463,7 +1430,7 @@ mod tests {
                     .await
             }
         });
-        tokio::task::yield_now().await;
+        first_lookup.await;
         cancel_mid_retry.cancel();
         let result = lookup_task.await.expect("lookup task should not panic");
         assert!(matches!(result, Err(SubmitAction::Cancelled)));

@@ -183,6 +183,8 @@ pub struct MockDisputeGameFactory {
     pub init_bond_should_fail: bool,
     /// Number of `games()` calls observed.
     pub games_calls: AtomicUsize,
+    /// Notified each time `games()` is called.
+    pub games_called: Notify,
 }
 
 impl MockDisputeGameFactory {
@@ -218,6 +220,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
         self.games_calls.fetch_add(1, Ordering::SeqCst);
+        self.games_called.notify_one();
         if self.games_should_fail {
             return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
         }
