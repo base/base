@@ -94,8 +94,8 @@ pub use ordering::{
 
 mod parking;
 pub use parking::{
-    BestTransactionLane, BestTransactionLaneState, DormancyWake, DormancyWakes, OFFER_CHUNK,
-    OFFER_HEAPED, OfferRoots, PARALLEL_OFFER_MIN, ParkableBestTransactions,
+    BestTransactionLane, BestTransactionLaneState, BucketedEntries, DormancyWake, DormancyWakes,
+    OFFER_CHUNK, OFFER_HEAPED, OfferRoots, PARALLEL_OFFER_MIN, ParkableBestTransactions,
     ParkableTransactionPool, ParkedBestTransactions, StillPending, WokenOffer, WokenRun,
 };
 
