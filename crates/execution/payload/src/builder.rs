@@ -1676,14 +1676,11 @@ where
                                 predicate_index.affected_by_state(&result_and_state.state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
-                        // Dormant transactions are offered, not evaluated: their predicates are
-                        // charged when the build reaches them, so offering costs no budget.
-                        if owns_dormancy {
-                            best_txs.wake_by_state(&result_and_state.state);
-                        }
-                        // A commit that wakes nothing is not charged, so plain commits never
-                        // spend the budget.
-                        if !state_change_effects.affected_transactions.is_empty() {
+                        let dormancy_woke =
+                            owns_dormancy && best_txs.wake_by_state(&result_and_state.state);
+                        // A commit that wakes nothing is not charged, so plain commits and lock
+                        // waits shared with the pool never spend the budget.
+                        if !state_change_effects.affected_transactions.is_empty() || dormancy_woke {
                             *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                                 wake_start.elapsed();
                         }
@@ -3379,14 +3376,13 @@ mod tests {
         );
     }
 
-    /// A commit is charged to the predicate budget only when it wakes a transaction the build
-    /// parked, which it then rescans. Waking dormant transactions only offers them, so with a 1 ns
-    /// budget and no evaluation before it, a validity transaction after a plain commit or a
-    /// dormancy wake is still evaluated.
+    /// A commit is charged to the predicate budget only when it wakes something. With a 1 ns budget
+    /// and no evaluation before it, a validity transaction after a plain commit is still evaluated
+    /// regardless of index ownership, but a dormancy wake defers it.
     #[rstest::rstest]
     #[case::non_owner_plain_commit(false, false, true)]
     #[case::dormancy_plain_commit(true, false, true)]
-    #[case::dormancy_wake(true, true, true)]
+    #[case::dormancy_wake(true, true, false)]
     fn native_builder_charges_only_commits_that_wake_something(
         #[case] dormancy: bool,
         #[case] wakes: bool,
