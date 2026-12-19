@@ -1416,31 +1416,32 @@ where
     /// Undoes a lane insertion that a post-insert check rejected: the
     /// transaction it replaced within the same store takes its slot back, and
     /// listeners see the newcomer discarded and the lane re-announced. A
-    /// replacement across stores cut the lane short at the incumbent, which
-    /// stays pooled in its own store, so the lane is restored to the cursor it
-    /// had before the insertion and listeners see only the net lane change.
+    /// replacement across stores can cut the validity lane short at the
+    /// incumbent, which stays pooled in its own store, so `restore` moves the
+    /// lane back to its pre-insert cursor when that cursor is ahead of the
+    /// insertion anchor, and listeners see only the net lane change.
     fn roll_back_lane_insert(
         pool: &mut TwoDNoncePool<T>,
         listeners: &mut SidecarListeners<T>,
         guard: &mut MempoolGuard,
         outcome: &InsertOutcome<T>,
         cursor: LaneCursor,
-        pre_insert_lane: Option<(LaneId, LaneCursor)>,
+        restore: Option<(LaneId, LaneCursor)>,
     ) {
         let removed = pool.roll_back_insert(outcome, cursor);
         if outcome.replaced.is_none()
-            && let Some((lane_id, pre_insert)) = pre_insert_lane
+            && let Some((lane_id, restore)) = restore
         {
             // Restore the cursor the lane actually had before the insert, then
             // publish only the net pre-insert to final transition. A move the
             // anchor made and the restore reversed cancels out.
-            let restore = pool.set_lane_cursor(lane_id, pre_insert);
-            for transaction in &restore.discarded {
+            let update = pool.set_lane_cursor(lane_id, restore);
+            for transaction in &update.discarded {
                 guard.release(transaction.hash());
             }
             listeners.on_discarded(removed.as_slice());
-            listeners.on_discarded(&restore.discarded);
-            listeners.on_lane_moved(&Self::net_lane_update(&outcome.anchor, &restore));
+            listeners.on_discarded(&update.discarded);
+            listeners.on_lane_moved(&Self::net_lane_update(&outcome.anchor, &update));
             return;
         }
         listeners.on_discarded(removed.as_slice());
@@ -1560,13 +1561,24 @@ where
                     .then(|| *validated.transaction.cost());
                 // Keep the lock order consistent everywhere: pool before listeners.
                 let mut pool = lane_store.pool.write();
-                // The lane's actual cursor before this insert, so a refused
-                // cross-store replacement restores it instead of a cursor
-                // recomputed from the validation snapshot.
-                let pre_insert_lane = cross
-                    .as_ref()
-                    .and(lane_id)
-                    .and_then(|lane_id| pool.lane_cursor(&lane_id).map(|cursor| (lane_id, cursor)));
+                // A refused cross-store replacement moves the validity lane back
+                // to its pre-insert cursor, but only when that cursor is ahead
+                // of the insertion anchor. A forward anchor has already
+                // discarded the nonces below it, so moving back behind them
+                // would open a gap and queue surviving successors. Sidecar
+                // cursors sit at the canonical nonce and never cut for a
+                // cross-store replacement.
+                let restore = if store == PoolStore::Validity {
+                    cross.as_ref().and(lane_id).and_then(|lane_id| {
+                        let pre_insert = pool.lane_cursor(&lane_id)?;
+                        (pre_insert.next_nonce > cursor.next_nonce
+                            || (pre_insert.next_nonce == cursor.next_nonce
+                                && pre_insert.state_nonce > cursor.state_nonce))
+                            .then_some((lane_id, pre_insert))
+                    })
+                } else {
+                    None
+                };
                 // Stamp under the store lock, as reth does: a build reads bridged
                 // descendants by `timestamp <= snapshot_at`, and that cutoff only
                 // excludes later insertions if stamping and insertion are atomic.
@@ -1641,7 +1653,7 @@ where
                         &mut guard,
                         &outcome,
                         cursor,
-                        pre_insert_lane,
+                        restore,
                     );
                     return Err(error);
                 }
@@ -1675,7 +1687,7 @@ where
                                 &mut guard,
                                 &outcome,
                                 cursor,
-                                pre_insert_lane,
+                                restore,
                             );
                             return Err(Self::limit_rejection_error(hash, rejection));
                         }
