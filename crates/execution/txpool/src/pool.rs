@@ -1237,7 +1237,7 @@ where
                 {
                     return Err(PoolError::other(
                         hash,
-                        "validity transaction resubmitted without its predicates",
+                        "validity transaction resubmission refused",
                     ));
                 }
                 if target == PoolStore::Protocol {

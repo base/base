@@ -1,8 +1,8 @@
 //! Bounded readmission guard for validity transactions that left the pool.
 //!
 //! This guard remembers hashes of validity transactions that have left the
-//! validity pool and refuses to admit a resubmission without validity
-//! predicates while the hash is remembered.
+//! validity pool and applies bounded admission rules while a hash is
+//! remembered.
 //!
 //! The guard has five strictly isolated tiers with independent hard logical
 //! entry caps. `Mined` holds only hashes proven mined; the other tiers hold
@@ -482,7 +482,7 @@ impl ValidityReadmissionGuard {
     pub fn insert_tier2_unmined(&mut self, hash: TxHash, horizon: u64) {
         if let Some(idx) = self.entries.get(&hash).copied() {
             // Lower-precedence inserts never downgrade the tier, but they still
-            // learn a later competition horizon from a predicated re-admission.
+            // learn a later competition horizon from a subsequent admission.
             self.slots[idx as usize].horizon = self.slots[idx as usize].horizon.max(horizon);
             return;
         }
