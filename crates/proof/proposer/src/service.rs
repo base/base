@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use crate::{
     BoundAdminServer, Metrics,
     config::ProposerConfig,
-    driver::{DriverConfig, PipelineHandle, ProposerDriverControl},
+    driver::{DriverConfig, DriverControlError, PipelineHandle, ProposerDriverControl},
     output_proposer::{OutputProposer, ProposalSubmitter},
     pipeline::ProvingPipeline,
     proof_collector::ProofCollector,
@@ -379,14 +379,6 @@ impl ProposerService {
         }
     }
 
-    fn log_shutdown_trigger(driver_handle: &dyn ProposerDriverControl) {
-        if let Some(reason) = driver_handle.panic_reason() {
-            error!(reason = %reason, "Proving pipeline panicked, stopping service...");
-        } else {
-            info!("Shutdown signal received, stopping service...");
-        }
-    }
-
     async fn run_until_shutdown<F, C>(
         cancel: &CancellationToken,
         ready: &AtomicBool,
@@ -404,12 +396,12 @@ impl ProposerService {
         let (health_exited, health_exit) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                Self::log_shutdown_trigger(driver_handle);
+                info!("Shutdown requested, stopping service...");
                 (false, None)
             }
             result = &mut health_handle => {
                 if cancel.is_cancelled() {
-                    Self::log_shutdown_trigger(driver_handle);
+                    info!("Shutdown requested, stopping service...");
                     Self::log_health_shutdown_result(result);
                     (true, None)
                 } else {
@@ -435,11 +427,21 @@ impl ProposerService {
         close_tx_manager();
 
         // Unconditional: a run that exited on the shutdown signal still needs joining.
-        if let Err(e) = driver_handle.stop_proposer().await
-            && driver_handle.panic_reason().is_none()
-        {
-            info!(reason = %e, "Proposer driver was already stopped");
-        }
+        let pipeline_panic = match driver_handle.stop_proposer().await {
+            Ok(()) => None,
+            Err(DriverControlError::NotRunning) => {
+                info!("Proposer driver was already stopped");
+                None
+            }
+            Err(DriverControlError::Panicked(panic)) => {
+                error!(panic = %panic, "Proving pipeline panicked during run");
+                Some(panic)
+            }
+            Err(err) => {
+                warn!(error = %err, "Unexpected error stopping proposer driver");
+                None
+            }
+        };
 
         if let Some(admin_server) = admin_server {
             admin_server.stopped().await;
@@ -460,8 +462,8 @@ impl ProposerService {
         if let Some(err) = health_exit {
             return Err(err);
         }
-        if let Some(reason) = driver_handle.panic_reason() {
-            return Err(eyre::eyre!("proving pipeline failed: {reason}"));
+        if let Some(panic) = pipeline_panic {
+            return Err(DriverControlError::Panicked(panic).into());
         }
         Ok(())
     }
@@ -518,7 +520,6 @@ mod tests {
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
         driver.expect_stop_proposer().times(1).returning(|| Ok(()));
-        driver.expect_panic_reason().returning(|| None);
         driver
     }
 
@@ -773,7 +774,6 @@ mod tests {
             );
             Ok(())
         });
-        driver.expect_panic_reason().returning(|| None);
 
         let health_handle = tokio::spawn(async { Ok(()) });
         cancel.cancel();
@@ -795,6 +795,30 @@ mod tests {
         assert!(!ready.load(Ordering::SeqCst));
     }
 
+    #[tokio::test]
+    async fn run_until_shutdown_succeeds_when_driver_already_stopped() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(|| Err(DriverControlError::NotRunning));
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            &driver,
+            || {},
+            None,
+            health_handle,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "shutdown when already stopped should return Ok: {result:?}");
+        assert!(!ready.load(Ordering::SeqCst));
+    }
+
     /// Hand-rolled fake because `mockall::automock` cannot pause inside an
     /// `#[async_trait]` method while the test observes `admin_server.stopped()` concurrently.
     #[derive(Debug, Default)]
@@ -805,11 +829,11 @@ mod tests {
 
     #[async_trait]
     impl ProposerDriverControl for BlockingStopDriver {
-        async fn start_proposer(&self) -> Result<(), String> {
+        async fn start_proposer(&self) -> Result<(), DriverControlError> {
             Ok(())
         }
 
-        async fn stop_proposer(&self) -> Result<(), String> {
+        async fn stop_proposer(&self) -> Result<(), DriverControlError> {
             self.entered.notify_one();
             self.released.cancelled().await;
             Ok(())

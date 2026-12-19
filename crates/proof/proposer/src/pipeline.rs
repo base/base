@@ -1,6 +1,7 @@
 //! Proving pipeline for the proposer.
 
 use std::{
+    any::Any,
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
@@ -12,12 +13,13 @@ use std::{
 use base_optimism_rpc::SyncStatus;
 use base_proof_rpc::RollupProvider;
 use futures::FutureExt;
+use thiserror::Error;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::{
-    Metrics, ProposerError,
+    Metrics,
     driver::{DriverConfig, RecoveredState},
     output_proposer::ProposalOutcome,
     proof_collector::{CollectorOutcome, ProofCollector},
@@ -43,6 +45,29 @@ pub struct RecoverySnapshot {
     pub recovered: RecoveredState,
     /// Rollup sync status fetched for this poll.
     pub sync_status: SyncStatus,
+}
+
+/// Details of an uncaught panic that terminated the proving pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{source_name} panicked: {message}")]
+pub struct PipelinePanic {
+    /// Component or loop where the panic occurred (e.g. `"recovery loop"` or `"proving pipeline"`).
+    pub source_name: &'static str,
+    /// Human-readable message extracted from the panic payload.
+    pub message: String,
+}
+
+impl PipelinePanic {
+    /// Builds a [`PipelinePanic`] from a caught unwind payload.
+    pub fn from_payload(source_name: &'static str, payload: &(dyn Any + Send)) -> Self {
+        let message = payload
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic payload")
+            .to_owned();
+        Self { source_name, message }
+    }
 }
 
 /// The proving pipeline.
@@ -86,17 +111,16 @@ where
     async fn run_isolated<Fut>(
         loop_name: &'static str,
         fut: Fut,
-        first_panic: &OnceLock<String>,
-        on_panic: &(impl Fn(&str) + Sync),
+        first_panic: &OnceLock<PipelinePanic>,
+        panic_cancel: &CancellationToken,
     ) where
         Fut: Future<Output = ()>,
     {
         if let Err(payload) = AssertUnwindSafe(fut).catch_unwind().await {
-            let panic = ProposerError::panic_payload_message(payload.as_ref());
-            let summary = format!("{loop_name} loop panicked: {panic}");
-            error!(loop_name, panic = %panic, "Pipeline loop panicked");
-            if first_panic.set(summary.clone()).is_ok() {
-                on_panic(&summary);
+            let panic = PipelinePanic::from_payload(loop_name, payload.as_ref());
+            error!(loop_name, panic = %panic.message, "Pipeline loop panicked");
+            if first_panic.set(panic).is_ok() {
+                panic_cancel.cancel();
             }
         }
     }
@@ -111,15 +135,15 @@ where
     /// was made.
     ///
     /// Each loop runs with unwind isolation so a panic in recovery or dispatch
-    /// cancels the session and invokes `on_panic` immediately (allowing the
+    /// cancels the session and cancels `panic_cancel` immediately (allowing the
     /// service to trigger shutdown and close `SimpleTxManager`) while letting
     /// any in-flight L1 transaction in `collector_loop` drain cleanly. Panics
     /// never restart the session; `run` returns `Err` once all loops exit.
     pub async fn run(
         &self,
         cancel: CancellationToken,
-        on_panic: impl Fn(&str) + Sync,
-    ) -> Result<(), String> {
+        panic_cancel: CancellationToken,
+    ) -> Result<(), PipelinePanic> {
         info!(
             poll_interval_secs = self.config.poll_interval.as_secs(),
             "Starting proving pipeline"
@@ -144,23 +168,23 @@ where
             // terminates `run` with `Err` rather than reusing loop-local session state.
             tokio::join!(
                 Self::run_isolated(
-                    "recovery",
+                    "recovery loop",
                     self.recovery_loop(recovery_tx, &session_tip, &session_cancel),
                     &first_panic,
-                    &on_panic,
+                    &panic_cancel,
                 ),
                 Self::run_isolated(
-                    "dispatcher",
+                    "dispatcher loop",
                     self.dispatcher_loop(
                         recovery_rx.clone(),
                         &dispatched_through,
                         &session_cancel,
                     ),
                     &first_panic,
-                    &on_panic,
+                    &panic_cancel,
                 ),
                 Self::run_isolated(
-                    "collector",
+                    "collector loop",
                     self.collector_loop(
                         recovery_rx,
                         &session_cancel,
@@ -168,12 +192,12 @@ where
                         &session_tip,
                     ),
                     &first_panic,
-                    &on_panic,
+                    &panic_cancel,
                 ),
             );
-            if let Some(summary) = first_panic.into_inner() {
+            if let Some(panic) = first_panic.into_inner() {
                 info!("Proving pipeline stopped after panic");
-                return Err(summary);
+                return Err(panic);
             }
 
             let curr_tip = session_tip.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -992,7 +1016,10 @@ mod tests {
             let cancel = CancellationToken::new();
             let run_cancel = cancel.clone();
             let handle = tokio::spawn(async move {
-                pipeline.run(run_cancel, |_| {}).await.expect("harness pipeline should not panic");
+                pipeline
+                    .run(run_cancel, CancellationToken::new())
+                    .await
+                    .expect("harness pipeline should not panic");
             });
             Self {
                 requester,
@@ -1041,9 +1068,12 @@ mod tests {
         let cancel = CancellationToken::new();
 
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), pipeline.run(cancel.clone(), |_| {}),)
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                pipeline.run(cancel.clone(), CancellationToken::new()),
+            )
+            .await
+            .is_err(),
             "dispatcher failures should not end the pipeline"
         );
         cancel.cancel();
@@ -1053,28 +1083,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pipeline_panic_from_payload_handles_str_string_and_unknown_payloads() {
+        let static_str: Box<dyn Any + Send> = Box::new("boom");
+        let panic = PipelinePanic::from_payload("recovery loop", static_str.as_ref());
+        assert_eq!(panic.to_string(), "recovery loop panicked: boom");
+
+        let owned: Box<dyn Any + Send> = Box::new(String::from("formatted panic"));
+        let panic = PipelinePanic::from_payload("dispatcher loop", owned.as_ref());
+        assert_eq!(panic.to_string(), "dispatcher loop panicked: formatted panic");
+
+        let unknown: Box<dyn Any + Send> = Box::new(42_u32);
+        let panic = PipelinePanic::from_payload("collector loop", unknown.as_ref());
+        assert_eq!(panic.to_string(), "collector loop panicked: unknown panic payload");
+    }
+
     #[tokio::test]
-    async fn dispatcher_panic_exits_pipeline_and_notifies_panic_handler() {
+    async fn dispatcher_panic_exits_pipeline_and_cancels_panic_token() {
         let requester =
             Arc::new(RejectingProofRequester { panic_on_first_prove: true, ..Default::default() });
         let pipeline = test_pipeline(Arc::clone(&requester));
         let cancel = CancellationToken::new();
-        let notified = Arc::new(Mutex::new(None::<String>));
-        let notified_for_cb = Arc::clone(&notified);
+        let panic_cancel = CancellationToken::new();
 
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            pipeline.run(cancel, move |summary| {
-                *notified_for_cb.lock().unwrap() = Some(summary.to_owned());
-            }),
+            pipeline.run(cancel, panic_cancel.clone()),
         )
         .await
         .expect("pipeline should exit immediately on dispatcher panic")
         .expect_err("dispatcher panic must fail the pipeline instead of restarting");
 
-        assert!(err.contains("dispatcher loop panicked"), "unexpected error: {err}");
-        assert!(err.contains("simulated dispatch panic"), "unexpected error: {err}");
-        assert_eq!(notified.lock().unwrap().as_deref(), Some(err.as_str()));
+        assert_eq!(err.source_name, "dispatcher loop");
+        assert_eq!(err.message, "simulated dispatch panic");
+        assert!(panic_cancel.is_cancelled());
         assert_eq!(requester.prove_count.load(Ordering::SeqCst), 1);
     }
 
@@ -1161,7 +1203,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let handle = tokio::spawn({
             let cancel = cancel.clone();
-            async move { pipeline.run(cancel, |_| {}).await }
+            async move { pipeline.run(cancel, CancellationToken::new()).await }
         });
 
         // Session 1 restarts once immediately; session 2 stalls and enters poll_interval backoff.
@@ -1523,7 +1565,8 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
-        let handle = tokio::spawn(async move { pipeline.run(run_cancel, |_| {}).await });
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
 
         // Run through more than MAX_UNCONFIRMED_SNAPSHOTS recovery polls while no onchain
         // games exist. Dry-run must keep its in-memory cursor instead of restarting and
@@ -1558,7 +1601,8 @@ mod tests {
         let cancel = CancellationToken::new();
         let entered = proposer.entered.notified();
         let run_cancel = cancel.clone();
-        let handle = tokio::spawn(async move { pipeline.run(run_cancel, |_| {}).await });
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
 
         entered.await;
         cancel.cancel();
@@ -1592,29 +1636,19 @@ mod tests {
         );
 
         let cancel = CancellationToken::new();
-        let panic_notified = Arc::new(tokio::sync::Notify::new());
-        let panic_summary = Arc::new(Mutex::new(None::<String>));
+        let panic_cancel = CancellationToken::new();
         let entered = proposer.entered.notified();
         let panicked = rollup.panicked.notified();
         let run_cancel = cancel.clone();
-        let panic_notified_cb = Arc::clone(&panic_notified);
-        let panic_summary_cb = Arc::clone(&panic_summary);
-        let handle = tokio::spawn(async move {
-            pipeline
-                .run(run_cancel, move |summary| {
-                    *panic_summary_cb.lock().unwrap() = Some(summary.to_owned());
-                    panic_notified_cb.notify_one();
-                })
-                .await
-        });
+        let run_panic_cancel = panic_cancel.clone();
+        let handle = tokio::spawn(async move { pipeline.run(run_cancel, run_panic_cancel).await });
 
         entered.await;
-        let on_panic = panic_notified.notified();
         rollup.panic_next_sync_status.store(true, Ordering::SeqCst);
         panicked.await;
-        tokio::time::timeout(Duration::from_secs(1), on_panic)
+        tokio::time::timeout(Duration::from_secs(1), panic_cancel.cancelled())
             .await
-            .expect("on_panic must fire immediately while in-flight tx drains");
+            .expect("panic_cancel must fire immediately while in-flight tx drains");
         let sync_calls_at_panic = rollup.sync_status_calls.load(Ordering::SeqCst);
 
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1634,8 +1668,8 @@ mod tests {
             .expect("pipeline task should not unwind past catch_unwind")
             .expect_err("recovery panic must terminate pipeline with Err");
 
-        assert!(err.contains("recovery loop panicked"), "unexpected error: {err}");
-        assert_eq!(panic_summary.lock().unwrap().as_deref(), Some(err.as_str()));
+        assert_eq!(err.source_name, "recovery loop");
+        assert_eq!(err.message, "simulated recovery panic");
         assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
         assert_eq!(

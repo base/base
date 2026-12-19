@@ -17,11 +17,12 @@ use async_trait::async_trait;
 use base_proof_rpc::RollupProvider;
 use eyre::Result;
 use futures::FutureExt;
+use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use crate::{error::ProposerError, pipeline::ProvingPipeline};
+use crate::pipeline::{PipelinePanic, ProvingPipeline};
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -84,6 +85,26 @@ pub struct RecoveredState {
 // Lifecycle management
 // ---------------------------------------------------------------------------
 
+/// Errors returned by [`ProposerDriverControl`] lifecycle operations.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DriverControlError {
+    /// The proposer is shutting down and cannot start new pipeline sessions.
+    #[error("proposer is shutting down")]
+    ShuttingDown,
+    /// The proving pipeline is already running.
+    #[error("proposer is already running")]
+    AlreadyRunning,
+    /// The proving pipeline is currently draining a stop request.
+    #[error("proposer is stopping")]
+    Stopping,
+    /// The proving pipeline is not currently running.
+    #[error("proposer is not running")]
+    NotRunning,
+    /// The proving pipeline terminated due to an uncaught panic.
+    #[error("proving pipeline failed: {0}")]
+    Panicked(#[from] PipelinePanic),
+}
+
 /// Trait for controlling the proposer at runtime.
 ///
 /// This is the type-erased interface consumed by [`crate::ProposerService`] and the admin JSON-RPC server.
@@ -92,15 +113,11 @@ pub struct RecoveredState {
 #[async_trait]
 pub trait ProposerDriverControl: Send + Sync {
     /// Start the proving pipeline.
-    async fn start_proposer(&self) -> Result<(), String>;
+    async fn start_proposer(&self) -> Result<(), DriverControlError>;
     /// Stop the proving pipeline and join its task, even if it already exited on its own.
-    async fn stop_proposer(&self) -> Result<(), String>;
+    async fn stop_proposer(&self) -> Result<(), DriverControlError>;
     /// Returns whether the proving pipeline is currently running.
     fn is_running(&self) -> bool;
-    /// Returns the panic summary if the proving pipeline terminated due to an uncaught panic.
-    fn panic_reason(&self) -> Option<String> {
-        None
-    }
 }
 
 /// Tracks an active or unjoined proving pipeline task inside [`PipelineHandle`].
@@ -124,7 +141,7 @@ where
     session: Mutex<(u64, Option<PipelineSession>)>,
     global_cancel: CancellationToken,
     /// First uncaught panic recorded from a pipeline task, if any.
-    panic_reason: Arc<OnceLock<String>>,
+    panic_reason: Arc<OnceLock<PipelinePanic>>,
 }
 
 impl<R> std::fmt::Debug for PipelineHandle<R>
@@ -154,12 +171,18 @@ where
     }
 
     fn record_panic(
-        panic_reason: &OnceLock<String>,
+        panic_reason: &OnceLock<PipelinePanic>,
         global_cancel: &CancellationToken,
-        summary: String,
+        panic: PipelinePanic,
     ) {
-        let _ = panic_reason.set(summary);
+        let _ = panic_reason.set(panic);
         global_cancel.cancel();
+    }
+
+    async fn join_task(task: JoinHandle<()>) {
+        if let Err(err) = task.await {
+            error!(error = %err, "Proving pipeline task exited abnormally");
+        }
     }
 }
 
@@ -168,24 +191,22 @@ impl<R> ProposerDriverControl for PipelineHandle<R>
 where
     R: RollupProvider + 'static,
 {
-    async fn start_proposer(&self) -> Result<(), String> {
+    async fn start_proposer(&self) -> Result<(), DriverControlError> {
         let stale_task = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(reason) = self.panic_reason.get() {
-                return Err(format!(
-                    "proving pipeline panicked; service is shutting down: {reason}"
-                ));
+            if let Some(panic) = self.panic_reason.get() {
+                return Err(DriverControlError::Panicked(panic.clone()));
             }
             if self.global_cancel.is_cancelled() {
-                return Err("proposer is shutting down".into());
+                return Err(DriverControlError::ShuttingDown);
             }
             if let Some(session) = guard.1.as_ref()
                 && !session.done.is_cancelled()
             {
                 if session.stopping {
-                    return Err("proposer is stopping".into());
+                    return Err(DriverControlError::Stopping);
                 }
-                return Err("proposer is already running".into());
+                return Err(DriverControlError::AlreadyRunning);
             }
 
             let stale_task = guard.1.take().map(|session| session.task);
@@ -201,23 +222,18 @@ where
             let done_guard = done.clone().drop_guard();
             let handle = tokio::spawn(async move {
                 let _done_guard = done_guard;
-                if let Err(payload) = AssertUnwindSafe(async {
-                    if let Err(summary) = pipeline
-                        .run(run_cancel, |summary| {
-                            Self::record_panic(&panic_reason, &global_cancel, summary.to_owned());
-                        })
-                        .await
-                    {
-                        Self::record_panic(&panic_reason, &global_cancel, summary);
-                    }
-                })
-                .catch_unwind()
-                .await
+                match AssertUnwindSafe(pipeline.run(run_cancel, global_cancel.clone()))
+                    .catch_unwind()
+                    .await
                 {
-                    let panic = ProposerError::panic_payload_message(payload.as_ref());
-                    let summary = format!("proving pipeline panicked: {panic}");
-                    error!(panic = %panic, "Proving pipeline task panicked");
-                    Self::record_panic(&panic_reason, &global_cancel, summary);
+                    Ok(Ok(())) => {}
+                    Ok(Err(panic)) => Self::record_panic(&panic_reason, &global_cancel, panic),
+                    Err(payload) => {
+                        let panic =
+                            PipelinePanic::from_payload("proving pipeline", payload.as_ref());
+                        error!(panic = %panic.message, "Proving pipeline task panicked");
+                        Self::record_panic(&panic_reason, &global_cancel, panic);
+                    }
                 }
             });
 
@@ -226,25 +242,22 @@ where
         };
 
         // Reclaim any stale task handle from a self-terminated pipeline run.
-        if let Some(task) = stale_task
-            && let Err(e) = task.await
-        {
-            debug_assert!(!e.is_panic(), "pipeline task catches all panics before exiting");
-            error!(error = %e, "Proving pipeline task cancelled unexpectedly");
+        if let Some(task) = stale_task {
+            Self::join_task(task).await;
         }
 
         info!("proving pipeline started");
         Ok(())
     }
 
-    async fn stop_proposer(&self) -> Result<(), String> {
+    async fn stop_proposer(&self) -> Result<(), DriverControlError> {
         let (session_id, done) = {
             let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = guard.1.as_mut() else {
-                if let Some(reason) = self.panic_reason.get() {
-                    return Err(reason.clone());
+                if let Some(panic) = self.panic_reason.get() {
+                    return Err(DriverControlError::Panicked(panic.clone()));
                 }
-                return Err("proposer is not running".into());
+                return Err(DriverControlError::NotRunning);
             };
             let first_stop = !session.stopping;
             session.stopping = true;
@@ -266,14 +279,13 @@ where
             }
         };
         if let Some(task) = task {
-            if let Err(e) = task.await {
-                debug_assert!(!e.is_panic(), "pipeline task catches all panics before exiting");
-                error!(error = %e, "Proving pipeline task cancelled unexpectedly");
+            Self::join_task(task).await;
+            if self.panic_reason.get().is_none() {
+                info!("proving pipeline stopped");
             }
-            info!("proving pipeline stopped");
         }
-        if let Some(reason) = self.panic_reason.get() {
-            return Err(reason.clone());
+        if let Some(panic) = self.panic_reason.get() {
+            return Err(DriverControlError::Panicked(panic.clone()));
         }
         Ok(())
     }
@@ -281,10 +293,6 @@ where
     fn is_running(&self) -> bool {
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         guard.1.as_ref().is_some_and(|session| !session.done.is_cancelled())
-    }
-
-    fn panic_reason(&self) -> Option<String> {
-        self.panic_reason.get().cloned()
     }
 }
 
@@ -437,9 +445,7 @@ mod tests {
         let handle = test_pipeline_handle(cancel);
 
         handle.start_proposer().await.unwrap();
-        let result = handle.start_proposer().await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("already running"));
+        assert_eq!(handle.start_proposer().await, Err(DriverControlError::AlreadyRunning));
         handle.stop_proposer().await.unwrap();
     }
 
@@ -448,9 +454,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let handle = test_pipeline_handle(cancel);
 
-        let result = handle.stop_proposer().await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not running"));
+        assert_eq!(handle.stop_proposer().await, Err(DriverControlError::NotRunning));
     }
 
     #[tokio::test]
@@ -479,7 +483,7 @@ mod tests {
         assert!(!handle.is_running());
 
         handle.stop_proposer().await.expect("stop should join the run that exited on its own");
-        assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+        assert_eq!(handle.stop_proposer().await, Err(DriverControlError::NotRunning));
     }
 
     #[tokio::test(start_paused = true)]
@@ -510,7 +514,7 @@ mod tests {
             .await
             .expect("start_proposer must not block while stopping")
             .expect_err("start_proposer must reject while stopping");
-        assert!(start_err.contains("stopping"), "unexpected error: {start_err}");
+        assert_eq!(start_err, DriverControlError::Stopping);
 
         proposer.release.notify_one();
         tokio::time::timeout(Duration::from_secs(2), retry_stop)
@@ -535,8 +539,7 @@ mod tests {
         assert!(
             tokio::time::timeout(Duration::from_millis(30), handle.stop_proposer()).await.is_err()
         );
-        let err = handle.start_proposer().await.unwrap_err();
-        assert!(err.contains("stopping"), "unexpected error: {err}");
+        assert_eq!(handle.start_proposer().await, Err(DriverControlError::Stopping));
 
         // Once the in-flight tx finishes on its own, start_proposer must be able to drain
         // the finished task and start a new run without requiring another stop_proposer.
@@ -568,7 +571,7 @@ mod tests {
             .start_proposer()
             .await
             .expect_err("start_proposer must reject once shutdown has begun");
-        assert!(err.contains("shutting down"), "unexpected error: {err}");
+        assert_eq!(err, DriverControlError::ShuttingDown);
         assert!(!handle.is_running());
     }
 
@@ -592,8 +595,7 @@ mod tests {
         assert!(!stop_one.is_finished(), "first stop_proposer must wait for in-flight tx");
         assert!(!stop_two.is_finished(), "second stop_proposer must share the same drain");
 
-        let start_err = handle.start_proposer().await.unwrap_err();
-        assert!(start_err.contains("stopping"), "unexpected error: {start_err}");
+        assert_eq!(handle.start_proposer().await, Err(DriverControlError::Stopping));
 
         proposer.release.notify_one();
         let (res_one, res_two) = tokio::time::timeout(Duration::from_secs(2), async {
@@ -605,7 +607,7 @@ mod tests {
         res_two.expect("second stop task should not panic").expect("second stop should succeed");
 
         assert!(!handle.is_running());
-        assert!(handle.stop_proposer().await.unwrap_err().contains("not running"));
+        assert_eq!(handle.stop_proposer().await, Err(DriverControlError::NotRunning));
     }
 
     #[tokio::test]
@@ -625,29 +627,22 @@ mod tests {
             .await
             .expect("pipeline panic must cancel global shutdown token");
 
-        // `panic_reason` must already be visible as soon as `global_cancel` fires, before
-        // `stop_proposer` is called, so `ProposerService` cannot race and exit with `Ok(())`.
-        let reason = handle
-            .panic_reason()
-            .expect("panic_reason must be recorded before global_cancel fires");
-        assert!(reason.contains("recovery loop panicked"), "unexpected reason: {reason}");
-        assert!(reason.contains("simulated rollup panic"), "unexpected reason: {reason}");
-
+        let expected_panic = DriverControlError::Panicked(PipelinePanic {
+            source_name: "recovery loop",
+            message: "simulated rollup panic".into(),
+        });
         let stop_err = handle.stop_proposer().await.expect_err("stop must surface panic error");
-        assert!(stop_err.contains("simulated rollup panic"), "unexpected error: {stop_err}");
+        assert_eq!(stop_err, expected_panic);
         assert!(!handle.is_running());
 
-        // Subsequent stop calls also surface the panic rather than reporting "not running".
+        // Subsequent stop calls also surface the panic rather than reporting NotRunning.
         let second_stop_err =
             handle.stop_proposer().await.expect_err("repeat stop must still surface panic");
-        assert!(
-            second_stop_err.contains("simulated rollup panic"),
-            "unexpected error: {second_stop_err}",
-        );
+        assert_eq!(second_stop_err, expected_panic);
 
         let restart_err =
             handle.start_proposer().await.expect_err("cannot restart after pipeline panic");
-        assert!(restart_err.contains("panicked"), "unexpected error: {restart_err}");
+        assert_eq!(restart_err, expected_panic);
     }
 
     #[tokio::test(start_paused = true)]
@@ -721,8 +716,12 @@ mod tests {
             .expect("second stop task should not panic")
             .expect_err("second stop must also return panic error");
 
-        assert!(err_one.contains("simulated mid-flight rollup panic"), "got: {err_one}");
-        assert!(err_two.contains("simulated mid-flight rollup panic"), "got: {err_two}");
+        let expected_panic = DriverControlError::Panicked(PipelinePanic {
+            source_name: "recovery loop",
+            message: "simulated mid-flight rollup panic".into(),
+        });
+        assert_eq!(err_one, expected_panic);
+        assert_eq!(err_two, expected_panic);
         assert!(!handle.is_running());
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
     }

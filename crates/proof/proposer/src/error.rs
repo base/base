@@ -1,7 +1,5 @@
 //! Error types for the proposer.
 
-use std::any::Any;
-
 use base_proof_rpc::RpcError;
 use base_proof_submission::ProofSubmissionError;
 use thiserror::Error;
@@ -45,31 +43,5 @@ impl ProposerError {
             Self::Config(_) => "config",
             Self::Internal(_) => "internal",
         }
-    }
-
-    /// Extracts a human-readable message from a caught panic payload.
-    pub fn panic_payload_message(payload: &(dyn Any + Send)) -> &str {
-        payload
-            .downcast_ref::<&'static str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("unknown panic payload")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn panic_payload_message_handles_str_string_and_unknown_payloads() {
-        let static_str: Box<dyn Any + Send> = Box::new("boom");
-        assert_eq!(ProposerError::panic_payload_message(static_str.as_ref()), "boom");
-
-        let owned: Box<dyn Any + Send> = Box::new(String::from("formatted panic"));
-        assert_eq!(ProposerError::panic_payload_message(owned.as_ref()), "formatted panic");
-
-        let unknown: Box<dyn Any + Send> = Box::new(42_u32);
-        assert_eq!(ProposerError::panic_payload_message(unknown.as_ref()), "unknown panic payload");
     }
 }
