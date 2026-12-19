@@ -170,12 +170,18 @@ sender's nonce `n + 1` before `n`: a validity head continuing a standard run wai
 until the merge has yielded the transaction before it. Only the builder's parking
 snapshot (`best_transactions_with_attributes_and_parking`) bridges standard
 transactions queued right behind a validity run and releases them once that run
-has been yielded, so a predicate-delayed transaction does not keep its descendants
-out of the same block after the builder has evaluated its predicates. Plain
-`best_transactions` snapshots, which forwarding readers use, leave those queued
-runs out: a reader that cannot evaluate validity predicates does not receive
-standard descendants behind an unevaluated validity head. The lanes that straddle
-stores are indexed incrementally
+has been yielded. When those descendants are in the builder's pool, a
+predicate-delayed validity head does not keep them out of the same block after
+the builder has evaluated its predicates. Plain `best_transactions` snapshots,
+which forwarding readers use, leave those queued runs out: a forwarding node
+cannot evaluate validity predicates, so its full reads do not yield the run or
+resend it on every standard resend window. Forwarded standard descendants behind
+an unevaluated validity head therefore wait until canonical state promotes them
+or the head is replaced, so they cannot join the head's block, unless they
+reached the builder another way: direct builder ingress, or an announcement
+queued while they were pending before a cross-store replacement. Such an
+announcement can still forward a transaction once after it is demoted; later
+plain snapshots omit it. The lanes that straddle stores are indexed incrementally
 (`TwoDNoncePool::lanes_ahead_of_state`, `shared_lanes_pending_end`), so building
 the iterator costs those lanes plus each store's own snapshot, not the pool sizes;
 `benches/best_transactions.rs` measures it on a large pool.

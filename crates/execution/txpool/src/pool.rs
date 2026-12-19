@@ -1797,7 +1797,9 @@ where
     /// Standard runs queued behind validity heads are bridged only for the
     /// builder's parking snapshot (`bridge_descendants`), which evaluates each
     /// head's predicates and parks it when they fail. Plain snapshots cannot
-    /// evaluate predicates, so they leave those queued runs out.
+    /// evaluate predicates, so they leave those queued runs out; the forwarding
+    /// reader sees only plain snapshots and does not resend a queued run while
+    /// its validity head waits.
     fn merged_best_transactions(
         &self,
         attributes: BestTransactionsAttributes,
@@ -8796,7 +8798,7 @@ mod tests {
         pool.remove_transactions(vec![validity0]);
         let validity3 = add(&pool, validity_1559(&signer, 3, 1_000)).await;
         assert!(is_queued(&pool, validity3) && is_queued(&pool, standard4));
-        assert_eq!(best_hashes(&pool), vec![unrelated]);
+        assert_eq!(builder_best_hashes(&pool), vec![unrelated]);
     }
 
     /// Forwarding readers take the plain `best_transactions()` snapshot and cannot
