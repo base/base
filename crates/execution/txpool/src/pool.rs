@@ -4229,11 +4229,16 @@ mod tests {
     pub struct FinalizedMockProvider {
         inner: MockProvider,
         finalized: Arc<parking_lot::RwLock<Option<BlockNumHash>>>,
+        block_hash_lookups: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FinalizedMockProvider {
         fn new(inner: MockProvider) -> Self {
-            Self { inner, finalized: Arc::new(parking_lot::RwLock::new(None)) }
+            Self {
+                inner,
+                finalized: Arc::new(parking_lot::RwLock::new(None)),
+                block_hash_lookups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
         }
 
         fn inner(&self) -> &MockProvider {
@@ -4243,10 +4248,15 @@ mod tests {
         fn set_finalized(&self, finalized: BlockNumHash) {
             *self.finalized.write() = Some(finalized);
         }
+
+        fn block_hash_lookups(&self) -> usize {
+            self.block_hash_lookups.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     impl BlockHashReader for FinalizedMockProvider {
         fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+            self.block_hash_lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.block_hash(number)
         }
 
@@ -13175,5 +13185,200 @@ mod tests {
             Some(crate::Tier::Tier2Unmined)
         );
         assert_eq!(pool.validity_readmission.read().horizon_of(&fallback), Some(110));
+    }
+
+    #[test]
+    fn validity_horizon_is_finite_for_timestamp_and_unbounded_transactions() {
+        let now_ms = 10_000;
+        assert_eq!(
+            BaseTransactionPool::<MockProvider, InMemoryBlobStore, BaseEvmConfig>::validity_horizon_at(
+                None,
+                Some(now_ms + 1_000),
+                now_ms,
+                100,
+            ),
+            105
+        );
+        assert_eq!(
+            BaseTransactionPool::<MockProvider, InMemoryBlobStore, BaseEvmConfig>::validity_horizon_at(
+                None,
+                None,
+                now_ms,
+                100,
+            ),
+            100 + DEFAULT_VALIDITY_HORIZON_BLOCKS
+        );
+        assert_eq!(
+            BaseTransactionPool::<MockProvider, InMemoryBlobStore, BaseEvmConfig>::validity_horizon_at(
+                Some(150),
+                Some(now_ms + 1_000),
+                now_ms,
+                100,
+            ),
+            105
+        );
+    }
+
+    #[tokio::test]
+    async fn feed_gap_abandons_live_validity_transaction() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+        assert_eq!(pool.validity_readmission.read().tier_of(&hash), Some(crate::Tier::Abandoned));
+    }
+
+    #[tokio::test]
+    async fn validity_store_resubmission_is_refused() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000)
+            .with_validity_predicates(expiry_predicates());
+        assert_eq!(*resubmission.hash(), hash);
+        let error = pool
+            .add_transaction(TransactionOrigin::External, resubmission)
+            .await
+            .expect_err("a remembered validity hash must be refused");
+        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+        assert_gone(&pool, hash);
+
+        let predicates = expiry_predicates();
+        let unsigned = signed_1559_with_fees(&signer, 0, 1_000, 1_000)
+            .with_validity_predicates(predicates.clone());
+        let wrong_signer = signer();
+        let signature = wrong_signer
+            .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                test_chain_id(),
+                *unsigned.hash(),
+                &predicates,
+            ))
+            .unwrap();
+        let mislabeled = unsigned.with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signature),
+        });
+        let error = pool
+            .add_transaction(TransactionOrigin::External, mislabeled)
+            .await
+            .expect_err("a remembered validity hash requires its sender's signature");
+        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn validity_admission_refuses_when_readmission_budget_is_full() {
+        let (pool, client) = build_integration_pool();
+        {
+            let mut guard = pool.validity_readmission.write();
+            for i in 0..crate::MAX_TIER2_UNMINED as u64 {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
+                guard.insert_tier2_unmined(TxHash::from(bytes), 1_000_000);
+            }
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        let signer = funded_signer(&client);
+        let transaction = validity_1559(&signer, 0, 1_000);
+        let hash = *transaction.hash();
+        let error = pool
+            .add_transaction(TransactionOrigin::External, transaction)
+            .await
+            .expect_err("the non-mined budget is fail-closed");
+        assert!(error.to_string().contains("capacity reached"), "{error:?}");
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn state_diff_commit_tip_delays_pending_demotion() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let tx = validity_1559(&signer, 0, 1_000);
+        let hash = *tx.hash();
+        pool.set_block_info(BlockInfo {
+            last_seen_block_number: 10,
+            last_seen_block_hash: B256::repeat_byte(0x0a),
+            ..pool.block_info()
+        });
+        assert_eq!(
+            pool.add_transaction(TransactionOrigin::External, tx).await.map(|_| hash).unwrap(),
+            hash
+        );
+        let diffs = [AccountStateDiff {
+            address: signer.address(),
+            balance: Some(U256::ZERO),
+            ..Default::default()
+        }];
+        assert_eq!(StateDiffInvalidation::invalidate_from_state_diff(&pool, &diffs, 12), 1);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::PendingMinedRace)
+        );
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 11,
+                parent_hash: B256::repeat_byte(0x0a),
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 22,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 0,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::PendingMinedRace)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_commit_snapshots_live_validity() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::UnverifiedJump)
+        );
+    }
+
+    #[tokio::test]
+    async fn note_deep_commit_tip_does_not_roll_back_or_clear_headers() {
+        let (pool, _) = build_integration_pool();
+        let block_hash = B256::repeat_byte(0x20);
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_mined(B256::repeat_byte(0x01), 20, block_hash);
+            guard.note_commit_header(20, block_hash, B256::ZERO);
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        StateDiffInvalidation::note_deep_commit_tip(&pool, 19, B256::repeat_byte(0x19));
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.tip(), Some(BlockNumHash::new(20, block_hash)));
+        assert!(guard.has_headers());
+    }
+
+    #[tokio::test]
+    async fn settlement_without_candidates_skips_provider_block_hash_lookups() {
+        let (pool, client) = build_finalized_integration_pool();
+        client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_tier2_unmined(B256::repeat_byte(0x05), 1_000);
+            guard.reset_headers_to_tip(Some(BlockNumHash::new(100, B256::repeat_byte(0x64))));
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        pool.settle_validity_finality();
+        assert_eq!(client.block_hash_lookups(), 0);
+        assert_eq!(pool.validity_readmission.read().safe_finalized(), Some(10));
     }
 }
