@@ -1225,24 +1225,24 @@ where
         let sender = transaction.sender();
         let nonce = transaction.nonce();
         let hash = *transaction.hash();
-        if matches!(target, PoolStore::Protocol | PoolStore::Sidecar)
-            && self.validity_readmission_non_empty.load(Ordering::Acquire)
-            && self.validity_readmission.read().contains(&hash)
-        {
-            return Err(PoolError::other(
-                hash,
-                "validity transaction resubmitted without its predicates",
-            ));
-        }
         let found = match target {
-            PoolStore::Protocol => self
-                .validity
-                .pool
-                .read()
-                .lane_transaction(&(sender, U256::ZERO), nonce)
-                .map(|existing| (PoolStore::Validity, existing)),
-            PoolStore::Sidecar => Self::lane_slot(&self.validity.pool.read(), transaction)
-                .map(|existing| (PoolStore::Validity, existing)),
+            PoolStore::Protocol | PoolStore::Sidecar => {
+                let validity = self.validity.pool.read();
+                if self.validity_readmission_non_empty.load(Ordering::Acquire)
+                    && self.validity_readmission.read().contains(&hash)
+                {
+                    return Err(PoolError::other(
+                        hash,
+                        "validity transaction resubmitted without its predicates",
+                    ));
+                }
+                if target == PoolStore::Protocol {
+                    validity.lane_transaction(&(sender, U256::ZERO), nonce)
+                } else {
+                    Self::lane_slot(&validity, transaction)
+                }
+                .map(|existing| (PoolStore::Validity, existing))
+            }
             PoolStore::Validity => {
                 if transaction.is_base_tx_sidecar_transaction() {
                     Self::lane_slot(&self.sidecar.pool.read(), transaction)
