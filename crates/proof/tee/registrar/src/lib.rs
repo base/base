@@ -39,8 +39,8 @@ pub use registration_tasks::{PendingRegistration, RegistrationTaskSet};
 
 mod signer_manager;
 pub use signer_manager::{
-    CacheTxAttempt, CrlGateOutcome, DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS,
-    SignerManager, SignerManagerConfig,
+    CacheTxAttempt, DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, SignerManager,
+    SignerManagerConfig,
 };
 
 mod service;

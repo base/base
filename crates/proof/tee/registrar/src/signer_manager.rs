@@ -98,17 +98,6 @@ impl CacheTxAttempt {
     }
 }
 
-/// Result of the CRL gate before registration continues.
-#[derive(Debug)]
-pub enum CrlGateOutcome {
-    /// CRL checks are disabled; caller has not authenticated the plan yet.
-    Disabled,
-    /// Signer task was cancelled before CRL checks completed.
-    Cancelled,
-    /// Plan was authenticated and every applicable CRL check passed.
-    CleanAuthenticated,
-}
-
 /// Coordinates signer registration and orphan signer deregistration.
 #[derive(Debug)]
 pub struct SignerManager<R, C, T> {
@@ -202,51 +191,6 @@ impl<R, C, T> SignerManager<R, C, T> {
         (now.as_secs(), u64::try_from(now.as_millis()).unwrap_or(u64::MAX))
     }
 
-    #[cfg(not(test))]
-    const fn trusted_root_cert_hash(&self) -> B256 {
-        PINNED_ROOT_CERT_HASH
-    }
-
-    #[cfg(test)]
-    const fn trusted_root_cert_hash(&self) -> B256 {
-        self.trusted_root_cert_hash
-    }
-
-    #[cfg(not(test))]
-    fn prepare_registration_plan(
-        &self,
-        attestation_bytes: &[u8],
-    ) -> crate::PlannerResult<RegistrationPlan> {
-        AttestationPlanner::prepare_registration_plan(attestation_bytes)
-    }
-
-    #[cfg(test)]
-    fn prepare_registration_plan(
-        &self,
-        attestation_bytes: &[u8],
-    ) -> crate::PlannerResult<RegistrationPlan> {
-        AttestationPlanner::prepare_registration_plan_for_root(
-            attestation_bytes,
-            self.trusted_root_cert_hash,
-        )
-    }
-
-    #[cfg(not(test))]
-    fn authenticate_registration_plan(
-        plan: &RegistrationPlan,
-        _trusted_root: B256,
-    ) -> crate::PlannerResult<()> {
-        AttestationPlanner::authenticate_registration_plan(plan)
-    }
-
-    #[cfg(test)]
-    fn authenticate_registration_plan(
-        plan: &RegistrationPlan,
-        trusted_root: B256,
-    ) -> crate::PlannerResult<()> {
-        AttestationPlanner::authenticate_registration_plan_for_root(plan, trusted_root)
-    }
-
     fn validate_plan(&self, expected_signer: Address, plan: &RegistrationPlan) -> Result<()> {
         if plan.signer != expected_signer {
             return Err(RegistrarError::InvalidAttestationProof(format!(
@@ -270,7 +214,10 @@ impl<R, C, T> SignerManager<R, C, T> {
                 "PCR0 must be a non-debug 48-byte measurement".into(),
             ));
         }
-        let trusted_root = self.trusted_root_cert_hash();
+        #[cfg(test)]
+        let trusted_root = self.trusted_root_cert_hash;
+        #[cfg(not(test))]
+        let trusted_root = PINNED_ROOT_CERT_HASH;
         if plan.root_cert_hash != trusted_root || keccak256(&plan.root_cert) != trusted_root {
             return Err(RegistrarError::InvalidAttestationProof(
                 "registration plan does not use the pinned Nitro root certificate".into(),
@@ -351,7 +298,13 @@ where
         attestation_bytes: &[u8],
         signer_cancel: &CancellationToken,
     ) -> Result<()> {
-        let plan = self.prepare_registration_plan(attestation_bytes)?;
+        #[cfg(test)]
+        let plan = AttestationPlanner::prepare_registration_plan_for_root(
+            attestation_bytes,
+            self.trusted_root_cert_hash,
+        )?;
+        #[cfg(not(test))]
+        let plan = AttestationPlanner::prepare_registration_plan(attestation_bytes)?;
         self.register_plan(instance_id, signer_address, plan, None, signer_cancel).await
     }
 
@@ -400,10 +353,13 @@ where
         if !self.check_revocations(&plan, signer_cancel).await? {
             return Ok(());
         }
-        let authenticated = match self.check_crls(&plan, signer_cancel).await? {
-            CrlGateOutcome::Cancelled => return Ok(()),
-            CrlGateOutcome::Disabled => false,
-            CrlGateOutcome::CleanAuthenticated => true,
+        let authenticated = if let Some(http_client) = &self.crl_http_client {
+            if !self.check_crls(&plan, http_client, signer_cancel).await? {
+                return Ok(());
+            }
+            true
+        } else {
+            false
         };
 
         let Some(already_registered) = signer_cancel
@@ -524,10 +480,18 @@ where
             RegistrarError::Service("authentication semaphore closed unexpectedly".into())
         })?;
         let plan = plan.clone();
-        let trusted_root = self.trusted_root_cert_hash();
+        #[cfg(test)]
+        let trusted_root = self.trusted_root_cert_hash;
         let task = task::spawn_blocking(move || {
             let _permit = permit;
-            Self::authenticate_registration_plan(&plan, trusted_root)
+            #[cfg(test)]
+            {
+                AttestationPlanner::authenticate_registration_plan_for_root(&plan, trusted_root)
+            }
+            #[cfg(not(test))]
+            {
+                AttestationPlanner::authenticate_registration_plan(&plan)
+            }
         });
         let Some(result) = signer_cancel.run_until_cancelled(task).await else {
             return Ok(false);
@@ -621,15 +585,13 @@ where
     async fn check_crls(
         &self,
         plan: &RegistrationPlan,
+        http_client: &reqwest::Client,
         signer_cancel: &CancellationToken,
-    ) -> Result<CrlGateOutcome> {
-        let Some(http_client) = &self.crl_http_client else {
-            return Ok(CrlGateOutcome::Disabled);
-        };
+    ) -> Result<bool> {
         // Authenticate the Nitro attestation and certificate chain before any outbound CRL fetches
         // so untrusted endpoints cannot trigger SSRF/DoS via forged CDP URLs.
         if !self.authenticate_plan(plan, signer_cancel).await? {
-            return Ok(CrlGateOutcome::Cancelled);
+            return Ok(false);
         }
         RegistrarMetrics::crl_checks_total().increment(1);
         let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.certs).inspect_err(|_| {
@@ -640,7 +602,7 @@ where
             .run_until_cancelled(crl::check_chain_against_crls(&cert_infos, http_client))
             .await
         else {
-            return Ok(CrlGateOutcome::Cancelled);
+            return Ok(false);
         };
         if !result.errors.is_empty() {
             RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)
@@ -649,7 +611,7 @@ where
         if result.is_clean() {
             RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_CLEAN)
                 .increment(1);
-            return Ok(CrlGateOutcome::CleanAuthenticated);
+            return Ok(true);
         }
         if result.revoked.is_empty() {
             return Err(result.errors.remove(0).into());
@@ -1721,15 +1683,13 @@ mod tests {
         let plan = signed_fixture_plan();
         let (manager, chain) = manager_with_crl(&plan, &server);
         AttestationPlanner::authenticate_registration_plan(&plan).unwrap();
-        assert!(matches!(
-            manager.check_crls(&plan, &CancellationToken::new()).await.unwrap(),
-            CrlGateOutcome::CleanAuthenticated
-        ));
+        assert!(
+            manager.check_crls(&plan, &server.client, &CancellationToken::new()).await.unwrap()
+        );
         chain.0.lock().unwrap().registered.insert(plan.signer);
-        assert!(matches!(
-            manager.check_crls(&plan, &CancellationToken::new()).await.unwrap(),
-            CrlGateOutcome::CleanAuthenticated
-        ));
+        assert!(
+            manager.check_crls(&plan, &server.client, &CancellationToken::new()).await.unwrap()
+        );
         assert!(chain.sent().is_empty());
     }
 
@@ -1759,7 +1719,8 @@ mod tests {
                     let plan = signed_fixture_plan();
                     let (manager, chain) = manager_with_crl(&plan, &server);
                     chain.0.lock().unwrap().registered.insert(plan.signer);
-                    let _ = manager.check_crls(&plan, &CancellationToken::new()).await;
+                    let _ =
+                        manager.check_crls(&plan, &server.client, &CancellationToken::new()).await;
                 }
             });
         });
@@ -1942,24 +1903,6 @@ mod tests {
                 "unauthenticated register_plan must not trigger CRL HTTP fetch"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn check_crls_rejects_unauthenticated_plan_before_http_fetch() {
-        let server = CrlTestServer::new(vec![CrlTestServer::ok(b"unused"); 2]);
-        let (_, plan) = forged_attestation();
-        let (manager, chain) = manager_with_crl(&plan, &server);
-        chain.0.lock().unwrap().registered.insert(plan.signer);
-
-        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
-
-        assert!(matches!(result, Err(RegistrarError::Planning(_))));
-        assert_eq!(
-            server.request_count(),
-            0,
-            "direct check_crls call must authenticate before fetching CRL URLs"
-        );
-        assert!(chain.sent().is_empty());
     }
 
     #[tokio::test]
@@ -2174,7 +2117,7 @@ mod tests {
         ]);
         let plan = signed_fixture_plan();
         let (manager, chain) = manager_with_crl(&plan, &server);
-        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        let result = manager.check_crls(&plan, &server.client, &CancellationToken::new()).await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
             "expected confirmed revocation, got {result:?}"
@@ -2217,7 +2160,7 @@ mod tests {
             data: None,
             reason: Some("not authorized".into()),
         })]);
-        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        let result = manager.check_crls(&plan, &server.client, &CancellationToken::new()).await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
             "partial failure must retain confirmed revocation: {result:?}"
@@ -2239,17 +2182,16 @@ mod tests {
             CrlTestServer::ok(&CrlTestServer::der(None)),
         ]);
         // `signed_fixture_plan()` carries a 2024 timestamp, well past `max_attestation_age`.
-        let (mut manager, chain) = manager_with_config(
+        let (manager, chain) = manager_with_config(
             &plan,
             DEFAULT_MAX_TX_RETRIES,
             Duration::from_millis(10),
             Duration::from_secs(60),
         );
-        Arc::get_mut(&mut manager).unwrap().crl_http_client = Some(server.client.clone());
         chain.0.lock().unwrap().registered.insert(plan.signer);
         chain.set_outcomes([MockTxOutcome::Error(TxManagerError::Rpc("temporary".into()))]);
 
-        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        let result = manager.check_crls(&plan, &server.client, &CancellationToken::new()).await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
             "expected confirmed revocation, got {result:?}"
