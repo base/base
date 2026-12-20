@@ -8,7 +8,8 @@ use base_builder_core::{
     DEFAULT_BREAKER_FAILURES, DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS,
     DEFAULT_DEADLINE_MIN_GAS_LIMIT, DEFAULT_LOOKAHEAD_DEADLINE_MS, DEFAULT_MAX_DROPS_PER_BUILD,
     DEFAULT_MAX_STUCK_WORKERS, DEFAULT_MAX_VALIDITY_PREDICATES,
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, DEFAULT_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
+    DEFAULT_QUEUE_CAPACITY as DEFAULT_LOOKAHEAD_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
     LookaheadConfig, LookaheadMode, RejectionCache, ResourceMeteringConfig,
     SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
 };
@@ -284,7 +285,7 @@ pub struct Args {
     /// Bounded channel capacity of accepted transactions between scout and follower.
     #[arg(
         long = "builder.lookahead-queue-capacity",
-        default_value_t = DEFAULT_QUEUE_CAPACITY,
+        default_value_t = DEFAULT_LOOKAHEAD_QUEUE_CAPACITY,
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub lookahead_queue_capacity: usize,
@@ -349,7 +350,7 @@ impl Default for Args {
             lookahead_stuck_grace_ms: DEFAULT_STUCK_GRACE_MS,
             lookahead_max_stuck_workers: DEFAULT_MAX_STUCK_WORKERS,
             lookahead_max_drops_per_build: DEFAULT_MAX_DROPS_PER_BUILD,
-            lookahead_queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            lookahead_queue_capacity: DEFAULT_LOOKAHEAD_QUEUE_CAPACITY,
             lookahead_breaker_failures: DEFAULT_BREAKER_FAILURES,
             lookahead_breaker_cooloff_builds: DEFAULT_BREAKER_COOLOFF_BUILDS,
             transaction_events: TransactionEventsArgs::default(),
