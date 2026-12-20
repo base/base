@@ -237,20 +237,20 @@ where
             };
 
             let verdict = policy.evaluate(&candidate);
-            if let LookaheadVerdict::Drop(reason) = verdict {
-                if mode.is_enforce() {
+            let pending_would_drop = match verdict {
+                LookaheadVerdict::Drop(reason) if mode.is_enforce() => {
                     candidate.disposition = LookaheadDisposition::Dropped(reason);
                     drop_reason = Some(reason);
                     captured_result = Some(candidate);
                     return CommitChanges::No;
                 }
-                if mode.is_observe() {
-                    would_drop = true;
-                }
-            }
+                LookaheadVerdict::Drop(_) if mode.is_observe() => true,
+                _ => false,
+            };
 
             let commit = commit_condition(res);
             if commit.should_commit() {
+                would_drop = pending_would_drop;
                 candidate.position = Some(next_position);
             }
             captured_result = Some(candidate);
@@ -706,7 +706,7 @@ mod tests {
 
         let config = LookaheadConfig {
             mode: LookaheadMode::Observe,
-            deadline: Duration::from_millis(5),
+            deadline: Duration::from_nanos(1),
             ..LookaheadConfig::default()
         };
         let policy = DeadlinePolicy::from_config(&config);
@@ -736,7 +736,7 @@ mod tests {
 
         let seen = consumer.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
-        assert!(seen[0].interrupted);
+        assert!(!seen[0].interrupted);
         assert_eq!(seen[0].disposition, LookaheadDisposition::Accepted);
     }
 }
