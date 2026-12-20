@@ -29,7 +29,7 @@ use reth_evm::execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx};
 use reth_payload_util::PayloadTransactions;
 use reth_storage_api::StateProvider;
 use reth_tasks::CancelOnDrop;
-use reth_transaction_pool::ValidPoolTransaction;
+use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use reth_trie_common::updates::TrieUpdates;
 use revm::state::EvmState;
 use tracing::{debug, warn};
@@ -498,6 +498,7 @@ where
 pub struct ScoutBlockBuilder<B, P, T>
 where
     P: LookaheadPolicy,
+    T: PoolTransaction,
 {
     adapter: LookaheadBlockBuilder<B, P, Arc<ValidPoolTransaction<T>>>,
     slot: LookaheadCurrentSlot<T>,
@@ -507,6 +508,7 @@ where
 impl<B, P, T> ScoutBlockBuilder<B, P, T>
 where
     P: LookaheadPolicy,
+    T: PoolTransaction,
 {
     /// Creates a new scout block builder with policy/feed wrapping initially inactive (so
     /// pre-execution changes and sequencer transactions bypass the feed and policy).
@@ -583,7 +585,7 @@ where
     <B::Executor as BlockExecutor>::Evm:
         Evm<Inspector: base_execution_lookahead::LookaheadInspectorControl>,
     P: LookaheadPolicy,
-    T: BasePooledTx,
+    T: PoolTransaction + BasePooledTx,
 {
     type Primitives = B::Primitives;
     type Executor = B::Executor;
