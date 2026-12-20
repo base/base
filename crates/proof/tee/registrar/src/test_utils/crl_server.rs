@@ -5,7 +5,7 @@ use std::{
     net::{Shutdown, TcpListener},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -17,6 +17,7 @@ pub struct CrlTestServer {
     /// Client resolving the CRL hostname to this fixture.
     pub client: reqwest::Client,
     port: u16,
+    request_count: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
 }
@@ -29,6 +30,8 @@ impl CrlTestServer {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let task_stop = Arc::clone(&stop);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let task_requests = Arc::clone(&request_count);
         let task = thread::spawn(move || {
             while !task_stop.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -58,6 +61,7 @@ impl CrlTestServer {
                 }) else {
                     continue;
                 };
+                task_requests.fetch_add(1, Ordering::SeqCst);
                 let _ = stream.write_all(&responses[index]);
                 let _ = stream.shutdown(Shutdown::Write);
                 while stream.read(&mut buffer).is_ok_and(|n| n != 0) {}
@@ -72,12 +76,17 @@ impl CrlTestServer {
             .resolve("crl-us-east-1-aws-nitro-enclaves.s3.us-east-1.amazonaws.com", addr)
             .build()
             .unwrap();
-        Self { client, port: addr.port(), stop, task: Some(task) }
+        Self { client, port: addr.port(), request_count, stop, task: Some(task) }
     }
 
     /// URL selecting one response.
     pub fn url(&self, index: usize) -> String {
         format!("http://nitro-enclave.amazonaws.com:{}/{index}", self.port)
+    }
+
+    /// Total number of HTTP requests handled by this server.
+    pub fn request_count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
     }
 
     /// Successful HTTP response with a fixed body length.
