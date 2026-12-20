@@ -12,7 +12,6 @@ use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use reth_payload_util::PayloadTransactions;
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
-use revm::state::EvmState;
 use tracing::{trace, warn};
 
 use crate::ParkablePayloadTransactions;
@@ -412,7 +411,7 @@ mod tests {
             encoded_len,
         );
         Arc::new(ValidPoolTransaction {
-            transaction_id: TransactionId::new(0.into(), transaction.nonce()),
+            transaction_id: TransactionId::new(0.into(), nonce),
             transaction,
             propagate: true,
             timestamp: Instant::now(),

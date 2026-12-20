@@ -232,13 +232,14 @@ impl LookaheadExecutor {
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "unknown panic payload".to_owned()
-    }
+    payload.downcast_ref::<&str>().map_or_else(
+        || {
+            payload
+                .downcast_ref::<String>()
+                .map_or_else(|| "unknown panic payload".to_owned(), Clone::clone)
+        },
+        |s| (*s).to_owned(),
+    )
 }
 
 #[cfg(test)]

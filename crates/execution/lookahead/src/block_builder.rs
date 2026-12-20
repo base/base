@@ -322,7 +322,7 @@ where
     }
 
     /// Returns `true` when dropped candidates have reached the configured per-build cap.
-    pub fn drop_cap_reached(&self) -> bool {
+    pub const fn drop_cap_reached(&self) -> bool {
         self.drops.len() >= self.max_drops_per_build
     }
 
