@@ -858,6 +858,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.nonempty_flag()
     }
 
+    /// Returns the dormant entry count and drain-order length for invariant checks.
+    #[cfg(test)]
+    pub(crate) fn dormancy_lens(&self) -> (usize, usize) {
+        (self.dormancy.len(), self.dormancy.order_len())
+    }
+
     /// Uses `flag` for the shared non-empty dormancy flag.
     #[must_use]
     pub(crate) fn with_dormancy_flag(mut self, flag: Arc<AtomicBool>) -> Self {

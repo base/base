@@ -5,7 +5,8 @@
 //! a step or wall-clock bound instead of blocking standard transactions behind
 //! it. Commit wakes and predicate-index state scans keep running after selection
 //! exhaustion, bounded by the key/mask and root caps plus a soft cumulative per-build
-//! wake-work allowance and a descendant cap. All numeric caps are unbenchmarked
+//! wake-work allowance and a descendant cap. A wake-cap overflow cuts that wake short
+//! without exhausting selection for other candidates. All numeric caps are unbenchmarked
 //! engineering defaults.
 
 use std::{
@@ -23,7 +24,7 @@ pub const MAX_CANDIDATE_POPS: u32 = 65_536;
 /// inside one build's merged iterator.
 pub const MAX_INNER_VALIDITY_SCANS: u32 = 65_536;
 
-/// Unbenchmarked cap on account/slot/mask buckets inspected by one build's
+/// Unbenchmarked cap on watched account/slot/mask buckets inspected by one build's
 /// validity wakeups.
 pub const MAX_KEYS_AND_MASKS_SCANNED: u32 = 65_536;
 
@@ -191,9 +192,10 @@ impl ValidityBudget {
     }
 
     /// Charges `count` lane descendants reconstructed by commit wakes in this
-    /// build. Only the per-build descendant cap stops it.
+    /// build. Only the per-build descendant cap stops it; a cap overflow cuts the
+    /// wake short without exhausting selection.
     pub fn charge_wake_descendants(&self, count: u32) -> bool {
-        self.charge_counter_unchecked(&self.wake_descendants, count, MAX_WAKE_DESCENDANTS)
+        self.charge_counter_below_cap(&self.wake_descendants, count, MAX_WAKE_DESCENDANTS)
     }
 
     /// Charges one candidate pop before the iterator inspects the popped entry.
@@ -206,43 +208,48 @@ impl ValidityBudget {
         self.charge_counter(&self.inner_scans, 1, MAX_INNER_VALIDITY_SCANS)
     }
 
-    /// Charges `count` account/slot/mask buckets inspected by a wakeup.
+    /// Charges `count` watched account/slot/mask buckets inspected by a bounded
+    /// wakeup. Exhausts selection when the cap is exceeded.
     pub fn charge_keys_and_masks(&self, count: u32) -> bool {
         self.charge_counter(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
     }
 
-    /// Charges `count` account/slot/mask buckets inspected by a commit wake that
-    /// keeps running after selection exhaustion. Only the per-build key/mask cap
-    /// stops it.
+    /// Charges `count` watched account/slot/mask buckets inspected by a commit wake
+    /// that keeps running after selection exhaustion. Only the per-build key/mask
+    /// cap stops it; a cap overflow cuts the wake short without exhausting selection.
     pub fn charge_wake_keys_and_masks(&self, count: u32) -> bool {
-        self.charge_counter_unchecked(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
+        self.charge_counter_below_cap(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
     }
 
-    /// Charges `count` woken validity roots.
+    /// Charges `count` woken validity roots. Exhausts selection when the cap is
+    /// exceeded.
     pub fn charge_roots(&self, count: u32) -> bool {
         self.charge_counter(&self.roots_woken, count, MAX_ROOTS_WOKEN)
     }
 
     /// Charges `count` woken validity roots for a commit wake that keeps running
-    /// after selection exhaustion. Only the per-build root cap stops it.
+    /// after selection exhaustion. Only the per-build root cap stops it; a cap
+    /// overflow cuts the wake short without exhausting selection.
     pub fn charge_wake_roots(&self, count: u32) -> bool {
-        self.charge_counter_unchecked(&self.roots_woken, count, MAX_ROOTS_WOKEN)
+        self.charge_counter_below_cap(&self.roots_woken, count, MAX_ROOTS_WOKEN)
     }
 
     fn charge_counter(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
         if self.is_exhausted() {
             return false;
         }
-        self.charge_counter_unchecked(counter, count, cap)
-    }
-
-    fn charge_counter_unchecked(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
-        let previous = counter.fetch_add(count, Ordering::Relaxed);
-        if previous.saturating_add(count) > cap {
+        if !self.charge_counter_below_cap(counter, count, cap) {
             self.exhaust();
             return false;
         }
         true
+    }
+
+    /// Charges `counter` without touching selection exhaustion so a wake cap can
+    /// cut only the current wake short.
+    fn charge_counter_below_cap(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
+        let previous = counter.fetch_add(count, Ordering::Relaxed);
+        previous.saturating_add(count) <= cap
     }
 
     /// Charges one validity transaction parked into this build's predicate index.
@@ -365,11 +372,27 @@ mod tests {
     }
 
     #[test]
-    fn wake_charges_stop_at_their_caps() {
+    fn wake_charges_stop_at_their_caps_without_exhausting_selection() {
         let budget = ValidityBudget::new(Duration::from_secs(60));
         assert!(budget.charge_wake_roots(MAX_ROOTS_WOKEN));
         assert!(!budget.charge_wake_roots(1));
-        assert!(budget.is_exhausted());
+        assert!(
+            !budget.is_exhausted(),
+            "a wake root cap cuts the wake short without exhausting selection"
+        );
+        assert!(budget.charge_candidate_pop());
+
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED));
+        assert!(!budget.charge_wake_keys_and_masks(1));
+        assert!(!budget.is_exhausted());
+        assert!(budget.charge_candidate_pop());
+
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS));
+        assert!(!budget.charge_wake_descendant());
+        assert!(!budget.is_exhausted());
+        assert!(budget.charge_candidate_pop());
     }
 
     #[test]
@@ -426,6 +449,7 @@ mod tests {
         assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS - 1));
         assert!(budget.charge_wake_descendant());
         assert!(!budget.charge_wake_descendant());
-        assert!(budget.is_exhausted());
+        assert!(!budget.is_exhausted());
+        assert!(budget.charge_candidate_pop());
     }
 }

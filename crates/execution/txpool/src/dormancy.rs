@@ -146,6 +146,12 @@ impl Dormancy {
         self.entries.len()
     }
 
+    /// Returns the length of the drain order.
+    #[cfg(test)]
+    pub(crate) fn order_len(&self) -> usize {
+        self.order.len()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

@@ -1230,7 +1230,9 @@ where
     /// accumulated predicate-evaluation duration reaches the configured cutoff; standard
     /// transactions keep executing while validity candidates are deferred to a later
     /// build. Commit wakes and predicate-index state scans continue after exhaustion
-    /// under their per-build wake caps and wake-work allowance.
+    /// under their per-build wake caps and wake-work allowance. The builder index and
+    /// the pool dormancy index use separate wake allowances, and a wake-cap overflow
+    /// cuts only that wake short without exhausting selection.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
     pub fn execute_best_transactions_with_budget<Builder, StateDb>(
         &self,
@@ -1267,6 +1269,10 @@ where
         let missed_wake = dormancy.as_ref().map(|dormancy| dormancy.missed_wake());
         let mut predicate_index =
             ParkedPredicateIndex::new(self.builder_config.predicate_bucket_ordered_threshold);
+        // The builder's parked-predicate index and the pool's dormancy index each
+        // scan commit state; separate wake allowances keep them from consuming
+        // each other's keys/masks or root caps.
+        let predicate_wake_budget = ValidityBudget::new(validity_budget.cutoff());
         let mut predicate_loads = PredicateLoadTracker::default();
         let mut evaluation_counters = ValidityEvaluationCounters::default();
         let mut predicate_eval_duration = None;
@@ -1688,7 +1694,7 @@ where
                             let wake_start = Instant::now();
                             let (effects, complete) = predicate_index.affected_by_state_for_commit(
                                 &result_and_state.state,
-                                validity_budget,
+                                &predicate_wake_budget,
                             );
                             let wake_elapsed = wake_start.elapsed();
                             if complete {

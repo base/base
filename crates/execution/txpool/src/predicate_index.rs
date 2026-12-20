@@ -43,7 +43,8 @@ impl<'a> WakeBudget<'a> {
     }
 
     /// Creates a commit-wake scan that ignores selection exhaustion but still
-    /// enforces the per-build wake caps.
+    /// enforces the per-build wake caps. A cap overflow returns false and cuts
+    /// that wake short without exhausting selection.
     pub const fn for_commit(budget: &'a ValidityBudget) -> Self {
         Self { budget, after_exhaustion: true }
     }
@@ -53,7 +54,7 @@ impl<'a> WakeBudget<'a> {
         !self.after_exhaustion && self.budget.is_exhausted()
     }
 
-    /// Charges `count` account/slot/mask buckets inspected by the scan.
+    /// Charges `count` watched account/slot/mask buckets inspected by the scan.
     pub fn charge_keys_and_masks(self, count: u32) -> bool {
         if self.after_exhaustion {
             self.budget.charge_wake_keys_and_masks(count)
@@ -302,7 +303,7 @@ impl<T> ParkedPredicateIndex<T> {
     ) -> (StateChangeEffects, bool) {
         let mut effects = StateChangeEffects::default();
         for (address, account) in state {
-            if budget.is_exhausted() || !budget.charge_keys_and_masks(1) {
+            if budget.is_exhausted() {
                 return (effects, false);
             }
             let destroyed = account.is_selfdestructed();
@@ -391,7 +392,7 @@ impl<T> ParkedPredicateIndex<T> {
         let budget = WakeBudget::bounded(budget);
         let mut effects = StateChangeEffects::default();
         for (address, transition) in &transitions.transitions {
-            if budget.is_exhausted() || !budget.charge_keys_and_masks(1) {
+            if budget.is_exhausted() {
                 break;
             }
             let old = transition.previous_info.as_ref();
@@ -539,11 +540,11 @@ impl<T> ParkedPredicateIndex<T> {
         }
         if change.storage_destroyed {
             for slot in self.storage_slots.get(&address).into_iter().flatten() {
+                let key = ValidityPredicateKey::Storage(address, *slot);
+                let Some(bucket) = self.blockers.get(&key) else { continue };
                 if !budget.charge_keys_and_masks(1) {
                     return false;
                 }
-                let key = ValidityPredicateKey::Storage(address, *slot);
-                let Some(bucket) = self.blockers.get(&key) else { continue };
                 if !bucket.extend_all_with_budget(&mut effects.affected_transactions, budget) {
                     return false;
                 }
@@ -582,10 +583,10 @@ impl<T> ParkedPredicateIndex<T> {
         new: U256,
         budget: WakeBudget<'_>,
     ) -> bool {
+        let Some(bucket) = self.blockers.get(&key) else { return true };
         if !budget.charge_keys_and_masks(1) {
             return false;
         }
-        let Some(bucket) = self.blockers.get(&key) else { return true };
         if !bucket.extend_affected_with_budget(old, new, &mut effects.affected_transactions, budget)
         {
             return false;
@@ -1050,9 +1051,9 @@ mod tests {
             EvmStorageSlot::new_changed(U256::from(10), U256::from(1), Default::default()),
         );
         let budget = ValidityBudget::new(Duration::from_secs(60));
-        // Account and slot keys plus the overflow group leave one unit for the
+        // The watched slot key and the overflow group leave one unit for the
         // threshold mask, so the threshold mask charge exhausts the budget.
-        assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 3));
+        assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 2));
         let effects = index
             .affected_by_state_with_budget(&EvmState::from_iter([(address, account)]), &budget);
         assert!(effects.affected_transactions.is_empty());
@@ -1101,7 +1102,59 @@ mod tests {
             index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
         assert!(!complete);
         assert!(effects.affected_transactions.is_empty());
-        assert!(budget.is_exhausted());
+        assert!(
+            !budget.is_exhausted(),
+            "a root cap cuts the wake short without exhausting selection"
+        );
+        assert!(budget.charge_candidate_pop());
+    }
+
+    #[test]
+    fn commit_wake_scan_charges_only_watched_keys() {
+        let watched = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(2);
+        index.park(hash, (), balance(watched, ValidityOperator::Equal, 5));
+
+        let mut unrelated = Account::default();
+        unrelated.info.balance = U256::from(9);
+        unrelated.original_info_mut().balance = U256::ZERO;
+        unrelated.info.nonce = 2;
+        unrelated.original_info_mut().nonce = 1;
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 1));
+        let (effects, complete) = index.affected_by_state_for_commit(
+            &EvmState::from_iter([(Address::with_last_byte(2), unrelated)]),
+            &budget,
+        );
+        assert!(complete);
+        assert!(effects.affected_transactions.is_empty());
+        assert!(!budget.is_exhausted());
+        assert!(
+            budget.charge_wake_keys_and_masks(1),
+            "unwatched accounts and fields must not charge keys_and_masks"
+        );
+
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 1));
+        let (effects, complete) =
+            index.affected_by_state_for_commit(&changed_balance(watched, 0, 5), &budget);
+        assert!(complete);
+        assert_eq!(effects.affected_transactions, vec![hash]);
+        assert!(!budget.is_exhausted());
+        assert!(!budget.charge_wake_keys_and_masks(1));
+
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED));
+        let (effects, complete) =
+            index.affected_by_state_for_commit(&changed_balance(watched, 0, 5), &budget);
+        assert!(!complete);
+        assert!(effects.affected_transactions.is_empty());
+        assert!(
+            !budget.is_exhausted(),
+            "a wake key cap overflow cuts the scan short without exhausting selection"
+        );
+        assert!(budget.charge_candidate_pop());
     }
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {

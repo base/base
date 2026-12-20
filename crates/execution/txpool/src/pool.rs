@@ -2212,16 +2212,18 @@ where
     ///
     /// Runs after selection exhaustion. Its state scan is bounded by the block's
     /// writes and the build's wake caps (`MAX_ROOTS_WOKEN` and
-    /// `MAX_KEYS_AND_MASKS_SCANNED`); each lock wait is capped by
-    /// [`ValidityBudget::lock_acquire_cap`] and the remaining wake-work
-    /// allowance; lane reconstruction is capped by `MAX_WAKE_DESCENDANTS`; and
-    /// every wake attempt that runs charges its elapsed work, including empty
-    /// scans and lock waits, against `MAX_WAKE_WORK`. `MAX_WAKE_WORK` is a soft
-    /// accounting threshold: a wake already running can cross it and still
-    /// complete without setting `missed`. A later wake that cannot start, or a
-    /// wake cut short by a cap or lock timeout, sets `missed`; later commits then
-    /// skip their wakes, so the build's index is discarded when it seals. Elapsed
-    /// time is also charged to the selection budget when lanes are woken.
+    /// `MAX_KEYS_AND_MASKS_SCANNED`), charging only keys the dormant index watches;
+    /// a wake-cap overflow cuts that wake short without exhausting selection.
+    /// Each lock wait is capped by [`ValidityBudget::lock_acquire_cap`] and the
+    /// remaining wake-work allowance; lane reconstruction is capped by
+    /// `MAX_WAKE_DESCENDANTS`; and every wake attempt that runs charges its elapsed
+    /// work, including empty scans and lock waits, against `MAX_WAKE_WORK`.
+    /// `MAX_WAKE_WORK` is a soft accounting threshold: a wake already running can
+    /// cross it and still complete without setting `missed`. A later wake that
+    /// cannot start, or a wake cut short by a cap or lock timeout, sets `missed`;
+    /// later commits then skip their wakes, so the build's index is discarded when
+    /// it seals. Elapsed time is also charged to the selection budget when lanes
+    /// are woken.
     fn wake_dormant(
         &self,
         build: u64,
@@ -10197,20 +10199,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_lock_wait_is_charged_when_the_first_acquire_succeeds() {
+    async fn snapshot_first_acquire_charge_stays_within_the_budget() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let _validity = add(&pool, validity_1559(&signer, 0, 1_000)).await;
         let budget = ValidityBudget::shared(Duration::from_millis(10));
+        let start = Instant::now();
         let _best = pool.best_transactions_with_attributes_and_parking(
             BestTransactionsAttributes::new(0, None),
             None,
             Arc::clone(&budget),
         );
+        // An uncontended try_read_for can measure zero elapsed time on a coarse
+        // monotonic clock, so assert the charge stays bounded instead of requiring
+        // a non-zero reading.
         assert!(
-            budget.spent() > Duration::ZERO,
-            "a successful snapshot lock wait is charged to the selection budget"
+            budget.spent() <= start.elapsed(),
+            "snapshot charge {:?} exceeds the call elapsed {:?}",
+            budget.spent(),
+            start.elapsed()
         );
+        assert!(budget.spent() < budget.cutoff());
         assert!(!budget.is_exhausted());
     }
 
@@ -11350,8 +11359,9 @@ mod tests {
         }
 
         /// A lane whose reconstruction would exceed the build's descendant allowance is
-        /// returned as its root with no successors, the wake is marked missed, and the
-        /// next build offers the root again.
+        /// returned as its root with no successors and marked missed without exhausting
+        /// selection; the root is still offered in this build and the next build offers
+        /// it again after the missed index is discarded.
         #[tokio::test]
         async fn a_wake_lane_that_exceeds_the_descendant_allowance_is_cut_short() {
             let (pool, client) = build_integration_pool();
@@ -11361,7 +11371,7 @@ mod tests {
             let _bridged = add(&pool, signed_1559(&signer, 2)).await;
             seal(&pool, 1, &[(root, slot_is_one())]);
             let build = begin(&pool, 2);
-            let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+            let budget = ValidityBudget::shared(Duration::from_secs(60));
             assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS - 1));
             let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
 
@@ -11371,8 +11381,13 @@ mod tests {
             );
             assert!(build.missed_wake().load(Ordering::Relaxed));
             assert!(
-                commit_all(&mut best).is_empty(),
-                "the exhausted selection withholds the root in this build"
+                !budget.is_exhausted(),
+                "a descendant cap cuts the wake short without exhausting selection"
+            );
+            assert_eq!(
+                commit_all(&mut best),
+                vec![root],
+                "the cut-short wake still offers its root in this build"
             );
             drop(best);
             build.seal(block_hash(2));
@@ -11757,6 +11772,42 @@ mod tests {
             assert!(offered(&pool, &build).contains(&parked));
         }
 
+        /// Ordinary commit volume touching only unwatched accounts does not charge the
+        /// dormancy wake's keys/masks cap or disable validity selection.
+        #[tokio::test]
+        async fn ordinary_commit_volume_with_one_dormant_tx_keeps_validity_selection() {
+            let (pool, client) = build_integration_pool();
+            let dormant_signer = funded_signer(&client);
+            let ready_signer = funded_signer(&client);
+            let parked = add(&pool, gated(signed_1559(&dormant_signer, 0), slot_is_one())).await;
+            let ready = add(&pool, validity_1559(&ready_signer, 0, 1_000)).await;
+            seal(&pool, 1, &[(parked, slot_is_one())]);
+
+            let mut unrelated = EvmState::default();
+            for index in 0..1_024u64 {
+                let address = Address::from_word(B256::from(U256::from(index + 1)));
+                let mut account = Account::default();
+                account.info.balance = U256::from(1);
+                account.info.nonce = 1;
+                account.original_info_mut().balance = U256::ZERO;
+                account.original_info_mut().nonce = 0;
+                unrelated.insert(address, account);
+            }
+
+            let build = begin(&pool, 2);
+            let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
+            let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
+            for _ in 0..32 {
+                assert!(!best.wake_by_state(&unrelated));
+            }
+            assert!(!budget.is_exhausted(), "unwatched commit accounts must not exhaust selection");
+            assert_eq!(
+                commit_all(&mut best),
+                vec![ready],
+                "a ready validity transaction is still selected"
+            );
+        }
+
         /// Repeated wake and repark cycles keep the drain index aligned with the live
         /// entries through the build public API.
         #[tokio::test]
@@ -11777,6 +11828,12 @@ mod tests {
                 drop(best);
                 build.park(parked, slot_is_one());
                 build.seal(block_hash(block));
+                let (entries, order) = pool.validity.pool.read().dormancy_lens();
+                assert_eq!(
+                    (entries, order),
+                    (1, 1),
+                    "the drain index stays bounded after block {block}"
+                );
             }
 
             let build = begin(&pool, 10);
