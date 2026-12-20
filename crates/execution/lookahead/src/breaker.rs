@@ -97,8 +97,13 @@ impl LookaheadBreaker {
 
     /// Records a healthy lookahead build, resetting failure count and closing the breaker.
     pub const fn record_success(&mut self) {
-        self.consecutive_failures = 0;
-        self.state = BreakerState::Closed;
+        match self.state {
+            BreakerState::Closed | BreakerState::HalfOpen => {
+                self.consecutive_failures = 0;
+                self.state = BreakerState::Closed;
+            }
+            BreakerState::Open { .. } => {}
+        }
     }
 
     /// Records a worker failure.
