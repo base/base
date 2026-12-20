@@ -65,7 +65,7 @@ use reth_provider::providers::ProviderFactoryBuilder;
 use reth_revm::{database::StateProviderDatabase, db::State};
 use reth_rpc_api::{DebugApiServer, eth::RpcTypes};
 use reth_rpc_server_types::RethRpcModule;
-use reth_storage_api::EvmStateProvider;
+use reth_storage_api::EvmStateProviderBox;
 use reth_tracing::tracing::{debug, info};
 use reth_transaction_pool::{
     EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionPool,
@@ -1076,10 +1076,8 @@ where
                 <Node::Types as NodeTypes>::ChainSpec,
             >,
         > + 'static,
-    DeadlineInspector: for<'a, 'b> InspectorFor<
-            Evm,
-            &'a mut State<StateProviderDatabase<&'b dyn EvmStateProvider>>,
-        >,
+    DeadlineInspector:
+        for<'a> InspectorFor<Evm, &'a mut State<StateProviderDatabase<EvmStateProviderBox>>>,
     Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = TxTy<Node::Types>>>
         + Unpin
         + 'static,
