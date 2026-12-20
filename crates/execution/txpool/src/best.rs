@@ -4,7 +4,7 @@
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{
@@ -342,22 +342,19 @@ where
     /// Filling the validity head can pull any number of heads that wait on a
     /// cross-store predecessor. That is validity work: it is charged to the
     /// build's clock, which is read again every [`WAKE_BATCH`] pulls, and it
-    /// ends without a head once the clock allows no more.
+    /// ends without a head once the clock allows no more. The work is timed
+    /// from the first transaction the store yields, so a drained store, which
+    /// is polled for every standard candidate, costs no clock read.
     fn fill_heads(&mut self) {
         for index in 0..self.sources.len() {
             let validity = index == PoolStore::Validity.index();
             if validity && self.validity_spent() {
                 continue;
             }
-            let budget = self
-                .validity_clock
-                .as_ref()
-                .filter(|_| validity && self.sources[index].head.is_none())
-                .map(|clock| (Instant::now(), clock.remaining()));
+            let mut budget: Option<(Instant, Duration)> = None;
             let mut pulled = 0_usize;
             while self.sources[index].head.is_none() {
                 if let Some((start, remaining)) = budget
-                    && pulled > 0
                     && pulled.is_multiple_of(WAKE_BATCH)
                     && start.elapsed() >= remaining
                 {
@@ -365,6 +362,12 @@ where
                 }
                 let Some(transaction) = self.sources[index].best.next() else { break };
                 pulled += 1;
+                if validity
+                    && budget.is_none()
+                    && let Some(clock) = &self.validity_clock
+                {
+                    budget = Some((Instant::now(), clock.remaining()));
+                }
                 if let Some((lane_id, nonce)) = Self::slot(&transaction) {
                     if self.invalid_lanes.contains(&lane_id) {
                         let kind = Self::predecessor_invalid(nonce);
@@ -381,7 +384,6 @@ where
                 self.sources[index].head = Some(Head { transaction, priority });
             }
             if let Some((start, _)) = budget
-                && pulled > 0
                 && let Some(clock) = &self.validity_clock
             {
                 clock.charge(start.elapsed());
