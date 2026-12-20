@@ -11,8 +11,9 @@ use crate::{
     CreateProofRequestOutcome, CreateProofRequestValidationError, DeleteProofRequestOutcome,
     FailExpiredProofJobs, HeartbeatOutcome, HeartbeatProofJob, JobLockState, ProofJob,
     ProofJobStatus, ProofRequest, ProofRequestListItem, ProofRequestPage, ProofSession,
-    ProofStatus, ProofType, RecordSessionOutcome, RetryOutcome, SessionStatus, SessionType,
-    SubmitProofOutcome, TeeKind, WorkerSessionUpsert, ZkVmKind, canonical_session_id,
+    ProofStatus, ProofType, ProofTypeQueueStats, PruneTerminalProofRequests, RecordSessionOutcome,
+    SessionStatus, SessionType, SubmitProofOutcome, TeeKind, WorkerSessionUpsert, ZkVmKind,
+    canonical_session_id,
 };
 
 /// Repository for proof request database operations
@@ -443,22 +444,26 @@ impl ProofRequestRepo {
         row.as_ref().map(row_to_proof_job).transpose()
     }
 
-    async fn get_proof_job_by_canonical_session_id(
-        &self,
+    async fn lock_proof_job_for_update(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         session_id: &str,
-    ) -> Result<Option<ProofJob>> {
+    ) -> Result<Option<(ProofJob, chrono::DateTime<Utc>)>> {
         let columns = PROOF_JOB_RETURNING_COLUMNS;
         let sql = format!(
             r#"
-            SELECT {columns}
+            SELECT {columns}, NOW() AS database_now
             FROM proof_requests
             WHERE COALESCE(session_id, id::text) = $1
+            FOR UPDATE
             "#
         );
 
-        let row = sqlx::query(&sql).bind(session_id).fetch_optional(&self.pool).await?;
-
-        row.as_ref().map(row_to_proof_job).transpose()
+        let Some(row) = sqlx::query(&sql).bind(session_id).fetch_optional(&mut **tx).await? else {
+            return Ok(None);
+        };
+        let job = row_to_proof_job(&row)?;
+        let now: chrono::DateTime<Utc> = row.get("database_now");
+        Ok(Some((job, now)))
     }
 
     /// Extend the lock for the currently owned worker proof job (`heartbeat`).
@@ -473,57 +478,16 @@ impl ProofRequestRepo {
     pub async fn heartbeat_proof_job(&self, req: HeartbeatProofJob) -> Result<HeartbeatOutcome> {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
-        let columns = PROOF_JOB_RETURNING_COLUMNS;
-        // The proof type is only known from the row, so the cap is picked in SQL. Claimed
-        // rows always carry `api_proof_type`, because the claim query filters on it.
-        let claim_deadline = "claimed_at + (CASE WHEN api_proof_type = $6 THEN $5 ELSE $7 END)\
-            ::double precision * INTERVAL '1 second'";
-        let sql = format!(
-            r#"
-            UPDATE proof_requests
-            SET last_heartbeat_at = CASE
-                    WHEN COALESCE({claim_deadline} > NOW(), TRUE)
-                    THEN NOW()
-                    ELSE last_heartbeat_at
-                END,
-                lock_expires_at = CASE
-                    WHEN COALESCE({claim_deadline} > NOW(), TRUE)
-                    THEN NOW() + ($4)::double precision * INTERVAL '1 second'
-                    ELSE {claim_deadline}
-                END
-            WHERE COALESCE(session_id, id::text) = $1
-              AND job_status = 'CLAIMED'
-              AND lock_id = $2
-              AND worker_id = $3
-              AND lock_expires_at > NOW()
-            RETURNING {columns},
-                COALESCE({claim_deadline} > NOW(), TRUE) AS within_claim_age
-            "#
-        );
-
-        let row = sqlx::query(&sql)
-            .bind(&session_id)
-            .bind(req.lock_id)
-            .bind(&req.worker_id)
-            .bind(i64::from(req.lock_duration_seconds))
-            .bind(i64::from(req.max_tee_claim_age_seconds))
-            .bind(ApiProofType::Tee)
-            .bind(i64::from(req.max_zk_claim_age_seconds))
-            .fetch_optional(&self.pool)
-            .await?;
-
-        if let Some(row) = row {
-            let job = row_to_proof_job(&row)?;
-            return Ok(if row.try_get("within_claim_age")? {
-                HeartbeatOutcome::Updated(job)
-            } else {
-                HeartbeatOutcome::ClaimAgeExceeded(job)
-            });
-        }
-
-        let Some(job) = self.get_proof_job_by_canonical_session_id(&session_id).await? else {
+        let mut tx = self.pool.begin().await?;
+        let Some((job, now)) = Self::lock_proof_job_for_update(&mut tx, &session_id).await? else {
             return Ok(HeartbeatOutcome::NotFound);
         };
+
+        let max_claim_age_seconds = match job.api_proof_type {
+            ApiProofType::Tee => req.max_tee_claim_age_seconds,
+            ApiProofType::Compressed | ApiProofType::SnarkPlonk => req.max_zk_claim_age_seconds,
+        };
+        let max_claim_age = TimeDelta::seconds(i64::from(max_claim_age_seconds));
 
         match ClaimAuth::classify(
             JobLockState {
@@ -534,33 +498,66 @@ impl ProofRequestRepo {
             },
             req.lock_id,
             &req.worker_id,
-            Utc::now(),
+            now,
         ) {
-            ClaimAuth::Authorized => Ok(HeartbeatOutcome::Unknown(job)),
-            ClaimAuth::Terminal => Ok(HeartbeatOutcome::Terminal(job)),
-            ClaimAuth::NotClaimed => Ok(HeartbeatOutcome::NotClaimed(job)),
-            ClaimAuth::StaleLock => Ok(HeartbeatOutcome::StaleLock(job)),
+            ClaimAuth::Authorized => {}
+            ClaimAuth::Terminal => return Ok(HeartbeatOutcome::Terminal(job)),
+            ClaimAuth::NotClaimed => return Ok(HeartbeatOutcome::NotClaimed(job)),
+            ClaimAuth::StaleLock => return Ok(HeartbeatOutcome::StaleLock(job)),
             // A lease that ended at exactly `claimed_at` plus the maximum age ended at the age
             // bound: a heartbeat set it there, or the first lease was as long as the bound.
             // Any other lapsed lease was ended by a missed heartbeat.
             ClaimAuth::Expired => {
-                let max_claim_age_seconds = match job.api_proof_type {
-                    ApiProofType::Tee => req.max_tee_claim_age_seconds,
-                    ApiProofType::Compressed | ApiProofType::SnarkPlonk => {
-                        req.max_zk_claim_age_seconds
-                    }
-                };
-                let max_claim_age = TimeDelta::seconds(i64::from(max_claim_age_seconds));
                 let ended_by_age = job.claimed_at.zip(job.lock_expires_at).is_some_and(
                     |(claimed_at, expires_at)| expires_at == claimed_at + max_claim_age,
                 );
-                if ended_by_age {
-                    Ok(HeartbeatOutcome::ClaimAgeAlreadyExceeded(job))
+                return Ok(if ended_by_age {
+                    HeartbeatOutcome::ClaimAgeAlreadyExceeded(job)
                 } else {
-                    Ok(HeartbeatOutcome::Expired(job))
-                }
+                    HeartbeatOutcome::Expired(job)
+                });
             }
         }
+
+        let columns = PROOF_JOB_RETURNING_COLUMNS;
+        let claim_deadline = job.claimed_at.map(|claimed_at| claimed_at + max_claim_age);
+        let within_claim_age = claim_deadline.is_none_or(|deadline| deadline > now);
+
+        let row = if within_claim_age {
+            let sql = format!(
+                r#"
+                UPDATE proof_requests
+                SET last_heartbeat_at = NOW(),
+                    lock_expires_at = NOW() + ($2)::double precision * INTERVAL '1 second'
+                WHERE id = $1
+                RETURNING {columns}
+                "#
+            );
+            sqlx::query(&sql)
+                .bind(job.id)
+                .bind(i64::from(req.lock_duration_seconds))
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            let sql = format!(
+                r#"
+                UPDATE proof_requests
+                SET lock_expires_at = $2
+                WHERE id = $1
+                RETURNING {columns}
+                "#
+            );
+            sqlx::query(&sql).bind(job.id).bind(claim_deadline).fetch_one(&mut *tx).await?
+        };
+
+        let updated = row_to_proof_job(&row)?;
+        tx.commit().await?;
+
+        Ok(if within_claim_age {
+            HeartbeatOutcome::Updated(updated)
+        } else {
+            HeartbeatOutcome::ClaimAgeExceeded(updated)
+        })
     }
 
     /// Abandon the currently owned proof job, requeueing it while attempts remain.
@@ -576,21 +573,9 @@ impl ProofRequestRepo {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
         let mut tx = self.pool.begin().await?;
-        let columns = PROOF_JOB_RETURNING_COLUMNS;
-        let sql = format!(
-            r#"
-            SELECT {columns}, NOW() AS database_now
-            FROM proof_requests
-            WHERE COALESCE(session_id, id::text) = $1
-            FOR UPDATE
-            "#
-        );
-        let row = sqlx::query(&sql).bind(&session_id).fetch_optional(&mut *tx).await?;
-        let Some(row) = row else {
+        let Some((job, now)) = Self::lock_proof_job_for_update(&mut tx, &session_id).await? else {
             return Ok(AbandonProofOutcome::NotFound);
         };
-        let job = row_to_proof_job(&row)?;
-        let now: chrono::DateTime<Utc> = row.get("database_now");
 
         match ClaimAuth::classify(
             JobLockState {
@@ -625,6 +610,7 @@ impl ProofRequestRepo {
             .await?;
         }
 
+        let columns = PROOF_JOB_RETURNING_COLUMNS;
         let sql = format!(
             r#"
             UPDATE proof_requests
@@ -668,9 +654,9 @@ impl ProofRequestRepo {
     ) -> Result<SubmitProofOutcome> {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
-
-        // Read first to classify ownership state and detect idempotent retries.
-        let Some(existing) = self.get_proof_job_by_canonical_session_id(&session_id).await? else {
+        let mut tx = self.pool.begin().await?;
+        let Some((existing, now)) = Self::lock_proof_job_for_update(&mut tx, &session_id).await?
+        else {
             return Ok(SubmitProofOutcome::NotFound);
         };
 
@@ -692,19 +678,23 @@ impl ProofRequestRepo {
                 SubmitProofOutcome::ResultConflict { job: existing }
             });
         }
-        if matches!(existing.job_status, ProofJobStatus::Succeeded | ProofJobStatus::Failed) {
-            return Ok(SubmitProofOutcome::Terminal(existing));
-        }
-        if existing.job_status != ProofJobStatus::Claimed {
-            return Ok(SubmitProofOutcome::NotClaimed(existing));
-        }
-        if existing.lock_id != Some(req.lock_id)
-            || existing.worker_id.as_deref() != Some(req.worker_id.as_str())
-        {
-            return Ok(SubmitProofOutcome::StaleLock(existing));
-        }
-        if existing.lock_expires_at.is_none_or(|expires_at| expires_at <= Utc::now()) {
-            return Ok(SubmitProofOutcome::Expired(existing));
+
+        match ClaimAuth::classify(
+            JobLockState {
+                status: existing.job_status,
+                lock_id: existing.lock_id,
+                worker_id: existing.worker_id.as_deref(),
+                lock_expires_at: existing.lock_expires_at,
+            },
+            req.lock_id,
+            &req.worker_id,
+            now,
+        ) {
+            ClaimAuth::Authorized => {}
+            ClaimAuth::Terminal => return Ok(SubmitProofOutcome::Terminal(existing)),
+            ClaimAuth::NotClaimed => return Ok(SubmitProofOutcome::NotClaimed(existing)),
+            ClaimAuth::StaleLock => return Ok(SubmitProofOutcome::StaleLock(existing)),
+            ClaimAuth::Expired => return Ok(SubmitProofOutcome::Expired(existing)),
         }
 
         if let Err(reason) = existing.validate_submitted_result(&req.result) {
@@ -720,78 +710,52 @@ impl ProofRequestRepo {
 
         let (stark_receipt, snark_receipt) = compatibility_receipts_for_result(&req.result);
         let submitted_lock_id = req.lock_id.to_string();
+
+        sqlx::query(
+            r#"
+            UPDATE proof_sessions
+            SET status = 'COMPLETED', completed_at = NOW()
+            WHERE proof_request_id = $1 AND status IN ('SUBMITTING', 'RUNNING')
+            "#,
+        )
+        .bind(existing.id)
+        .execute(&mut *tx)
+        .await?;
+
         let columns = PROOF_JOB_RETURNING_COLUMNS;
         let sql = format!(
             r#"
             UPDATE proof_requests
             SET job_status = 'SUCCEEDED',
                 status = 'SUCCEEDED',
-                result_payload = $4,
-                submitted_by_worker_id = $3,
-                submitted_lock_id = $5,
-                stark_receipt = COALESCE($6, stark_receipt),
-                snark_receipt = COALESCE($7, snark_receipt),
-                tee_signer = $8,
+                result_payload = $3,
+                submitted_by_worker_id = $2,
+                submitted_lock_id = $4,
+                stark_receipt = COALESCE($5, stark_receipt),
+                snark_receipt = COALESCE($6, snark_receipt),
+                tee_signer = $7,
                 error_message = NULL,
                 completed_at = NOW()
-            WHERE COALESCE(session_id, id::text) = $1
-              AND job_status = 'CLAIMED'
-              AND lock_id = $2
-              AND worker_id = $3
-              AND lock_expires_at > NOW()
+            WHERE id = $1
             RETURNING {columns}
             "#
         );
 
         let row = sqlx::query(&sql)
-            .bind(&session_id)
-            .bind(req.lock_id)
+            .bind(existing.id)
             .bind(&req.worker_id)
             .bind(&result_payload)
             .bind(&submitted_lock_id)
             .bind(&stark_receipt)
             .bind(&snark_receipt)
             .bind(&tee_signer)
-            .fetch_optional(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
 
-        if let Some(row) = row {
-            return row_to_proof_job(&row).map(SubmitProofOutcome::Completed);
-        }
+        let completed = row_to_proof_job(&row)?;
+        tx.commit().await?;
 
-        let Some(job) = self.get_proof_job_by_canonical_session_id(&session_id).await? else {
-            return Ok(SubmitProofOutcome::NotFound);
-        };
-
-        // Re-check idempotency after a concurrent submit wins the row lock.
-        if job.job_status == ProofJobStatus::Succeeded
-            && job.lock_id == Some(req.lock_id)
-            && job.worker_id.as_deref() == Some(req.worker_id.as_str())
-        {
-            if let Err(reason) = job.validate_submitted_result(&req.result) {
-                return Ok(SubmitProofOutcome::ResultMismatch { job, reason });
-            }
-
-            return Ok(if job.result_payload.as_ref() == Some(&result_payload) {
-                SubmitProofOutcome::AlreadyCompleted(job)
-            } else {
-                SubmitProofOutcome::ResultConflict { job }
-            });
-        }
-        if matches!(job.job_status, ProofJobStatus::Succeeded | ProofJobStatus::Failed) {
-            return Ok(SubmitProofOutcome::Terminal(job));
-        }
-        if job.job_status != ProofJobStatus::Claimed {
-            return Ok(SubmitProofOutcome::NotClaimed(job));
-        }
-        if job.lock_id != Some(req.lock_id) || job.worker_id.as_deref() != Some(&req.worker_id) {
-            return Ok(SubmitProofOutcome::StaleLock(job));
-        }
-        if job.lock_expires_at.is_none_or(|expires_at| expires_at <= Utc::now()) {
-            return Ok(SubmitProofOutcome::Expired(job));
-        }
-
-        Ok(SubmitProofOutcome::Unknown(job))
+        Ok(SubmitProofOutcome::Completed(completed))
     }
 
     /// Terminally fail expired worker jobs with `attempt >= max_attempts`.
@@ -799,6 +763,7 @@ impl ProofRequestRepo {
         &self,
         req: FailExpiredProofJobs<'_>,
     ) -> Result<Vec<ProofJob>> {
+        let mut tx = self.pool.begin().await?;
         let columns = PROOF_JOB_RETURNING_COLUMNS;
         let sql = format!(
             r#"
@@ -811,7 +776,7 @@ impl ProofRequestRepo {
                 SELECT id
                 FROM proof_requests
                 WHERE job_status = 'CLAIMED'
-                  AND lock_expires_at < NOW()
+                  AND lock_expires_at <= NOW()
                   AND attempt >= $1
                 ORDER BY lock_expires_at ASC, start_block_number ASC, created_at ASC, id ASC
                 LIMIT $3
@@ -825,142 +790,132 @@ impl ProofRequestRepo {
             .bind(i64::from(req.max_attempts))
             .bind(req.error_message)
             .bind(i64::from(req.batch_size))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
 
-        rows.iter().map(row_to_proof_job).collect()
-    }
-
-    /// Retry a stuck PENDING request if under the retry limit, otherwise fail it permanently.
-    ///
-    /// If `retry_count < max_retries`: atomically resets to CREATED, increments `retry_count`,
-    /// and resets the worker job lifecycle so the request can be claimed again.
-    /// If `retry_count >= max_retries`: transitions to FAILED.
-    pub async fn retry_or_fail_stuck_request(
-        &self,
-        id: Uuid,
-        max_retries: i32,
-        error_message: &str,
-    ) -> Result<RetryOutcome> {
-        let mut tx = self.pool.begin().await?;
-
-        let maybe_row = sqlx::query(
-            r#"
-            SELECT retry_count, status, job_status, lock_expires_at,
-                   start_block_number, number_of_blocks_to_prove,
-                   sequence_window, proof_type, prover_address, l1_head
-            FROM proof_requests
-            WHERE id = $1
-            FOR UPDATE
-            "#,
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let Some(row) = maybe_row else {
-            tx.rollback().await?;
-            return Ok(RetryOutcome::Skipped);
-        };
-
-        let status: ProofStatus = row.try_get("status")?;
-        let job_status: ProofJobStatus = row.try_get("job_status")?;
-        let lock_expires_at: Option<chrono::DateTime<Utc>> = row.get("lock_expires_at");
-        let is_pending = status == ProofStatus::Pending;
-        let is_migration_parked_running = status == ProofStatus::Running
-            && job_status == ProofJobStatus::Claimed
-            && lock_expires_at.is_none();
-
-        if !is_pending && !is_migration_parked_running {
-            tx.rollback().await?;
-            return Ok(RetryOutcome::Skipped);
-        }
-
-        let retry_count: i32 = row.get("retry_count");
-
-        // Fail any active sessions before resetting so the retried run cannot collide with
-        // `idx_proof_sessions_request_type_active_unique`. No-op on the normal reaper path,
-        // since `get_stuck_requests` already excludes requests that have an active session.
-        sqlx::query(
-            r#"
-            UPDATE proof_sessions
-            SET status = $1,
-                error_message = COALESCE(error_message, $2),
-                completed_at = NOW()
-            WHERE proof_request_id = $3 AND status IN ($4, $5)
-            "#,
-        )
-        .bind(SessionStatus::Failed)
-        .bind("cleared during stuck-request retry")
-        .bind(id)
-        .bind(SessionStatus::Submitting)
-        .bind(SessionStatus::Running)
-        .execute(&mut *tx)
-        .await?;
-
-        if retry_count >= max_retries {
-            let columns = PROOF_JOB_RETURNING_COLUMNS;
-            let sql = format!(
+        let jobs: Vec<ProofJob> = rows.iter().map(row_to_proof_job).collect::<Result<_>>()?;
+        if !jobs.is_empty() {
+            let ids: Vec<Uuid> = jobs.iter().map(|job| job.id).collect();
+            sqlx::query(
                 r#"
-                UPDATE proof_requests
-                SET status = $1,
-                    job_status = 'FAILED',
-                    error_message = $2,
-                    completed_at = NOW(),
-                    worker_id = NULL,
-                    lock_id = NULL,
-                    lock_expires_at = NULL,
-                    claimed_at = NULL,
-                    last_heartbeat_at = NULL
-                WHERE id = $3
-                RETURNING {columns}
+                UPDATE proof_sessions
+                SET status = 'FAILED',
+                    error_message = COALESCE(error_message, $2),
+                    completed_at = NOW()
+                WHERE proof_request_id = ANY($1)
+                  AND status IN ('SUBMITTING', 'RUNNING')
                 "#,
-            );
-
-            let row = sqlx::query(&sql)
-                .bind(ProofStatus::Failed)
-                .bind(format!(
-                    "{error_message} (max retries exceeded after {retry_count} attempts)"
-                ))
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-            let job = row_to_proof_job(&row)?;
-
-            tx.commit().await?;
-            return Ok(RetryOutcome::PermanentlyFailed(Box::new(job)));
+            )
+            .bind(&ids)
+            .bind(req.error_message)
+            .execute(&mut *tx)
+            .await?;
         }
-
-        sqlx::query(
-            r#"
-            UPDATE proof_requests
-            SET status = $1,
-                job_status = 'PENDING',
-                retry_count = retry_count + 1,
-                error_message = NULL,
-                stark_receipt = NULL,
-                snark_receipt = NULL,
-                result_payload = NULL,
-                tee_signer = NULL,
-                submitted_by_worker_id = NULL,
-                submitted_lock_id = NULL,
-                completed_at = NULL,
-                worker_id = NULL,
-                lock_id = NULL,
-                lock_expires_at = NULL,
-                claimed_at = NULL,
-                last_heartbeat_at = NULL,
-                attempt = 0
-            WHERE id = $2
-            "#,
-        )
-        .bind(ProofStatus::Created)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
 
         tx.commit().await?;
-        Ok(RetryOutcome::Retried)
+        Ok(jobs)
+    }
+
+    /// Delete a bounded batch of terminal proof requests older than `retention_seconds`.
+    ///
+    /// Uses `FOR UPDATE SKIP LOCKED` so concurrent workers and requesters are never
+    /// blocked. Legacy `proof_request_outbox` rows are deleted first, and
+    /// `proof_sessions` rows cascade via their foreign key.
+    pub async fn prune_terminal_proof_requests(
+        &self,
+        req: PruneTerminalProofRequests,
+    ) -> Result<u64> {
+        if req.batch_size == 0 {
+            return Ok(0);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id
+            FROM proof_requests
+            WHERE status IN ('SUCCEEDED', 'FAILED')
+              AND job_status IN ('SUCCEEDED', 'FAILED')
+              AND COALESCE(completed_at, updated_at)
+                  < NOW() - ($1)::double precision * INTERVAL '1 second'
+            ORDER BY COALESCE(completed_at, updated_at) ASC, id ASC
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .bind(i64::try_from(req.retention_seconds).unwrap_or(i64::MAX))
+        .bind(i64::from(req.batch_size))
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        sqlx::query("DELETE FROM proof_request_outbox WHERE proof_request_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM proof_requests WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Return per-proof-type counts and oldest queued age for active worker jobs.
+    pub async fn get_worker_queue_stats(&self) -> Result<Vec<ProofTypeQueueStats>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                COALESCE(
+                    api_proof_type,
+                    CASE proof_type
+                        WHEN 'op_succinct_sp1_cluster_snark_plonk' THEN 'snark_plonk'
+                        ELSE 'compressed'
+                    END
+                ) AS api_proof_type,
+                COUNT(*) FILTER (WHERE job_status = 'PENDING')::bigint AS pending_count,
+                COUNT(*) FILTER (
+                    WHERE job_status = 'CLAIMED' AND lock_expires_at > NOW()
+                )::bigint AS active_claimed_count,
+                COUNT(*) FILTER (
+                    WHERE job_status = 'CLAIMED' AND lock_expires_at <= NOW()
+                )::bigint AS expired_claimed_count,
+                EXTRACT(
+                    EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE job_status = 'PENDING'))
+                )::double precision AS oldest_pending_age_seconds
+            FROM proof_requests
+            WHERE job_status IN ('PENDING', 'CLAIMED')
+            GROUP BY 1
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter()
+            .map(|row| {
+                let api_proof_type: ApiProofType = row.try_get("api_proof_type")?;
+                let pending_count = row.try_get::<i64, _>("pending_count")?.max(0) as u64;
+                let active_claimed_count =
+                    row.try_get::<i64, _>("active_claimed_count")?.max(0) as u64;
+                let expired_claimed_count =
+                    row.try_get::<i64, _>("expired_claimed_count")?.max(0) as u64;
+                let oldest_pending_age_seconds = row
+                    .try_get::<Option<f64>, _>("oldest_pending_age_seconds")?
+                    .map(|seconds| seconds.max(0.0));
+                Ok(ProofTypeQueueStats {
+                    api_proof_type,
+                    pending_count,
+                    active_claimed_count,
+                    expired_claimed_count,
+                    oldest_pending_age_seconds,
+                })
+            })
+            .collect()
     }
 
     // ========== Proof Session Methods ==========
@@ -1033,14 +988,12 @@ impl ProofRequestRepo {
         let session_id = canonical_session_id(&req.session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
 
-        // Captured before the `FOR UPDATE` read, which can block under contention,
-        // so the expiry comparison can't drift past `lock_expires_at` while waiting.
-        let now = Utc::now();
         let mut tx = self.pool.begin().await?;
 
         let claim = sqlx::query(
             r#"
-            SELECT id, job_status, lock_id, worker_id, lock_expires_at, error_message
+            SELECT id, job_status, lock_id, worker_id, lock_expires_at, error_message,
+                   NOW() AS database_now
             FROM proof_requests
             WHERE COALESCE(session_id, id::text) = $1
             FOR UPDATE
@@ -1061,6 +1014,7 @@ impl ProofRequestRepo {
         let lock_id: Option<Uuid> = claim.get("lock_id");
         let worker_id: Option<String> = claim.get("worker_id");
         let lock_expires_at: Option<chrono::DateTime<Utc>> = claim.get("lock_expires_at");
+        let now: chrono::DateTime<Utc> = claim.get("database_now");
 
         match ClaimAuth::classify(
             JobLockState {
@@ -1179,49 +1133,6 @@ impl ProofRequestRepo {
         Ok(RecordSessionOutcome::Recorded(session))
     }
 
-    /// Get proof requests that are stuck in PENDING without a running session,
-    /// or migration-parked RUNNING requests that were never claimed by a worker.
-    /// PENDING requests are likely orphaned due to crashes before session creation.
-    /// Only checks for active (RUNNING) sessions so that retried requests
-    /// with old COMPLETED/FAILED sessions are still detected as stuck.
-    pub async fn get_stuck_requests(&self, stuck_timeout_mins: i32) -> Result<Vec<ProofRequest>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                pr.id, COALESCE(pr.session_id, pr.id::text) AS session_id,
-                pr.request_payload, pr.api_proof_type, pr.zk_vm,
-                pr.tee_kind, pr.zk_backend, pr.start_block_number, pr.number_of_blocks_to_prove,
-                pr.sequence_window, pr.proof_type, pr.stark_receipt, pr.snark_receipt,
-                pr.result_payload, pr.submitted_by_worker_id, pr.submitted_lock_id,
-                pr.status, pr.error_message, pr.prover_address, pr.l1_head,
-                pr.created_at, pr.updated_at, pr.completed_at, pr.retry_count
-            FROM proof_requests pr
-            WHERE pr.updated_at < NOW() - INTERVAL '1 minute' * $1
-              AND (
-                  (
-                      pr.status = 'PENDING'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM proof_sessions ps
-                          WHERE ps.proof_request_id = pr.id
-                            AND ps.status IN ('SUBMITTING', 'RUNNING')
-                      )
-                  )
-                  OR (
-                      pr.status = 'RUNNING'
-                      AND pr.job_status = 'CLAIMED'
-                      AND pr.lock_expires_at IS NULL
-                  )
-              )
-            ORDER BY pr.created_at ASC
-            "#,
-        )
-        .bind(stuck_timeout_mins)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.iter().map(row_to_proof_request).collect()
-    }
-
     /// List proof requests with offset-based pagination and return total count.
     ///
     /// An empty status filter returns all proof requests.
@@ -1230,6 +1141,11 @@ impl ProofRequestRepo {
         status_filter: &[ProofStatus],
         page: ProofRequestPage,
     ) -> Result<(Vec<ProofRequestListItem>, u64)> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+
         let (rows, count) = if status_filter.is_empty() {
             let rows = sqlx::query_as::<_, ProofRequestListItem>(
                 r#"
@@ -1265,12 +1181,14 @@ impl ProofRequestRepo {
             )
             .bind(page.limit())
             .bind(page.offset())
-            .fetch_all(&self.pool);
+            .fetch_all(&mut *tx)
+            .await?;
 
             let count = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM proof_requests")
-                .fetch_one(&self.pool);
+                .fetch_one(&mut *tx)
+                .await?;
 
-            futures::try_join!(rows, count)?
+            (rows, count)
         } else {
             let rows = sqlx::query_as::<_, ProofRequestListItem>(
                 r#"
@@ -1308,17 +1226,20 @@ impl ProofRequestRepo {
             .bind(status_filter)
             .bind(page.limit())
             .bind(page.offset())
-            .fetch_all(&self.pool);
+            .fetch_all(&mut *tx)
+            .await?;
 
             let count = sqlx::query_as::<_, (i64,)>(
                 "SELECT COUNT(*) FROM proof_requests WHERE status::text = ANY($1::text[])",
             )
             .bind(status_filter)
-            .fetch_one(&self.pool);
+            .fetch_one(&mut *tx)
+            .await?;
 
-            futures::try_join!(rows, count)?
+            (rows, count)
         };
 
+        tx.commit().await?;
         Ok((rows, count.0.max(0) as u64))
     }
 }
@@ -1554,7 +1475,7 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                   AND tee_kind = ANY($5::text[])
                   AND (
                       job_status = 'PENDING'
-                      OR (job_status = 'CLAIMED' AND lock_expires_at < NOW() AND attempt < $6)
+                      OR (job_status = 'CLAIMED' AND lock_expires_at <= NOW() AND attempt < $6)
                   )
                   AND (
                       last_failed_worker_id IS DISTINCT FROM $1
@@ -1590,7 +1511,7 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                   AND COALESCE(zk_backend, 'cluster') = ANY($6::text[])
                   AND (
                       job_status = 'PENDING'
-                      OR (job_status = 'CLAIMED' AND lock_expires_at < NOW() AND attempt < $7)
+                      OR (job_status = 'CLAIMED' AND lock_expires_at <= NOW() AND attempt < $7)
                   )
                   AND (
                       last_failed_worker_id IS DISTINCT FROM $1

@@ -40,17 +40,6 @@ pub use base_prover_service_protocol::{
     TeeKind, ZkVm as ZkVmKind,
 };
 
-/// Outcome of attempting to retry or fail a stuck proof request.
-#[derive(Debug, Clone)]
-pub enum RetryOutcome {
-    /// Request was reset to CREATED with incremented `retry_count`.
-    Retried,
-    /// Request was permanently marked FAILED (max retries exceeded).
-    PermanentlyFailed(Box<ProofJob>),
-    /// Request was no longer in PENDING state (already claimed or transitioned).
-    Skipped,
-}
-
 /// Outcome of creating or replaying a proof request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateProofRequestOutcome {
@@ -863,8 +852,9 @@ pub enum RecordSessionOutcome {
 
 /// Result of checking a worker's fencing token against a claimed job's lock.
 ///
-/// Shared by `heartbeat_proof_job` and `record_worker_proof_session` so both
-/// authorize worker writes against identical lock rules.
+/// Shared by `heartbeat_proof_job`, `abandon_proof_job`, `complete_claimed_proof_job`,
+/// and `record_worker_proof_session` so all worker fencing writes authorize against
+/// identical lock rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimAuth {
     /// The requesting worker holds the active lock; the write may proceed.
@@ -916,6 +906,30 @@ pub struct FailExpiredProofJobs<'a> {
     pub batch_size: u32,
     /// Error message stored on newly failed jobs.
     pub error_message: &'a str,
+}
+
+/// Parameters for pruning terminal proof requests past their retention window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneTerminalProofRequests {
+    /// Delete terminal rows whose completion timestamp is older than this age in seconds.
+    pub retention_seconds: u64,
+    /// Maximum number of terminal rows to delete in this batch.
+    pub batch_size: u32,
+}
+
+/// Per-proof-type queue health snapshot for active worker jobs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProofTypeQueueStats {
+    /// Protocol-level proof type.
+    pub api_proof_type: ApiProofType,
+    /// Number of jobs currently queued (`PENDING`).
+    pub pending_count: u64,
+    /// Number of jobs currently actively claimed (`CLAIMED` with unexpired lease).
+    pub active_claimed_count: u64,
+    /// Number of jobs whose lease has expired (`CLAIMED` with `lock_expires_at <= NOW()`).
+    pub expired_claimed_count: u64,
+    /// Age in seconds of the oldest queued (`PENDING`) job, if any.
+    pub oldest_pending_age_seconds: Option<f64>,
 }
 
 #[cfg(test)]

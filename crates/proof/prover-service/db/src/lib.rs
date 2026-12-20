@@ -13,8 +13,9 @@ pub use models::{
     CreateProofRequestOutcome, CreateProofRequestValidationError, DeleteProofRequestOutcome,
     DerivedProofRequestFields, FailExpiredProofJobs, HeartbeatOutcome, HeartbeatProofJob,
     JobLockState, ProofJob, ProofJobStatus, ProofRequest, ProofRequestListItem, ProofRequestPage,
-    ProofSession, ProofStatus, ProofType, RecordSessionOutcome, RetryOutcome, SessionStatus,
-    SessionType, SubmitProofOutcome, TeeKind, WorkerSessionUpsert, ZkVmKind, canonical_session_id,
+    ProofSession, ProofStatus, ProofType, ProofTypeQueueStats, PruneTerminalProofRequests,
+    RecordSessionOutcome, SessionStatus, SessionType, SubmitProofOutcome, TeeKind,
+    WorkerSessionUpsert, ZkVmKind, canonical_session_id,
 };
 
 mod repo;

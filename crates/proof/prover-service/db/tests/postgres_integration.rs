@@ -22,8 +22,8 @@ use base_prover_service_db::{
     CompleteClaimedProofJob, CreateProofRequest, CreateProofRequestError,
     CreateProofRequestOutcome, DeleteProofRequestOutcome, FailExpiredProofJobs, HeartbeatOutcome,
     HeartbeatProofJob, ProofJob, ProofJobStatus, ProofRequestPage, ProofRequestRepo, ProofStatus,
-    ProofType, RecordSessionOutcome, RetryOutcome, SessionStatus, SessionType, SubmitProofOutcome,
-    TeeKind, WorkerSessionUpsert, ZkVmKind,
+    ProofType, PruneTerminalProofRequests, RecordSessionOutcome, SessionStatus, SessionType,
+    SubmitProofOutcome, TeeKind, WorkerSessionUpsert, ZkVmKind,
 };
 use base_prover_service_protocol::{
     PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequest as ProtocolProofRequest,
@@ -421,203 +421,6 @@ async fn test_get_sessions_for_request() {
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0].session_type, SessionType::Stark);
     assert_eq!(sessions[1].session_type, SessionType::Snark);
-}
-
-// ============================================================
-// Retry logic tests
-// ============================================================
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_retry_or_fail_stuck_request_retries() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let id = enqueue(&repo, compressed_request()).await;
-    set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
-    sqlx::query(
-        r#"
-        UPDATE proof_requests
-        SET stark_receipt = $1,
-            snark_receipt = $2,
-            result_payload = $3,
-            submitted_by_worker_id = $4,
-            submitted_lock_id = $5,
-            completed_at = NOW()
-        WHERE id = $6
-        "#,
-    )
-    .bind(vec![0x01u8, 0x02u8])
-    .bind(vec![0x03u8, 0x04u8])
-    .bind(serde_json::json!({"proof_type": "compressed"}))
-    .bind("stale-worker")
-    .bind("stale-lock")
-    .bind(id)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck in PENDING").await.unwrap();
-    assert!(matches!(outcome, RetryOutcome::Retried));
-
-    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
-    assert_eq!(req.status, ProofStatus::Created);
-    assert_eq!(req.retry_count, 1);
-    assert!(req.error_message.is_none());
-    assert!(req.stark_receipt.is_none());
-    assert!(req.snark_receipt.is_none());
-    assert!(req.result_payload.is_none());
-    assert!(req.submitted_by_worker_id.is_none());
-    assert!(req.submitted_lock_id.is_none());
-    assert!(req.completed_at.is_none());
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_retry_or_fail_stuck_request_retries_tee_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let id = enqueue(&repo, tee_request()).await;
-    set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
-
-    let stuck_requests = repo.get_stuck_requests(-1).await.unwrap();
-    assert!(
-        stuck_requests.iter().any(|request| request.id == id),
-        "TEE requests should enter generic worker stuck detection"
-    );
-
-    let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck in PENDING").await.unwrap();
-    assert!(matches!(outcome, RetryOutcome::Retried));
-
-    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
-    assert_eq!(req.status, ProofStatus::Created);
-    assert_eq!(req.retry_count, 1);
-    assert!(req.proof_type.is_none());
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_retry_or_fail_stuck_request_exhausted() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let id = enqueue(&repo, compressed_request()).await;
-
-    // Retry 3 times: each cycle is claim → retry (resets to CREATED) → claim again
-    for i in 0..3 {
-        set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
-        let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck").await.unwrap();
-        assert!(matches!(outcome, RetryOutcome::Retried), "retry {i} should succeed");
-    }
-
-    // retry_count is now 3, claim once more
-    set_request_state(&pool, id, ProofStatus::Pending, ProofJobStatus::Pending).await;
-
-    // This time should permanently fail (retry_count >= max_retries)
-    let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck").await.unwrap();
-    let RetryOutcome::PermanentlyFailed(job) = outcome else {
-        panic!("expected permanent failure outcome");
-    };
-    assert_eq!(job.id, id);
-    assert_eq!(job.job_status, ProofJobStatus::Failed);
-    assert!(job.completed_at.is_some());
-
-    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
-    assert_eq!(req.status, ProofStatus::Failed);
-    assert!(req.error_message.as_deref().unwrap().contains("max retries exceeded"));
-    assert!(req.completed_at.is_some());
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_retry_or_fail_stuck_request_wrong_state() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let (id, _backend_id) = setup_running_request(&pool, &repo).await;
-
-    // Request is RUNNING, not PENDING — should be skipped
-    let outcome = repo.retry_or_fail_stuck_request(id, 3, "stuck").await.unwrap();
-    assert!(matches!(outcome, RetryOutcome::Skipped));
-
-    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
-    assert_eq!(req.status, ProofStatus::Running); // unchanged
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_get_stuck_requests_includes_migration_parked_running_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let (id, _backend_id) = setup_running_request(&pool, &repo).await;
-    sqlx::query(
-        "UPDATE proof_requests SET job_status = 'CLAIMED', lock_expires_at = NULL WHERE id = $1",
-    )
-    .bind(id)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let stuck_requests = repo.get_stuck_requests(-1).await.unwrap();
-
-    assert!(
-        stuck_requests.iter().any(|request| request.id == id),
-        "migration-parked RUNNING request should be recovered by stuck detection"
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
-async fn test_retry_or_fail_stuck_request_requeues_migration_parked_running_request() {
-    let pool = test_pool().await;
-    let repo = test_repo(pool.clone());
-
-    let (id, backend_id) = setup_running_request(&pool, &repo).await;
-    sqlx::query(
-        "UPDATE proof_requests SET job_status = 'CLAIMED', lock_expires_at = NULL WHERE id = $1",
-    )
-    .bind(id)
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    let outcome =
-        repo.retry_or_fail_stuck_request(id, 3, "migration-parked RUNNING request").await.unwrap();
-
-    assert!(matches!(outcome, RetryOutcome::Retried));
-
-    let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
-    assert_eq!(req.status, ProofStatus::Created);
-    assert_eq!(req.retry_count, 1);
-    assert!(req.error_message.is_none());
-    assert!(req.completed_at.is_none());
-
-    let (job_status, lock_expires_at, attempt): (
-        ProofJobStatus,
-        Option<chrono::DateTime<chrono::Utc>>,
-        i32,
-    ) = sqlx::query_as(
-        "SELECT job_status, lock_expires_at, attempt FROM proof_requests WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-
-    assert_eq!(job_status, ProofJobStatus::Pending);
-    assert!(lock_expires_at.is_none());
-    assert_eq!(attempt, 0);
-
-    let session_status: SessionStatus =
-        sqlx::query_scalar("SELECT status FROM proof_sessions WHERE backend_session_id = $1")
-            .bind(backend_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-    assert_eq!(session_status, SessionStatus::Failed);
 }
 
 // ============================================================
@@ -2705,4 +2508,200 @@ async fn test_abandon_cooldown_applies_to_expired_lease_reclaim() {
         .expect("another worker should reclaim the expired lease");
     assert_eq!(reclaimed.id, id);
     assert_eq!(reclaimed.attempt, 3);
+}
+
+// ============================================================
+// Session closing, TTL pruning, and queue stats tests
+// ============================================================
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_complete_claimed_proof_job_closes_active_sessions() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_id = unique_worker("complete-closes-sessions");
+
+    drain_claimable_compressed_jobs(&repo).await;
+    let id = enqueue(&repo, compressed_request()).await;
+    let claimed = repo
+        .claim_next_proof_job(compressed_claim(&worker_id, 5))
+        .await
+        .unwrap()
+        .expect("should claim newly enqueued job");
+    assert_eq!(claimed.id, id);
+
+    let backend_session_id = format!("sp1-{}", Uuid::new_v4());
+    insert_running_session(&pool, id, SessionType::Stark, &backend_session_id).await;
+
+    let outcome = repo
+        .complete_claimed_proof_job(CompleteClaimedProofJob {
+            session_id: claimed.session_id,
+            lock_id: claimed.lock_id.unwrap(),
+            worker_id,
+            result: compressed_result(vec![0xaa, 0xbb]),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SubmitProofOutcome::Completed(_)));
+
+    let sessions = repo.get_sessions_for_request(id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].status, SessionStatus::Completed);
+    assert!(sessions[0].completed_at.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_fail_expired_proof_jobs_closes_active_sessions() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_id = unique_worker("reap-closes-sessions");
+
+    drain_claimable_compressed_jobs(&repo).await;
+    let id = enqueue(&repo, compressed_request()).await;
+    let claimed = repo
+        .claim_next_proof_job(compressed_claim(&worker_id, 1))
+        .await
+        .unwrap()
+        .expect("should claim newly enqueued job");
+    assert_eq!(claimed.id, id);
+
+    let backend_session_id = format!("sp1-{}", Uuid::new_v4());
+    insert_running_session(&pool, id, SessionType::Stark, &backend_session_id).await;
+    expire_lock(&pool, id).await;
+
+    let failed = repo
+        .fail_expired_proof_jobs(FailExpiredProofJobs {
+            max_attempts: 1,
+            batch_size: 100,
+            error_message: "Worker claim expired after exhausting 1 attempts",
+        })
+        .await
+        .unwrap();
+    assert!(failed.iter().any(|job| job.id == id));
+
+    let sessions = repo.get_sessions_for_request(id).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].status, SessionStatus::Failed);
+    assert!(sessions[0].completed_at.is_some());
+    assert_eq!(
+        sessions[0].error_message.as_deref(),
+        Some("Worker claim expired after exhausting 1 attempts")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_prune_terminal_proof_requests_respects_ttl_batch_and_cascades() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let old_succeeded = enqueue(&repo, compressed_request()).await;
+    let old_failed = enqueue(&repo, compressed_request()).await;
+    let fresh_failed = enqueue(&repo, compressed_request()).await;
+    let pending_old = enqueue(&repo, compressed_request()).await;
+
+    // Seed an active session and legacy outbox row on old_succeeded to verify cascade + cleanup.
+    insert_running_session(&pool, old_succeeded, SessionType::Stark, &format!("s-{old_succeeded}"))
+        .await;
+    sqlx::query(
+        "INSERT INTO proof_request_outbox (proof_request_id, request_params) VALUES ($1, '{}'::jsonb)",
+    )
+    .bind(old_succeeded)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'SUCCEEDED', job_status = 'SUCCEEDED', \
+         completed_at = NOW() - INTERVAL '40 days' WHERE id = $1",
+    )
+    .bind(old_succeeded)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'FAILED', job_status = 'FAILED', \
+         completed_at = NOW() - INTERVAL '35 days' WHERE id = $1",
+    )
+    .bind(old_failed)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'FAILED', job_status = 'FAILED', \
+         completed_at = NOW() - INTERVAL '1 day' WHERE id = $1",
+    )
+    .bind(fresh_failed)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE proof_requests SET created_at = NOW() - INTERVAL '40 days' WHERE id = $1")
+        .bind(pending_old)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Batch size of 1 deletes only the oldest eligible terminal row first.
+    let first_deleted = repo
+        .prune_terminal_proof_requests(PruneTerminalProofRequests {
+            retention_seconds: 30 * 24 * 60 * 60,
+            batch_size: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_deleted, 1);
+
+    // Drain any remaining old terminal rows.
+    let second_deleted = repo
+        .prune_terminal_proof_requests(PruneTerminalProofRequests {
+            retention_seconds: 30 * 24 * 60 * 60,
+            batch_size: 100,
+        })
+        .await
+        .unwrap();
+    assert!(second_deleted >= 1);
+
+    assert!(repo.get_by_session_id(&old_succeeded.to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&old_failed.to_string()).await.unwrap().is_none());
+    assert!(repo.get_sessions_for_request(old_succeeded).await.unwrap().is_empty());
+    assert!(repo.get_by_session_id(&fresh_failed.to_string()).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&pending_old.to_string()).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_get_worker_queue_stats_counts_active_and_expired_jobs() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let worker_id = unique_worker("queue-stats");
+
+    drain_claimable_tee_jobs(&repo).await;
+    let active_id = enqueue(&repo, tee_request()).await;
+    let expired_id = enqueue(&repo, tee_request()).await;
+    let pending_id = enqueue(&repo, tee_request()).await;
+
+    let active_claim = repo
+        .claim_next_proof_job(tee_claim(&worker_id, 5))
+        .await
+        .unwrap()
+        .expect("should claim first TEE job");
+    let expired_claim = repo
+        .claim_next_proof_job(tee_claim(&worker_id, 5))
+        .await
+        .unwrap()
+        .expect("should claim second TEE job");
+    assert!([active_id, expired_id, pending_id].contains(&active_claim.id));
+    assert!([active_id, expired_id, pending_id].contains(&expired_claim.id));
+    expire_lock(&pool, expired_claim.id).await;
+
+    let stats = repo.get_worker_queue_stats().await.unwrap();
+    let tee_stats = stats
+        .iter()
+        .find(|entry| entry.api_proof_type == ApiProofType::Tee)
+        .expect("TEE queue stats should be present");
+    assert!(tee_stats.pending_count >= 1);
+    assert!(tee_stats.active_claimed_count >= 1);
+    assert!(tee_stats.expired_claimed_count >= 1);
+    assert!(tee_stats.oldest_pending_age_seconds.is_some());
 }
