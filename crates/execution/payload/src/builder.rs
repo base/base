@@ -527,7 +527,9 @@ where
         let scout_slot = Arc::clone(&slot);
         let stop_token_for_check = stop_token.clone();
         let scout_config = lookahead_config.clone();
-        let scout_drop_cap_flag = Arc::new(AtomicBool::new(false));
+        let scout_drop_cap_flag = Arc::new(AtomicBool::new(
+            scout_config.mode.is_enforce() && scout_config.max_drops_per_build == 0,
+        ));
 
         let worker =
             match runtime.try_spawn(move || -> Result<LookaheadScoutOutput, LookaheadScoutError> {
@@ -706,9 +708,15 @@ where
         let stitched = handle.finish_and_stitch(follower.stats(), gas_divergence, &ctx.cancel);
         info.unpayable_validity_txs = stitched.unpayable_validity_txs;
         info.permanently_rejected_txs = stitched.permanently_rejected_txs;
+        let mut enforce_evictions_added = false;
         if lookahead_config.mode.is_enforce() {
-            info.permanently_rejected_txs.extend(stitched.drops.iter().map(|drop| drop.tx_hash));
+            if !stitched.drops.is_empty() {
+                enforce_evictions_added = true;
+                info.permanently_rejected_txs
+                    .extend(stitched.drops.iter().map(|drop| drop.tx_hash));
+            }
             if let Some(stuck_tx) = stitched.stuck_tx {
+                enforce_evictions_added = true;
                 info.permanently_rejected_txs.push(stuck_tx);
             }
         }
@@ -719,7 +727,7 @@ where
         apply_post_selection_evictions(
             &ctx,
             &mut info,
-            !stitched.strict_prefix,
+            !stitched.strict_prefix || enforce_evictions_added,
             |hashes| {
                 let _ = pool.remove_transactions(hashes);
             },

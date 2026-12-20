@@ -374,6 +374,7 @@ impl LookaheadBuildHandle {
                         nonce_too_low_txs: output.nonce_too_low_txs,
                         dormancy: output.dormancy,
                         drops: output.drops,
+                        stuck_tx: None,
                         strict_prefix: false,
                     }
                 }
