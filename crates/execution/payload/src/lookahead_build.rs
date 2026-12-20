@@ -718,6 +718,7 @@ mod tests {
                     scout_duration: Duration::from_millis(5),
                 })
             })
+            .ok()
             .expect("spawn scout");
 
         let mut handle = LookaheadBuildHandle::new(
