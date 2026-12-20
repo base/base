@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
     ops::{Bound, Range},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::BlockNumHash;
@@ -24,11 +24,14 @@ use reth_transaction_pool::{
     identifier::{SenderId, TransactionId},
     pool::{AddedTransactionState, QueuedReason},
 };
-use revm::{database::TransitionState, state::EvmState};
+use revm::{
+    database::{BundleState, TransitionState},
+    state::EvmState,
+};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityClock,
+    ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -41,6 +44,11 @@ pub(crate) type LaneId = (Address, U256);
 /// block, and a validation spanning more than this many is left with an unknown
 /// balance and rejected; the sender can resubmit.
 pub(crate) const RECENT_BALANCE_BATCHES: usize = 8;
+
+/// Validity transactions woken, or pulled from the validity store, between
+/// two reads of the build's validity clock. A loop over validity transactions
+/// overruns the clock by at most one batch of them.
+pub(crate) const WAKE_BATCH: usize = 64;
 
 /// Where a lane's cursor stands relative to canonical state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2378,13 +2386,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// owns the dormancy index until it seals or is abandoned. `None` while
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
-    /// writes and the block's height then wake what they may satisfy.
-    /// Otherwise it is discarded.
+    /// writes and the block's height then wake what they may satisfy, for as
+    /// long as `clock` allows, and the wakes are charged to it. What they
+    /// leave dormant is settled when the build seals. Otherwise the index is
+    /// discarded.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
+        clock: &ValidityClock,
     ) -> Option<u64> {
         if self.dormancy.owner.is_some() {
             return None;
@@ -2392,10 +2403,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
             Some(transitions) => {
-                let mut woken = self.dormancy.released_by(block_number);
-                woken.extend(self.dormancy.affected_by_transitions(transitions));
-                for hash in woken {
-                    self.wake(hash);
+                let start = Instant::now();
+                let mut satisfied = self.dormancy.released_by(block_number);
+                satisfied.extend(self.dormancy.affected_by_transitions(transitions));
+                if !satisfied.is_empty() {
+                    self.wake_within(&satisfied, start, clock.remaining());
+                    clock.charge(start.elapsed());
                 }
             }
             None => self.discard_dormancy(),
@@ -2409,16 +2422,31 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// Ends build `build`, which sealed `block_hash`: the block becomes the
     /// tip, and each of `parked` that is still pooled with the predicate it
     /// failed, as a nonce-free transaction or the root of a lane anchored at
-    /// canonical state, becomes dormant. What the build carried is discarded
-    /// first when the index lost its tip mid-build. Ignored unless `build`
-    /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    /// canonical state, becomes dormant. What the build carried is settled
+    /// first: every entry the block's net writes, `written`, or its height
+    /// may satisfy is woken, whether or not the build woke it at the time,
+    /// so each entry left failed its predicate on the new tip. The carried
+    /// entries are discarded instead when the index lost its tip mid-build.
+    /// Ignored unless `build` owns the index.
+    pub(crate) fn seal_build(
+        &mut self,
+        build: u64,
+        block_hash: B256,
+        written: &BundleState,
+        parked: BuildParks,
+    ) {
         if self.dormancy.owner != Some(build) {
             return;
         }
         self.dormancy.owner = None;
         if self.dormancy.tip.is_none() {
             self.discard_dormancy();
+        } else if !self.dormancy.is_empty() {
+            let mut satisfied = self.dormancy.released_by(self.dormancy.height);
+            satisfied.extend(self.dormancy.affected_by_bundle(written));
+            for hash in satisfied {
+                self.wake(hash);
+            }
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
@@ -2496,17 +2524,39 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.affected_by_state(state)
     }
 
-    /// Wakes `hashes`, which a commit of build `build` may satisfy, returning
-    /// those that were dormant. Wakes nothing unless `build` owns the index.
+    /// Wakes `hashes`, which a commit of build `build` may satisfy, until
+    /// `budget` has passed since `start`, returning those that were dormant.
+    /// Wakes nothing unless `build` owns the index.
     pub(crate) fn wake_for_commit(
         &mut self,
         build: u64,
         hashes: &[TxHash],
+        start: Instant,
+        budget: Duration,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        hashes.iter().filter_map(|hash| self.wake(*hash)).collect()
+        self.wake_within(hashes, start, budget)
+    }
+
+    /// Wakes `hashes` a batch at a time until `budget` has passed since
+    /// `start`, returning those that were dormant. The first batch always
+    /// runs. The rest stay dormant until a later wake or the build's seal.
+    fn wake_within(
+        &mut self,
+        hashes: &[TxHash],
+        start: Instant,
+        budget: Duration,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        let mut woken = Vec::new();
+        for batch in hashes.chunks(WAKE_BATCH) {
+            woken.extend(batch.iter().filter_map(|hash| self.wake(*hash)));
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        woken
     }
 
     /// The rest of the pending run `root` heads in `lane_id`, or `None` when

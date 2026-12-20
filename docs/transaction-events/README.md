@@ -348,7 +348,9 @@ the build had already spent its time budget for evaluating validity
 predicates. Parking is the most frequent builder decision and almost never
 precedes an inclusion, so it is only counted, in
 `base_builder_validity_predicate_evaluations_total` under
-`outcome="not_satisfied"` and `outcome="budget_exhausted"`. A validity
+`outcome="not_satisfied"` and `outcome="budget_exhausted"`. Once a build has
+spent that budget the pool offers it no more validity transactions, so the
+ones left in the pool are neither journaled nor counted. A validity
 transaction with no builder decision event may therefore have been parked,
 skipped or never reached in a build; the journal does not tell those apart.
 `BUILDER_EXPIRED` is the terminal discard for builder-side
