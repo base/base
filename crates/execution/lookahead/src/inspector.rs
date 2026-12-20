@@ -229,7 +229,7 @@ mod tests {
     fn halts_long_running_program_past_deadline() {
         let db = setup_db(&INFINITE_LOOP);
         let mut inspector = DeadlineInspector::new(64);
-        inspector.arm(LookaheadLimits::with_deadline(Duration::from_millis(5), true));
+        inspector.arm_at(Instant::now() - Duration::from_millis(1));
 
         let mut evm = Context::mainnet().with_db(db).build_mainnet_with_inspector(&mut inspector);
         let result = evm.inspect_one_tx(tx_env(10_000_000)).expect("evm executes");
