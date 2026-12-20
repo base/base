@@ -5,7 +5,10 @@
 //! drive the parallel state-root task. Direct mode remains untouched when lookahead is disabled.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -202,6 +205,8 @@ pub struct LookaheadStitchOutcome {
     pub dormancy: Option<DormancyBuild>,
     /// Policy drops recorded by the scout (retained even on strict prefix as timing evidence).
     pub drops: Vec<LookaheadDrop>,
+    /// In-flight transaction executing when the scout exceeded the stuck timeout, if any.
+    pub stuck_tx: Option<TxHash>,
     /// Whether the build committed fewer transactions than the scout accepted or diverged.
     pub strict_prefix: bool,
 }
@@ -298,8 +303,18 @@ impl LookaheadBuildHandle {
                 for _ in 0..output.would_drops {
                     metrics.record_would_drop();
                 }
+                let configured_deadline = self
+                    .runtime
+                    .config()
+                    .is_deadline_enabled()
+                    .then_some(self.runtime.config().deadline);
                 for drop in &output.drops {
                     metrics.record_drop(drop.reason);
+                    if let Some(deadline) = configured_deadline
+                        && drop.evm_duration > deadline
+                    {
+                        metrics.record_overshoot(drop.evm_duration.saturating_sub(deadline));
+                    }
                 }
                 if output.drop_cap_reached {
                     metrics.record_truncated(LookaheadTruncationCause::DropCap);
@@ -400,7 +415,7 @@ impl LookaheadBuildHandle {
                 self.runtime.mark_stuck(&self.worker);
                 self.runtime.cancel_probe();
                 metrics.record_truncated(LookaheadTruncationCause::Stuck);
-                LookaheadStitchOutcome { strict_prefix: true, ..Default::default() }
+                LookaheadStitchOutcome { stuck_tx, strict_prefix: true, ..Default::default() }
             }
         }
     }
@@ -428,6 +443,7 @@ where
 {
     inner: LookaheadCandidates<I>,
     slot: LookaheadCurrentSlot<I::Pooled>,
+    drop_cap_flag: Option<Arc<AtomicBool>>,
 }
 
 impl<I> SlotRecordingTransactions<I>
@@ -436,7 +452,15 @@ where
 {
     /// Creates a new adapter recording yielded candidates into `slot`.
     pub const fn new(inner: I, slot: LookaheadCurrentSlot<I::Pooled>) -> Self {
-        Self { inner: LookaheadCandidates::new(inner), slot }
+        Self { inner: LookaheadCandidates::new(inner), slot, drop_cap_flag: None }
+    }
+
+    /// Attaches a flag checked before yielding each candidate so enforce-mode builds stop cleanly
+    /// once `max_drops_per_build` is reached.
+    #[must_use]
+    pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.drop_cap_flag = Some(flag);
+        self
     }
 
     /// Unwraps the inner candidate source.
@@ -452,6 +476,10 @@ where
     type Transaction = Arc<ValidPoolTransaction<I::Pooled>>;
 
     fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
+        if self.drop_cap_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return None;
+        }
         let tx = self.inner.next(ctx)?;
         *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&tx));
         Some(tx)
@@ -502,6 +530,8 @@ where
     adapter: LookaheadBlockBuilder<B, P, Arc<ValidPoolTransaction<T>>>,
     slot: LookaheadCurrentSlot<T>,
     feed_active: bool,
+    drop_cap_flag: Option<Arc<AtomicBool>>,
+    enforce_mode: bool,
 }
 
 impl<B, P, T> ScoutBlockBuilder<B, P, T>
@@ -523,7 +553,16 @@ where
             adapter: LookaheadBlockBuilder::new(inner, policy, consumers, feed, progress, config),
             slot,
             feed_active: false,
+            drop_cap_flag: None,
+            enforce_mode: config.mode.is_enforce(),
         }
+    }
+
+    /// Attaches a shared flag raised when enforce mode reaches `max_drops_per_build`.
+    #[must_use]
+    pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.drop_cap_flag = Some(flag);
+        self
     }
 
     /// Attaches a cooperative stop token checked when the bounded feed is full.
@@ -614,7 +653,14 @@ where
             da_bytes: pooled.transaction.estimated_da_size(),
         };
 
-        match self.adapter.execute_candidate(tx, meta, Some(pooled), f)? {
+        let outcome = self.adapter.execute_candidate(tx, meta, Some(pooled), f)?;
+        if self.enforce_mode
+            && self.adapter.drop_cap_reached()
+            && let Some(flag) = &self.drop_cap_flag
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        match outcome {
             base_execution_lookahead::LookaheadExecOutcome::Committed(gas_output) => {
                 Ok(Some(gas_output))
             }
@@ -742,7 +788,246 @@ mod tests {
         assert!(stitched.permanently_rejected_txs.is_empty());
         assert!(stitched.unpayable_validity_txs.is_empty());
         assert!(stitched.nonce_too_low_txs.is_empty());
+
         assert!(stitched.dormancy.is_none());
         assert!(!runtime.is_breaker_open());
+    }
+
+    #[test]
+    fn runtime_returns_no_worker_when_stuck_cap_reached() {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_millis(50),
+            max_stuck_workers: 1,
+            ..LookaheadConfig::default()
+        };
+        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+
+        let first = runtime
+            .try_spawn(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok::<LookaheadScoutOutput, LookaheadScoutError>(LookaheadScoutOutput {
+                    drops: vec![],
+                    would_drops: 0,
+                    accepted_count: 0,
+                    cumulative_gas_used: 0,
+                    cumulative_da_bytes: 0,
+                    drop_cap_reached: false,
+                    permanently_rejected_txs: vec![],
+                    unpayable_validity_txs: vec![],
+                    nonce_too_low_txs: vec![],
+                    dormancy: None,
+                    cancelled: false,
+                    scout_duration: Duration::from_millis(1),
+                })
+            })
+            .expect("spawn first worker");
+        started_rx.recv().expect("worker started");
+        assert!(runtime.mark_stuck(&first));
+        assert_eq!(runtime.stuck_workers(), 1);
+
+        // With max_stuck_workers = 1, the pool has one reserve slot; filling both exhausts it.
+        let (release2_tx, release2_rx) = crossbeam_channel::bounded::<()>(0);
+        let (started2_tx, started2_rx) = crossbeam_channel::bounded::<()>(1);
+        let second = runtime
+            .try_spawn(move || {
+                let _ = started2_tx.send(());
+                let _ = release2_rx.recv();
+                Ok::<LookaheadScoutOutput, LookaheadScoutError>(LookaheadScoutOutput {
+                    drops: vec![],
+                    would_drops: 0,
+                    accepted_count: 0,
+                    cumulative_gas_used: 0,
+                    cumulative_da_bytes: 0,
+                    drop_cap_reached: false,
+                    permanently_rejected_txs: vec![],
+                    unpayable_validity_txs: vec![],
+                    nonce_too_low_txs: vec![],
+                    dormancy: None,
+                    cancelled: false,
+                    scout_duration: Duration::from_millis(1),
+                })
+            })
+            .expect("spawn second worker");
+        started2_rx.recv().expect("second worker started");
+        assert!(runtime.mark_stuck(&second));
+        assert_eq!(runtime.stuck_workers(), 2);
+        assert!(
+            runtime
+                .try_spawn(|| Ok::<LookaheadScoutOutput, LookaheadScoutError>(
+                    LookaheadScoutOutput {
+                        drops: vec![],
+                        would_drops: 0,
+                        accepted_count: 0,
+                        cumulative_gas_used: 0,
+                        cumulative_da_bytes: 0,
+                        drop_cap_reached: false,
+                        permanently_rejected_txs: vec![],
+                        unpayable_validity_txs: vec![],
+                        nonce_too_low_txs: vec![],
+                        dormancy: None,
+                        cancelled: false,
+                        scout_duration: Duration::ZERO,
+                    }
+                ))
+                .is_err()
+        );
+
+        let _ = release_tx.send(());
+        let _ = release2_tx.send(());
+        let _ = first.recv_summary_timeout(Duration::from_secs(2));
+        let _ = second.recv_summary_timeout(Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime.stuck_workers() > 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(runtime.stuck_workers(), 0);
+    }
+
+    #[test]
+    fn finish_and_stitch_returns_stuck_tx_on_timeout_without_opening_breaker() {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_millis(15),
+            stuck_grace: Duration::from_millis(5),
+            breaker_failures: 1,
+            max_stuck_workers: 1,
+            ..LookaheadConfig::default()
+        };
+        let runtime = Arc::new(LookaheadRuntime::new(config.clone()));
+        let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+        let scout_cancel = CancelOnDrop::default();
+        let job_cancel = CancelOnDrop::default();
+        let progress = Arc::new(LookaheadProgress::new());
+        let stuck_hash = TxHash::with_last_byte(0xab);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+        let worker_progress = Arc::clone(&progress);
+
+        let worker = runtime
+            .try_spawn(move || {
+                let _guard = base_execution_lookahead::LookaheadProgressGuard::begin(
+                    &worker_progress,
+                    stuck_hash,
+                );
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Ok(LookaheadScoutOutput {
+                    drops: vec![],
+                    would_drops: 0,
+                    accepted_count: 0,
+                    cumulative_gas_used: 0,
+                    cumulative_da_bytes: 0,
+                    drop_cap_reached: false,
+                    permanently_rejected_txs: vec![],
+                    unpayable_validity_txs: vec![],
+                    nonce_too_low_txs: vec![],
+                    dormancy: None,
+                    cancelled: false,
+                    scout_duration: Duration::from_millis(100),
+                })
+            })
+            .expect("spawn scout");
+        started_rx.recv().expect("scout started");
+
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            stop_handle,
+            scout_cancel,
+            progress,
+            Arc::clone(&runtime),
+            config.stuck_timeout(),
+            Instant::now(),
+        );
+        let stitched =
+            handle.finish_and_stitch(&LookaheadFollowerStats::default(), None, &job_cancel);
+        assert!(stitched.strict_prefix);
+        assert_eq!(stitched.stuck_tx, Some(stuck_hash));
+        assert!(!runtime.is_breaker_open());
+
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn finish_and_stitch_retains_drops_on_strict_prefix_and_counts_panic() {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_millis(50),
+            breaker_failures: 1,
+            max_stuck_workers: 1,
+            ..LookaheadConfig::default()
+        };
+        let runtime = Arc::new(LookaheadRuntime::new(config.clone()));
+        let dropped_hash = TxHash::with_last_byte(0xcd);
+        let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+        let scout_cancel = CancelOnDrop::default();
+        let job_cancel = CancelOnDrop::default();
+        let worker = runtime
+            .try_spawn(move || {
+                Ok(LookaheadScoutOutput {
+                    drops: vec![LookaheadDrop {
+                        tx_hash: dropped_hash,
+                        sender: Address::ZERO,
+                        nonce: 7,
+                        reason: base_execution_lookahead::LookaheadDropReason::Interrupted,
+                        evm_duration: Duration::from_millis(65),
+                    }],
+                    would_drops: 0,
+                    accepted_count: 2,
+                    cumulative_gas_used: 42_000,
+                    cumulative_da_bytes: 200,
+                    drop_cap_reached: true,
+                    permanently_rejected_txs: vec![TxHash::with_last_byte(1)],
+                    unpayable_validity_txs: vec![],
+                    nonce_too_low_txs: vec![],
+                    dormancy: None,
+                    cancelled: false,
+                    scout_duration: Duration::from_millis(70),
+                })
+            })
+            .expect("spawn scout");
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            stop_handle,
+            scout_cancel,
+            Arc::new(LookaheadProgress::new()),
+            Arc::clone(&runtime),
+            config.stuck_timeout(),
+            Instant::now(),
+        );
+        let stats = LookaheadFollowerStats {
+            yielded: 1,
+            committed: 1,
+            stop_reason: Some(LookaheadFollowerStop::SealRequested),
+            ..Default::default()
+        };
+        let stitched = handle.finish_and_stitch(&stats, None, &job_cancel);
+        assert!(stitched.strict_prefix);
+        assert_eq!(stitched.drops.len(), 1);
+        assert_eq!(stitched.drops[0].tx_hash, dropped_hash);
+        assert!(stitched.permanently_rejected_txs.is_empty());
+        assert!(!runtime.is_breaker_open());
+
+        let (stop_handle2, _stop_token2) = LookaheadStopHandle::new();
+        let panic_worker = runtime
+            .try_spawn(|| -> Result<LookaheadScoutOutput, LookaheadScoutError> {
+                panic!("boom");
+            })
+            .expect("spawn panic scout");
+        let mut panic_handle = LookaheadBuildHandle::new(
+            panic_worker,
+            stop_handle2,
+            CancelOnDrop::default(),
+            Arc::new(LookaheadProgress::new()),
+            Arc::clone(&runtime),
+            config.stuck_timeout(),
+            Instant::now(),
+        );
+        let _ =
+            panic_handle.finish_and_stitch(&LookaheadFollowerStats::default(), None, &job_cancel);
+        assert!(runtime.is_breaker_open());
     }
 }

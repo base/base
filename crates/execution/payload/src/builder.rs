@@ -2,7 +2,10 @@
 use std::{
     marker::PhantomData,
     ops::DerefMut,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -21,8 +24,8 @@ use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_lookahead::{
-    DeadlineInspector, DeadlinePolicy, LookaheadBuildPath, LookaheadChannel, LookaheadProgress,
-    LookaheadStopHandle,
+    DeadlineInspector, DeadlinePolicy, LookaheadBuildPath, LookaheadChannel, LookaheadMetrics,
+    LookaheadProgress, LookaheadStopHandle, LookaheadTruncationCause,
 };
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
@@ -524,6 +527,7 @@ where
         let scout_slot = Arc::clone(&slot);
         let stop_token_for_check = stop_token.clone();
         let scout_config = lookahead_config.clone();
+        let scout_drop_cap_flag = Arc::new(AtomicBool::new(false));
 
         let worker =
             match runtime.try_spawn(move || -> Result<LookaheadScoutOutput, LookaheadScoutError> {
@@ -557,7 +561,8 @@ where
                     &scout_config,
                     Arc::clone(&scout_slot),
                 )
-                .with_stop_token(stop_token);
+                .with_stop_token(stop_token)
+                .with_drop_cap_flag(Arc::clone(&scout_drop_cap_flag));
                 scout_builder
                     .apply_pre_execution_changes()
                     .map_err(|err| LookaheadScoutError::Execution(err.to_string()))?;
@@ -582,7 +587,8 @@ where
                         Arc::clone(&scout_budget),
                     ),
                 );
-                let best_txs = SlotRecordingTransactions::new(raw_best, scout_slot);
+                let best_txs = SlotRecordingTransactions::new(raw_best, scout_slot)
+                    .with_drop_cap_flag(scout_drop_cap_flag);
                 scout_builder.enable_feed();
                 let cancelled = match scout_ctx.execute_best_transactions_with_budget(
                     &mut scout_info,
@@ -622,6 +628,11 @@ where
                 }
                 Err(_) => {
                     runtime.cancel_probe();
+                    if lookahead_config.mode.is_enforce() {
+                        runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                        LookaheadMetrics.record_truncated(LookaheadTruncationCause::StuckCap);
+                        return self.build_sequencer_only_payload(args);
+                    }
                     runtime.record_build_path(LookaheadBuildPath::Direct);
                     return self.build_direct_payload(args);
                 }
@@ -695,6 +706,12 @@ where
         let stitched = handle.finish_and_stitch(follower.stats(), gas_divergence, &ctx.cancel);
         info.unpayable_validity_txs = stitched.unpayable_validity_txs;
         info.permanently_rejected_txs = stitched.permanently_rejected_txs;
+        if lookahead_config.mode.is_enforce() {
+            info.permanently_rejected_txs.extend(stitched.drops.iter().map(|drop| drop.tx_hash));
+            if let Some(stuck_tx) = stitched.stuck_tx {
+                info.permanently_rejected_txs.push(stuck_tx);
+            }
+        }
         info.nonce_too_low_txs = stitched.nonce_too_low_txs;
         let dormancy = stitched.dormancy;
         let pool = self.pool.clone();
@@ -753,6 +770,19 @@ where
             |parent, block_number, pre_selection, budget| {
                 self.pool.begin_dormancy_build(parent, block_number, pre_selection, budget)
             },
+        )
+    }
+
+    fn build_sequencer_only_payload(
+        &self,
+        args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
+    ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
+        self.build_payload(
+            args,
+            |_, _, _| {
+                NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
+            },
+            |_, _, _, _| None,
         )
     }
 }
