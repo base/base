@@ -608,7 +608,7 @@ mod tests {
         let mut adapter = LookaheadBlockBuilder::new(
             inner,
             policy,
-            vec![Arc::clone(&consumer)],
+            vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
             Some(feed),
             Arc::clone(&progress),
             &config,
@@ -666,7 +666,7 @@ mod tests {
         let mut adapter = LookaheadBlockBuilder::new(
             inner,
             AcceptAllPolicy,
-            vec![Arc::clone(&consumer)],
+            vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
             Some(feed),
             Arc::clone(&progress),
             &config,
@@ -717,7 +717,7 @@ mod tests {
         let mut adapter = LookaheadBlockBuilder::new(
             inner,
             policy,
-            vec![Arc::clone(&consumer)],
+            vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
             Some(feed),
             progress,
             &config,
