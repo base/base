@@ -1230,9 +1230,8 @@ where
     /// accumulated predicate-evaluation duration reaches the configured cutoff; standard
     /// transactions keep executing while validity candidates are deferred to a later
     /// build. Commit wakes and predicate-index state scans continue after exhaustion
-    /// under their per-build wake caps and wake-work allowance. The builder index and
-    /// the pool dormancy index use separate wake allowances, and a wake-cap overflow
-    /// cuts only that wake short without exhausting selection.
+    /// under a fresh per-commit wake budget with its own caps and deadline; an
+    /// overflow cuts only that wake short without exhausting selection.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
     pub fn execute_best_transactions_with_budget<Builder, StateDb>(
         &self,
@@ -1693,7 +1692,7 @@ where
                             // writes cannot saturate a shared counter and disable later wakes.
                             let (effects, complete) = predicate_index.affected_by_state_for_commit(
                                 &result_and_state.state,
-                                &validity_budget,
+                                validity_budget,
                             );
                             let wake_elapsed = wake_start.elapsed();
                             // State scans charge elapsed work even when they wake nothing so the
@@ -3585,8 +3584,9 @@ mod tests {
         let mut gated_hashes = Vec::new();
         for index in 0..PARKED {
             let sender = Address::repeat_byte(1 + index);
-            let gated = pool_transaction_from_to(sender, 0, Address::repeat_byte(0x4e), U256::ZERO)
-                .with_validity_predicates(vec![blocker.clone()]);
+            let gated =
+                pool_transaction_from_to(sender, 0, Address::repeat_byte(0x4e + index), U256::ZERO)
+                    .with_validity_predicates(vec![blocker.clone()]);
             gated_hashes.push(*gated.hash());
             senders.push(sender);
             transactions.push(gated);
@@ -3594,7 +3594,12 @@ mod tests {
         for index in 0..TRIGGERS {
             let sender = Address::repeat_byte(0x80 + index);
             senders.push(sender);
-            transactions.push(pool_transaction_from_to(sender, 0, watched, U256::ONE));
+            transactions.push(pool_transaction_from_to(
+                sender,
+                0,
+                watched,
+                U256::from(index) + U256::ONE,
+            ));
         }
         let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
         ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_secs(10);

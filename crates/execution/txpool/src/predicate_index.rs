@@ -35,12 +35,12 @@ const DEFAULT_WAKE_WORK_CUTOFF: Duration = Duration::from_millis(10);
 
 /// Per-wake allowance for one commit's state scan and wakeup.
 ///
-/// Invariant: every commit wake creates a fresh `WakeBudget`, so its scan-step,
-/// key/mask, root, descendant and wall-clock allowances reset for the next commit.
-/// A wake that reaches a cap or its deadline is cut short and marks only that wake
-/// missed; it cannot saturate a shared counter or disable wakes for later commits.
-/// Bounded scans instead charge the build's shared selection budget and exhaust it
-/// on overflow.
+/// Invariant: every commit wake creates a fresh `WakeBudget` with its own
+/// `MAX_WAKE_WORK` deadline, so its scan-step, key/mask, root, descendant and
+/// wall-clock allowances reset for the next commit. A wake that reaches a cap or
+/// its deadline is cut short and marks only that wake missed; it cannot saturate a
+/// shared counter or disable wakes for later commits. Bounded scans instead charge
+/// the build's shared selection budget and exhaust it on overflow.
 #[derive(Debug)]
 pub struct WakeBudget<'a> {
     budget: &'a ValidityBudget,
@@ -66,11 +66,13 @@ impl<'a> WakeBudget<'a> {
     }
 
     fn new(budget: &'a ValidityBudget, after_exhaustion: bool) -> Self {
-        let cutoff = budget.cutoff();
+        // A commit wake gets its own `MAX_WAKE_WORK` deadline independent of the
+        // selection cutoff; the selection cutoff bounds candidate evaluation, not
+        // the post-exhaustion wakes that keep parked transactions reachable.
         let allowance = if after_exhaustion {
-            if cutoff.is_zero() { MAX_WAKE_WORK } else { cutoff.min(MAX_WAKE_WORK) }
+            MAX_WAKE_WORK
         } else {
-            cutoff.saturating_sub(budget.spent())
+            budget.cutoff().saturating_sub(budget.spent())
         };
         Self {
             budget,
@@ -1211,6 +1213,20 @@ mod tests {
         let (effects, complete) =
             index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
         assert!(complete);
+        assert_eq!(effects.affected_transactions, vec![hash]);
+    }
+
+    #[test]
+    fn commit_wake_deadline_ignores_tiny_selection_cutoff() {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_nanos(1));
+        budget.exhaust();
+        let (effects, complete) =
+            index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
+        assert!(complete, "selection cutoff must not shorten the per-wake deadline");
         assert_eq!(effects.affected_transactions, vec![hash]);
     }
 
