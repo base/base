@@ -1797,13 +1797,14 @@ where
         let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
         // Verify a remembered hash's sender signature before taking the global
         // admission lock so a bogus signature cannot stall unrelated admissions.
+        // Other hashes skip the recovery. A hash first remembered after this
+        // check is refused below, and its retry is verified here.
         let validity_signature_verified = store == PoolStore::Validity
             && self.validity_readmission_non_empty.load(Ordering::Acquire)
             && validated.as_valid_transaction().is_some_and(|transaction| {
-                Self::has_verified_validity_signature(
-                    transaction.transaction(),
-                    *transaction.transaction().hash(),
-                )
+                let hash = *transaction.transaction().hash();
+                self.validity_readmission.read().contains(&hash)
+                    && Self::has_verified_validity_signature(transaction.transaction(), hash)
             });
         let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
