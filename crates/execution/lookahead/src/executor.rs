@@ -265,6 +265,7 @@ mod tests {
                 }
                 1u64
             })
+            .ok()
             .expect("first slot available");
         let handle_b = executor
             .try_spawn(move || {
@@ -273,6 +274,7 @@ mod tests {
                 }
                 2u64
             })
+            .ok()
             .expect("second slot available");
 
         assert_eq!(executor.idle_workers(), 0);
@@ -299,7 +301,7 @@ mod tests {
     fn catches_panics_and_keeps_worker_thread_usable() {
         let executor = LookaheadExecutor::new(0);
         let handle =
-            executor.try_spawn(|| -> u64 { panic!("boom") }).expect("single worker available");
+            executor.try_spawn(|| -> u64 { panic!("boom") }).ok().expect("single worker available");
 
         let outcome = handle.recv_summary_timeout(Duration::from_secs(2)).expect("summary sent");
         assert!(matches!(outcome, Err(LookaheadWorkerFailure::Panic(msg)) if msg == "boom"));
@@ -309,7 +311,7 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
 
-        let next = executor.try_spawn(|| 42u64).expect("thread survived panic");
+        let next = executor.try_spawn(|| 42u64).ok().expect("thread survived panic");
         assert_eq!(next.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(42)));
     }
 }
