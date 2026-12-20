@@ -516,7 +516,7 @@ where
         runtime: Arc<LookaheadRuntime>,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
         let build_start = Instant::now();
-        let lookahead_config = runtime.config().clone();
+        let lookahead_config = *runtime.config();
         let (feed, rx) = LookaheadChannel::bounded(lookahead_config.queue_capacity);
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
@@ -541,7 +541,7 @@ where
         let scout_progress = Arc::clone(&progress);
         let scout_slot = Arc::clone(&slot);
         let stop_token_for_check = stop_token.clone();
-        let scout_config = lookahead_config.clone();
+        let scout_config = lookahead_config;
 
         let worker =
             match runtime.try_spawn(move || -> Result<LookaheadScoutOutput, LookaheadScoutError> {
