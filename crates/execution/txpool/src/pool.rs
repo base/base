@@ -52,7 +52,7 @@ use crate::{
     GuardMetrics, InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard,
     ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, PoolStore,
     StateDiffInvalidation, UnixMillis, ValidityBudget, ValidityBudgetHandle,
-    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WokenLane,
+    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, WakeBudget, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions, MergeSource},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -2163,22 +2163,21 @@ where
     }
 
     /// Longest a lock acquisition inside a commit wake may wait, bounded by the
-    /// per-acquisition cap and the build's remaining wake-work allowance. A zero
-    /// wait means try the lock immediately, not that the wake is cut short.
-    fn wake_lock_wait(budget: &ValidityBudget, deadline: Instant) -> Duration {
-        budget.lock_acquire_cap().min(deadline.saturating_duration_since(Instant::now()))
+    /// per-acquisition cap and the wake deadline. A zero wait means try the lock
+    /// immediately, not that the wake is cut short.
+    fn wake_lock_wait(wake: &WakeBudget<'_>) -> Duration {
+        wake.lock_acquire_cap().min(wake.deadline().saturating_duration_since(Instant::now()))
     }
 
-    /// Acquires a read lock for a commit wake within the remaining allowance.
-    /// With no wait left, an immediate try-lock still succeeds when the lock is
-    /// free; only a failed acquisition marks the wake missed.
+    /// Acquires a read lock for a commit wake within its deadline. With no wait
+    /// left, an immediate try-lock still succeeds when the lock is free; only a
+    /// failed acquisition marks the wake missed.
     fn read_for_wake<'a, U>(
         lock: &'a RwLock<U>,
-        budget: &ValidityBudget,
-        deadline: Instant,
+        wake: &WakeBudget<'_>,
         missed: &AtomicBool,
     ) -> Option<RwLockReadGuard<'a, U>> {
-        let wait = Self::wake_lock_wait(budget, deadline);
+        let wait = Self::wake_lock_wait(wake);
         let guard = if wait.is_zero() { lock.try_read() } else { lock.try_read_for(wait) };
         if guard.is_none() {
             ValidityPoolMetrics::lock_timeouts("wake_read").increment(1);
@@ -2187,16 +2186,15 @@ where
         guard
     }
 
-    /// Acquires the validity write lock for a commit wake within the remaining
-    /// allowance. With no wait left, an immediate try-lock still succeeds when the
-    /// lock is free; only a failed acquisition marks the wake missed.
+    /// Acquires the validity write lock for a commit wake within its deadline.
+    /// With no wait left, an immediate try-lock still succeeds when the lock is
+    /// free; only a failed acquisition marks the wake missed.
     fn write_for_wake<'a, U>(
         lock: &'a RwLock<U>,
-        budget: &ValidityBudget,
-        deadline: Instant,
+        wake: &WakeBudget<'_>,
         missed: &AtomicBool,
     ) -> Option<RwLockWriteGuard<'a, U>> {
-        let wait = Self::wake_lock_wait(budget, deadline);
+        let wait = Self::wake_lock_wait(wake);
         let guard = if wait.is_zero() { lock.try_write() } else { lock.try_write_for(wait) };
         if guard.is_none() {
             ValidityPoolMetrics::lock_timeouts("wake_write").increment(1);
@@ -2210,20 +2208,12 @@ where
     /// run and the standard transactions bridged behind it as the pool holds
     /// them now.
     ///
-    /// Runs after selection exhaustion. Its state scan is bounded by the block's
-    /// writes and the build's wake caps (`MAX_ROOTS_WOKEN` and
-    /// `MAX_KEYS_AND_MASKS_SCANNED`), charging only keys the dormant index watches;
-    /// a wake-cap overflow cuts that wake short without exhausting selection.
-    /// Each lock wait is capped by [`ValidityBudget::lock_acquire_cap`] and the
-    /// remaining wake-work allowance; lane reconstruction is capped by
-    /// `MAX_WAKE_DESCENDANTS`; and every wake attempt that runs charges its elapsed
-    /// work, including empty scans and lock waits, against `MAX_WAKE_WORK`.
-    /// `MAX_WAKE_WORK` is a soft accounting threshold: a wake already running can
-    /// cross it and still complete without setting `missed`. A later wake that
-    /// cannot start, or a wake cut short by a cap or lock timeout, sets `missed`;
-    /// later commits then skip their wakes, so the build's index is discarded when
-    /// it seals. Elapsed time is also charged to the selection budget when lanes
-    /// are woken.
+    /// Runs after selection exhaustion with a fresh per-commit [`WakeBudget`]:
+    /// scan steps, watched keys/masks, roots, descendants, lock waits and the
+    /// wall-clock deadline all reset for every commit. A cap or deadline cuts
+    /// only that wake short and sets `missed`; it never saturates a shared
+    /// counter or silently disables wakes for the rest of the build. Elapsed
+    /// time is charged to the selection budget only when lanes are woken.
     fn wake_dormant(
         &self,
         build: u64,
@@ -2234,22 +2224,13 @@ where
         if missed.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let start = Instant::now();
         if !self.validity.dormant.load(Ordering::Relaxed) {
-            budget.charge_wake_work(start.elapsed());
             return Vec::new();
         }
-        let allowance = budget.wake_work_remaining();
-        if allowance.is_zero() && !budget.cutoff().is_zero() {
-            missed.store(true, Ordering::Relaxed);
-            return Vec::new();
-        }
-        let deadline = start + allowance;
-        let lanes = self.woken_lanes_for_state(build, state, budget, missed, deadline);
+        let start = Instant::now();
+        let mut wake = WakeBudget::for_commit(budget);
+        let lanes = self.woken_lanes_for_state(build, state, &mut wake, missed);
         let elapsed = start.elapsed();
-        // Crossing the soft allowance does not make this completed wake missed;
-        // only a later wake that cannot start sees a zero allowance above.
-        budget.charge_wake_work(elapsed);
         if !lanes.is_empty() {
             budget.charge_work(elapsed);
         }
@@ -2264,20 +2245,17 @@ where
         &self,
         build: u64,
         state: &EvmState,
-        budget: &ValidityBudget,
+        wake: &mut WakeBudget<'_>,
         missed: &AtomicBool,
-        deadline: Instant,
     ) -> Vec<WokenLane<T>> {
-        let woken = self.wake_dormant_roots(build, state, budget, missed, deadline);
+        let woken = self.wake_dormant_roots(build, state, wake, missed);
         if woken.is_empty() {
             return Vec::new();
         }
-        let Some(sidecar) = Self::read_for_wake(&self.sidecar.pool, budget, deadline, missed)
-        else {
+        let Some(sidecar) = Self::read_for_wake(&self.sidecar.pool, wake, missed) else {
             return woken.into_iter().map(|root| (root, Vec::new())).collect();
         };
-        let Some(validity) = Self::read_for_wake(&self.validity.pool, budget, deadline, missed)
-        else {
+        let Some(validity) = Self::read_for_wake(&self.validity.pool, wake, missed) else {
             return woken.into_iter().map(|root| (root, Vec::new())).collect();
         };
         let mut lanes = Vec::with_capacity(woken.len());
@@ -2293,7 +2271,7 @@ where
             let mut descendants = 0u64;
             let mut complete = true;
             for transaction in validity_run {
-                if !budget.charge_wake_descendant() {
+                if !wake.charge_descendant() {
                     missed.store(true, Ordering::Relaxed);
                     complete = false;
                     break;
@@ -2314,7 +2292,7 @@ where
                 let Some(transaction) = self.standard_transaction(&sidecar, lane_id, nonce) else {
                     break;
                 };
-                if !budget.charge_wake_descendant() {
+                if !wake.charge_descendant() {
                     missed.store(true, Ordering::Relaxed);
                     complete = false;
                     break;
@@ -2339,16 +2317,14 @@ where
         &self,
         build: u64,
         state: &EvmState,
-        budget: &ValidityBudget,
+        wake: &mut WakeBudget<'_>,
         missed: &AtomicBool,
-        deadline: Instant,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
-        let Some((affected, complete)) =
-            Self::read_for_wake(&self.validity.pool, budget, deadline, missed)
-                .map(|validity| validity.dormant_affected_by_for_commit(state, budget))
-        else {
+        let Some(validity) = Self::read_for_wake(&self.validity.pool, wake, missed) else {
             return Vec::new();
         };
+        let (affected, complete) = validity.dormant_affected_by_for_commit(state, wake);
+        drop(validity);
         if !complete {
             missed.store(true, Ordering::Relaxed);
             return Vec::new();
@@ -2356,9 +2332,7 @@ where
         if affected.is_empty() {
             return Vec::new();
         }
-        let Some(mut validity) =
-            Self::write_for_wake(&self.validity.pool, budget, deadline, missed)
-        else {
+        let Some(mut validity) = Self::write_for_wake(&self.validity.pool, wake, missed) else {
             return Vec::new();
         };
         validity.wake_for_commit(build, &affected)
@@ -3771,8 +3745,8 @@ mod tests {
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
         BuilderBuildTarget, BuilderHead, BuilderHeadError, DEFAULT_MAX_VALIDITY_PREDICATES,
-        DEFAULT_VALIDITY_BUDGET_CUTOFF, LimitClass, MAX_ROOTS_WOKEN, MAX_WAKE_DESCENDANTS,
-        MockBuilderHead, NoExtensions, TransactionValidity, ValidatedTransaction, ValidityOperator,
+        DEFAULT_VALIDITY_BUDGET_CUTOFF, LimitClass, MAX_WAKE_SCAN_STEPS, MockBuilderHead,
+        NoExtensions, TransactionValidity, ValidatedTransaction, ValidityOperator,
         ValidityPredicate, WatchSet, is_already_imported_rejection,
         two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
@@ -11171,21 +11145,17 @@ mod tests {
 
             assert!(commit_all(&mut best).is_empty());
             let spent_before = budget.spent();
-            let wake_before = budget.wake_work_spent();
             assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
             assert_eq!(
                 budget.spent(),
                 spent_before,
                 "a wake that finds nothing must not spend the selection budget"
             );
-            assert!(
-                budget.wake_work_spent() > wake_before,
-                "a wake that finds nothing must charge the wake allowance"
-            );
+            assert!(!build.missed_wake().load(Ordering::Relaxed));
         }
 
         #[tokio::test]
-        async fn empty_dormancy_wakes_charge_the_shared_wake_allowance() {
+        async fn empty_dormancy_wakes_leave_selection_budget_untouched() {
             let (pool, _client) = build_integration_pool();
             seal(&pool, 1, &[]);
             let build = begin(&pool, 2);
@@ -11199,21 +11169,7 @@ mod tests {
                 spent_before,
                 "an empty dormancy wake must not spend the selection budget"
             );
-            assert!(
-                budget.wake_work_spent() > Duration::ZERO,
-                "an empty dormancy wake must charge elapsed time to the wake allowance"
-            );
             assert!(!build.missed_wake().load(Ordering::Relaxed));
-
-            let remaining = budget.wake_work_remaining();
-            assert!(!budget.charge_wake_work(remaining));
-            assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
-            assert!(!budget.is_exhausted(), "the wake allowance does not exhaust selection");
-            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
-            assert!(
-                !build.missed_wake().load(Ordering::Relaxed),
-                "an empty dormancy wake does not mark the build missed when the allowance is spent"
-            );
             assert!(commit_all(&mut best).is_empty());
         }
 
@@ -11248,10 +11204,9 @@ mod tests {
             assert!(offered(&pool, &next).contains(&parked));
         }
 
-        /// A completed wake that crosses the soft wake-work allowance leaves the
-        /// build unmissed and keeps unaffected parks dormant when no later commit runs.
+        /// A completed wake leaves the build unmissed and keeps unaffected parks dormant.
         #[tokio::test]
-        async fn a_completed_wake_crossing_the_wake_allowance_keeps_unaffected_parks() {
+        async fn a_completed_wake_keeps_unaffected_parks_dormant() {
             let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
             let nonce_free = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000);
@@ -11260,19 +11215,13 @@ mod tests {
 
             let build = begin(&pool, 2);
             let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
-            let nearly_spent = budget.wake_work_remaining().saturating_sub(Duration::from_nanos(1));
-            assert!(budget.charge_wake_work(nearly_spent));
             let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
 
             assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
-            assert!(
-                !build.missed_wake().load(Ordering::Relaxed),
-                "a completed wake must not mark the build missed when it crosses the allowance"
-            );
-            assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
+            assert!(!build.missed_wake().load(Ordering::Relaxed));
             assert!(
                 !budget.is_exhausted(),
-                "the wake-work allowance is separate from the selection budget"
+                "the wake allowance is separate from the selection budget"
             );
             assert!(commit_all(&mut best).is_empty());
             drop(best);
@@ -11285,23 +11234,20 @@ mod tests {
         /// How a test makes a commit wake miss.
         #[derive(Debug, Clone, Copy)]
         enum MissedWake {
-            /// The build's wake root allowance is spent, cutting the scan short.
-            RootCapReached,
+            /// The wake's state scan reaches its per-wake scan-step cap.
+            ScanCapReached,
             /// Another holder keeps the validity write lock, so the wake cannot read the index.
             ReadLockTimeout,
             /// Another holder keeps a validity read lock, so the wake cannot wake what it found.
             WriteLockTimeout,
-            /// The build's cumulative wake-work allowance is spent before the next commit.
-            WakeWorkExhausted,
         }
 
         /// A wake the build cuts short leaves nothing dormant past the build: the transaction it
         /// would have woken is offered by the next build, even though no later write wakes it.
         #[rstest]
-        #[case::root_cap_reached(MissedWake::RootCapReached)]
+        #[case::scan_cap_reached(MissedWake::ScanCapReached)]
         #[case::read_lock_timeout(MissedWake::ReadLockTimeout)]
         #[case::write_lock_timeout(MissedWake::WriteLockTimeout)]
-        #[case::wake_work_exhausted(MissedWake::WakeWorkExhausted)]
         #[tokio::test]
         async fn a_missed_wake_leaves_nothing_dormant_for_the_next_build(#[case] miss: MissedWake) {
             let (pool, client) = build_integration_pool();
@@ -11314,9 +11260,16 @@ mod tests {
             let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
             let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
             match miss {
-                MissedWake::RootCapReached => {
-                    assert!(budget.charge_roots(MAX_ROOTS_WOKEN));
-                    best.wake_by_state(&slot_written(SLOT));
+                MissedWake::ScanCapReached => {
+                    let mut unrelated = EvmState::default();
+                    for index in 0..(MAX_WAKE_SCAN_STEPS as u64 + 1) {
+                        let address = Address::from_word(B256::from(U256::from(index + 1)));
+                        let mut account = Account::default();
+                        account.info.balance = U256::from(1);
+                        account.original_info_mut().balance = U256::ZERO;
+                        unrelated.insert(address, account);
+                    }
+                    best.wake_by_state(&unrelated);
                 }
                 MissedWake::ReadLockTimeout => {
                     let _held = pool.validity.pool.write();
@@ -11326,12 +11279,8 @@ mod tests {
                     let _held = pool.validity.pool.read();
                     best.wake_by_state(&slot_written(SLOT));
                 }
-                MissedWake::WakeWorkExhausted => {
-                    let remaining = budget.wake_work_remaining();
-                    assert!(!budget.charge_wake_work(remaining));
-                    best.wake_by_state(&slot_written(SLOT));
-                }
             }
+            assert!(build.missed_wake().load(Ordering::Relaxed));
             assert!(commit_all(&mut best).is_empty(), "the missed wake offers nothing");
             drop(best);
             build.seal(block_hash(2));
@@ -11356,44 +11305,6 @@ mod tests {
             assert!(commit_all(&mut best).is_empty());
             best.wake_by_state(&slot_written(SLOT));
             assert_eq!(commit_all(&mut best), vec![root, tail, bridged]);
-        }
-
-        /// A lane whose reconstruction would exceed the build's descendant allowance is
-        /// returned as its root with no successors and marked missed without exhausting
-        /// selection; the root is still offered in this build and the next build offers
-        /// it again after the missed index is discarded.
-        #[tokio::test]
-        async fn a_wake_lane_that_exceeds_the_descendant_allowance_is_cut_short() {
-            let (pool, client) = build_integration_pool();
-            let signer = funded_signer(&client);
-            let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
-            let _tail = add(&pool, validity_1559(&signer, 1, 1_000)).await;
-            let _bridged = add(&pool, signed_1559(&signer, 2)).await;
-            seal(&pool, 1, &[(root, slot_is_one())]);
-            let build = begin(&pool, 2);
-            let budget = ValidityBudget::shared(Duration::from_secs(60));
-            assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS - 1));
-            let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
-
-            assert!(
-                best.wake_by_state(&slot_written(SLOT)),
-                "the woken root is returned with an empty lane"
-            );
-            assert!(build.missed_wake().load(Ordering::Relaxed));
-            assert!(
-                !budget.is_exhausted(),
-                "a descendant cap cuts the wake short without exhausting selection"
-            );
-            assert_eq!(
-                commit_all(&mut best),
-                vec![root],
-                "the cut-short wake still offers its root in this build"
-            );
-            drop(best);
-            build.seal(block_hash(2));
-
-            let next = begin(&pool, 3);
-            assert!(offered(&pool, &next).contains(&root));
         }
 
         /// Admissions validated before a block can leave a validity transaction pending below

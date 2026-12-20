@@ -3,11 +3,13 @@
 //! A build shares one [`ValidityBudget`] between its selection loop and the
 //! merged best-transaction iterator it drives, so nested validity work stops at
 //! a step or wall-clock bound instead of blocking standard transactions behind
-//! it. Commit wakes and predicate-index state scans keep running after selection
-//! exhaustion, bounded by the key/mask and root caps plus a soft cumulative per-build
-//! wake-work allowance and a descendant cap. A wake-cap overflow cuts that wake short
-//! without exhausting selection for other candidates. All numeric caps are unbenchmarked
-//! engineering defaults.
+//! it. Commit wakes keep running after selection exhaustion with a fresh
+//! per-wake allowance for every commit: scan-step, key/mask, root, descendant
+//! and wall-clock caps reset on each commit, so one wake's overflow cuts only
+//! that wake short and never saturates a shared counter or silently disables
+//! wakes for the rest of the build. A bounded selection scan still charges the
+//! build's shared counters and exhausts selection on overflow. All numeric caps
+//! are unbenchmarked engineering defaults.
 
 use std::{
     sync::{
@@ -24,11 +26,16 @@ pub const MAX_CANDIDATE_POPS: u32 = 65_536;
 /// inside one build's merged iterator.
 pub const MAX_INNER_VALIDITY_SCANS: u32 = 65_536;
 
-/// Unbenchmarked cap on watched account/slot/mask buckets inspected by one build's
-/// validity wakeups.
+/// Unbenchmarked cap on watched account/slot/mask buckets inspected by one wake
+/// (or by one bounded selection scan).
 pub const MAX_KEYS_AND_MASKS_SCANNED: u32 = 65_536;
 
-/// Unbenchmarked cap on validity roots woken inside one build.
+/// Unbenchmarked cap on state entries inspected by one wake scan. This counts
+/// every visited account and storage slot, including unwatched keys.
+pub const MAX_WAKE_SCAN_STEPS: u32 = 65_536;
+
+/// Unbenchmarked cap on validity roots woken by one wake (or by one bounded
+/// selection scan).
 pub const MAX_ROOTS_WOKEN: u32 = 4_096;
 
 /// Unbenchmarked cap on validity transactions parked into a build's predicate
@@ -43,12 +50,12 @@ pub const DEFAULT_VALIDITY_BUDGET_CUTOFF: Duration = Duration::from_millis(10);
 /// build's validity cutoff.
 pub const LOCK_ACQUIRE_CAP: Duration = Duration::from_millis(2);
 
-/// Soft accounting threshold for wall-clock work commit wakes may charge in one
-/// build, including lock waits, empty dormancy scans, and lane reconstruction.
-/// A wake already running may cross it before completing; later wakes do not start.
+/// Wall-clock allowance for one commit wake, including its state scan, lock
+/// waits and lane reconstruction. A wake that hits it is cut short for that
+/// commit only; the next commit gets a fresh allowance.
 pub const MAX_WAKE_WORK: Duration = Duration::from_millis(10);
 
-/// Maximum lane descendants commit wakes may reconstruct in one build.
+/// Maximum lane descendants one commit wake may reconstruct.
 pub const MAX_WAKE_DESCENDANTS: u32 = 4_096;
 
 /// Shared handle to a build's [`ValidityBudget`].
@@ -65,10 +72,9 @@ pub struct ValidityBudget {
     work_nanos: AtomicU64,
     candidate_pops: AtomicU32,
     inner_scans: AtomicU32,
+    scan_steps: AtomicU32,
     keys_and_masks: AtomicU32,
     roots_woken: AtomicU32,
-    wake_work_nanos: AtomicU64,
-    wake_descendants: AtomicU32,
     new_parks: AtomicU32,
     exhausted: AtomicBool,
     disabled: AtomicBool,
@@ -84,10 +90,9 @@ impl ValidityBudget {
             work_nanos: AtomicU64::new(0),
             candidate_pops: AtomicU32::new(0),
             inner_scans: AtomicU32::new(0),
+            scan_steps: AtomicU32::new(0),
             keys_and_masks: AtomicU32::new(0),
             roots_woken: AtomicU32::new(0),
-            wake_work_nanos: AtomicU64::new(0),
-            wake_descendants: AtomicU32::new(0),
             new_parks: AtomicU32::new(0),
             exhausted: AtomicBool::new(cutoff.is_zero()),
             disabled: AtomicBool::new(false),
@@ -147,34 +152,7 @@ impl ValidityBudget {
         }
     }
 
-    /// Returns the wall-clock commit-wake work charged in this build.
-    pub fn wake_work_spent(&self) -> Duration {
-        Duration::from_nanos(self.wake_work_nanos.load(Ordering::Relaxed))
-    }
-
-    /// The per-build wake-work allowance: constant `MAX_WAKE_WORK`, capped at
-    /// this budget's cutoff so a shorter configured cutoff also shortens wakes.
-    const fn wake_work_limit(&self) -> Duration {
-        if self.cutoff.as_nanos() < MAX_WAKE_WORK.as_nanos() { self.cutoff } else { MAX_WAKE_WORK }
-    }
-
-    /// Returns the commit-wake wall-clock allowance left in this build.
-    pub fn wake_work_remaining(&self) -> Duration {
-        self.wake_work_limit().saturating_sub(self.wake_work_spent())
-    }
-
-    /// Charges `duration` of commit-wake work and reports whether the per-build
-    /// wake-work allowance remains positive afterward. This is a soft accounting
-    /// threshold: a wake already running can cross it and finish without the
-    /// selection budget being exhausted; later wakes see no remaining allowance.
-    pub fn charge_wake_work(&self, duration: Duration) -> bool {
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        let previous = self.wake_work_nanos.fetch_add(nanos, Ordering::Relaxed);
-        previous.saturating_add(nanos)
-            < u64::try_from(self.wake_work_limit().as_nanos()).unwrap_or(u64::MAX)
-    }
-
-    /// Returns the root-wake allowance remaining before the per-build cap.
+    /// Returns the root-wake allowance remaining before this selection budget's cap.
     pub(crate) fn roots_remaining(&self) -> u32 {
         MAX_ROOTS_WOKEN.saturating_sub(self.roots_woken.load(Ordering::Relaxed))
     }
@@ -184,18 +162,6 @@ impl ValidityBudget {
     /// cutoff, so that work cannot exhaust the build's selection budget.
     pub(crate) fn fresh_lifecycle_budget(&self) -> Self {
         Self::new(self.cutoff.min(DEFAULT_VALIDITY_BUDGET_CUTOFF))
-    }
-
-    /// Charges one lane descendant reconstructed by a commit wake.
-    pub fn charge_wake_descendant(&self) -> bool {
-        self.charge_wake_descendants(1)
-    }
-
-    /// Charges `count` lane descendants reconstructed by commit wakes in this
-    /// build. Only the per-build descendant cap stops it; a cap overflow cuts the
-    /// wake short without exhausting selection.
-    pub fn charge_wake_descendants(&self, count: u32) -> bool {
-        self.charge_counter_below_cap(&self.wake_descendants, count, MAX_WAKE_DESCENDANTS)
     }
 
     /// Charges one candidate pop before the iterator inspects the popped entry.
@@ -208,48 +174,34 @@ impl ValidityBudget {
         self.charge_counter(&self.inner_scans, 1, MAX_INNER_VALIDITY_SCANS)
     }
 
+    /// Charges `count` raw state entries inspected by a bounded selection scan.
+    /// Exhausts selection when the cap is exceeded.
+    pub fn charge_scan_step(&self, count: u32) -> bool {
+        self.charge_counter(&self.scan_steps, count, MAX_WAKE_SCAN_STEPS)
+    }
+
     /// Charges `count` watched account/slot/mask buckets inspected by a bounded
-    /// wakeup. Exhausts selection when the cap is exceeded.
+    /// selection scan. Exhausts selection when the cap is exceeded.
     pub fn charge_keys_and_masks(&self, count: u32) -> bool {
         self.charge_counter(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
     }
 
-    /// Charges `count` watched account/slot/mask buckets inspected by a commit wake
-    /// that keeps running after selection exhaustion. Only the per-build key/mask
-    /// cap stops it; a cap overflow cuts the wake short without exhausting selection.
-    pub fn charge_wake_keys_and_masks(&self, count: u32) -> bool {
-        self.charge_counter_below_cap(&self.keys_and_masks, count, MAX_KEYS_AND_MASKS_SCANNED)
-    }
-
-    /// Charges `count` woken validity roots. Exhausts selection when the cap is
-    /// exceeded.
+    /// Charges `count` woken validity roots in a bounded selection scan.
+    /// Exhausts selection when the cap is exceeded.
     pub fn charge_roots(&self, count: u32) -> bool {
         self.charge_counter(&self.roots_woken, count, MAX_ROOTS_WOKEN)
-    }
-
-    /// Charges `count` woken validity roots for a commit wake that keeps running
-    /// after selection exhaustion. Only the per-build root cap stops it; a cap
-    /// overflow cuts the wake short without exhausting selection.
-    pub fn charge_wake_roots(&self, count: u32) -> bool {
-        self.charge_counter_below_cap(&self.roots_woken, count, MAX_ROOTS_WOKEN)
     }
 
     fn charge_counter(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
         if self.is_exhausted() {
             return false;
         }
-        if !self.charge_counter_below_cap(counter, count, cap) {
+        let previous = counter.fetch_add(count, Ordering::Relaxed);
+        if previous.saturating_add(count) > cap {
             self.exhaust();
             return false;
         }
         true
-    }
-
-    /// Charges `counter` without touching selection exhaustion so a wake cap can
-    /// cut only the current wake short.
-    fn charge_counter_below_cap(&self, counter: &AtomicU32, count: u32, cap: u32) -> bool {
-        let previous = counter.fetch_add(count, Ordering::Relaxed);
-        previous.saturating_add(count) <= cap
     }
 
     /// Charges one validity transaction parked into this build's predicate index.
@@ -363,59 +315,11 @@ mod tests {
     }
 
     #[test]
-    fn wake_charges_continue_after_selection_exhaustion() {
-        let budget = ValidityBudget::new(Duration::ZERO);
+    fn bounded_scan_step_cap_exhausts_selection() {
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_scan_step(MAX_WAKE_SCAN_STEPS));
+        assert!(!budget.charge_scan_step(1));
         assert!(budget.is_exhausted());
-        assert!(!budget.charge_keys_and_masks(1));
-        assert!(budget.charge_wake_keys_and_masks(1));
-        assert!(budget.charge_wake_roots(1));
-    }
-
-    #[test]
-    fn wake_charges_stop_at_their_caps_without_exhausting_selection() {
-        let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_roots(MAX_ROOTS_WOKEN));
-        assert!(!budget.charge_wake_roots(1));
-        assert!(
-            !budget.is_exhausted(),
-            "a wake root cap cuts the wake short without exhausting selection"
-        );
-        assert!(budget.charge_candidate_pop());
-
-        let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED));
-        assert!(!budget.charge_wake_keys_and_masks(1));
-        assert!(!budget.is_exhausted());
-        assert!(budget.charge_candidate_pop());
-
-        let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS));
-        assert!(!budget.charge_wake_descendant());
-        assert!(!budget.is_exhausted());
-        assert!(budget.charge_candidate_pop());
-    }
-
-    #[test]
-    fn repeated_near_cap_wake_lock_waits_exhaust_the_allowance() {
-        let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
-        let near_cap = budget.lock_acquire_cap().saturating_sub(Duration::from_nanos(1));
-        assert!(!near_cap.is_zero());
-        let charges = MAX_WAKE_WORK.as_nanos() / near_cap.as_nanos();
-        for _ in 0..charges {
-            assert!(budget.charge_wake_work(near_cap));
-        }
-        assert!(!budget.charge_wake_work(near_cap));
-        assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
-        assert!(!budget.is_exhausted(), "the wake allowance is separate from selection")
-    }
-
-    #[test]
-    fn wake_work_allowance_is_capped_at_a_shorter_cutoff() {
-        let budget = ValidityBudget::new(Duration::from_millis(2));
-        assert_eq!(budget.wake_work_remaining(), Duration::from_millis(2));
-        assert!(!budget.charge_wake_work(Duration::from_millis(2)));
-        assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
-        assert!(!budget.is_exhausted());
     }
 
     #[test]
@@ -431,25 +335,5 @@ mod tests {
         assert!(lifecycle.is_exhausted());
         assert!(!selection.is_exhausted());
         assert_eq!(selection.roots_woken.load(Ordering::Relaxed), MAX_ROOTS_WOKEN);
-    }
-
-    #[test]
-    fn wake_work_allowance_does_not_exhaust_selection_budget() {
-        let budget = ValidityBudget::new(DEFAULT_VALIDITY_BUDGET_CUTOFF);
-        let remaining = budget.wake_work_remaining();
-        assert!(!budget.charge_wake_work(remaining));
-        assert_eq!(budget.wake_work_remaining(), Duration::ZERO);
-        assert!(!budget.is_exhausted());
-        assert!(budget.charge_candidate_pop());
-    }
-
-    #[test]
-    fn wake_descendants_stop_at_the_build_cap() {
-        let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_descendants(MAX_WAKE_DESCENDANTS - 1));
-        assert!(budget.charge_wake_descendant());
-        assert!(!budget.charge_wake_descendant());
-        assert!(!budget.is_exhausted());
-        assert!(budget.charge_candidate_pop());
     }
 }

@@ -1,7 +1,10 @@
 //! Validity-predicate evaluation and indexing by the state location that blocks a transaction.
 
 use core::ops::Bound::{Excluded, Included};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::{
     Address, TxHash, U256,
@@ -10,7 +13,9 @@ use alloy_primitives::{
 use revm::{Database, database::TransitionState, state::EvmState};
 
 use crate::{
-    PredicateContext, ValidityBudget, ValidityConditions, ValidityOperator, ValidityPredicate,
+    MAX_KEYS_AND_MASKS_SCANNED, MAX_ROOTS_WOKEN, MAX_WAKE_DESCENDANTS, MAX_WAKE_SCAN_STEPS,
+    MAX_WAKE_WORK, PredicateContext, ValidityBudget, ValidityConditions, ValidityOperator,
+    ValidityPredicate,
 };
 
 /// The number of parked predicates at which a flat bucket becomes ordered by default.
@@ -28,48 +33,149 @@ pub const MAX_ORDERED_BUCKET_MASKS: usize = 16;
 /// Default wall-clock budget for a validity wakeup outside a build.
 const DEFAULT_WAKE_WORK_CUTOFF: Duration = Duration::from_millis(10);
 
-/// Charging mode for a state scan: either bounded by the selection budget or a
-/// commit wake that keeps running after selection exhaustion under the wake caps.
-#[derive(Debug, Clone, Copy)]
+/// Per-wake allowance for one commit's state scan and wakeup.
+///
+/// Invariant: every commit wake creates a fresh `WakeBudget`, so its scan-step,
+/// key/mask, root, descendant and wall-clock allowances reset for the next commit.
+/// A wake that reaches a cap or its deadline is cut short and marks only that wake
+/// missed; it cannot saturate a shared counter or disable wakes for later commits.
+/// Bounded scans instead charge the build's shared selection budget and exhaust it
+/// on overflow.
+#[derive(Debug)]
 pub struct WakeBudget<'a> {
     budget: &'a ValidityBudget,
     after_exhaustion: bool,
+    deadline: Instant,
+    ops: u32,
+    scan_steps: u32,
+    keys_and_masks: u32,
+    roots: u32,
+    descendants: u32,
 }
 
 impl<'a> WakeBudget<'a> {
-    /// Creates a scan bounded by the selection budget.
-    pub const fn bounded(budget: &'a ValidityBudget) -> Self {
-        Self { budget, after_exhaustion: false }
+    /// Creates a scan bounded by the build's selection budget.
+    pub fn bounded(budget: &'a ValidityBudget) -> Self {
+        Self::new(budget, false)
     }
 
-    /// Creates a commit-wake scan that ignores selection exhaustion but still
-    /// enforces the per-build wake caps. A cap overflow returns false and cuts
-    /// that wake short without exhausting selection.
-    pub const fn for_commit(budget: &'a ValidityBudget) -> Self {
-        Self { budget, after_exhaustion: true }
+    /// Creates a fresh per-commit wake allowance that keeps running after
+    /// selection exhaustion. Its caps and deadline apply to this wake only.
+    pub fn for_commit(budget: &'a ValidityBudget) -> Self {
+        Self::new(budget, true)
     }
 
-    /// Returns whether the scan must stop because the selection budget is exhausted.
-    pub fn is_exhausted(self) -> bool {
+    fn new(budget: &'a ValidityBudget, after_exhaustion: bool) -> Self {
+        let cutoff = budget.cutoff();
+        let allowance = if after_exhaustion {
+            if cutoff.is_zero() { MAX_WAKE_WORK } else { cutoff.min(MAX_WAKE_WORK) }
+        } else {
+            cutoff.saturating_sub(budget.spent())
+        };
+        Self {
+            budget,
+            after_exhaustion,
+            deadline: Instant::now() + allowance,
+            ops: 0,
+            scan_steps: 0,
+            keys_and_masks: 0,
+            roots: 0,
+            descendants: 0,
+        }
+    }
+
+    /// The wall-clock deadline for this wake.
+    pub const fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Longest a lock acquisition inside this wake may wait.
+    pub fn lock_acquire_cap(&self) -> Duration {
+        self.budget.lock_acquire_cap()
+    }
+
+    /// Returns whether a bounded scan has exhausted the build's selection budget.
+    pub fn is_exhausted(&self) -> bool {
         !self.after_exhaustion && self.budget.is_exhausted()
     }
 
-    /// Charges `count` watched account/slot/mask buckets inspected by the scan.
-    pub fn charge_keys_and_masks(self, count: u32) -> bool {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    /// Checks selection exhaustion and, periodically, this wake's deadline. A
+    /// commit wake deadline cuts only this wake short; a bounded scan exhausts
+    /// the selection budget instead.
+    pub fn can_continue(&mut self) -> bool {
+        if self.is_exhausted() {
+            return false;
+        }
+        self.ops = self.ops.wrapping_add(1);
+        if self.ops % 64 == 1 && self.expired() {
+            if !self.after_exhaustion {
+                self.budget.exhaust();
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Charges one raw account or storage entry inspected by the scan.
+    pub fn charge_scan_step(&mut self) -> bool {
+        self.charge_scan_steps(1)
+    }
+
+    /// Charges `count` raw account or storage entries inspected by the scan.
+    pub fn charge_scan_steps(&mut self, count: u32) -> bool {
+        if !self.can_continue() {
+            return false;
+        }
         if self.after_exhaustion {
-            self.budget.charge_wake_keys_and_masks(count)
+            self.scan_steps = self.scan_steps.saturating_add(count);
+            self.scan_steps <= MAX_WAKE_SCAN_STEPS
+        } else {
+            self.budget.charge_scan_step(count)
+        }
+    }
+
+    /// Charges `count` watched account/slot/mask buckets inspected by the scan.
+    pub fn charge_keys_and_masks(&mut self, count: u32) -> bool {
+        if !self.can_continue() {
+            return false;
+        }
+        if self.after_exhaustion {
+            self.keys_and_masks = self.keys_and_masks.saturating_add(count);
+            self.keys_and_masks <= MAX_KEYS_AND_MASKS_SCANNED
         } else {
             self.budget.charge_keys_and_masks(count)
         }
     }
 
     /// Charges `count` validity roots woken by the scan.
-    pub fn charge_roots(self, count: u32) -> bool {
+    pub fn charge_roots(&mut self, count: u32) -> bool {
+        if !self.can_continue() {
+            return false;
+        }
         if self.after_exhaustion {
-            self.budget.charge_wake_roots(count)
+            self.roots = self.roots.saturating_add(count);
+            self.roots <= MAX_ROOTS_WOKEN
         } else {
             self.budget.charge_roots(count)
         }
+    }
+
+    /// Charges one lane descendant reconstructed by a commit wake.
+    pub fn charge_descendant(&mut self) -> bool {
+        self.charge_descendants(1)
+    }
+
+    /// Charges `count` lane descendants reconstructed by one commit wake.
+    pub fn charge_descendants(&mut self, count: u32) -> bool {
+        if !self.can_continue() {
+            return false;
+        }
+        self.descendants = self.descendants.saturating_add(count);
+        self.descendants <= MAX_WAKE_DESCENDANTS
     }
 }
 
@@ -282,28 +388,40 @@ impl<T> ParkedPredicateIndex<T> {
         state: &EvmState,
         budget: &ValidityBudget,
     ) -> StateChangeEffects {
-        self.affected_by_state_inner(state, WakeBudget::bounded(budget)).0
+        let mut wake = WakeBudget::bounded(budget);
+        self.affected_by_state_inner(state, &mut wake).0
     }
 
     /// Scans `state` for a commit wake that keeps running after selection exhaustion.
-    /// Keys, masks and roots still stop at the build's wake caps; the boolean is
-    /// false when a cap cut the scan short.
+    /// Each call uses a fresh per-wake allowance; the boolean is false when a cap or
+    /// the wake deadline cut the scan short.
     pub fn affected_by_state_for_commit(
         &self,
         state: &EvmState,
         budget: &ValidityBudget,
     ) -> (StateChangeEffects, bool) {
-        self.affected_by_state_inner(state, WakeBudget::for_commit(budget))
+        let mut wake = WakeBudget::for_commit(budget);
+        self.affected_by_state_with_wake(state, &mut wake)
+    }
+
+    /// Scans `state` using `wake`'s per-wake allowance. The boolean is false when a
+    /// cap or the wake deadline cut the scan short.
+    pub fn affected_by_state_with_wake(
+        &self,
+        state: &EvmState,
+        wake: &mut WakeBudget<'_>,
+    ) -> (StateChangeEffects, bool) {
+        self.affected_by_state_inner(state, wake)
     }
 
     fn affected_by_state_inner(
         &self,
         state: &EvmState,
-        budget: WakeBudget<'_>,
+        budget: &mut WakeBudget<'_>,
     ) -> (StateChangeEffects, bool) {
         let mut effects = StateChangeEffects::default();
         for (address, account) in state {
-            if budget.is_exhausted() {
+            if !budget.charge_scan_step() {
                 return (effects, false);
             }
             let destroyed = account.is_selfdestructed();
@@ -317,7 +435,7 @@ impl<T> ParkedPredicateIndex<T> {
             } else {
                 (account.info.nonce, account.info.balance)
             };
-            let completed = self.wake_account(
+            if !self.wake_account(
                 &mut effects,
                 *address,
                 AccountChange {
@@ -328,44 +446,47 @@ impl<T> ParkedPredicateIndex<T> {
                     storage_destroyed,
                 },
                 budget,
-            );
-            if !completed {
+            ) {
                 return (effects, false);
             }
             if !storage_destroyed && let Some(slots) = self.storage_slots.get(address) {
-                let completed = if slots.len() <= account.storage.len() {
-                    self.wake_changed_storage_slots(
-                        &mut effects,
-                        *address,
-                        slots
-                            .iter()
-                            .filter_map(|slot| {
-                                account.storage.get(slot).map(|value| (*slot, value))
-                            })
-                            .filter(|(_, value)| !destroyed && value.is_changed())
-                            .map(|(slot, value)| {
-                                (slot, value.original_value(), value.present_value())
-                            }),
-                        budget,
-                    )
+                if slots.len() <= account.storage.len() {
+                    for slot in slots {
+                        if !budget.charge_scan_step() {
+                            return (effects, false);
+                        }
+                        let Some(value) = account.storage.get(slot) else { continue };
+                        if destroyed || !value.is_changed() {
+                            continue;
+                        }
+                        if !self.wake_bucket(
+                            &mut effects,
+                            ValidityPredicateKey::Storage(*address, *slot),
+                            value.original_value(),
+                            value.present_value(),
+                            budget,
+                        ) {
+                            return (effects, false);
+                        }
+                    }
                 } else {
-                    self.wake_changed_storage_slots(
-                        &mut effects,
-                        *address,
-                        account
-                            .storage
-                            .iter()
-                            .filter(|(slot, value)| {
-                                slots.contains(*slot) && !destroyed && value.is_changed()
-                            })
-                            .map(|(slot, value)| {
-                                (*slot, value.original_value(), value.present_value())
-                            }),
-                        budget,
-                    )
-                };
-                if !completed {
-                    return (effects, false);
+                    for (slot, value) in &account.storage {
+                        if !budget.charge_scan_step() {
+                            return (effects, false);
+                        }
+                        if !slots.contains(slot) || destroyed || !value.is_changed() {
+                            continue;
+                        }
+                        if !self.wake_bucket(
+                            &mut effects,
+                            ValidityPredicateKey::Storage(*address, *slot),
+                            value.original_value(),
+                            value.present_value(),
+                            budget,
+                        ) {
+                            return (effects, false);
+                        }
+                    }
                 }
             }
         }
@@ -389,10 +510,10 @@ impl<T> ParkedPredicateIndex<T> {
         transitions: &TransitionState,
         budget: &ValidityBudget,
     ) -> StateChangeEffects {
-        let budget = WakeBudget::bounded(budget);
+        let mut wake = WakeBudget::bounded(budget);
         let mut effects = StateChangeEffects::default();
         for (address, transition) in &transitions.transitions {
-            if budget.is_exhausted() {
+            if !wake.charge_scan_step() {
                 break;
             }
             let old = transition.previous_info.as_ref();
@@ -400,7 +521,7 @@ impl<T> ParkedPredicateIndex<T> {
             let storage_destroyed = (transition.storage_was_destroyed
                 || transition.status.was_destroyed())
                 && old.is_some_and(|info| !info.has_no_code_and_nonce());
-            let completed = self.wake_account(
+            if !self.wake_account(
                 &mut effects,
                 *address,
                 AccountChange {
@@ -410,41 +531,54 @@ impl<T> ParkedPredicateIndex<T> {
                     new_balance: new.map_or(U256::ZERO, |info| info.balance),
                     storage_destroyed,
                 },
-                budget,
-            );
-            if !completed {
+                &mut wake,
+            ) {
                 break;
             }
             if !storage_destroyed && let Some(slots) = self.storage_slots.get(address) {
-                let completed = if slots.len() <= transition.storage.len() {
-                    self.wake_changed_storage_slots(
-                        &mut effects,
-                        *address,
-                        slots
-                            .iter()
-                            .filter_map(|slot| {
-                                transition.storage.get(slot).map(|value| (*slot, value))
-                            })
-                            .filter(|(_, value)| value.is_changed())
-                            .map(|(slot, value)| {
-                                (slot, value.previous_or_original_value, value.present_value)
-                            }),
-                        budget,
-                    )
+                let mut completed = true;
+                if slots.len() <= transition.storage.len() {
+                    for slot in slots {
+                        if !wake.charge_scan_step() {
+                            completed = false;
+                            break;
+                        }
+                        let Some(value) = transition.storage.get(slot) else { continue };
+                        if !value.is_changed() {
+                            continue;
+                        }
+                        if !self.wake_bucket(
+                            &mut effects,
+                            ValidityPredicateKey::Storage(*address, *slot),
+                            value.previous_or_original_value,
+                            value.present_value,
+                            &mut wake,
+                        ) {
+                            completed = false;
+                            break;
+                        }
+                    }
                 } else {
-                    self.wake_changed_storage_slots(
-                        &mut effects,
-                        *address,
-                        transition
-                            .storage
-                            .iter()
-                            .filter(|(slot, value)| slots.contains(*slot) && value.is_changed())
-                            .map(|(slot, value)| {
-                                (*slot, value.previous_or_original_value, value.present_value)
-                            }),
-                        budget,
-                    )
-                };
+                    for (slot, value) in &transition.storage {
+                        if !wake.charge_scan_step() {
+                            completed = false;
+                            break;
+                        }
+                        if !slots.contains(slot) || !value.is_changed() {
+                            continue;
+                        }
+                        if !self.wake_bucket(
+                            &mut effects,
+                            ValidityPredicateKey::Storage(*address, *slot),
+                            value.previous_or_original_value,
+                            value.present_value,
+                            &mut wake,
+                        ) {
+                            completed = false;
+                            break;
+                        }
+                    }
+                }
                 if !completed {
                     break;
                 }
@@ -514,7 +648,7 @@ impl<T> ParkedPredicateIndex<T> {
         effects: &mut StateChangeEffects,
         address: Address,
         change: AccountChange,
-        budget: WakeBudget<'_>,
+        budget: &mut WakeBudget<'_>,
     ) -> bool {
         if change.new_nonce != change.old_nonce
             && !self.wake_bucket(
@@ -540,6 +674,9 @@ impl<T> ParkedPredicateIndex<T> {
         }
         if change.storage_destroyed {
             for slot in self.storage_slots.get(&address).into_iter().flatten() {
+                if !budget.charge_scan_step() {
+                    return false;
+                }
                 let key = ValidityPredicateKey::Storage(address, *slot);
                 let Some(bucket) = self.blockers.get(&key) else { continue };
                 if !budget.charge_keys_and_masks(1) {
@@ -554,34 +691,13 @@ impl<T> ParkedPredicateIndex<T> {
         true
     }
 
-    fn wake_changed_storage_slots(
-        &self,
-        effects: &mut StateChangeEffects,
-        address: Address,
-        changed_slots: impl Iterator<Item = (U256, U256, U256)>,
-        budget: WakeBudget<'_>,
-    ) -> bool {
-        for (slot, old, new) in changed_slots {
-            if !self.wake_bucket(
-                effects,
-                ValidityPredicateKey::Storage(address, slot),
-                old,
-                new,
-                budget,
-            ) {
-                return false;
-            }
-        }
-        true
-    }
-
     fn wake_bucket(
         &self,
         effects: &mut StateChangeEffects,
         key: ValidityPredicateKey,
         old: U256,
         new: U256,
-        budget: WakeBudget<'_>,
+        budget: &mut WakeBudget<'_>,
     ) -> bool {
         let Some(bucket) = self.blockers.get(&key) else { return true };
         if !budget.charge_keys_and_masks(1) {
@@ -653,7 +769,11 @@ impl PredicateBucket {
         }
     }
 
-    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: WakeBudget<'_>) -> bool {
+    fn extend_all_with_budget(
+        &self,
+        target: &mut Vec<TxHash>,
+        budget: &mut WakeBudget<'_>,
+    ) -> bool {
         match self {
             Self::Flat(hashes) => extend_hashes_with_budget(hashes.iter(), target, budget),
             Self::Ordered(bucket) => bucket.extend_all_with_budget(target, budget),
@@ -665,7 +785,7 @@ impl PredicateBucket {
         old: U256,
         new: U256,
         target: &mut Vec<TxHash>,
-        budget: WakeBudget<'_>,
+        budget: &mut WakeBudget<'_>,
     ) -> bool {
         match self {
             Self::Flat(hashes) => extend_hashes_with_budget(hashes.iter(), target, budget),
@@ -711,7 +831,11 @@ impl OrderedPredicateBucket {
         self.len -= usize::from(removed);
     }
 
-    fn extend_all_with_budget(&self, target: &mut Vec<TxHash>, budget: WakeBudget<'_>) -> bool {
+    fn extend_all_with_budget(
+        &self,
+        target: &mut Vec<TxHash>,
+        budget: &mut WakeBudget<'_>,
+    ) -> bool {
         let groups = self
             .thresholds
             .values()
@@ -734,7 +858,7 @@ impl OrderedPredicateBucket {
         old: U256,
         new: U256,
         target: &mut Vec<TxHash>,
-        budget: WakeBudget<'_>,
+        budget: &mut WakeBudget<'_>,
     ) -> bool {
         if !budget.charge_keys_and_masks(1)
             || !extend_hashes_with_budget(self.overflow.iter(), target, budget)
@@ -807,7 +931,7 @@ fn ordered_predicate(predicate: &ValidityPredicate) -> Option<(U256, OrderedPred
 fn extend_hashes_with_budget<'a>(
     hashes: impl Iterator<Item = &'a TxHash>,
     target: &mut Vec<TxHash>,
-    budget: WakeBudget<'_>,
+    budget: &mut WakeBudget<'_>,
 ) -> bool {
     for hash in hashes {
         if !budget.charge_roots(1) {
@@ -975,12 +1099,12 @@ mod tests {
 
     use super::{
         MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex, StateChangeEffects,
-        ValidityPredicateEvaluation, ValidityPredicateKey,
+        ValidityPredicateEvaluation, ValidityPredicateKey, WakeBudget,
         test_utils::{ReadError, RecordingDatabase},
     };
     use crate::{
-        MAX_KEYS_AND_MASKS_SCANNED, MAX_ROOTS_WOKEN, PredicateContext, ValidityBudget,
-        ValidityConditions, ValidityOperator, ValidityPredicate,
+        MAX_KEYS_AND_MASKS_SCANNED, MAX_ROOTS_WOKEN, MAX_WAKE_DESCENDANTS, MAX_WAKE_SCAN_STEPS,
+        PredicateContext, ValidityBudget, ValidityConditions, ValidityOperator, ValidityPredicate,
     };
 
     #[test]
@@ -1097,9 +1221,10 @@ mod tests {
         let mut index = ParkedPredicateIndex::new(1);
         index.park(hash, (), balance(address, ValidityOperator::Equal, 5));
         let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_roots(MAX_ROOTS_WOKEN));
+        let mut wake = WakeBudget::for_commit(&budget);
+        assert!(wake.charge_roots(MAX_ROOTS_WOKEN));
         let (effects, complete) =
-            index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
+            index.affected_by_state_with_wake(&changed_balance(address, 0, 5), &mut wake);
         assert!(!complete);
         assert!(effects.affected_transactions.is_empty());
         assert!(
@@ -1107,6 +1232,23 @@ mod tests {
             "a root cap cuts the wake short without exhausting selection"
         );
         assert!(budget.charge_candidate_pop());
+    }
+
+    #[test]
+    fn fresh_commit_wake_allowance_resets_after_saturated_selection_and_wake() {
+        let address = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(address, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        assert!(budget.charge_roots(MAX_ROOTS_WOKEN));
+        assert!(budget.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED));
+
+        let (effects, complete) =
+            index.affected_by_state_for_commit(&changed_balance(address, 0, 5), &budget);
+        assert!(complete, "a fresh per-commit wake allowance must not inherit saturation");
+        assert_eq!(effects.affected_transactions, vec![hash]);
+        assert!(!budget.is_exhausted());
     }
 
     #[test]
@@ -1122,32 +1264,33 @@ mod tests {
         unrelated.info.nonce = 2;
         unrelated.original_info_mut().nonce = 1;
         let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 1));
-        let (effects, complete) = index.affected_by_state_for_commit(
+        let mut wake = WakeBudget::for_commit(&budget);
+        assert!(wake.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 1));
+        let (effects, complete) = index.affected_by_state_with_wake(
             &EvmState::from_iter([(Address::with_last_byte(2), unrelated)]),
-            &budget,
+            &mut wake,
         );
         assert!(complete);
         assert!(effects.affected_transactions.is_empty());
         assert!(!budget.is_exhausted());
         assert!(
-            budget.charge_wake_keys_and_masks(1),
+            wake.charge_keys_and_masks(1),
             "unwatched accounts and fields must not charge keys_and_masks"
         );
 
-        let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 1));
+        let mut wake = WakeBudget::for_commit(&budget);
+        assert!(wake.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED - 1));
         let (effects, complete) =
-            index.affected_by_state_for_commit(&changed_balance(watched, 0, 5), &budget);
+            index.affected_by_state_with_wake(&changed_balance(watched, 0, 5), &mut wake);
         assert!(complete);
         assert_eq!(effects.affected_transactions, vec![hash]);
         assert!(!budget.is_exhausted());
-        assert!(!budget.charge_wake_keys_and_masks(1));
+        assert!(!wake.charge_keys_and_masks(1));
 
-        let budget = ValidityBudget::new(Duration::from_secs(60));
-        assert!(budget.charge_wake_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED));
+        let mut wake = WakeBudget::for_commit(&budget);
+        assert!(wake.charge_keys_and_masks(MAX_KEYS_AND_MASKS_SCANNED));
         let (effects, complete) =
-            index.affected_by_state_for_commit(&changed_balance(watched, 0, 5), &budget);
+            index.affected_by_state_with_wake(&changed_balance(watched, 0, 5), &mut wake);
         assert!(!complete);
         assert!(effects.affected_transactions.is_empty());
         assert!(
@@ -1155,6 +1298,108 @@ mod tests {
             "a wake key cap overflow cuts the scan short without exhausting selection"
         );
         assert!(budget.charge_candidate_pop());
+    }
+
+    #[test]
+    fn commit_wake_scan_caps_unwatched_accounts() {
+        let watched = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(watched, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        let mut wake = WakeBudget::for_commit(&budget);
+        assert!(wake.charge_scan_steps(MAX_WAKE_SCAN_STEPS - 1));
+        let mut first = Account::default();
+        first.info.balance = U256::from(1);
+        first.original_info_mut().balance = U256::ZERO;
+        let mut second = first.clone();
+        second.info.balance = U256::from(2);
+        let (effects, complete) = index.affected_by_state_with_wake(
+            &EvmState::from_iter([
+                (Address::with_last_byte(2), first),
+                (Address::with_last_byte(3), second),
+            ]),
+            &mut wake,
+        );
+        assert!(!complete, "unwatched account scans must charge scan steps");
+        assert!(effects.affected_transactions.is_empty());
+        assert!(!budget.is_exhausted());
+        assert!(budget.charge_candidate_pop());
+    }
+
+    #[test]
+    fn commit_wake_scan_stops_at_its_deadline() {
+        let watched = Address::with_last_byte(1);
+        let hash = B256::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(1);
+        index.park(hash, (), balance(watched, ValidityOperator::Equal, 5));
+        let budget = ValidityBudget::new(Duration::from_millis(10));
+        let mut wake = WakeBudget::for_commit(&budget);
+        for _ in 0..64 {
+            assert!(wake.charge_scan_step());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let (effects, complete) =
+            index.affected_by_state_with_wake(&changed_balance(watched, 0, 5), &mut wake);
+        assert!(!complete);
+        assert!(effects.affected_transactions.is_empty());
+        assert!(!budget.is_exhausted(), "a wake deadline does not exhaust selection");
+        assert!(budget.charge_candidate_pop());
+    }
+
+    #[test]
+    fn bounded_scan_stops_at_its_deadline_and_exhausts_selection() {
+        let budget = ValidityBudget::new(Duration::from_millis(10));
+        let mut wake = WakeBudget::bounded(&budget);
+        for _ in 0..64 {
+            assert!(wake.charge_scan_step());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!wake.charge_scan_step());
+        assert!(budget.is_exhausted());
+    }
+
+    #[test]
+    fn hot_slot_commit_rehits_do_not_saturate_wake_roots() {
+        let address = Address::with_last_byte(1);
+        let predicate = ValidityPredicate::Storage {
+            address,
+            slot: U256::from(7),
+            mask: U256::MAX,
+            op: ValidityOperator::NotEqual,
+            value: U256::ZERO,
+        };
+        let mut index = ParkedPredicateIndex::new(2);
+        for byte in 1u8..=64 {
+            index.park(B256::with_last_byte(byte), (), predicate.clone());
+        }
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        for commit in 0..65u64 {
+            let state = changed_storage(address, commit, commit + 1);
+            let (effects, complete) = index.affected_by_state_for_commit(&state, &budget);
+            assert!(complete, "commit {commit} exceeded a fresh wake allowance");
+            assert_eq!(effects.affected_transactions.len(), 64);
+            for hash in effects.affected_transactions {
+                assert!(index.reindex(hash, predicate.clone()));
+            }
+        }
+        assert_eq!(index.len(), 64);
+        assert!(!budget.is_exhausted());
+    }
+
+    #[test]
+    fn wake_descendant_allowance_resets_per_wake() {
+        let budget = ValidityBudget::new(Duration::from_secs(60));
+        let mut wake = WakeBudget::for_commit(&budget);
+        assert!(wake.charge_descendants(MAX_WAKE_DESCENDANTS - 1));
+        assert!(wake.charge_descendant());
+        assert!(!wake.charge_descendant());
+        assert!(!budget.is_exhausted());
+
+        let mut next = WakeBudget::for_commit(&budget);
+        assert!(next.charge_descendants(MAX_WAKE_DESCENDANTS));
+        assert!(!next.charge_descendant());
+        assert!(!budget.is_exhausted());
     }
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {

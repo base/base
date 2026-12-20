@@ -18,7 +18,7 @@ use alloy_primitives::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    ParkedPredicateIndex, ValidityBudget, ValidityOperator, ValidityPredicate,
+    ParkedPredicateIndex, ValidityBudget, ValidityOperator, ValidityPredicate, WakeBudget,
     two_d_nonce_pool::LaneId,
 };
 
@@ -297,14 +297,14 @@ impl Dormancy {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy, found
-    /// within the build's wake caps even after selection exhaustion. The boolean is
-    /// false when a cap cut the scan short.
+    /// within `wake`'s per-wake allowance even after selection exhaustion. The
+    /// boolean is false when a cap or the wake deadline cut the scan short.
     pub(crate) fn affected_by_state_for_commit(
         &self,
         state: &EvmState,
-        budget: &ValidityBudget,
+        wake: &mut WakeBudget<'_>,
     ) -> (Vec<TxHash>, bool) {
-        let (effects, complete) = self.index.affected_by_state_for_commit(state, budget);
+        let (effects, complete) = self.index.affected_by_state_with_wake(state, wake);
         (effects.affected_transactions, complete)
     }
 

@@ -29,7 +29,7 @@ use revm::{database::TransitionState, state::EvmState};
 use crate::{
     BasePooledTx, BestTransactionPriority, BuildParks, DEFAULT_VALIDITY_BUDGET_CUTOFF,
     UnifiedTipPriority, ValidityBudget, ValidityBudgetHandle, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    ValidityPoolMetrics, ValidityPredicate, WakeBudget,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -2582,17 +2582,17 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy, found
-    /// within the build's wake caps even after selection exhaustion. The boolean is
-    /// false when a cap cut the scan short.
+    /// within `wake`'s per-wake allowance even after selection exhaustion. The
+    /// boolean is false when a cap or the wake deadline cut the scan short.
     pub(crate) fn dormant_affected_by_for_commit(
         &self,
         state: &EvmState,
-        budget: &ValidityBudget,
+        wake: &mut WakeBudget<'_>,
     ) -> (Vec<TxHash>, bool) {
         if self.dormancy.is_empty() {
             return (Vec::new(), true);
         }
-        self.dormancy.affected_by_state_for_commit(state, budget)
+        self.dormancy.affected_by_state_for_commit(state, wake)
     }
 
     /// Wakes `hashes`, which a commit of build `build` may satisfy, returning
