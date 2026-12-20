@@ -4,8 +4,12 @@ use core::time::Duration;
 use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
-    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RejectionCache, ResourceMeteringConfig,
+    BuilderApiExtensionConfig, BuilderConfig, DEFAULT_BREAKER_COOLOFF_BUILDS,
+    DEFAULT_BREAKER_FAILURES, DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS,
+    DEFAULT_DEADLINE_MIN_GAS_LIMIT, DEFAULT_LOOKAHEAD_DEADLINE_MS, DEFAULT_MAX_DROPS_PER_BUILD,
+    DEFAULT_MAX_STUCK_WORKERS, DEFAULT_MAX_VALIDITY_PREDICATES,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, DEFAULT_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
+    LookaheadConfig, LookaheadMode, RejectionCache, ResourceMeteringConfig,
     SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
@@ -234,6 +238,72 @@ pub struct Args {
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
 
+    /// Lookahead execution mode (`off`, `observe`, or `enforce`). Defaults to `off` (direct path).
+    #[arg(long = "builder.lookahead-mode", default_value_t = LookaheadMode::Off)]
+    pub lookahead_mode: LookaheadMode,
+
+    /// Per-transaction execution deadline in milliseconds for the lookahead scout. Zero disables
+    /// the deadline policy while leaving the lookahead stage enabled.
+    #[arg(long = "builder.lookahead-deadline-ms", default_value_t = DEFAULT_LOOKAHEAD_DEADLINE_MS)]
+    pub lookahead_deadline_ms: u64,
+
+    /// Interpreter steps between deadline clock checks on the lookahead scout EVM.
+    #[arg(
+        long = "builder.lookahead-deadline-check-interval-steps",
+        default_value_t = DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS,
+        value_parser = clap::builder::RangedU64ValueParser::<u32>::new().range(1..)
+    )]
+    pub lookahead_deadline_check_interval_steps: u32,
+
+    /// Minimum transaction gas limit for arming the interrupting inspector (`0` arms all).
+    #[arg(
+        long = "builder.lookahead-deadline-min-gas-limit",
+        default_value_t = DEFAULT_DEADLINE_MIN_GAS_LIMIT
+    )]
+    pub lookahead_deadline_min_gas_limit: u64,
+
+    /// Grace period in milliseconds past the deadline before the follower treats the scout as stuck.
+    #[arg(long = "builder.lookahead-stuck-grace-ms", default_value_t = DEFAULT_STUCK_GRACE_MS)]
+    pub lookahead_stuck_grace_ms: u64,
+
+    /// Maximum concurrently abandoned scout workers before builds omit pool transactions.
+    #[arg(
+        long = "builder.lookahead-max-stuck-workers",
+        default_value_t = DEFAULT_MAX_STUCK_WORKERS,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub lookahead_max_stuck_workers: usize,
+
+    /// Maximum deadline drops per build before the scout stops selecting further candidates.
+    #[arg(
+        long = "builder.lookahead-max-drops-per-build",
+        default_value_t = DEFAULT_MAX_DROPS_PER_BUILD
+    )]
+    pub lookahead_max_drops_per_build: usize,
+
+    /// Bounded channel capacity of accepted transactions between scout and follower.
+    #[arg(
+        long = "builder.lookahead-queue-capacity",
+        default_value_t = DEFAULT_QUEUE_CAPACITY,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub lookahead_queue_capacity: usize,
+
+    /// Consecutive breaker-eligible worker failures that open the lookahead circuit breaker.
+    #[arg(
+        long = "builder.lookahead-breaker-failures",
+        default_value_t = DEFAULT_BREAKER_FAILURES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+    )]
+    pub lookahead_breaker_failures: usize,
+
+    /// Direct-mode builds to wait before the circuit breaker allows a probe build.
+    #[arg(
+        long = "builder.lookahead-breaker-cooloff-builds",
+        default_value_t = DEFAULT_BREAKER_COOLOFF_BUILDS
+    )]
+    pub lookahead_breaker_cooloff_builds: u64,
+
     /// Shadow indexer `ExEx` configuration
     #[command(flatten)]
     pub shadow_indexer: ShadowIndexerArgs,
@@ -272,6 +342,16 @@ impl Default for Args {
             rejection_cache_max_capacity: 100_000,
             rejection_cache_ttl_secs: 1800,
             manifest_precheck_enabled: true,
+            lookahead_mode: LookaheadMode::Off,
+            lookahead_deadline_ms: DEFAULT_LOOKAHEAD_DEADLINE_MS,
+            lookahead_deadline_check_interval_steps: DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS,
+            lookahead_deadline_min_gas_limit: DEFAULT_DEADLINE_MIN_GAS_LIMIT,
+            lookahead_stuck_grace_ms: DEFAULT_STUCK_GRACE_MS,
+            lookahead_max_stuck_workers: DEFAULT_MAX_STUCK_WORKERS,
+            lookahead_max_drops_per_build: DEFAULT_MAX_DROPS_PER_BUILD,
+            lookahead_queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            lookahead_breaker_failures: DEFAULT_BREAKER_FAILURES,
+            lookahead_breaker_cooloff_builds: DEFAULT_BREAKER_COOLOFF_BUILDS,
             transaction_events: TransactionEventsArgs::default(),
             shadow_indexer: ShadowIndexerArgs::default(),
         }
@@ -333,6 +413,22 @@ impl Args {
                 Duration::from_secs(self.rejection_cache_ttl_secs),
             ),
             manifest_precheck_enabled: self.manifest_precheck_enabled,
+            lookahead: {
+                let cfg = LookaheadConfig {
+                    mode: self.lookahead_mode,
+                    deadline: Duration::from_millis(self.lookahead_deadline_ms),
+                    deadline_check_interval_steps: self.lookahead_deadline_check_interval_steps,
+                    deadline_min_gas_limit: self.lookahead_deadline_min_gas_limit,
+                    stuck_grace: Duration::from_millis(self.lookahead_stuck_grace_ms),
+                    max_stuck_workers: self.lookahead_max_stuck_workers,
+                    max_drops_per_build: self.lookahead_max_drops_per_build,
+                    queue_capacity: self.lookahead_queue_capacity,
+                    breaker_failures: self.lookahead_breaker_failures,
+                    breaker_cooloff_builds: self.lookahead_breaker_cooloff_builds,
+                };
+                cfg.validate().wrap_err("invalid lookahead configuration")?;
+                cfg.is_enabled().then_some(cfg)
+            },
         })
     }
 }
@@ -539,6 +635,63 @@ mod tests {
                 convert(args).predicate_bucket_ordered_threshold,
                 DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD
             );
+        }
+    }
+
+    #[test]
+    fn lookahead_flags_default_to_off_and_none() {
+        let parsed = CommandParser::try_parse_from(["builder"]).unwrap();
+        for args in [parsed.args, Args::default()] {
+            assert_eq!(args.lookahead_mode, LookaheadMode::Off);
+            assert!(convert(args).lookahead.is_none());
+        }
+    }
+
+    #[test]
+    fn lookahead_flags_map_when_enabled_and_reject_zero_bounds() {
+        let parsed = CommandParser::try_parse_from([
+            "builder",
+            "--builder.lookahead-mode",
+            "observe",
+            "--builder.lookahead-deadline-ms",
+            "75",
+            "--builder.lookahead-deadline-check-interval-steps",
+            "32",
+            "--builder.lookahead-deadline-min-gas-limit",
+            "100000",
+            "--builder.lookahead-stuck-grace-ms",
+            "15",
+            "--builder.lookahead-max-stuck-workers",
+            "3",
+            "--builder.lookahead-max-drops-per-build",
+            "4",
+            "--builder.lookahead-queue-capacity",
+            "16",
+            "--builder.lookahead-breaker-failures",
+            "5",
+            "--builder.lookahead-breaker-cooloff-builds",
+            "200",
+        ])
+        .unwrap();
+        let cfg = convert(parsed.args).lookahead.expect("enabled lookahead config");
+        assert_eq!(cfg.mode, LookaheadMode::Observe);
+        assert_eq!(cfg.deadline, Duration::from_millis(75));
+        assert_eq!(cfg.deadline_check_interval_steps, 32);
+        assert_eq!(cfg.deadline_min_gas_limit, 100_000);
+        assert_eq!(cfg.stuck_grace, Duration::from_millis(15));
+        assert_eq!(cfg.max_stuck_workers, 3);
+        assert_eq!(cfg.max_drops_per_build, 4);
+        assert_eq!(cfg.queue_capacity, 16);
+        assert_eq!(cfg.breaker_failures, 5);
+        assert_eq!(cfg.breaker_cooloff_builds, 200);
+
+        for flag in [
+            "--builder.lookahead-deadline-check-interval-steps",
+            "--builder.lookahead-max-stuck-workers",
+            "--builder.lookahead-queue-capacity",
+            "--builder.lookahead-breaker-failures",
+        ] {
+            assert!(CommandParser::try_parse_from(["builder", flag, "0"]).is_err());
         }
     }
 
