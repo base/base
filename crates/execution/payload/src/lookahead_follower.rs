@@ -188,7 +188,7 @@ where
     }
 
     /// Marks the follower stopped with the first observed reason.
-    fn stop_with(&mut self, reason: LookaheadFollowerStop) {
+    const fn stop_with(&mut self, reason: LookaheadFollowerStop) {
         self.stopped = true;
         if self.stats.stop_reason.is_none() {
             self.stats.stop_reason = Some(reason);
