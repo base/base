@@ -185,8 +185,8 @@ impl LookaheadExecutor {
                 Ok(value) => Ok(value),
                 Err(payload) => Err(LookaheadWorkerFailure::Panic(panic_message(payload))),
             };
-            drop(guard);
             let _ = summary_tx.send(outcome);
+            drop(guard);
         });
 
         // Slot was removed from `idle_slots` after its previous job dropped `SlotGuard`, so this
