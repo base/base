@@ -33,6 +33,12 @@ pub trait ProofRequesterProvider: Send + Sync {
         request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError>;
 
+    /// Cancel a queued or running Cluster or Network proof request.
+    async fn cancel_proof_request(
+        &self,
+        request: CancelProofRequest,
+    ) -> Result<(), ProverServiceClientError>;
+
     /// Delete a completed proof request so the same session id can be retried.
     async fn delete_proof_request(
         &self,
@@ -247,6 +253,13 @@ impl ProofRequesterProvider for ProofRequesterClient {
         Self::get_proof(self, request).await
     }
 
+    async fn cancel_proof_request(
+        &self,
+        request: CancelProofRequest,
+    ) -> Result<(), ProverServiceClientError> {
+        Self::cancel_proof_request(self, request).await
+    }
+
     async fn delete_proof_request(
         &self,
         request: DeleteProofRequest,
@@ -434,8 +447,7 @@ mod tests {
         }
 
         let cancel_request = CancelProofRequest { session_id: "session-get".to_owned() };
-        server
-            .client
+        provider
             .cancel_proof_request(cancel_request.clone())
             .await
             .expect("cancel_proof_request should succeed");

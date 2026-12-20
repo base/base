@@ -1,5 +1,5 @@
 use base_prover_service_db::{
-    CreateProofRequest, CreateProofRequestError, CreateProofRequestOutcome, canonical_session_id,
+    CreateProofRequest, CreateProofRequestError, CreateProofRequestOutcome,
 };
 use base_prover_service_protocol::{
     ProofRequestIdCollisionMessage, ProveBlockRangeRequest, ProveBlockRangeResponse,
@@ -8,8 +8,8 @@ use jsonrpsee::core::RpcResult;
 use tracing::{Instrument, info, info_span, warn};
 
 use crate::server::{
-    ProverServiceServer, failed_precondition, internal, invalid_argument, record_rpc_result,
-    resource_exhausted, unavailable,
+    ProverServiceServer, database_error, failed_precondition, invalid_argument, record_rpc_result,
+    resource_exhausted, unavailable, validate_session_id,
 };
 
 impl ProverServiceServer {
@@ -31,7 +31,7 @@ impl ProverServiceServer {
     ) -> RpcResult<ProveBlockRangeResponse> {
         let retry_failed = request.retry_failed;
         let mut proof_request = request.proof;
-        let session_id = parse_session_id(&proof_request.session_id)?;
+        let session_id = validate_session_id(&proof_request.session_id)?;
         proof_request.session_id = session_id.clone();
 
         let db_request =
@@ -96,7 +96,7 @@ impl ProverServiceServer {
                 ))
             }
             CreateProofRequestError::Validation(e) => invalid_argument(format!("{e}")),
-            CreateProofRequestError::Sqlx(e) => internal(format!("Database error: {e}")),
+            CreateProofRequestError::Sqlx(e) => database_error("prove_block_range", e),
         })?;
 
         match outcome {
@@ -146,17 +146,12 @@ impl ProverServiceServer {
     }
 }
 
-fn parse_session_id(session_id: &str) -> RpcResult<String> {
-    canonical_session_id(session_id).map_err(|e| invalid_argument(format!("{e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use base_prover_service_db::ApiProofType;
     use uuid::Uuid;
 
-    use super::parse_session_id;
-    use crate::metrics;
+    use crate::{metrics, server::validate_session_id};
 
     #[test]
     fn test_api_proof_type_label_compressed() {
@@ -176,7 +171,7 @@ mod tests {
     #[test]
     fn parse_session_id_accepts_uppercase_uuid() {
         let id = Uuid::new_v4();
-        let parsed = parse_session_id(&id.to_string().to_uppercase()).unwrap();
+        let parsed = validate_session_id(&id.to_string().to_uppercase()).unwrap();
 
         assert_eq!(parsed, id.to_string());
     }
@@ -184,7 +179,7 @@ mod tests {
     #[test]
     fn parse_session_id_accepts_opaque_values() {
         let session_id = "tee/aws_nitro/claimed-root";
-        let parsed = parse_session_id(session_id).unwrap();
+        let parsed = validate_session_id(session_id).unwrap();
 
         assert_eq!(parsed, session_id);
     }

@@ -1,7 +1,8 @@
 //! Shared prover-service client error types.
 
 use base_prover_service_protocol::{
-    PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofRequestIdCollisionMessage,
+    ERROR_FAILED_PRECONDITION, ERROR_NOT_FOUND, ERROR_PROOF_CANCELLED, ERROR_RESOURCE_EXHAUSTED,
+    ERROR_UNAVAILABLE, PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofRequestIdCollisionMessage,
 };
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorCode};
 use thiserror::Error;
@@ -50,19 +51,19 @@ pub enum ProverServiceClientError {
 
 impl ProverServiceClientError {
     /// JSON-RPC code used by the prover service when the requested session does not exist.
-    pub const ERROR_NOT_FOUND: i32 = -32004;
+    pub const ERROR_NOT_FOUND: i32 = ERROR_NOT_FOUND;
 
     /// JSON-RPC code used by the prover service when a dependency is unavailable.
-    pub const ERROR_UNAVAILABLE: i32 = -32014;
+    pub const ERROR_UNAVAILABLE: i32 = ERROR_UNAVAILABLE;
 
     /// JSON-RPC code used by the prover service when the proof request retry budget is exhausted.
-    pub const ERROR_RESOURCE_EXHAUSTED: i32 = -32016;
+    pub const ERROR_RESOURCE_EXHAUSTED: i32 = ERROR_RESOURCE_EXHAUSTED;
 
     /// JSON-RPC code used by the prover service for failed preconditions.
-    pub const ERROR_FAILED_PRECONDITION: i32 = -32017;
+    pub const ERROR_FAILED_PRECONDITION: i32 = ERROR_FAILED_PRECONDITION;
 
     /// JSON-RPC code used when a requester cancelled a claimed proof job.
-    pub const ERROR_PROOF_CANCELLED: i32 = -32018;
+    pub const ERROR_PROOF_CANCELLED: i32 = ERROR_PROOF_CANCELLED;
 
     /// Returns a bounded label suitable for logs that must not expose
     /// transport URLs or server-provided error details.
@@ -306,5 +307,14 @@ mod tests {
         let other_precondition =
             rpc_call_error(ProverServiceClientError::ERROR_FAILED_PRECONDITION, "cancelled");
         assert!(!other_precondition.is_proof_cancelled());
+    }
+
+    #[test]
+    fn client_error_codes_match_protocol_constants() {
+        assert_eq!(ProverServiceClientError::ERROR_NOT_FOUND, ERROR_NOT_FOUND);
+        assert_eq!(ProverServiceClientError::ERROR_UNAVAILABLE, ERROR_UNAVAILABLE);
+        assert_eq!(ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED, ERROR_RESOURCE_EXHAUSTED);
+        assert_eq!(ProverServiceClientError::ERROR_FAILED_PRECONDITION, ERROR_FAILED_PRECONDITION);
+        assert_eq!(ProverServiceClientError::ERROR_PROOF_CANCELLED, ERROR_PROOF_CANCELLED);
     }
 }

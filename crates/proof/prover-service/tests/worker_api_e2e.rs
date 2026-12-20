@@ -22,9 +22,10 @@ use base_prover_service_db::{
     ProofStatus as DbProofStatus, ZkVmKind,
 };
 use base_prover_service_protocol::{
-    AbandonProofRequest, BackendSessionState, GetNextProofRequest, GetProofSessionRequest,
-    HeartbeatRequest, ProofJobStatus, ProofRequest as ProtocolProofRequest, ProofRequestKind,
-    ProofResult, ProofType, ProverRequesterApiServer, ProverWorkerApiClient, ProverWorkerApiServer,
+    AbandonProofRequest, BackendSessionState, ERROR_FAILED_PRECONDITION, ERROR_NOT_FOUND,
+    GetNextProofRequest, GetProofSessionRequest, HeartbeatRequest, ProofJobStatus,
+    ProofRequest as ProtocolProofRequest, ProofRequestKind, ProofResult, ProofType,
+    ProverRequesterApiServer, ProverWorkerApiClient, ProverWorkerApiServer,
     RecordProofSessionRequest, SessionType, WorkerSubmitProofRequest, ZkBackend, ZkProofRequest,
     ZkProofResult, ZkVm,
 };
@@ -42,11 +43,6 @@ use uuid::Uuid;
 
 /// Proof request retry cap; must match prover `MAX_PROOF_RETRIES` default (`3`).
 const TEST_MAX_PROOF_RETRIES: i32 = 3;
-
-/// Mirror of the server-side `FAILED_PRECONDITION` JSON-RPC error code.
-const ERROR_FAILED_PRECONDITION: i32 = -32017;
-/// Mirror of the server-side `NOT_FOUND` JSON-RPC error code.
-const ERROR_NOT_FOUND: i32 = -32004;
 
 /// ZK claim-age cap for the claim-age test (1 hour), equal to the server's default
 /// max lock duration so the config stays valid.

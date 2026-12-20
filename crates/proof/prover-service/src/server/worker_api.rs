@@ -3,7 +3,6 @@
 use base_prover_service_db::{
     AbandonProofJob, AbandonProofOutcome, ClaimProofJob, CompleteClaimedProofJob, HeartbeatOutcome,
     HeartbeatProofJob, RecordSessionOutcome, SubmitProofOutcome, WorkerSessionUpsert,
-    canonical_session_id,
 };
 use base_prover_service_protocol::{
     AbandonProofRequest, AbandonProofResponse, GetNextProofRequest, GetNextProofResponse,
@@ -22,9 +21,10 @@ use uuid::Uuid;
 use crate::{
     metrics,
     server::{
-        ProverServiceServer, WorkerApiConfig, failed_precondition, internal, invalid_argument,
-        not_found, proof_cancelled, record_rpc_result, record_worker_rpc_result,
-        rpc_status_code_str,
+        ProverServiceServer, WorkerApiConfig, database_error, failed_precondition, internal,
+        invalid_argument, not_found, proof_cancelled, record_rpc_result, rpc_status_code_str,
+        validate_abandon_error_message, validate_backend_session_id, validate_session_id,
+        validate_worker_id,
     },
 };
 
@@ -84,6 +84,7 @@ impl ProverServiceServer {
         &self,
         request: GetNextProofRequest,
     ) -> RpcResult<GetNextProofResponse> {
+        validate_worker_id(&request.worker_id)?;
         let claim = ClaimProofJob {
             worker_id: request.worker_id,
             api_proof_type: request.proof_type,
@@ -102,7 +103,7 @@ impl ProverServiceServer {
             .repo
             .claim_next_proof_job(claim)
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("get_next_proof", e))?;
 
         match job {
             Some(job) => {
@@ -128,7 +129,7 @@ impl ProverServiceServer {
         let worker_id = request.worker_id.clone();
         let lock_duration_seconds = request.lock_duration_seconds;
         let result = self.heartbeat_inner(request).await;
-        record_worker_rpc_result("Heartbeat", start, &result, &worker_id);
+        record_rpc_result("Heartbeat", start, &result);
 
         match &result {
             Ok(response) => {
@@ -161,8 +162,8 @@ impl ProverServiceServer {
 
     async fn heartbeat_inner(&self, request: HeartbeatRequest) -> RpcResult<HeartbeatResponse> {
         let HeartbeatRequest { session_id, lock_id, worker_id, lock_duration_seconds } = request;
-        let canonical_session_id =
-            canonical_session_id(&session_id).map_err(|e| invalid_argument(format!("{e}")))?;
+        let canonical_session_id = validate_session_id(&session_id)?;
+        validate_worker_id(&worker_id)?;
         let lock_id = parse_lock_id(&lock_id)?;
 
         let outcome = self
@@ -179,7 +180,7 @@ impl ProverServiceServer {
                 max_zk_claim_age_seconds: self.config.worker.max_zk_claim_age_seconds,
             })
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("heartbeat", e))?;
 
         match outcome {
             HeartbeatOutcome::Updated(job) => {
@@ -255,8 +256,9 @@ impl ProverServiceServer {
         &self,
         request: AbandonProofRequest,
     ) -> RpcResult<AbandonProofResponse> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
+        validate_worker_id(&request.worker_id)?;
+        validate_abandon_error_message(&request.error_message)?;
         let lock_id = parse_lock_id(&request.lock_id)?;
         let outcome = self
             .repo
@@ -268,7 +270,7 @@ impl ProverServiceServer {
                 max_attempts: self.config.worker_queue.reclaim_attempts,
             })
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("abandon_proof", e))?;
 
         match outcome {
             AbandonProofOutcome::Requeued(job) => {
@@ -335,8 +337,8 @@ impl ProverServiceServer {
         &self,
         request: WorkerSubmitProofRequest,
     ) -> RpcResult<WorkerSubmitProofResponse> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
+        validate_worker_id(&request.worker_id)?;
         let lock_id = parse_lock_id(&request.lock_id)?;
 
         let outcome = self
@@ -348,7 +350,7 @@ impl ProverServiceServer {
                 result: request.result,
             })
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("submit_proof", e))?;
 
         match outcome {
             SubmitProofOutcome::Completed(job) => {
@@ -436,14 +438,13 @@ impl ProverServiceServer {
         &self,
         request: GetProofSessionRequest,
     ) -> RpcResult<GetProofSessionResponse> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
 
         let session = self
             .repo
             .get_active_session(&session_id, request.session_type)
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("get_proof_session", e))?;
 
         Ok(GetProofSessionResponse { session: session.map(Into::into) })
     }
@@ -473,8 +474,9 @@ impl ProverServiceServer {
         &self,
         request: RecordProofSessionRequest,
     ) -> RpcResult<RecordProofSessionResponse> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
+        validate_worker_id(&request.worker_id)?;
+        validate_backend_session_id(&request.backend_session_id)?;
         let lock_id = parse_lock_id(&request.lock_id)?;
 
         let outcome = self
@@ -489,7 +491,7 @@ impl ProverServiceServer {
                 error_message: None,
             })
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("record_proof_session", e))?;
 
         match outcome {
             RecordSessionOutcome::Recorded(session) => {
@@ -576,6 +578,7 @@ fn reject_ownership(method: &str, session_id: &str, reason: &str) -> ErrorObject
 
 #[cfg(test)]
 mod tests {
+    use base_prover_service_protocol::ERROR_FAILED_PRECONDITION;
     use rstest::rstest;
     use uuid::Uuid;
 
@@ -598,6 +601,6 @@ mod tests {
     #[test]
     fn parse_lock_id_rejects_malformed_token() {
         let err = parse_lock_id("not-a-uuid").unwrap_err();
-        assert_eq!(err.code(), super::super::ERROR_FAILED_PRECONDITION);
+        assert_eq!(err.code(), ERROR_FAILED_PRECONDITION);
     }
 }

@@ -1,10 +1,11 @@
-use base_prover_service_db::{DeleteProofRequestOutcome, canonical_session_id};
+use base_prover_service_db::DeleteProofRequestOutcome;
 use base_prover_service_protocol::{DeleteProofRequest, DeleteProofsByTeeSignerRequest};
 use jsonrpsee::core::RpcResult;
 use tracing::info;
 
 use crate::server::{
-    ProverServiceServer, failed_precondition, internal, invalid_argument, record_rpc_result,
+    ProverServiceServer, database_error, failed_precondition, invalid_argument, record_rpc_result,
+    validate_session_id,
 };
 
 impl ProverServiceServer {
@@ -18,8 +19,7 @@ impl ProverServiceServer {
     }
 
     async fn delete_proof_request_inner(&self, request: DeleteProofRequest) -> RpcResult<()> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
         match self.repo.delete_proof_request_by_session_id(&session_id).await {
             Ok(DeleteProofRequestOutcome::Deleted) => {
                 info!(session_id = %session_id, "Deleted terminal proof request");
@@ -31,7 +31,7 @@ impl ProverServiceServer {
                     "session_id {session_id}: proof request status is {status}, expected SUCCEEDED or FAILED"
                 )))
             }
-            Err(e) => Err(internal(format!("Database error: {e}"))),
+            Err(e) => Err(database_error("delete_proof_request", e)),
         }
     }
 
@@ -58,7 +58,7 @@ impl ProverServiceServer {
             .repo
             .delete_proof_requests_by_tee_signer(&tee_signer)
             .await
-            .map_err(|error| internal(format!("Database error: {error}")))?;
+            .map_err(|error| database_error("delete_proofs_by_tee_signer", error))?;
         info!(tee_signer = %request.tee_signer, deleted_count, "Deleted TEE proofs by signer");
         Ok(deleted_count)
     }
