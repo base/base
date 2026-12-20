@@ -247,7 +247,6 @@ mod tests {
                 rollup_client,
                 submitter,
                 intervals,
-                None,
                 proposer_address,
             );
 

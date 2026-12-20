@@ -79,11 +79,19 @@ After bootstrap, the processing loop drains the engine task queue on every itera
 
 ## Derivation Actor
 
-The derivation actor drives the `OnlinePipeline` from `base-consensus-derive` and translates its output into engine requests. It maintains a `DerivationStateMachine` with six states.
+The derivation actor drives the `OnlinePipeline` from `base-consensus-derive` and translates its output into engine requests. Its `DerivationStateMachine` gates pipeline steps on EL sync and successful resets.
 
 The initial state is `AwaitingELSyncCompletion`. The actor waits in this state until the engine sends a `ProcessEngineSyncCompletionRequest` via `QueuedEngineDerivationClient::notify_sync_completed()`, at which point the state transitions to `Deriving`.
 
-In `Deriving` the actor calls `pipeline.step()` in a loop. Each call either returns `PreparedAttributes` — a set of `AttributesWithParent` ready to send to the engine — or returns an error. On `PreparedAttributes` the actor transitions to `AwaitingSafeHeadConfirmation`, enqueues the attributes in the `L2Finalizer`, records the L1 inclusion block as `pending_derived_from`, and sends a `ProcessDerivedAttributesRequest` to the engine. On `NotEnoughData` it yields and transitions to `AwaitingL1Data`. On a reset error (reorg detected or Holocene activation) it sends a `ProcessEngineSignalRequest` and transitions to `AwaitingSignal`.
+In `Deriving` the actor calls `pipeline.step()` in a loop. On `PreparedAttributes` the actor transitions to `AwaitingSafeHeadConfirmation`, enqueues the attributes in the `L2Finalizer`, records the L1 inclusion block as `pending_derived_from`, and sends a `ProcessDerivedAttributesRequest` to the engine. It continues on `NotEnoughData` and waits for L1 data on EOF. A reorg triggers an engine reset request and moves the actor to `AwaitingSignal`. Holocene activation uses an activation signal instead.
+
+An engine reset blocks stepping until the pipeline accepts the reset head. If EL sync is also pending, the actor enters `AwaitingSignalAndELSync` and waits for both in either order. Temporary failures retry the same head. A reset error requests a fresh head from the engine. Both paths wait 100 ms initially and double the delay up to 10 seconds. A critical failure stops the actor.
+
+The first step that needs an engine reset requests it immediately. If replay requests another reset, the actor uses the same backoff even when the pipeline accepted the reset signal. Replaying earlier L1 origins can lead back to the same missing receipts. The actor clears this backoff when it produces attributes or yields to wait for more data.
+
+The actor checks for cancellation first, then handles inbound requests before a due retry so a newer reset can supersede it. If the engine advances the safe head during a temporary failure, the pipeline retries from that head at the original deadline. Engine reset requests from both steps and retries use the same backoff when the engine defers for EL sync or reports a transient forkchoice read failure (kept retryable by the engine for up to 5 minutes). Other engine failures stop derivation.
+
+An engine reset immediately truncates orphaned `SafeDB` entries through `safe_head_reset` before signaling the pipeline. The `derivation_pending_reset_attempts` gauge counts scheduled retries and returns to zero on success. If the engine confirms in-flight work after the pipeline reaches EOF, derivation resumes from the confirmed head.
 
 The `AwaitingSafeHeadConfirmation` state persists until the engine actor confirms the attributes by calling back through `QueuedEngineDerivationClient::send_new_engine_safe_head()`. That call generates a `ProcessEngineSafeHeadUpdateRequest`, which records the new safe head in the `SafeDB` (paired with the L1 block from `pending_derived_from`) and transitions back to `Deriving` to produce the next batch of attributes.
 

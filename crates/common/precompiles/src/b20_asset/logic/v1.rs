@@ -797,93 +797,22 @@ impl<S: AssetAccounting, A: PolicyAccounting> Asset<S, A> for AssetV1 {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec,
-    };
+    use alloc::vec;
 
-    use alloy_primitives::{Address, B256, U256, keccak256};
+    use alloy_primitives::U256;
     use alloy_sol_types::SolEvent;
     use base_precompile_storage::BasePrecompileError;
-    use k256::ecdsa::SigningKey;
 
+    use super::super::tests::token;
     use crate::{
-        Asset, AssetAccounting, AssetV1, B20AssetStorage, B20AssetToken, B20TokenRole,
-        FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, PermitArgs, PolicyVersion,
-        Token, TokenAccounting,
+        Asset, AssetAccounting, AssetV1, B20AssetStorage, IB20, IB20Asset, Token,
+        common::test_utils::fixtures::{ADMIN, check_domain, last_event_sig},
     };
 
-    const TOKEN: Address = Address::repeat_byte(0x21);
-    const ADMIN: Address = Address::repeat_byte(0xAD);
-    const ALICE: Address = Address::repeat_byte(0xA1);
-    const BOB: Address = Address::repeat_byte(0xB0);
-    const CHAIN_ID: u64 = 8453;
-    const LOGIC: AssetV1 = AssetV1;
-
-    // Anvil/Hardhat account 0 — well-known test key, never used in production.
-    const PRIVATE_KEY: [u8; 32] =
-        alloy_primitives::hex!("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80");
-
-    /// Accounting seeded with the asset metadata and WAD multiplier these tests assume.
-    fn accounting() -> InMemoryTokenAccounting {
-        let mut accounting = InMemoryTokenAccounting::new(TOKEN);
-        accounting.name = "Real World Asset".to_string();
-        accounting.symbol = "RWA".to_string();
-        accounting.decimals = 6;
-        accounting.multiplier = B20AssetStorage::WAD;
-        accounting
+    #[test]
+    fn domain_typehash_matches_eip712_domain_type() {
+        check_domain(super::DOMAIN_TYPEHASH, super::VERSION);
     }
-
-    type Tok = B20AssetToken<InMemoryTokenAccounting, FakePolicyAccounting>;
-
-    fn token() -> Tok {
-        B20AssetToken::with_storage_and_policy(
-            accounting(),
-            FakePolicyAccounting::with_caller(ADMIN),
-            PolicyVersion::V1,
-        )
-    }
-
-    /// Grants `role` to `account` and keeps the admin member-count consistent.
-    fn grant(tok: &mut Tok, role: B256, account: Address) {
-        tok.accounting_mut().set_role(role, account, true).unwrap();
-        let next = tok.accounting().role_member_count(role).unwrap() + U256::ONE;
-        tok.accounting_mut().set_role_member_count(role, next).unwrap();
-    }
-
-    fn last_event_sig(tok: &Tok) -> B256 {
-        tok.accounting().events.last().unwrap().topics()[0]
-    }
-
-    fn anvil_owner() -> Address {
-        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
-        let point = key.verifying_key().to_encoded_point(false);
-        Address::from_slice(&keccak256(&point.as_bytes()[1..])[12..])
-    }
-
-    /// Produces a validly-signed `PermitArgs` for the token's current domain and `owner` nonce.
-    fn signed_permit(
-        tok: &Tok,
-        owner: Address,
-        spender: Address,
-        value: U256,
-        deadline: U256,
-    ) -> PermitArgs {
-        let domain_sep = LOGIC.domain_separator(tok, CHAIN_ID).unwrap();
-        let nonce = tok.accounting().nonce(owner).unwrap();
-        let mut args =
-            PermitArgs { owner, spender, value, deadline, v: 0, r: B256::ZERO, s: B256::ZERO };
-        let signing_hash = args.signing_hash(domain_sep, nonce);
-        let key = SigningKey::from_slice(&PRIVATE_KEY).unwrap();
-        let (sig, recid) = key.sign_prehash_recoverable(signing_hash.as_slice()).unwrap();
-        let bytes = sig.to_bytes();
-        args.r = B256::from_slice(&bytes[..32]);
-        args.s = B256::from_slice(&bytes[32..]);
-        args.v = if recid.is_y_odd() { 28 } else { 27 };
-        args
-    }
-
-    // --- pause ---
 
     /// `SEIZE` is Cobalt-only. The Beryl wire rejects it at decode; this pins the matching
     /// logic-layer allowlist so V1 does not accept it via direct logic calls either.
@@ -892,187 +821,22 @@ mod tests {
         let mut tok = token();
         let expected = BasePrecompileError::enum_conversion_error();
         assert_eq!(
-            LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            AssetV1.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
             expected
         );
         assert_eq!(
-            LOGIC.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
+            AssetV1.unpause(&mut tok, ADMIN, vec![IB20::PausableFeature::SEIZE], true).unwrap_err(),
             expected
         );
-        assert_eq!(LOGIC.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
+        assert_eq!(AssetV1.is_paused(&tok, IB20::PausableFeature::SEIZE).unwrap_err(), expected);
     }
-
-    // --- permit ---
-
-    #[test]
-    fn permit_sets_allowance_and_increments_nonce() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(500u64), U256::MAX);
-        LOGIC.permit(&mut tok, CHAIN_ID, U256::ZERO, args).unwrap();
-        assert_eq!(tok.accounting().allowance(owner, BOB).unwrap(), U256::from(500u64));
-        assert_eq!(tok.accounting().nonce(owner).unwrap(), U256::ONE);
-    }
-
-    #[test]
-    fn permit_reverts_when_expired() {
-        let mut tok = token();
-        let owner = anvil_owner();
-        let args = signed_permit(&tok, owner, BOB, U256::from(1u64), U256::from(10u64));
-        let err = LOGIC.permit(&mut tok, CHAIN_ID, U256::from(11u64), args).unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ExpiredSignature { deadline: U256::from(10u64) })
-        );
-    }
-
-    // --- asset: multiplier ---
 
     #[test]
     fn update_multiplier_persists_and_emits() {
         let mut tok = token();
         let new_multiplier = B20AssetStorage::WAD * U256::from(3u64);
-        LOGIC.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
+        AssetV1.update_multiplier(&mut tok, ADMIN, new_multiplier, true).unwrap();
         assert_eq!(tok.accounting().multiplier().unwrap(), new_multiplier);
         assert_eq!(last_event_sig(&tok), IB20Asset::MultiplierUpdated::SIGNATURE_HASH);
-    }
-
-    // --- asset: batch mint ---
-
-    #[test]
-    fn batch_mint_increases_balances() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        // The inner mints enforce the MintReceiver policy even when privileged.
-        LOGIC
-            .batch_mint(
-                &mut tok,
-                ALICE,
-                vec![ALICE, BOB],
-                vec![U256::from(100u64), U256::from(200u64)],
-                false,
-            )
-            .unwrap();
-        assert_eq!(tok.accounting().balance_of(ALICE).unwrap(), U256::from(100u64));
-        assert_eq!(tok.accounting().balance_of(BOB).unwrap(), U256::from(200u64));
-        assert_eq!(tok.accounting().total_supply().unwrap(), U256::from(300u64));
-    }
-
-    #[test]
-    fn batch_mint_rejects_empty() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        let err = LOGIC.batch_mint(&mut tok, ALICE, vec![], vec![], false).unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::EmptyBatch {}));
-    }
-
-    #[test]
-    fn batch_mint_rejects_length_mismatch() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Mint.id(), ALICE);
-        let err = LOGIC
-            .batch_mint(&mut tok, ALICE, vec![ALICE], vec![U256::ONE, U256::ONE], false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20Asset::LengthMismatch {
-                leftLen: U256::ONE,
-                rightLen: U256::from(2u64),
-            })
-        );
-    }
-
-    /// PAUSE fires before the role check.
-    #[test]
-    fn batch_mint_paused_gets_pause_error() {
-        let mut tok = token();
-        LOGIC.pause(&mut tok, ADMIN, vec![IB20::PausableFeature::MINT], true).unwrap();
-        let err = LOGIC
-            .batch_mint(&mut tok, ALICE, vec![ALICE, BOB], vec![U256::ONE], false)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            BasePrecompileError::revert(IB20::ContractPaused {
-                feature: IB20::PausableFeature::MINT
-            })
-        );
-    }
-
-    // --- asset: extra metadata ---
-
-    #[test]
-    fn update_extra_metadata_roundtrip_and_clear() {
-        let mut tok = token();
-        grant(&mut tok, B20TokenRole::Metadata.id(), ADMIN);
-        LOGIC
-            .update_extra_metadata(
-                &mut tok,
-                ADMIN,
-                "category".to_string(),
-                "real-world-asset".to_string(),
-                false,
-            )
-            .unwrap();
-        assert_eq!(LOGIC.extra_metadata(&tok, "category").unwrap(), "real-world-asset");
-        assert_eq!(last_event_sig(&tok), IB20Asset::ExtraMetadataUpdated::SIGNATURE_HASH);
-        // Empty value clears the entry.
-        LOGIC
-            .update_extra_metadata(&mut tok, ADMIN, "category".to_string(), String::new(), false)
-            .unwrap();
-        assert_eq!(LOGIC.extra_metadata(&tok, "category").unwrap(), "");
-    }
-
-    #[test]
-    fn update_extra_metadata_rejects_empty_key() {
-        let mut tok = token();
-        let err = LOGIC
-            .update_extra_metadata(&mut tok, ADMIN, String::new(), "v".to_string(), true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMetadataKey {}));
-    }
-
-    // --- asset: announcements ---
-
-    #[test]
-    fn begin_announce_marks_id_and_emits() {
-        let mut tok = token();
-        let id = "2026-Q1-split".to_string();
-        assert!(!LOGIC.is_announcement_id_used(&tok, &id).unwrap());
-        LOGIC
-            .begin_announce(&mut tok, ADMIN, id.clone(), "split".to_string(), String::new(), true)
-            .unwrap();
-        assert!(LOGIC.is_announcement_id_used(&tok, &id).unwrap());
-        assert_eq!(last_event_sig(&tok), IB20Asset::Announcement::SIGNATURE_HASH);
-    }
-
-    #[test]
-    fn begin_announce_rejects_reused_id() {
-        let mut tok = token();
-        let id = "dup".to_string();
-        tok.accounting_mut().mark_announcement_id_used(&id).unwrap();
-        let err = LOGIC
-            .begin_announce(&mut tok, ADMIN, id.clone(), String::new(), String::new(), true)
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20Asset::AnnouncementIdAlreadyUsed { id }));
-    }
-
-    #[test]
-    fn end_announce_emits_end_event() {
-        let mut tok = token();
-        LOGIC.end_announce(&mut tok, "id".to_string()).unwrap();
-        assert_eq!(last_event_sig(&tok), IB20Asset::EndAnnouncement::SIGNATURE_HASH);
-    }
-
-    // --- reads ---
-
-    /// Pins this version's frozen EIP-712 domain typehash to the exact type string it must hash.
-    /// The constant is duplicated per version so each fork's wire surface stays independently
-    /// frozen; without this check a typo in one copy would silently change that version's digest.
-    #[test]
-    fn domain_typehash_matches_eip712_domain_type() {
-        let domain_type =
-            b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-        assert_eq!(super::DOMAIN_TYPEHASH, keccak256(domain_type));
-        assert_eq!(super::VERSION, b"1");
     }
 }
