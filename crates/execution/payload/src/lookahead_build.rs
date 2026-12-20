@@ -765,6 +765,7 @@ mod tests {
                     scout_duration: Duration::from_millis(5),
                 })
             })
+            .ok()
             .expect("spawn scout");
 
         let mut handle = LookaheadBuildHandle::new(
@@ -825,6 +826,7 @@ mod tests {
                     scout_duration: Duration::from_millis(1),
                 })
             })
+            .ok()
             .expect("spawn first worker");
         started_rx.recv().expect("worker started");
         assert!(runtime.mark_stuck(&first));
@@ -852,6 +854,7 @@ mod tests {
                     scout_duration: Duration::from_millis(1),
                 })
             })
+            .ok()
             .expect("spawn second worker");
         started2_rx.recv().expect("second worker started");
         assert!(runtime.mark_stuck(&second));
@@ -931,6 +934,7 @@ mod tests {
                     scout_duration: Duration::from_millis(100),
                 })
             })
+            .ok()
             .expect("spawn scout");
         started_rx.recv().expect("scout started");
 
@@ -989,6 +993,7 @@ mod tests {
                     scout_duration: Duration::from_millis(70),
                 })
             })
+            .ok()
             .expect("spawn scout");
         let mut handle = LookaheadBuildHandle::new(
             worker,
@@ -1017,6 +1022,7 @@ mod tests {
             .try_spawn(|| -> Result<LookaheadScoutOutput, LookaheadScoutError> {
                 panic!("boom");
             })
+            .ok()
             .expect("spawn panic scout");
         let mut panic_handle = LookaheadBuildHandle::new(
             panic_worker,
