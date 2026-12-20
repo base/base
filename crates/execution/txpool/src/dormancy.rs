@@ -148,7 +148,7 @@ impl Dormancy {
 
     /// Returns the length of the drain order.
     #[cfg(test)]
-    pub(crate) fn order_len(&self) -> usize {
+    pub(crate) const fn order_len(&self) -> usize {
         self.order.len()
     }
 
