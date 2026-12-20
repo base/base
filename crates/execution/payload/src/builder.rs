@@ -55,7 +55,7 @@ use reth_primitives_traits::{
 };
 use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
 use reth_storage_api::{
-    BlockReader, EvmStateProvider, StateProvider, StateProviderFactory, errors::ProviderError,
+    BlockReader, EvmStateProviderBox, StateProvider, StateProviderFactory, errors::ProviderError,
 };
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{
@@ -509,10 +509,8 @@ where
             Primitives = N,
             NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, Client::ChainSpec>,
         > + 'static,
-    DeadlineInspector: for<'a, 'b> InspectorFor<
-            Evm,
-            &'a mut State<StateProviderDatabase<&'b dyn EvmStateProvider>>,
-        >,
+    DeadlineInspector:
+        for<'a> InspectorFor<Evm, &'a mut State<StateProviderDatabase<EvmStateProviderBox>>>,
     Attrs: Attributes<Transaction = N::SignedTx> + 'static,
 {
     fn try_build_lookahead(
@@ -562,7 +560,7 @@ where
                     scout_state_provider_metrics,
                 );
                 let mut scout_db = State::builder()
-                    .with_database(StateProviderDatabase::new(state_provider.provider()))
+                    .with_database(StateProviderDatabase::new(state_provider.into_provider()))
                     .with_bundle_update()
                     .build();
                 scout_db
@@ -836,10 +834,8 @@ where
             Primitives = N,
             NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, Client::ChainSpec>,
         > + 'static,
-    DeadlineInspector: for<'a, 'b> InspectorFor<
-            Evm,
-            &'a mut State<StateProviderDatabase<&'b dyn EvmStateProvider>>,
-        >,
+    DeadlineInspector:
+        for<'a> InspectorFor<Evm, &'a mut State<StateProviderDatabase<EvmStateProviderBox>>>,
     Attrs: Attributes<Transaction = N::SignedTx> + 'static,
 {
     type Attributes = Attrs;
