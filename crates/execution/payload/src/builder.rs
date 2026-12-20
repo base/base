@@ -400,6 +400,7 @@ where
     ChainSpec: EthChainSpec + Upgrades,
     N: PayloadPrimitives,
     Attrs: Attributes<Transaction = N::SignedTx>,
+    DB: revm::Database,
 {
     state_root_handle.and_then(|mut task| {
         // Dropping the hook closes the update stream so the parallel task can finish.
