@@ -65,7 +65,7 @@ use reth_trie_common::ExecutionWitnessMode;
 use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
 use revm::{
     context::{Block, BlockEnv, result::InvalidTransaction},
-    database::TransitionState,
+    database::{BundleState, TransitionState},
 };
 use tokio::sync::broadcast;
 use tracing::{debug, debug_span, info, instrument, trace, warn};
@@ -333,13 +333,21 @@ where
 }
 
 /// Implementation of the [`PayloadBuilder`] trait for [`BasePayloadBuilder`].
-fn apply_post_selection_evictions<Evm, ChainSpec, Attrs>(
+fn apply_post_selection_evictions<Evm, ChainSpec, N, Attrs>(
     ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
     info: &mut ExecutionInfo,
     emit_rejection_cache_metrics: bool,
     evict_permanently_rejected: impl FnOnce(Vec<TxHash>),
     evict_nonce_too_low: impl FnOnce(Vec<TxHash>),
-) {
+) where
+    Evm: ConfigureEvm<
+            Primitives = N,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+        >,
+    ChainSpec: EthChainSpec + Upgrades,
+    N: PayloadPrimitives,
+    Attrs: Attributes<Transaction = N::SignedTx>,
+{
     let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
     if !evicted.is_empty() {
         info!(
@@ -382,28 +390,22 @@ fn apply_post_selection_evictions<Evm, ChainSpec, Attrs>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_payload<'a, Evm, ChainSpec, N, Attrs, DB, B>(
+fn take_state_root<Evm, ChainSpec, N, Attrs, B>(
     ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
-    builder: B,
-    db: &mut State<DB>,
-    state_provider: &dyn StateProvider,
+    builder: &mut B,
     state_root_handle: Option<PayloadStateRootHandle>,
-    dormancy: Option<DormancyBuild>,
-    info: ExecutionInfo,
-    execution_duration: Duration,
-    build_start: Instant,
-) -> Result<BuildOutcomeKind<BaseBuiltPayload<N>>, PayloadBuilderError>
+) -> Option<(B256, reth_trie_common::updates::TrieUpdates)>
 where
-    Evm: ConfigureEvm<Primitives = N>,
+    Evm: ConfigureEvm<
+            Primitives = N,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+        >,
     ChainSpec: EthChainSpec + Upgrades,
     N: PayloadPrimitives,
     Attrs: Attributes<Transaction = N::SignedTx>,
-    DB: Database<Error = ProviderError> + 'a,
-    B: BlockBuilder<Primitives = N, Executor = BlockExecutorForEvm<'a, Evm, DB>>,
+    B: BlockBuilder<Primitives = N>,
 {
-    let block_num = ctx.parent().number().saturating_add(1);
-    let state_root = state_root_handle.and_then(|mut task| {
+    state_root_handle.and_then(|mut task| {
         // Dropping the hook closes the update stream so the parallel task can finish.
         builder.evm_mut().db_mut().set_state_hook(None);
         match task.state_root() {
@@ -427,15 +429,34 @@ where
                 None
             }
         }
-    });
+    })
+}
+
+fn finalize_payload<Evm, ChainSpec, N, Attrs>(
+    ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+    outcome: BlockBuilderOutcome<N>,
+    bundle: BundleState,
+    dormancy: Option<DormancyBuild>,
+    info: ExecutionInfo,
+    execution_duration: Duration,
+    build_start: Instant,
+) -> Result<BuildOutcomeKind<BaseBuiltPayload<N>>, PayloadBuilderError>
+where
+    Evm: ConfigureEvm<
+            Primitives = N,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+        >,
+    ChainSpec: EthChainSpec + Upgrades,
+    N: PayloadPrimitives,
+    Attrs: Attributes<Transaction = N::SignedTx>,
+{
     let BlockBuilderOutcome {
         execution_result,
         hashed_state,
         trie_updates,
         block,
         block_access_list,
-    } = debug_span!("finish_payload", block_num)
-        .in_scope(|| builder.finish(state_provider, state_root))?;
+    } = outcome;
 
     let sealed_block = Arc::new(block.sealed_block().clone());
     debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
@@ -443,8 +464,7 @@ where
         dormancy.seal(sealed_block.hash());
     }
 
-    let execution_outcome =
-        BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
+    let execution_outcome = BlockExecutionOutput { state: bundle, result: execution_result };
 
     let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
         recovered_block: Arc::new(block),
@@ -736,20 +756,28 @@ where
             },
         );
         if cancelled.is_some() {
+            drop(builder);
+            drop(db);
             return Ok(BuildOutcomeKind::Cancelled.with_cached_reads(cached_reads));
         }
         if !ctx.is_one_shot_building_active() && !ctx.is_better_payload(info.total_fees) {
+            drop(builder);
+            drop(db);
             return Ok(
                 BuildOutcomeKind::Aborted { fees: info.total_fees }.with_cached_reads(cached_reads)
             );
         }
         let execution_duration = build_start.elapsed();
+        let block_num = ctx.parent().number().saturating_add(1);
+        let state_root = take_state_root(&ctx, &mut builder, state_root_handle);
+        let block_outcome = debug_span!("finish_payload", block_num)
+            .in_scope(|| builder.finish(proof_provider.as_ref(), state_root))?;
+        let bundle = db.take_bundle();
+        drop(db);
         let outcome = finalize_payload(
             &ctx,
-            builder,
-            &mut db,
-            proof_provider.as_ref(),
-            state_root_handle,
+            block_outcome,
+            bundle,
             dormancy,
             info,
             execution_duration,
@@ -830,6 +858,10 @@ where
                 }
                 LookaheadBuildPath::BreakerOpen => {
                     runtime.record_build_path(LookaheadBuildPath::BreakerOpen);
+                    self.build_direct_payload(args)?
+                }
+                LookaheadBuildPath::NoWorker => {
+                    runtime.record_build_path(LookaheadBuildPath::NoWorker);
                     self.build_direct_payload(args)?
                 }
                 LookaheadBuildPath::Lookahead => self.try_build_lookahead(args, runtime)?,
@@ -1065,12 +1097,15 @@ impl<Txs> Builder<'_, Txs> {
             }
         }
         let execution_duration = build_start.elapsed();
+        let block_num = ctx.parent().number().saturating_add(1);
+        let state_root = take_state_root(&ctx, &mut builder, state_root_handle);
+        let block_outcome = debug_span!("finish_payload", block_num)
+            .in_scope(|| builder.finish(state_provider, state_root))?;
+        let bundle = db.take_bundle();
         finalize_payload(
             &ctx,
-            builder,
-            &mut db,
-            state_provider,
-            state_root_handle,
+            block_outcome,
+            bundle,
             dormancy,
             info,
             execution_duration,
