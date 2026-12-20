@@ -82,7 +82,7 @@ pub use ordering::{
 mod parking;
 pub use parking::{
     BestTransactionLane, BestTransactionLaneState, DormancyWake, ParkableBestTransactions,
-    ParkableTransactionPool, ParkedBestTransactions, ReadyBucket, WokenLane,
+    ParkableTransactionPool, ParkedBestTransactions, ReadyBucket, ReadyEntry, WokenLane,
 };
 
 mod pool;

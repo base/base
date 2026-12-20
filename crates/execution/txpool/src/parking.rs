@@ -140,7 +140,8 @@ where
     }
 }
 
-type ReadyEntry<T> = (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>);
+/// A ready transaction paired with its optional lane state.
+pub type ReadyEntry<T> = (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>);
 
 /// Priority-ordered ready transactions with their lane state.
 #[derive(Debug)]
