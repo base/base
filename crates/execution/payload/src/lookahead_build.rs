@@ -742,7 +742,7 @@ mod tests {
             deadline: Duration::from_millis(50),
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config.clone()));
+        let runtime = Arc::new(LookaheadRuntime::new(config));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
         let job_cancel = CancelOnDrop::default();
