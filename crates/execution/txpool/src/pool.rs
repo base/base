@@ -73,16 +73,18 @@ const MIN_BLOCK_INTERVAL_MILLIS: u64 = 200;
 const DEFAULT_VALIDITY_HORIZON_BLOCKS: u64 =
     crate::DEFAULT_MAX_VALIDITY_EXPIRY_SECS.saturating_mul(1_000) / MIN_BLOCK_INTERVAL_MILLIS;
 
-/// Selects the guard tier that records validity transactions removed by a pool
-/// operation.
+/// Selects how the readmission guard records validity transactions removed by
+/// a pool operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValidityDeparture {
     /// Do not record the removal in the guard.
     None,
     /// Record the removal in the pending canonical-update tier.
     PendingMinedRace,
-    /// Record the removal in the non-mined finality horizon tier.
-    Tier2Unmined,
+    /// The pool removed the transaction on its own (expiry, replacement, or
+    /// capacity eviction). The guard remembers nothing new; a hash it already
+    /// remembers keeps the later of its horizons.
+    Local,
 }
 
 /// Guard records checked per canonical block by the rolling reconcile sweep, so
@@ -1009,8 +1011,11 @@ where
         )
     }
 
-    /// Records validity departures into the requested non-mined tier while the
-    /// caller holds the validity pool lock, so admission cannot observe a gap.
+    /// Records validity departures in the guard while the caller holds the
+    /// validity pool lock, so admission cannot observe a gap.
+    ///
+    /// A [`ValidityDeparture::Local`] departure only updates hashes the guard
+    /// already remembers, so it skips the guard while nothing is remembered.
     fn record_validity_departures(
         &self,
         transactions: &[Arc<ValidPoolTransaction<T>>],
@@ -1020,18 +1025,21 @@ where
         if transactions.is_empty() || departure == ValidityDeparture::None {
             return;
         }
+        let local = departure == ValidityDeparture::Local;
+        if local && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.validity_readmission.write();
         for transaction in transactions {
             let hash = *transaction.hash();
+            if local && !guard.contains(&hash) {
+                continue;
+            }
             let horizon = self.validity_horizon(transaction, current_best);
-            match departure {
-                ValidityDeparture::PendingMinedRace => {
-                    guard.insert_pending_mined_race(hash, horizon, current_best);
-                }
-                ValidityDeparture::Tier2Unmined => {
-                    guard.insert_tier2_unmined(hash, horizon);
-                }
-                ValidityDeparture::None => {}
+            if local {
+                guard.extend_horizon(hash, horizon);
+            } else {
+                guard.insert_pending_mined_race(hash, horizon, current_best);
             }
         }
         self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
@@ -1100,11 +1108,7 @@ where
         let _admission_guard = self.protocol_admission_lock.lock();
         let (dropped, deadline_count) = self.guard.write().invalidate_expired(now);
         GuardMetrics::expiry_buckets_fired().increment(deadline_count as u64);
-        let removed = self.remove_from_stores(
-            dropped,
-            RemoveMode::Exact,
-            ValidityDeparture::PendingMinedRace,
-        );
+        let removed = self.remove_from_stores(dropped, RemoveMode::Exact, ValidityDeparture::Local);
         GuardMetrics::record_expiry_invalidations(removed.len());
         if !removed.is_empty() {
             debug!(count = removed.len(), "Base transactions invalidated by expiry");
@@ -1198,8 +1202,7 @@ where
         // deferring to the reconciliation sweep: a Base transaction may
         // carry block_number validity predicates, so an evicted tx can also
         // hold guard capacity.
-        let removed =
-            self.remove_from_stores(expired, RemoveMode::Exact, ValidityDeparture::Tier2Unmined);
+        let removed = self.remove_from_stores(expired, RemoveMode::Exact, ValidityDeparture::Local);
         if !removed.is_empty() {
             GuardMetrics::record_block_expiry_invalidations(removed.len());
             debug!(
@@ -1408,7 +1411,7 @@ where
                     let current_best = self.protocol_pool.block_info().last_seen_block_number;
                     self.record_validity_departures(
                         &removed,
-                        ValidityDeparture::Tier2Unmined,
+                        ValidityDeparture::Local,
                         current_best,
                     );
                 }
@@ -2052,33 +2055,16 @@ where
                     }
                 }
                 drop(guard);
-                let has_departed_eviction =
-                    evicted.iter().any(|transaction| *transaction.hash() != inserted_hash);
                 if store == PoolStore::Validity
-                    && (has_departed_eviction || outcome.replaced.is_some())
+                    && self.validity_readmission_non_empty.load(Ordering::Acquire)
                 {
                     let current_best = self.protocol_pool.block_info().last_seen_block_number;
-                    let mut validity_guard = self.validity_readmission.write();
-                    let mut changed = false;
-                    for transaction in &evicted {
-                        if *transaction.hash() != inserted_hash {
-                            validity_guard.insert_tier2_unmined(
-                                *transaction.hash(),
-                                self.validity_horizon(transaction, current_best),
-                            );
-                            changed = true;
-                        }
-                    }
-                    if let Some(replaced) = &outcome.replaced {
-                        validity_guard.insert_tier2_unmined(
-                            *replaced.hash(),
-                            self.validity_horizon(replaced, current_best),
+                    for departed in [evicted.as_slice(), outcome.replaced.as_slice()] {
+                        self.record_validity_departures(
+                            departed,
+                            ValidityDeparture::Local,
+                            current_best,
                         );
-                        changed = true;
-                    }
-                    if changed {
-                        self.validity_readmission_non_empty
-                            .store(!validity_guard.is_empty(), Ordering::Release);
                     }
                 }
                 let survived = |moved: &Arc<ValidPoolTransaction<T>>| {
@@ -3459,20 +3445,7 @@ where
             }
             store.listeners.write().on_discarded(&expired);
             if std::ptr::eq(store, &self.validity) {
-                let mut validity_guard = self.validity_readmission.write();
-                let mut changed = false;
-                for transaction in &expired {
-                    validity_guard.insert_pending_mined_race(
-                        *transaction.hash(),
-                        self.validity_horizon(transaction, block_number),
-                        block_number,
-                    );
-                    changed = true;
-                }
-                if changed {
-                    self.validity_readmission_non_empty
-                        .store(!validity_guard.is_empty(), Ordering::Release);
-                }
+                self.record_validity_departures(&expired, ValidityDeparture::Local, block_number);
             }
             // Lane-store maintenance lock order is pool -> listeners -> guard.
             let mut guard = self.guard.write();
@@ -13950,7 +13923,7 @@ mod tests {
         {
             let mut guard = pool.validity_readmission.write();
             guard.insert_unverified_jump(fast, 100, jump);
-            guard.insert_tier2_unmined(fast, 110);
+            guard.extend_horizon(fast, 110);
             guard.note_commit_header(100, jump_tip, B256::ZERO);
         }
         let outcome = pool.validity_readmission.write().settle_fast(jump);
@@ -13964,7 +13937,7 @@ mod tests {
         {
             let mut guard = pool.validity_readmission.write();
             guard.insert_unverified_jump(fallback, 100, jump);
-            guard.insert_tier2_unmined(fallback, 110);
+            guard.extend_horizon(fallback, 110);
         }
         pool.validity_readmission.write().apply_fallback_lookups(100, &[(100, Some(jump_tip))]);
         assert_eq!(
@@ -14065,7 +14038,7 @@ mod tests {
             for i in 0..crate::MAX_TIER2_UNMINED as u64 - 1 {
                 let mut bytes = [0u8; 32];
                 bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
-                guard.insert_tier2_unmined(TxHash::from(bytes), 1_000_000);
+                guard.insert_demoted(TxHash::from(bytes), 1_000_000);
             }
         }
         pool.validity_readmission_non_empty.store(true, Ordering::Release);
@@ -14079,42 +14052,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsigned_retry_after_block_expiry_reports_missing_sender_signature() {
+    async fn expired_validity_transaction_is_not_remembered() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
-        let predicates = expiry_predicates();
-        let unsigned = || {
-            signed_1559_with_fees(&signer, 0, 1_000, 1_000)
-                .with_validity_predicates(predicates.clone())
-        };
-        let hash = *unsigned().hash();
-        add(&pool, unsigned()).await;
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
         pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
-        assert_eq!(
-            pool.validity_readmission.read().tier_of(&hash),
-            Some(crate::Tier::Tier2Unmined)
-        );
-
-        let error = pool
-            .add_transaction(TransactionOrigin::External, unsigned())
-            .await
-            .expect_err("an unsigned retry must require a sender signature");
-        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
         assert_gone(&pool, hash);
+        assert!(pool.validity_readmission.read().is_empty());
+        assert!(!pool.validity_readmission_non_empty.load(Ordering::Acquire));
 
-        let signature = signer
-            .sign_hash_sync(&ValidityAuthorization::signing_hash(
-                test_chain_id(),
-                hash,
-                &predicates,
-            ))
-            .unwrap();
-        let signed = unsigned().with_validity(TransactionValidity {
-            validity: predicates,
-            validity_signature: Some(signature),
-        });
-        pool.add_transaction(TransactionOrigin::External, signed).await.unwrap();
+        // Nothing was remembered, so the retry needs no sender signature.
+        assert_eq!(add(&pool, validity_1559(&signer, 0, 1_000)).await, hash);
         assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn replaced_validity_transactions_are_not_remembered() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let original = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let bumped = add(&pool, validity_1559(&signer, 0, 2_000)).await;
+        assert_gone(&pool, original);
+        let standard = add(&pool, signed_1559_with_fees(&signer, 0, 4_000, 4_000)).await;
+        assert_store(&pool, standard, PoolStore::Protocol);
+        assert_gone(&pool, bumped);
+        assert!(pool.validity_readmission.read().is_empty());
+        assert!(!pool.validity_readmission_non_empty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn expiry_extends_the_horizon_of_a_remembered_hash() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let jump_tip = BlockNumHash::new(100, B256::repeat_byte(0x64));
+        pool.validity_readmission.write().insert_unverified_jump(hash, 100, jump_tip);
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+
+        pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
+        assert_gone(&pool, hash);
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.tier_of(&hash), Some(crate::Tier::UnverifiedJump));
+        assert_eq!(guard.horizon_of(&hash), Some(VALIDITY_EXPIRY_BLOCK));
+        assert_eq!(guard.len(), 1);
     }
 
     #[tokio::test]
@@ -14271,7 +14251,7 @@ mod tests {
         client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
         {
             let mut guard = pool.validity_readmission.write();
-            guard.insert_tier2_unmined(B256::repeat_byte(0x05), 1);
+            guard.insert_demoted(B256::repeat_byte(0x05), 1);
         }
         pool.validity_readmission_non_empty.store(true, Ordering::Release);
         pool.settle_validity_finality();
@@ -14285,7 +14265,7 @@ mod tests {
         client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
         {
             let mut guard = pool.validity_readmission.write();
-            guard.insert_tier2_unmined(B256::repeat_byte(0x05), 1_000);
+            guard.insert_demoted(B256::repeat_byte(0x05), 1_000);
             guard.reset_headers_to_tip(Some(BlockNumHash::new(100, B256::repeat_byte(0x64))));
         }
         pool.validity_readmission_non_empty.store(true, Ordering::Release);

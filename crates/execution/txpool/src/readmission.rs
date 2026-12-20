@@ -8,6 +8,13 @@
 //! entry caps. `Mined` holds only hashes proven mined; the other tiers hold
 //! departures whose competing branch may still reappear. Settlement is anchored
 //! to canonical block hashes, not block numbers alone.
+//!
+//! Only departures the chain or the node operator caused create an entry: a
+//! mined block, a canonical state change, an explicit removal, or a snapshot
+//! taken when canonical continuity is lost. Departures the pool decides on its
+//! own (expiry, replacement, capacity eviction) cost a submitter nothing, so
+//! they never create one and cannot displace remembered hashes; they only
+//! extend the horizon of a hash that is already remembered.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -36,8 +43,9 @@ pub const MAX_ABANDONED: usize = 16_384;
 pub const MAX_PENDING_MINED_RACE: usize = 16_384;
 /// Maximum logical entries in the `Tier2Unmined` tier.
 ///
-/// Exceeding the cap evicts the oldest entry; admission is never refused
-/// globally, so a stalled finality window cannot block unrelated senders.
+/// The tier is fed only by demotions from the other non-mined tiers. Exceeding
+/// the cap evicts the oldest entry; admission is never refused globally, so a
+/// stalled finality window cannot block unrelated senders.
 pub const MAX_TIER2_UNMINED: usize = 65_536;
 /// Maximum single-block canonical headers retained for in-memory settlement.
 ///
@@ -54,7 +62,8 @@ const OVERFLOW_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// a higher-precedence entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
-    /// Non-mined departures watched through the bounded finality horizon.
+    /// Entries demoted from `PendingMinedRace` or `UnverifiedJump`, watched
+    /// through the bounded finality horizon.
     Tier2Unmined = 0,
     /// Canonical-state removals awaiting the matching local canonical update.
     PendingMinedRace = 1,
@@ -498,14 +507,23 @@ impl ValidityReadmissionGuard {
         self.free_headers_if_empty();
     }
 
-    /// Records `hash` as a non-mined departure watched through finality.
-    pub fn insert_tier2_unmined(&mut self, hash: TxHash, horizon: u64) {
+    /// Raises the horizon of an already remembered `hash` to at least `horizon`.
+    ///
+    /// Reports a departure the pool decided on its own. It never creates an
+    /// entry and never changes a tier; a remembered hash that was admitted
+    /// again with a later bound learns that bound when it leaves.
+    pub fn extend_horizon(&mut self, hash: TxHash, horizon: u64) {
         if let Some(idx) = self.entries.get(&hash).copied() {
-            // Lower-precedence inserts never downgrade the tier, but they still
-            // learn a later competition horizon from a subsequent admission.
-            self.slots[idx as usize].horizon = self.slots[idx as usize].horizon.max(horizon);
-            return;
+            let slot = &mut self.slots[idx as usize];
+            slot.horizon = slot.horizon.max(horizon);
         }
+    }
+
+    /// Remembers a new `hash` in the `Tier2Unmined` tier as a demotion would
+    /// leave it, for tests.
+    #[cfg(test)]
+    pub fn insert_demoted(&mut self, hash: TxHash, horizon: u64) {
+        debug_assert!(!self.contains(&hash));
         if self.safe_finalized.is_some_and(|finalized| horizon <= finalized) {
             return;
         }
@@ -952,7 +970,7 @@ mod tests {
         assert!(guard.contains(&hash(1)));
         // A lower-precedence departure never downgrades a Mined entry.
         guard.insert_pending_mined_race(hash(1), 100, 11);
-        guard.insert_tier2_unmined(hash(1), 100);
+        guard.extend_horizon(hash(1), 100);
         assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Mined));
     }
 
@@ -963,8 +981,8 @@ mod tests {
         guard.insert_unverified_jump(h, 110, tip(100, 0x64));
         // Header ring at 100 so fast settlement can verify tip 100.
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
-        // Fee-bumped replacement removes H; lower-tier insert keeps the tier.
-        guard.insert_tier2_unmined(h, 110);
+        // Fee-bumped replacement removes H; a local departure keeps the tier.
+        guard.extend_horizon(h, 110);
         assert_eq!(guard.tier_of(&h), Some(Tier::UnverifiedJump));
 
         let outcome = guard.settle_fast(tip(100, 0x64));
@@ -979,11 +997,11 @@ mod tests {
     }
 
     #[test]
-    fn lower_tier_insert_extends_horizon_on_fast_and_fallback_settlement() {
+    fn local_departure_extends_horizon_on_fast_and_fallback_settlement() {
         let mut guard = ValidityReadmissionGuard::new();
         let fast = hash(11);
         guard.insert_unverified_jump(fast, 100, tip(100, 0x64));
-        guard.insert_tier2_unmined(fast, 110);
+        guard.extend_horizon(fast, 110);
         assert_eq!(guard.tier_of(&fast), Some(Tier::UnverifiedJump));
         assert_eq!(guard.horizon_of(&fast), Some(110));
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
@@ -995,10 +1013,26 @@ mod tests {
         let mut guard = ValidityReadmissionGuard::new();
         let fallback = hash(12);
         guard.insert_unverified_jump(fallback, 100, tip(100, 0x64));
-        guard.insert_tier2_unmined(fallback, 110);
+        guard.extend_horizon(fallback, 110);
         guard.apply_fallback_lookups(100, &[(100, Some(block_hash(0x64)))]);
         assert_eq!(guard.tier_of(&fallback), Some(Tier::Tier2Unmined));
         assert_eq!(guard.horizon_of(&fallback), Some(110));
+    }
+
+    #[test]
+    fn local_departure_updates_only_remembered_hashes() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.extend_horizon(hash(1), 100);
+        assert!(guard.is_empty());
+
+        guard.insert_pending_mined_race(hash(2), 100, 5);
+        guard.extend_horizon(hash(1), 100);
+        guard.extend_horizon(hash(2), 90);
+        assert_eq!(guard.horizon_of(&hash(2)), Some(100));
+        guard.extend_horizon(hash(2), 120);
+        assert_eq!(guard.horizon_of(&hash(2)), Some(120));
+        assert_eq!(guard.tier_of(&hash(2)), Some(Tier::PendingMinedRace));
+        assert_eq!(guard.len(), 1);
     }
 
     #[test]
@@ -1045,7 +1079,7 @@ mod tests {
             guard.insert_unverified_jump(hash(1_000_000 + i), 50_000, tip(2, 0xbb));
         }
         for i in 0..(MAX_TIER2_UNMINED as u64 + 4_000) {
-            guard.insert_tier2_unmined(hash(2_000_000 + i), 50_000);
+            guard.insert_demoted(hash(2_000_000 + i), 50_000);
         }
         assert_eq!(guard.tier_len(Tier::Mined), MAX_MINED_ENTRIES);
         for i in 0..MAX_MINED_ENTRIES as u64 {
@@ -1062,7 +1096,7 @@ mod tests {
         assert_eq!(guard.tier_len(Tier::PendingMinedRace), MAX_PENDING_MINED_RACE);
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_PENDING_MINED_RACE);
         for i in 0..(MAX_TIER2_UNMINED as u64 * 2) {
-            guard.insert_tier2_unmined(hash(3_000_000 + i), 100_000);
+            guard.insert_demoted(hash(3_000_000 + i), 100_000);
         }
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
         assert_eq!(guard.len(), MAX_PENDING_MINED_RACE + MAX_TIER2_UNMINED);
@@ -1130,10 +1164,10 @@ mod tests {
     fn tier2_overflow_evicts_oldest_and_keeps_newest() {
         let mut guard = ValidityReadmissionGuard::new();
         for i in 0..MAX_TIER2_UNMINED as u64 {
-            guard.insert_tier2_unmined(hash(i), 100_000);
+            guard.insert_demoted(hash(i), 100_000);
         }
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
-        guard.insert_tier2_unmined(hash(u64::MAX), 100_000);
+        guard.insert_demoted(hash(u64::MAX), 100_000);
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
         assert!(!guard.contains(&hash(0)));
         assert!(guard.contains(&hash(u64::MAX)));
@@ -1142,14 +1176,14 @@ mod tests {
     #[test]
     fn frozen_finality_churn_keeps_tier2_bounded_and_newest() {
         let mut guard = ValidityReadmissionGuard::new();
-        guard.insert_tier2_unmined(hash(0), 100_000);
+        guard.insert_demoted(hash(0), 100_000);
         guard.note_commit_header(10, block_hash(0xaa), BlockHash::ZERO);
         assert!(guard.settle_fast(tip(10, 0xaa)).applied);
         assert_eq!(guard.safe_finalized(), Some(10));
 
         let last = MAX_TIER2_UNMINED as u64 + 100;
         for i in 1..=last {
-            guard.insert_tier2_unmined(hash(i), 100_000);
+            guard.insert_demoted(hash(i), 100_000);
         }
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
         assert!(!guard.contains(&hash(0)));
