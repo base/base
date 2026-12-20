@@ -2346,13 +2346,11 @@ where
                 // index at seal, but it must not disable validity selection for the rest of
                 // the build: other validity candidates are still valid against live state.
                 let deferred = predicate_index.len();
-                if deferred > 0 {
-                    if self.build_role.emits_selection() {
-                        evaluation_counters.increment(
-                            ValidityEvaluationOutcome::RescanBudgetExhausted,
-                            deferred as u64,
-                        );
-                    }
+                if deferred > 0 && self.build_role.emits_selection() {
+                    evaluation_counters.increment(
+                        ValidityEvaluationOutcome::RescanBudgetExhausted,
+                        deferred as u64,
+                    );
                 }
                 predicate_index = ParkedPredicateIndex::new(
                     self.builder_config.predicate_bucket_ordered_threshold,
