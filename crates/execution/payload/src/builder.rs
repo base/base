@@ -387,9 +387,9 @@ fn apply_post_selection_evictions<Evm, ChainSpec, N, Attrs>(
     }
 }
 
-fn take_state_root<Evm, ChainSpec, N, Attrs, B>(
+fn take_state_root<Evm, ChainSpec, N, Attrs, DB>(
     ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
-    builder: &mut B,
+    db: &mut State<DB>,
     state_root_handle: Option<PayloadStateRootHandle>,
 ) -> Option<(B256, reth_trie_common::updates::TrieUpdates)>
 where
@@ -400,11 +400,10 @@ where
     ChainSpec: EthChainSpec + Upgrades,
     N: PayloadPrimitives,
     Attrs: Attributes<Transaction = N::SignedTx>,
-    B: BlockBuilder<Primitives = N>,
 {
     state_root_handle.and_then(|mut task| {
         // Dropping the hook closes the update stream so the parallel task can finish.
-        builder.evm_mut().db_mut().set_state_hook(None);
+        db.set_state_hook(None);
         match task.state_root() {
             Ok(outcome) => {
                 debug!(
@@ -744,7 +743,7 @@ where
         }
         let execution_duration = build_start.elapsed();
         let block_num = ctx.parent().number().saturating_add(1);
-        let state_root = take_state_root(&ctx, &mut builder, state_root_handle);
+        let state_root = take_state_root(&ctx, builder.evm_mut().db_mut(), state_root_handle);
         let block_outcome = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish(proof_provider.as_ref(), state_root))?;
         let bundle = db.take_bundle();
@@ -1060,7 +1059,7 @@ impl<Txs> Builder<'_, Txs> {
         }
         let execution_duration = build_start.elapsed();
         let block_num = ctx.parent().number().saturating_add(1);
-        let state_root = take_state_root(&ctx, &mut builder, state_root_handle);
+        let state_root = take_state_root(&ctx, builder.evm_mut().db_mut(), state_root_handle);
         let block_outcome = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish(state_provider, state_root))?;
         let bundle = db.take_bundle();

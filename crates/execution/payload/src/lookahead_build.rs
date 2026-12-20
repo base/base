@@ -21,9 +21,7 @@ use base_execution_lookahead::{
     LookaheadStopHandle, LookaheadTruncationCause, LookaheadTxMeta, LookaheadWorkerFailure,
     LookaheadWorkerHandle,
 };
-use base_execution_txpool::{
-    BasePooledTx, DormancyBuild, estimated_da_size::DataAvailabilitySized,
-};
+use base_execution_txpool::{BasePooledTx, estimated_da_size::DataAvailabilitySized};
 use crossbeam_channel::RecvTimeoutError;
 use reth_evm::execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx};
 use reth_payload_util::PayloadTransactions;
