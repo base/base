@@ -10,7 +10,7 @@ mod crl_server;
 pub use crl_server::CrlTestServer;
 
 mod nitro_pki;
-pub use nitro_pki::{TestCertSpec, TestNitroPki};
+pub use nitro_pki::TestNitroPki;
 
 /// Well-known Hardhat / Anvil account #0 private key.
 pub const HARDHAT_KEY_0: [u8; 32] =

@@ -50,19 +50,23 @@ impl CrlTestServer {
                     }
                 }
                 let request = String::from_utf8_lossy(&request);
-                let Some(index) = request.split_whitespace().nth(1).and_then(|path| {
-                    if path.starts_with("/crl/ab4960cc-") {
-                        Some(0)
-                    } else if path.starts_with("/crl/06d48f8e-") {
-                        Some(1)
-                    } else {
-                        path.get(1..2).and_then(|index| index.parse::<usize>().ok())
-                    }
-                }) else {
+                let Some(path) = request.split_whitespace().nth(1) else {
                     continue;
                 };
                 task_requests.fetch_add(1, Ordering::SeqCst);
-                let _ = stream.write_all(&responses[index]);
+                let Some(index) = (if path.starts_with("/crl/ab4960cc-") {
+                    Some(0)
+                } else if path.starts_with("/crl/06d48f8e-") {
+                    Some(1)
+                } else {
+                    path.get(1..2).and_then(|index| index.parse::<usize>().ok())
+                }) else {
+                    continue;
+                };
+                let Some(response) = responses.get(index) else {
+                    continue;
+                };
+                let _ = stream.write_all(response);
                 let _ = stream.shutdown(Shutdown::Write);
                 while stream.read(&mut buffer).is_ok_and(|n| n != 0) {}
             }
@@ -84,7 +88,7 @@ impl CrlTestServer {
         format!("http://nitro-enclave.amazonaws.com:{}/{index}", self.port)
     }
 
-    /// Total number of HTTP requests handled by this server.
+    /// Total number of HTTP requests received by this server.
     pub fn request_count(&self) -> usize {
         self.request_count.load(Ordering::SeqCst)
     }
