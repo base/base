@@ -104,7 +104,7 @@ mod tests {
     use alloy_primitives::{Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
     use base_execution_txpool::BasePooledTransaction;
-    use reth_transaction_pool::{PoolTransaction, TransactionOrigin, identifier::TransactionId};
+    use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
 
@@ -191,7 +191,7 @@ mod tests {
             encoded_len,
         );
         Arc::new(ValidPoolTransaction {
-            transaction_id: TransactionId::new(0.into(), transaction.nonce()),
+            transaction_id: TransactionId::new(0.into(), nonce),
             transaction,
             propagate: true,
             timestamp: Instant::now(),
