@@ -46,11 +46,10 @@ impl InProcessProverService {
         let database_url =
             format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable");
 
-        let db_config = DatabaseConfig {
-            url: database_url,
-            max_connections: 5,
-            connection_timeout: Duration::from_secs(5),
-        };
+        let mut db_config = DatabaseConfig::from_url(&database_url)
+            .map_err(|error| eyre::eyre!("failed to parse prover-service Postgres URL: {error}"))?;
+        db_config.max_connections = 5;
+        db_config.connection_timeout = Duration::from_secs(5);
         let pool = db_config.init_pool().await.map_err(|error| {
             eyre::eyre!("failed to connect to prover-service Postgres: {error}")
         })?;

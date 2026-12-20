@@ -12,7 +12,7 @@ base-prover-service-protocol = { workspace = true, features = ["sqlx"] }
 
 # database
 futures.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "uuid", "chrono", "derive", "tls-rustls-ring"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "uuid", "chrono", "derive", "migrate", "macros", "tls-rustls-ring"] }
 
 # serialization
 serde_json.workspace = true
