@@ -11772,7 +11772,7 @@ mod tests {
             assert!(offered(&pool, &build).contains(&parked));
         }
 
-        /// Ordinary commit volume touching only unwatched accounts does not charge the
+        /// Ordinary commit state diffs touching only unwatched accounts do not charge the
         /// dormancy wake's keys/masks cap or disable validity selection.
         #[tokio::test]
         async fn ordinary_commit_volume_with_one_dormant_tx_keeps_validity_selection() {
@@ -11783,8 +11783,12 @@ mod tests {
             let ready = add(&pool, validity_1559(&ready_signer, 0, 1_000)).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
+            // Each unwatched changed account previously charged three keys/masks
+            // (the address plus its nonce and balance), so one accumulated
+            // ordinary state diff exceeds the per-build cap if unindexed keys
+            // are charged.
             let mut unrelated = EvmState::default();
-            for index in 0..1_024u64 {
+            for index in 0..22_000u64 {
                 let address = Address::from_word(B256::from(U256::from(index + 1)));
                 let mut account = Account::default();
                 account.info.balance = U256::from(1);
@@ -11797,9 +11801,7 @@ mod tests {
             let build = begin(&pool, 2);
             let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
             let mut best = snapshot_with_budget(&pool, &build, Arc::clone(&budget));
-            for _ in 0..32 {
-                assert!(!best.wake_by_state(&unrelated));
-            }
+            assert!(!best.wake_by_state(&unrelated));
             assert!(!budget.is_exhausted(), "unwatched commit accounts must not exhaust selection");
             assert_eq!(
                 commit_all(&mut best),
