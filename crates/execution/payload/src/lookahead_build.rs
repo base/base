@@ -901,7 +901,7 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config.clone()));
+        let runtime = Arc::new(LookaheadRuntime::new(config));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
         let job_cancel = CancelOnDrop::default();
@@ -965,7 +965,7 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config.clone()));
+        let runtime = Arc::new(LookaheadRuntime::new(config));
         let dropped_hash = TxHash::with_last_byte(0xcd);
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
