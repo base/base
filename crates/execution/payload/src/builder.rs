@@ -1267,12 +1267,9 @@ where
         let predicate_context = PredicateContext { block_number };
         let owns_dormancy = dormancy.is_some();
         let missed_wake = dormancy.as_ref().map(|dormancy| dormancy.missed_wake());
+        let mut dormancy_wake_missed = false;
         let mut predicate_index =
             ParkedPredicateIndex::new(self.builder_config.predicate_bucket_ordered_threshold);
-        // The builder's parked-predicate index and the pool's dormancy index each
-        // scan commit state; separate wake allowances keep them from consuming
-        // each other's keys/masks or root caps.
-        let predicate_wake_budget = ValidityBudget::new(validity_budget.cutoff());
         let mut predicate_loads = PredicateLoadTracker::default();
         let mut evaluation_counters = ValidityEvaluationCounters::default();
         let mut predicate_eval_duration = None;
@@ -1692,34 +1689,28 @@ where
                         pending_resource_usage = decision.committed_usage();
                         if !predicate_index.is_empty() {
                             let wake_start = Instant::now();
+                            // Each commit gets a fresh per-wake allowance, so repeated hot-slot
+                            // writes cannot saturate a shared counter and disable later wakes.
                             let (effects, complete) = predicate_index.affected_by_state_for_commit(
                                 &result_and_state.state,
-                                &predicate_wake_budget,
+                                &validity_budget,
                             );
                             let wake_elapsed = wake_start.elapsed();
+                            // State scans charge elapsed work even when they wake nothing so the
+                            // build's validity work bound covers unwatched-key scans.
+                            *predicate_eval_duration.get_or_insert(Duration::ZERO) += wake_elapsed;
+                            validity_budget.charge_work(wake_elapsed);
                             if complete {
                                 state_change_effects = effects;
                                 predicate_bucket_wakeups +=
                                     state_change_effects.woken_buckets as u64;
-                                // Commits that wake nothing do not spend the selection budget
-                                // or the predicate-evaluation duration.
-                                if !state_change_effects.affected_transactions.is_empty() {
-                                    *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                                        wake_elapsed;
-                                    validity_budget.charge_work(wake_elapsed);
-                                }
                             } else {
                                 predicate_wake_missed = true;
-                                if !effects.affected_transactions.is_empty() {
-                                    *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                                        wake_elapsed;
-                                    validity_budget.charge_work(wake_elapsed);
-                                }
                             }
                         }
                         if owns_dormancy {
-                            // The wake keeps running after selection exhaustion and bounds itself
-                            // with the build's wake caps; time it for the work metric and only
+                            // The pool's wake keeps running after selection exhaustion under its
+                            // own fresh per-commit allowance; time it for the work metric and only
                             // charge the duration when it actually woke something.
                             let wake_start = Instant::now();
                             let woke = best_txs.wake_by_state(&result_and_state.state);
@@ -1727,10 +1718,14 @@ where
                                 *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
                                     wake_start.elapsed();
                             }
-                            if missed_wake
-                                .as_ref()
-                                .is_some_and(|missed| missed.load(Ordering::Relaxed))
+                            // The pool's missed flag is sticky: discard the builder's index
+                            // once when it first flips, not on every later commit.
+                            if !dormancy_wake_missed
+                                && missed_wake
+                                    .as_ref()
+                                    .is_some_and(|missed| missed.load(Ordering::Relaxed))
                             {
+                                dormancy_wake_missed = true;
                                 predicate_wake_missed = true;
                             }
                         }
@@ -2492,7 +2487,17 @@ mod tests {
 
     /// A transfer attributed to `sender`, so several transactions can share one sender.
     fn pool_transaction_from(sender: Address, nonce: u64, value: U256) -> BasePooledTransaction {
-        let transaction = pool_transaction_to(nonce, Address::repeat_byte(0x11), value);
+        pool_transaction_from_to(sender, nonce, Address::repeat_byte(0x11), value)
+    }
+
+    /// A transfer attributed to `sender` with an explicit recipient.
+    fn pool_transaction_from_to(
+        sender: Address,
+        nonce: u64,
+        to: Address,
+        value: U256,
+    ) -> BasePooledTransaction {
+        let transaction = pool_transaction_to(nonce, to, value);
         let encoded_len = transaction.encoded_length();
         BasePooledTransaction::new(
             Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
@@ -3559,6 +3564,126 @@ mod tests {
         assert!(
             included.contains(&matching_hash),
             "no-op wakes must not close the validity gate: {included:?}"
+        );
+    }
+
+    /// Repeated hot-slot commits re-hit the same parked predicates more than the
+    /// shared root cap; each commit's fresh wake allowance keeps the builder index
+    /// intact so every still-unsatisfied park reaches the dormancy index at seal.
+    #[test]
+    fn native_builder_hot_slot_commit_rehits_keep_parks_dormant() {
+        const PARKED: u8 = 64;
+        const TRIGGERS: u8 = 65;
+        let watched = Address::repeat_byte(0x4b);
+        let blocker = ValidityPredicate::Balance {
+            address: watched,
+            op: ValidityOperator::Equal,
+            value: U256::MAX,
+        };
+        let mut transactions = Vec::new();
+        let mut senders = Vec::new();
+        let mut gated_hashes = Vec::new();
+        for index in 0..PARKED {
+            let sender = Address::repeat_byte(1 + index);
+            let gated = pool_transaction_from_to(sender, 0, Address::repeat_byte(0x4e), U256::ZERO)
+                .with_validity_predicates(vec![blocker.clone()]);
+            gated_hashes.push(*gated.hash());
+            senders.push(sender);
+            transactions.push(gated);
+        }
+        for index in 0..TRIGGERS {
+            let sender = Address::repeat_byte(0x80 + index);
+            senders.push(sender);
+            transactions.push(pool_transaction_from_to(sender, 0, watched, U256::ONE));
+        }
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_secs(10);
+        // Keep the watched balance bucket flat so every hot write wakes all parked roots.
+        ctx.builder_config.predicate_bucket_ordered_threshold = usize::MAX;
+        let (parent, block_number) = (ctx.parent().hash(), ctx.parent().number + 1);
+        let provider = funded_provider(&senders);
+        let sealed = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&sealed);
+
+        let outcome = Builder::new(move |_, _, _| TestParkableTransactions::new(transactions))
+            .with_dormancy(move |begun_on, number, pre_selection, _| {
+                assert_eq!(
+                    (begun_on, number, pre_selection.is_some()),
+                    (parent, block_number, true)
+                );
+                Some(DormancyBuild::new(1, move |seal| record.lock().unwrap().extend(seal)))
+            })
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        assert_eq!(payload.block().body().transactions.len(), usize::from(TRIGGERS));
+        let sealed = sealed.lock().unwrap();
+        assert_eq!(sealed.len(), 1);
+        let (_, parks) = &sealed[0];
+        let mut parked_hashes = parks.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
+        parked_hashes.sort_unstable();
+        gated_hashes.sort_unstable();
+        assert_eq!(
+            parked_hashes, gated_hashes,
+            "every re-hit park must survive to the dormancy index"
+        );
+        assert!(parks.iter().all(|(_, predicate)| predicate == &blocker));
+    }
+
+    /// The pool's missed-wake flag is sticky, but it discards the builder's parked
+    /// index only once. Commits after that first discard still wake and promote
+    /// transactions parked in the builder's fresh index.
+    #[test]
+    fn native_builder_sticky_missed_wake_discards_parks_only_once() {
+        let watched = Address::repeat_byte(0x4c);
+        let plain_sender = Address::repeat_byte(0x70);
+        let plain =
+            pool_transaction_from_to(plain_sender, 0, Address::repeat_byte(0x71), U256::ZERO);
+        let gated_sender = Address::repeat_byte(0x72);
+        let gated =
+            pool_transaction_from_to(gated_sender, 0, Address::repeat_byte(0x73), U256::ZERO)
+                .with_validity_predicates(vec![ValidityPredicate::Balance {
+                    address: watched,
+                    op: ValidityOperator::Equal,
+                    value: U256::ONE,
+                }]);
+        let gated_hash = *gated.hash();
+        let trigger_sender = Address::repeat_byte(0x74);
+        let trigger = pool_transaction_from_to(trigger_sender, 0, watched, U256::ONE);
+        let provider = funded_provider(&[plain_sender, gated_sender, trigger_sender]);
+        let outcome =
+            Builder::new(move |_, _, _| TestParkableTransactions::new(vec![plain, gated, trigger]))
+                .with_dormancy(|_, _, _, _| {
+                    let build = DormancyBuild::new(1, |_| {});
+                    build.missed_wake().store(true, Ordering::Relaxed);
+                    Some(build)
+                })
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    pool_payload_context(DENIM_TIMESTAMP),
+                )
+                .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included =
+            payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect::<Vec<_>>();
+        assert!(
+            included.contains(&gated_hash),
+            "a sticky missed wake must not keep discarding builder parks: {included:?}"
         );
     }
 
