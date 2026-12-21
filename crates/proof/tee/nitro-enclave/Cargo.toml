@@ -37,7 +37,7 @@ bincode = { workspace = true, features = ["serde"] }
 
 # async
 async-trait.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "io-util"] }
 
 # misc
 tracing.workspace = true
@@ -57,6 +57,7 @@ alloy-rlp.workspace = true
 serde_json.workspace = true
 base-protocol.workspace = true
 alloy-consensus.workspace = true
+tokio = { workspace = true, features = ["net"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [features]
