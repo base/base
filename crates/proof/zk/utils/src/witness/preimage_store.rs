@@ -96,13 +96,16 @@ pub const fn copy_exact(value: &[u8], buf: &mut [u8]) -> PreimageOracleResult<()
 
 /// Check that the preimage matches the expected hash.
 pub fn check_preimage(key: &PreimageKey, value: &[u8]) -> PreimageOracleResult<()> {
-    if let Some(expected_hash) = match key.key_type() {
+    let expected_hash = match key.key_type() {
         PreimageKeyType::Keccak256 => Some(keccak256(value).0),
         PreimageKeyType::Sha256 => Some(sha2::Sha256::digest(value).into()),
-        PreimageKeyType::Local | PreimageKeyType::GlobalGeneric => None,
+        PreimageKeyType::Local => None,
+        PreimageKeyType::GlobalGeneric => return Err(PreimageOracleError::InvalidPreimageKey),
         PreimageKeyType::Precompile => unimplemented!("Precompile not supported in zkVM"),
         PreimageKeyType::Blob => unreachable!("Blob keys validated in blob witness"),
-    } && key != &PreimageKey::new(expected_hash, key.key_type())
+    };
+    if let Some(expected_hash) = expected_hash
+        && key != &PreimageKey::new(expected_hash, key.key_type())
     {
         return Err(PreimageOracleError::InvalidPreimageKey);
     }
@@ -381,5 +384,48 @@ mod tests {
             block_on(store.get(PreimageKey::new_keccak256([0x22; 32]))),
             Err(PreimageOracleError::InvalidPreimageKey)
         ));
+    }
+
+    #[test]
+    fn check_preimage_validates_key_types_and_rejects_global_generic() {
+        let value = b"preimage payload";
+
+        let valid_keccak = PreimageKey::new_keccak256(*keccak256(value));
+        assert!(check_preimage(&valid_keccak, value).is_ok());
+
+        let wrong_keccak = PreimageKey::new_keccak256([0x11; 32]);
+        assert!(matches!(
+            check_preimage(&wrong_keccak, value),
+            Err(PreimageOracleError::InvalidPreimageKey)
+        ));
+
+        let valid_sha256 =
+            PreimageKey::new(sha2::Sha256::digest(value).into(), PreimageKeyType::Sha256);
+        assert!(check_preimage(&valid_sha256, value).is_ok());
+
+        let wrong_sha256 = PreimageKey::new([0x22; 32], PreimageKeyType::Sha256);
+        assert!(matches!(
+            check_preimage(&wrong_sha256, value),
+            Err(PreimageOracleError::InvalidPreimageKey)
+        ));
+
+        let local_key = PreimageKey::new_local(1);
+        assert!(check_preimage(&local_key, value).is_ok());
+
+        let global_generic_key = PreimageKey::new([0x33; 32], PreimageKeyType::GlobalGeneric);
+        assert!(matches!(
+            check_preimage(&global_generic_key, value),
+            Err(PreimageOracleError::InvalidPreimageKey)
+        ));
+
+        let mut store = PreimageStore::default();
+        assert!(matches!(
+            store.save_preimage(global_generic_key, value.to_vec()),
+            Err(PreimageOracleError::InvalidPreimageKey)
+        ));
+
+        // Simulate an untrusted deserialized witness containing a GlobalGeneric key.
+        store.preimage_map.insert(global_generic_key, value.to_vec());
+        assert!(matches!(store.check_preimages(), Err(PreimageOracleError::InvalidPreimageKey)));
     }
 }
