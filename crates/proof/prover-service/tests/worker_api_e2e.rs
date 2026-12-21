@@ -18,7 +18,7 @@ use base_prover_service::{
     WorkerQueueConfig,
 };
 use base_prover_service_db::{
-    ApiProofType, ClaimProofJob, CreateProofRequest, DatabaseConfig, ProofRequestRepo,
+    ApiProofType, ClaimProofJob, CreateProofRequest, ProofRequestRepo,
     ProofStatus as DbProofStatus, ZkVmKind,
 };
 use base_prover_service_protocol::{
@@ -37,7 +37,7 @@ use metrics_util::{
     MetricKind,
     debugging::{DebugValue, DebuggingRecorder},
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 /// Proof request retry cap; must match prover `MAX_PROOF_RETRIES` default (`3`).
@@ -64,8 +64,10 @@ fn assert_rpc_error_code(err: &ClientError, expected_code: i32) {
 async fn test_pool() -> PgPool {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://prover:prover@localhost:5433/prover".to_string());
-    DatabaseConfig { url, max_connections: 5, connection_timeout: Duration::from_secs(5) }
-        .init_pool()
+    PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&url)
         .await
         .expect("failed to connect to test database; is Postgres running?")
 }
