@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base_proof_primitives::{ProofResult, ProverBackend};
-use base_proof_tee_nitro_enclave::{EnclaveClient, Oracle};
+use base_proof_tee_nitro_enclave::{EnclaveClient, NitroError, Oracle};
 
 use crate::NitroHostError;
 
@@ -39,10 +39,25 @@ impl ProverBackend for NitroBackend {
     }
 
     async fn prove(&self, witness: Oracle) -> Result<ProofResult, NitroHostError> {
-        let preimages = witness.into_preimages().map_err(NitroHostError::Enclave)?;
-        #[cfg(feature = "metrics")]
-        base_proof_host::Metrics::witness_size_bytes(base_proof_host::Metrics::PROVER_NITRO)
-            .record(preimages.iter().map(|(_, value)| value.len()).sum::<usize>() as f64);
+        let preimages = tokio::task::spawn_blocking(move || {
+            let preimages = witness.into_preimages()?;
+            #[cfg(feature = "metrics")]
+            {
+                let witness_bytes: usize = preimages.iter().map(|(_, value)| value.len()).sum();
+                base_proof_host::Metrics::witness_size_bytes(
+                    base_proof_host::Metrics::PROVER_NITRO,
+                )
+                .record(witness_bytes as f64);
+            }
+            Ok::<_, NitroError>(preimages)
+        })
+        .await
+        .map_err(|error| {
+            NitroHostError::Enclave(NitroError::Internal(format!(
+                "witness preimage extraction task failed: {error}"
+            )))
+        })?
+        .map_err(NitroHostError::Enclave)?;
         Ok(self.enclave_client.prove(preimages).await?)
     }
 }

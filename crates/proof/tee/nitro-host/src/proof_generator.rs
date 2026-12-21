@@ -178,10 +178,7 @@ where
             Ok(generated) => generated,
             Err(error) => {
                 match error {
-                    ProofGeneratorError::Generate {
-                        source: NitroEnclavePoolError::Prover(_),
-                        ..
-                    } => self.abandon(&request, &error).await,
+                    ProofGeneratorError::Generate { .. } => self.abandon(&request, &error).await,
                     ProofGeneratorError::Shutdown { .. } => {
                         timeout(NITRO_SHUTDOWN_ABANDON_TIMEOUT, self.abandon(&request, &error))
                             .await
@@ -265,8 +262,6 @@ where
     {
         let heartbeat_cancel = CancellationToken::new();
         let _heartbeat_cancel_guard = heartbeat_cancel.clone().drop_guard();
-        // Heartbeats run on a dedicated blocking thread so a blocking `pool.prove`
-        // future cannot starve lease renewals on the shared async runtime.
         let mut heartbeat_failure = self.spawn_heartbeat_until_failure(
             request.clone(),
             lease.clone(),
@@ -283,27 +278,6 @@ where
                         Some(Self::stopped_heartbeat_error())
                     })
                     .unwrap_or_else(Self::stopped_heartbeat_error);
-                match generate.await {
-                    Ok(_) => {
-                        info!(
-                            session_id = %request.claim.session_id,
-                            lock_id = %request.claim.lock_id,
-                            worker_id = %request.claim.worker_id,
-                            l2_block = request.proof.claimed_l2_block_number,
-                            "discarding nitro proof generated after heartbeat failure"
-                        );
-                    }
-                    Err(error) => {
-                        warn!(
-                            session_id = %request.claim.session_id,
-                            lock_id = %request.claim.lock_id,
-                            worker_id = %request.claim.worker_id,
-                            error = %error,
-                            "nitro proof generation finished with error after heartbeat failure"
-                        );
-                    }
-                }
-
                 Err(ProofGeneratorError::Heartbeat {
                     session_id: request.claim.session_id.clone(),
                     source,
@@ -342,13 +316,8 @@ where
         let heartbeat_config = self.heartbeat;
 
         let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("failed to build proof heartbeat runtime");
-
-            runtime.block_on(async {
+        tokio::spawn(
+            async move {
                 tokio::select! {
                     biased;
                     source = WorkerHeartbeat::until_failure(
@@ -356,17 +325,17 @@ where
                         &request.claim,
                         heartbeat_config,
                         &lease,
-                    )
-                    .instrument(span) => Some(source),
+                    ) => Some(source),
                     () = cancel.cancelled() => None,
                 }
-            })
-        })
+            }
+            .instrument(span),
+        )
     }
 
     fn stopped_heartbeat_error() -> ProverServiceClientError {
         ProverServiceClientError::MissingResult(
-            "proof generator heartbeat thread stopped unexpectedly".to_owned(),
+            "proof generator heartbeat task stopped unexpectedly".to_owned(),
         )
     }
 }
@@ -466,6 +435,7 @@ pub enum ProofGeneratorError {
 mod tests {
     use std::{
         num::NonZeroU64,
+        sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant},
     };
 
@@ -671,7 +641,7 @@ mod tests {
         assert!(!generator.ready_to_claim(TEST_WORKER_ID).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn heartbeat_failure_wins_after_generation_poll_blocks_runtime_thread() {
         let client = MockWorkerClient::new(claimed_tee_job())
             .with_repeated_heartbeat(HeartbeatReply::Rejected);
@@ -680,8 +650,8 @@ mod tests {
 
         let err = generator
             .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
-                // Block the runtime until the dedicated thread reports a heartbeat. Its
-                // startup latency can exceed a fixed sleep on a busy test runner.
+                // Block this worker thread until the spawned heartbeat task runs on another
+                // worker thread and reports a heartbeat.
                 let start = Instant::now();
                 while client.heartbeats().is_empty() {
                     assert!(start.elapsed() < Duration::from_secs(2), "heartbeat starved");
@@ -693,6 +663,33 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, ProofGeneratorError::Heartbeat { .. }));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_stays_alive_while_blocking_work_runs() {
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
+        let request = claimed_tee_request();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let generate = async {
+            let blocking = tokio::task::spawn_blocking(move || {
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("heartbeat should fire while blocking work runs");
+            });
+            wait_for_heartbeat(&client).await;
+            done_tx.send(()).unwrap();
+            blocking.await.unwrap();
+            Ok::<(), NitroEnclavePoolError>(())
+        };
+
+        generator
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), generate)
+            .await
+            .expect("generation should succeed while heartbeats run alongside blocking work");
+
+        assert!(!client.heartbeats().is_empty());
     }
 
     #[tokio::test]
@@ -763,28 +760,37 @@ mod tests {
         assert!(client.heartbeats().is_empty());
     }
 
-    #[tokio::test]
-    async fn heartbeat_failure_waits_for_in_flight_generation() {
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_failure_cancels_hung_generation_immediately() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let heartbeat_interval = Duration::from_secs(5);
         let client = MockWorkerClient::new(claimed_tee_job())
             .with_repeated_heartbeat(HeartbeatReply::Rejected);
-        let generator = generator_with_heartbeat_interval(client.clone(), Duration::from_millis(5));
+        let generator = generator_with_heartbeat_interval(client.clone(), heartbeat_interval);
         let request = claimed_tee_request();
-        let mut generation_finished = false;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let drop_flag = DropFlag(Arc::clone(&dropped));
 
+        let start = tokio::time::Instant::now();
         let err = generator
-            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
-                wait_for_heartbeat(&client).await;
-                sleep(Duration::from_millis(25)).await;
-                generation_finished = true;
-                Ok::<(), NitroEnclavePoolError>(())
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async move {
+                let _guard = drop_flag;
+                std::future::pending::<Result<(), NitroEnclavePoolError>>().await
             })
             .await
             .unwrap_err();
 
         assert!(matches!(err, ProofGeneratorError::Heartbeat { .. }));
+        assert_eq!(start.elapsed(), heartbeat_interval);
         assert!(
-            generation_finished,
-            "heartbeat failure must not return until in-flight generation finishes"
+            dropped.load(Ordering::SeqCst),
+            "hung generation future must be dropped immediately on heartbeat failure"
         );
     }
 
@@ -803,6 +809,72 @@ mod tests {
         assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
         assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert!(abandons[0].error_message.contains("proof generation failed"));
+        assert_eq!(client.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn registration_failure_abandons_claim() {
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator = ProofGenerator::new(
+            Arc::new(test_pool_with_registry(MockRegistry::new(false))),
+            ProofSubmitter::new(client.clone()),
+            ProofGeneratorHeartbeatConfig::default(),
+        );
+
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+
+        assert!(matches!(
+            err,
+            ProofGeneratorError::Generate { source: NitroEnclavePoolError::Registration(_), .. }
+        ));
+        let abandons = client.abandons();
+        assert_eq!(abandons.len(), 1);
+        assert_eq!(abandons[0].session_id, TEST_SESSION_ID);
+        assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
+        assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
+        assert_eq!(client.submission_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn busy_pool_abandons_claim() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = test_prover_config();
+        const BASE_MAINNET_CHAIN_ID: u64 = 8453;
+        config.l2_chain_id = BASE_MAINNET_CHAIN_ID;
+        config.l1_beacon_url = format!("http://{addr}");
+
+        let server = Arc::new(EnclaveServer::new_local().unwrap());
+        let enclave_client = Arc::new(EnclaveClient::in_process(server));
+        let pool = Arc::new(NitroEnclavePool::new(config, enclave_client));
+
+        let in_flight_pool = Arc::clone(&pool);
+        let in_flight =
+            tokio::spawn(async move { in_flight_pool.prove(primitive_request(42)).await });
+        let (_accepted_socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("in-flight prove should connect and hold the enclave permit")
+            .unwrap();
+
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator = ProofGenerator::new(
+            pool,
+            ProofSubmitter::new(client.clone()),
+            ProofGeneratorHeartbeatConfig::default(),
+        );
+
+        let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
+        in_flight.abort();
+
+        assert!(matches!(
+            err,
+            ProofGeneratorError::Generate { source: NitroEnclavePoolError::Busy, .. }
+        ));
+        let abandons = client.abandons();
+        assert_eq!(abandons.len(), 1);
+        assert_eq!(abandons[0].session_id, TEST_SESSION_ID);
+        assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
+        assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert_eq!(client.submission_count(), 0);
     }
 

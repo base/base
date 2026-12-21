@@ -45,9 +45,9 @@ jsonrpsee = { workspace = true, features = ["server", "macros"] }
 alloy-genesis.workspace = true
 reqwest = { workspace = true, default-features = true }
 base-proof-worker = { workspace = true, features = ["test-utils"] }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 
 [features]
 metrics = [ "base-proof-host/metrics" ]
