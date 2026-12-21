@@ -15034,7 +15034,7 @@ mod tests {
 
         {
             let mut guard = pool.validity_readmission.write();
-            guard.insert_unverified_jump(fast, 100, jump);
+            guard.snapshot_unverified_jump(jump, [(fast, 100)].into_iter());
             guard.extend_horizon(fast, 110);
             guard.note_commit_header(100, jump_tip, B256::ZERO);
         }
@@ -15048,7 +15048,7 @@ mod tests {
 
         {
             let mut guard = pool.validity_readmission.write();
-            guard.insert_unverified_jump(fallback, 100, jump);
+            guard.snapshot_unverified_jump(jump, [(fallback, 100)].into_iter());
             guard.extend_horizon(fallback, 110);
         }
         pool.validity_readmission.write().apply_fallback_lookups(100, &[(100, Some(jump_tip))]);
@@ -15261,7 +15261,9 @@ mod tests {
         let signer = funded_signer(&client);
         let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
         let jump_tip = BlockNumHash::new(100, B256::repeat_byte(0x64));
-        pool.validity_readmission.write().insert_unverified_jump(hash, 100, jump_tip);
+        pool.validity_readmission
+            .write()
+            .snapshot_unverified_jump(jump_tip, [(hash, 100)].into_iter());
         pool.validity_readmission_non_empty.store(true, Ordering::Release);
 
         pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
