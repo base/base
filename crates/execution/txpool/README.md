@@ -265,7 +265,8 @@ inclusion; dormancy only decides what the build sees.
   makes the build's parks dormant. Each entry left in the index read no location the block
   changed, so it still fails on the new tip. A transaction satisfied after the clock was spent
   is therefore offered to the next build, one block late, and never stays dormant. The
-  settlement is not charged to the clock; it wakes at most the entries in the index.
+  settlement is not charged to the clock; it wakes at most the entries in the index, and its
+  duration is recorded.
 - **Discard.** Every dormant transaction becomes ready again when a build starts on a parent other
   than the tip, when the owning build ends without sealing, and on a reorg or a canonical block at
   or past the tip's height that is not the tip. A reorg onto the tip keeps the index. A discard
@@ -274,8 +275,10 @@ inclusion; dormancy only decides what the build sees.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
 
-`txpool.validity.dormant_transactions` gauges the index after each seal or discard, and
-`txpool.validity.dormancy_discards` counts discards of a non-empty index.
+`txpool.validity.dormant_transactions` gauges the index after each seal or discard,
+`txpool.validity.dormancy_discards` counts discards of a non-empty index, and
+`txpool.validity.dormancy_settle_seconds` records how long each seal that found the index
+non-empty spent settling it.
 
 ## Usage
 
