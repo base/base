@@ -90,7 +90,7 @@ pub use parking::{
 mod pool;
 #[cfg(test)]
 pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
-pub use pool::{AccountStateDiff, BaseTransactionPool};
+pub use pool::{AccountStateDiff, BaseTransactionPool, ValidationSnapshot};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{
@@ -112,6 +112,11 @@ pub use builder::{
 mod wire;
 pub use wire::{
     ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
+};
+
+mod code_change_history;
+pub use code_change_history::{
+    CodeChangeHistory, MAX_RECENT_CODE_CHANGES, RECENT_CODE_CHANGE_BATCHES,
 };
 
 mod two_d_nonce_pool;
