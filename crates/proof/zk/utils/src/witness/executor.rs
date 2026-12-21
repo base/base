@@ -154,7 +154,7 @@ where
         P: Pipeline + SignalReceiver + Send + Sync + Debug,
     {
         // Install custom crypto provider for KZG point evaluation precompile
-        revm::precompile::install_crypto(CustomCrypto::default());
+        CustomCrypto::install();
 
         let boot_clone = boot.clone();
         let activation_admin_address = boot.activation_admin_address;

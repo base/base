@@ -2,7 +2,7 @@
 #
 # These crates are built separately via `just succinct build-elfs`
 # (which shells out to `cargo prove build` with the SP1 toolchain and
-# the `riscv32im-succinct-zkvm-elf` target). 
+# the `riscv64im-succinct-zkvm-elf` target).
 
 [workspace]
 resolver = "2"
@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96"
 license = "MIT"
 repository = "https://github.com/base/base"
 
@@ -65,7 +65,7 @@ opt-level = 3
 lto = "thin"
 debug = "none"
 strip = "symbols"
-panic = "unwind"
+panic = "abort"
 codegen-units = 16
 
 # SP1 zkVM patches.  These override transitive dependencies so that
