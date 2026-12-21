@@ -224,7 +224,7 @@ fn admission_benches(c: &mut Criterion) {
                     (pool, client, tx)
                 },
                 |(pool, client, tx)| {
-                    let check = gate.check(&client, chain_id, tx.sender());
+                    let check = gate.check(&client, chain_id, tx.sender(), None, 0);
                     if expect_admit {
                         check.unwrap();
                         runtime

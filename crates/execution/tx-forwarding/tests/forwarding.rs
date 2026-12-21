@@ -264,6 +264,7 @@ async fn forwards_validity_to_every_builder(
                 SendRawTransactionValidityOptions {
                     validity: expected.clone(),
                     validity_signature,
+                    balance_delegation: None,
                 },
             ),
         )

@@ -2,7 +2,7 @@
 
 use alloy_consensus::Transaction;
 use alloy_primitives::{Address, B256, U256};
-use alloy_sol_types::{SolStruct, eip712_domain};
+use alloy_sol_types::{Eip712Domain, SolStruct, eip712_domain};
 use reth_transaction_pool::PoolTransaction;
 
 use crate::{
@@ -70,6 +70,15 @@ impl ValidityAuthorization {
         Ok(sidecar)
     }
 
+    /// Returns the shared EIP-712 domain (`Base Transaction Validity`, v1) for `chain_id`.
+    pub const fn domain(chain_id: u64) -> Eip712Domain {
+        eip712_domain! {
+            name: "Base Transaction Validity",
+            version: "1",
+            chain_id: chain_id,
+        }
+    }
+
     /// Returns the EIP-712 digest a sender must sign to authorize these predicates.
     ///
     /// The domain is `Base Transaction Validity`, version `1`, with the transaction's
@@ -85,11 +94,7 @@ impl ValidityAuthorization {
             transactionHash: transaction_hash,
             validity: Self::canonical_predicates(predicates),
         };
-        message.eip712_signing_hash(&eip712_domain! {
-            name: "Base Transaction Validity",
-            version: "1",
-            chain_id: chain_id,
-        })
+        message.eip712_signing_hash(&Self::domain(chain_id))
     }
 
     /// Returns wallet-facing predicates sorted by their EIP-712 struct hashes.
