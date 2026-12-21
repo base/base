@@ -17,5 +17,5 @@ An Enclave link request that did not get a valid answer from the enclave: connec
 _Avoid_: transport error
 
 **Enclave rejection**:
-An answer in which the enclave refused or failed the request: invalid request, proof failure, or attestation failure.
+An answer in which the enclave refused or failed the request: invalid request, proof failure, attestation failure, or busy.
 _Avoid_: remote error, enclave error

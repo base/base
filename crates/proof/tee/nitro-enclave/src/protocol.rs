@@ -75,6 +75,8 @@ pub enum EnclaveResponse {
 }
 
 /// An Enclave rejection: the enclave refused or failed a request.
+///
+/// Variant order is part of the bincode wire format: append new variants at the end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum EnclaveFailure {
     /// The request breaks a limit the enclave enforces.
@@ -86,4 +88,8 @@ pub enum EnclaveFailure {
     /// The NSM could not produce an attestation document.
     #[error("attestation failed: {0}")]
     Attestation(String),
+    /// The enclave cannot accept another request right now (for example, another large request is
+    /// already in progress).
+    #[error("enclave busy: another request is already in progress")]
+    Busy,
 }

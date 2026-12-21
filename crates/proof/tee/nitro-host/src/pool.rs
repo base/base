@@ -1,25 +1,33 @@
 //! Reusable Nitro enclave proof pool.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use base_proof_host::{ProverConfig, ProverError, ProverService};
 use base_proof_primitives::{ProofRequest, ProofResult};
-use base_proof_tee_nitro_enclave::EnclaveClient;
+use base_proof_tee_nitro_enclave::{EnclaveClient, EnclaveFailure, EnclaveLinkError};
 use thiserror::Error;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 use super::{
-    NitroBackend,
+    NitroBackend, NitroHostError,
     registration::{RegistrationChecker, RegistrationError},
 };
 
 /// Maximum number of concurrent proof requests per enclave.
 ///
-/// Proving is CPU- and memory-intensive. The enclave does not reject concurrent
-/// requests itself; it would serialize them under load, adding queueing latency
-/// and resource pressure. The pool enforces the limit host-side so callers can
-/// back off and retry instead of piling up.
+/// Proving is CPU- and memory-intensive. The host pool enforces the limit before
+/// sending witnesses so callers can back off and retry instead of uploading
+/// multi-GiB payloads to a busy enclave. Enclave-side [`EnclaveFailure::Busy`]
+/// rejections fall through to other valid enclaves and map to [`NitroEnclavePoolError::Busy`]
+/// when every valid enclave is busy.
 pub const MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE: usize = 1;
 
 struct EnclaveService {
@@ -36,6 +44,7 @@ struct EnclaveService {
 pub struct NitroEnclavePool {
     enclaves: Vec<EnclaveService>,
     checker: Option<Arc<RegistrationChecker>>,
+    preferred_start: AtomicUsize,
 }
 
 impl fmt::Debug for NitroEnclavePool {
@@ -74,7 +83,7 @@ impl NitroEnclavePool {
             })
             .collect();
 
-        Self { enclaves, checker: None }
+        Self { enclaves, checker: None, preferred_start: AtomicUsize::new(0) }
     }
 
     /// Attach a registration checker used to select valid enclave signers.
@@ -103,32 +112,94 @@ impl NitroEnclavePool {
     }
 
     /// Proves one request using the busy-enclave policy.
+    ///
+    /// Acquires a free valid enclave and falls through to remaining valid enclaves when an
+    /// enclave rejects the request with [`EnclaveFailure::Busy`].
     pub async fn prove(&self, request: ProofRequest) -> Result<ProofResult, NitroEnclavePoolError> {
         let l2_block = request.claimed_l2_block_number;
-        let (enclave, _permit) = self.acquire_enclave(l2_block).await?;
-
-        enclave.service.prove_block(request).await.map_err(NitroEnclavePoolError::Prover)
+        self.prove_with(l2_block, |index| {
+            let request = request.clone();
+            async move { self.enclaves[index].service.prove_block(request).await }
+        })
+        .await
     }
 
-    async fn acquire_enclave(
+    async fn prove_with<F, Fut>(
         &self,
         l2_block: u64,
-    ) -> Result<(&EnclaveService, OwnedSemaphorePermit), NitroEnclavePoolError> {
-        let candidate_indices: Vec<usize> = match &self.checker {
-            Some(checker) => checker
+        mut run: F,
+    ) -> Result<ProofResult, NitroEnclavePoolError>
+    where
+        F: FnMut(usize) -> Fut,
+        Fut: Future<Output = Result<ProofResult, ProverError<NitroBackend>>>,
+    {
+        let candidate_indices = self.valid_candidate_indices().await?;
+        let start = self.preferred_start.load(Ordering::Relaxed);
+        let ordered = Self::rotate_candidates(&candidate_indices, start);
+
+        for index in ordered {
+            let Ok(permit) = Arc::clone(&self.enclaves[index].prove_permit).try_acquire_owned()
+            else {
+                continue;
+            };
+
+            let result = run(index).await;
+            drop(permit);
+
+            match result {
+                Ok(proof) => return Ok(proof),
+                Err(ProverError::Backend(NitroHostError::Link(EnclaveLinkError::Enclave(
+                    EnclaveFailure::Busy,
+                )))) => {
+                    let next = (index + 1) % self.enclaves.len();
+                    self.preferred_start.store(next, Ordering::Relaxed);
+                    warn!(
+                        enclave_index = index,
+                        l2_block, "enclave reported busy; trying remaining valid enclaves"
+                    );
+                }
+                Err(err) => return Err(NitroEnclavePoolError::Prover(err)),
+            }
+        }
+
+        warn!(l2_block, "rejecting proof request: all valid enclaves already proving");
+        Err(NitroEnclavePoolError::Busy)
+    }
+
+    async fn valid_candidate_indices(&self) -> Result<Vec<usize>, NitroEnclavePoolError> {
+        match &self.checker {
+            Some(checker) => Ok(checker
                 .select_all_valid_enclaves()
                 .await
                 .map_err(NitroEnclavePoolError::Registration)?
                 .into_iter()
                 .map(|v| v.index)
-                .collect(),
+                .collect()),
             // Constructor guarantees at least one enclave.
-            None => (0..self.enclaves.len()).collect(),
-        };
+            None => Ok((0..self.enclaves.len()).collect()),
+        }
+    }
 
-        candidate_indices
-            .iter()
-            .find_map(|&i| {
+    fn rotate_candidates(candidates: &[usize], start: usize) -> Vec<usize> {
+        let split = candidates.iter().position(|&idx| idx >= start).unwrap_or(0);
+        let mut rotated = Vec::with_capacity(candidates.len());
+        rotated.extend_from_slice(&candidates[split..]);
+        rotated.extend_from_slice(&candidates[..split]);
+        rotated
+    }
+
+    #[cfg(test)]
+    async fn acquire_enclave(
+        &self,
+        l2_block: u64,
+    ) -> Result<(&EnclaveService, tokio::sync::OwnedSemaphorePermit), NitroEnclavePoolError> {
+        let candidate_indices = self.valid_candidate_indices().await?;
+        let start = self.preferred_start.load(Ordering::Relaxed);
+        let ordered = Self::rotate_candidates(&candidate_indices, start);
+
+        ordered
+            .into_iter()
+            .find_map(|i| {
                 Arc::clone(&self.enclaves[i].prove_permit)
                     .try_acquire_owned()
                     .ok()
@@ -389,5 +460,114 @@ mod tests {
                 first_mismatch_index: Some(0),
             }
         ));
+    }
+
+    fn dummy_proof_result(signer: alloy_primitives::Address) -> ProofResult {
+        ProofResult::Tee {
+            aggregate_proposal: base_proof_primitives::Proposal {
+                output_root: alloy_primitives::B256::ZERO,
+                signature: alloy_primitives::Bytes::new(),
+                l1_origin_hash: alloy_primitives::B256::ZERO,
+                l1_origin_number: 0,
+                l2_block_number: 600,
+                prev_output_root: alloy_primitives::B256::ZERO,
+                config_hash: alloy_primitives::B256::ZERO,
+                schedule_id: alloy_primitives::B256::ZERO,
+            },
+            intermediate_roots: Vec::new(),
+            tee_signer: signer,
+        }
+    }
+
+    #[tokio::test]
+    async fn enclave_busy_falls_through_to_next_enclave_and_rotates_preference() {
+        let s1 = Arc::new(EnclaveServer::new_local().unwrap());
+        let s2 = Arc::new(EnclaveServer::new_local().unwrap());
+        let t1 = Arc::new(EnclaveClient::in_process(s1));
+        let t2 = Arc::new(EnclaveClient::in_process(s2));
+        let addr2 = signer_for(&t2).await;
+        let pool = NitroEnclavePool::new_multi(
+            test_prover_config(),
+            vec![Arc::clone(&t1), Arc::clone(&t2)],
+        );
+
+        let attempted = std::sync::Mutex::new(Vec::new());
+        let result = pool
+            .prove_with(600, |index| {
+                attempted.lock().unwrap().push(index);
+                async move {
+                    if index == 0 {
+                        Err(ProverError::Backend(NitroHostError::Link(EnclaveLinkError::Enclave(
+                            EnclaveFailure::Busy,
+                        ))))
+                    } else {
+                        Ok(dummy_proof_result(addr2))
+                    }
+                }
+            })
+            .await
+            .expect("busy enclave 0 should fall through to enclave 1");
+        assert_eq!(attempted.lock().unwrap().as_slice(), &[0, 1]);
+        assert!(matches!(result, ProofResult::Tee { tee_signer, .. } if tee_signer == addr2));
+        assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 1);
+        assert_eq!(pool.enclaves[1].prove_permit.available_permits(), 1);
+
+        // Subsequent calls start at enclave 1 instead of repeatedly hitting busy enclave 0.
+        attempted.lock().unwrap().clear();
+        let _ = pool
+            .prove_with(601, |index| {
+                attempted.lock().unwrap().push(index);
+                async move { Ok(dummy_proof_result(addr2)) }
+            })
+            .await
+            .expect("next call should succeed on preferred enclave 1");
+        assert_eq!(attempted.lock().unwrap().as_slice(), &[1]);
+    }
+
+    #[tokio::test]
+    async fn all_enclaves_reporting_busy_returns_pool_busy_and_releases_permits() {
+        let s1 = Arc::new(EnclaveServer::new_local().unwrap());
+        let s2 = Arc::new(EnclaveServer::new_local().unwrap());
+        let t1 = Arc::new(EnclaveClient::in_process(s1));
+        let t2 = Arc::new(EnclaveClient::in_process(s2));
+        let pool = NitroEnclavePool::new_multi(test_prover_config(), vec![t1, t2]);
+
+        let err = pool
+            .prove_with(600, |_| async {
+                Err(ProverError::Backend(NitroHostError::Link(EnclaveLinkError::Enclave(
+                    EnclaveFailure::Busy,
+                ))))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.is_busy());
+        assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 1);
+        assert_eq!(pool.enclaves[1].prove_permit.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_busy_enclave_failure_does_not_fall_through() {
+        let s1 = Arc::new(EnclaveServer::new_local().unwrap());
+        let s2 = Arc::new(EnclaveServer::new_local().unwrap());
+        let t1 = Arc::new(EnclaveClient::in_process(s1));
+        let t2 = Arc::new(EnclaveClient::in_process(s2));
+        let pool = NitroEnclavePool::new_multi(test_prover_config(), vec![t1, t2]);
+
+        let attempts = AtomicUsize::new(0);
+        let err = pool
+            .prove_with(600, |_| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Err(ProverError::Backend(NitroHostError::Link(EnclaveLinkError::Enclave(
+                        EnclaveFailure::InvalidRequest("too large".into()),
+                    ))))
+                }
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(!err.is_busy());
+        assert!(matches!(err, NitroEnclavePoolError::Prover(_)));
+        assert_eq!(pool.enclaves[0].prove_permit.available_permits(), 1);
     }
 }
