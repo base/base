@@ -2557,12 +2557,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         for (hash, predicate) in parked {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
             self.dormancy.park(hash, slot, predicate);
+            // Dormancy changes whether a lane is ready and none of its other
+            // indexes, so the lane is not re-indexed.
             match slot {
-                DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
-                DormantSlot::NonceFree(replay_id) => {
-                    self.ready_nonce_free.swap_remove(&replay_id);
-                }
-            }
+                DormantSlot::Lane(lane_id) => self.ready_lanes.swap_remove(&lane_id),
+                DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.swap_remove(&replay_id),
+            };
         }
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
@@ -2682,10 +2682,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.get(&hash).cloned()
     }
 
-    /// Puts what was dormant in `slot` back into snapshots.
+    /// Puts what was dormant in `slot`, which the index no longer holds, back
+    /// into snapshots. Dormancy changes whether a lane is ready and none of
+    /// its other indexes, so the lane is not re-indexed.
     fn make_ready(&mut self, slot: DormantSlot) {
         match slot {
-            DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
+            DormantSlot::Lane(lane_id) => {
+                if self.lanes.get(&lane_id).is_some_and(|lane| lane.pending_len > 0) {
+                    self.ready_lanes.insert(lane_id);
+                }
+            }
             DormantSlot::NonceFree(replay_id) => {
                 if self.nonce_free.contains_key(&replay_id) {
                     self.ready_nonce_free.insert(replay_id);
