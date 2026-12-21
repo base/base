@@ -866,7 +866,9 @@ impl ValidityReadmissionGuard {
             heights.range(cursor..).take(MAX_SETTLE_LOOKUPS_PER_UPDATE).copied().collect();
         if numbers.len() < MAX_SETTLE_LOOKUPS_PER_UPDATE {
             let remaining = MAX_SETTLE_LOOKUPS_PER_UPDATE - numbers.len();
-            numbers.extend(heights.iter().take(remaining).copied());
+            // Wrap around to the heights before the cursor only, so no height is
+            // returned, and looked up, twice.
+            numbers.extend(heights.range(..cursor).take(remaining).copied());
         }
         if let Some(&last) = numbers.last() {
             self.fallback_cursor = Some(last.saturating_add(1));
@@ -1234,6 +1236,17 @@ mod tests {
         assert_ne!(first, second);
         assert!(second.contains(&(MAX_SETTLE_LOOKUPS_PER_UPDATE as u64 + 1)));
         assert!(second.contains(&40));
+    }
+
+    #[test]
+    fn fallback_wrap_around_returns_each_height_once() {
+        let mut guard = ValidityReadmissionGuard::new();
+        for number in 1..=3u64 {
+            guard.insert_mined(hash(number), number, block_hash(number as u8));
+        }
+        assert_eq!(guard.fallback_block_numbers(50), vec![1, 2, 3]);
+        // The cursor now sits past every height, so this call wraps around.
+        assert_eq!(guard.fallback_block_numbers(50), vec![1, 2, 3]);
     }
 
     #[test]
