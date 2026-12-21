@@ -219,8 +219,14 @@ concurrent reader pays while rejections are diagnosed.
 The pool remembers the hash of a validity transaction that the chain or the node operator removed
 from the validity pool: one that a block mined, one that a canonical state change invalidated, one
 removed explicitly, and every validity transaction flushed after a reorg or a gap in the
-canonical-state feed (`InvalidationCause`). A transaction the pool drops on its own (expiry,
-replacement, capacity eviction) is not remembered.
+canonical-state feed (`InvalidationCause`). Dropping a transaction on its own (expiry, replacement,
+capacity eviction) does not make the pool remember it.
+
+The pool also records validity transactions it still holds when one canonical update advances the
+chain by several blocks at once. It records each of them as possibly mined by those blocks and
+keeps it in the pool. One that was not mined and later leaves the pool, including by expiry,
+replacement or capacity eviction, stays remembered, and its resubmission follows the rules below
+until finality reaches its validity bound.
 
 While a hash is remembered, the identical transaction is readmitted only when its sender signed
 the predicates it carries:

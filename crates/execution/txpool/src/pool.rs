@@ -3920,6 +3920,9 @@ where
                     validity_guard
                         .reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
                 } else if non_contiguous_commit {
+                    // The snapshotted transactions stay pooled. One that later
+                    // leaves on its own stays remembered, because a local
+                    // departure keeps an existing entry.
                     let jump_tip = BlockNumHash::new(block_number, block_hash);
                     validity_guard.snapshot_unverified_jump(
                         jump_tip,
