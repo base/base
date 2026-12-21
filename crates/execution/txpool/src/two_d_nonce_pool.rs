@@ -2491,10 +2491,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// owns the dormancy index until it seals or is abandoned. `None` while
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
-    /// writes and the block's height then wake what they may satisfy, for as
-    /// long as `clock` allows, and the wakes are charged to it. What they
-    /// leave dormant is settled when the build seals. Otherwise the index is
-    /// discarded.
+    /// writes and the block's height then wake what they may satisfy, for at
+    /// most half of the time `clock` has left, so that the other half is left
+    /// for selection, and the wakes are charged to it. What they leave dormant
+    /// is settled when the build seals. Otherwise the index is discarded.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
@@ -2512,7 +2512,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 let mut satisfied = self.dormancy.released_by(block_number);
                 satisfied.extend(self.dormancy.affected_by_transitions(transitions));
                 if !satisfied.is_empty() {
-                    self.wake_within(&satisfied, start, clock.remaining());
+                    self.wake_within(&satisfied, start, clock.build_start_allowance());
                     clock.charge(start.elapsed());
                 }
             }

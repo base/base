@@ -58,6 +58,12 @@ impl ValidityClock {
         self.cutoff.saturating_sub(self.charged().unwrap_or_default())
     }
 
+    /// The most the wakes that start a build may use: half of the time left, so that they
+    /// leave the other half for selecting transactions.
+    pub fn build_start_allowance(&self) -> Duration {
+        self.remaining() / 2
+    }
+
     /// The work charged so far, or `None` when nothing was charged.
     pub fn charged(&self) -> Option<Duration> {
         self.work
@@ -105,6 +111,29 @@ mod tests {
 
         clock.charge(Duration::ZERO);
         assert!(clock.is_spent());
+    }
+
+    #[test]
+    fn build_start_wakes_may_use_half_of_the_time_left() {
+        let clock = ValidityClock::new(Duration::from_millis(10));
+        assert_eq!(clock.build_start_allowance(), Duration::from_millis(5));
+
+        clock.charge(Duration::from_millis(4));
+        assert_eq!(clock.build_start_allowance(), Duration::from_millis(3));
+
+        clock.charge(clock.build_start_allowance());
+        assert!(!clock.is_spent());
+        assert_eq!(clock.remaining(), Duration::from_millis(3));
+
+        clock.charge(Duration::from_millis(3));
+        assert_eq!(clock.build_start_allowance(), Duration::ZERO);
+    }
+
+    #[test]
+    fn unbounded_cutoff_does_not_limit_build_start_wakes() {
+        let clock = ValidityClock::new(Duration::MAX);
+        clock.charge(Duration::from_secs(3600));
+        assert!(clock.build_start_allowance() > Duration::from_secs(3600));
     }
 
     #[test]

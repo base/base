@@ -257,7 +257,9 @@ inclusion; dormancy only decides what the build sees.
   transaction behind a validity transaction that is already mined but still pooled; this is a
   known gap.
 - **Wakes during a build are best-effort.** A wake stops when the clock allows no more, and a
-  build with a spent clock skips it. Nothing records a skipped or shortened wake.
+  build with a spent clock skips it. The wakes at build start stop earlier, once they have used
+  half of the budget, so that a large set of released transactions leaves the other half for
+  selection. Nothing records a skipped or shortened wake.
 - **Settle at seal.** A seal first wakes every dormant transaction the sealed block's height or
   its net state writes may satisfy, whether or not the build woke it at the time, and only then
   makes the build's parks dormant. Each entry left in the index read no location the block
