@@ -76,7 +76,7 @@ impl ProposerAdminApiServerImpl {
         module
             .register_async_method("admin_startProposer", move |_, _, _| {
                 let driver = Arc::clone(&start_driver);
-                async move { driver.start_proposer().await.map_err(Self::rpc_error) }
+                async move { driver.start_proposer().await.map_err(|e| Self::rpc_error(e.to_string())) }
             })
             .wrap_err("failed to register admin_startProposer")?;
 
@@ -84,7 +84,7 @@ impl ProposerAdminApiServerImpl {
         module
             .register_async_method("admin_stopProposer", move |_, _, _| {
                 let driver = Arc::clone(&stop_driver);
-                async move { driver.stop_proposer().await.map_err(Self::rpc_error) }
+                async move { driver.stop_proposer().await.map_err(|e| Self::rpc_error(e.to_string())) }
             })
             .wrap_err("failed to register admin_stopProposer")?;
 
@@ -113,6 +113,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
+    use crate::driver::DriverControlError;
 
     #[derive(Debug, Default)]
     struct MockDriver {
@@ -121,12 +122,12 @@ mod tests {
 
     #[async_trait]
     impl ProposerDriverControl for MockDriver {
-        async fn start_proposer(&self) -> Result<(), String> {
+        async fn start_proposer(&self) -> Result<(), DriverControlError> {
             self.running.store(true, Ordering::Release);
             Ok(())
         }
 
-        async fn stop_proposer(&self) -> Result<(), String> {
+        async fn stop_proposer(&self) -> Result<(), DriverControlError> {
             self.running.store(false, Ordering::Release);
             Ok(())
         }

@@ -43,11 +43,12 @@ pub use proof_submitter::{ProofSubmitter, SubmitAction, SubmitSuccess};
 
 mod driver;
 pub use driver::{
-    DriverConfig, PipelineHandle, PipelineSession, ProposerDriverControl, RecoveredState,
+    DriverConfig, DriverControlError, PipelineHandle, PipelineSession, ProposerDriverControl,
+    RecoveredState,
 };
 
 mod pipeline;
-pub use pipeline::{ProvingPipeline, RecoverySnapshot};
+pub use pipeline::{PipelinePanic, ProvingPipeline, RecoverySnapshot};
 
 mod error;
 pub use error::ProposerError;
