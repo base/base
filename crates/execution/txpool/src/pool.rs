@@ -3896,26 +3896,6 @@ where
             // `protocol_pool.on_canonical_state_change` has already advanced the
             // validator's head clock to this block.
             let now_ms = self.validator().validator().block_timestamp_ms();
-            for store in self.lane_stores() {
-                let mut pool = store.pool.write();
-                let expired = pool.remove_expired_nonce_free(now_ms);
-                if expired.is_empty() {
-                    continue;
-                }
-                store.listeners.write().on_discarded(&expired);
-                if std::ptr::eq(store, &self.validity) {
-                    self.record_validity_departures(
-                        &expired,
-                        ValidityDeparture::Local,
-                        block_number,
-                    );
-                }
-                // Lane-store maintenance lock order is pool -> listeners -> guard.
-                let mut guard = self.guard.write();
-                for transaction in &expired {
-                    guard.release(transaction.hash());
-                }
-            }
             // Collect the live snapshot under admission serialization so a
             // concurrent admission cannot land between the snapshot and the
             // guard update.
@@ -3948,6 +3928,29 @@ where
                     .store(!validity_guard.is_empty(), Ordering::Release);
             }
             drop(validity_live);
+            // Expire nonce-free transactions only after the snapshot above, so a
+            // non-contiguous commit remembers the validity transactions it
+            // expires, as it does those `expire_due` and `expire_by_block` drop.
+            for store in self.lane_stores() {
+                let mut pool = store.pool.write();
+                let expired = pool.remove_expired_nonce_free(now_ms);
+                if expired.is_empty() {
+                    continue;
+                }
+                store.listeners.write().on_discarded(&expired);
+                if std::ptr::eq(store, &self.validity) {
+                    self.record_validity_departures(
+                        &expired,
+                        ValidityDeparture::Local,
+                        block_number,
+                    );
+                }
+                // Lane-store maintenance lock order is pool -> listeners -> guard.
+                let mut guard = self.guard.write();
+                for transaction in &expired {
+                    guard.release(transaction.hash());
+                }
+            }
             // Reth's update is done and may have dropped transactions without
             // reporting them, so payers at a limit are checked for orphans again.
             self.guard.write().reset_payer_checks();
@@ -15322,6 +15325,19 @@ mod tests {
             pool.validity_readmission.read().tier_of(&hash),
             Some(crate::Tier::UnverifiedJump)
         );
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_commit_remembers_expiring_nonce_free_validity() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let validity = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000)
+            .with_validity_predicates(expiry_predicates());
+        let hash = add(&pool, validity).await;
+        // Block 3 skips two blocks and is timestamped past the transaction's expiry.
+        canonical_update(&pool, 3, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert_gone(&pool, hash);
+        assert!(pool.validity_readmission.read().contains(&hash));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
