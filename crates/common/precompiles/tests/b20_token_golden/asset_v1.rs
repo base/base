@@ -15,9 +15,9 @@ use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvid
 use crate::{
     asset::{AssetVariant, operator_role},
     common::{
-        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, MEMO, POLICY_ID, TOKEN, allow0, anvil_owner,
-        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, ok_true,
-        signed_permit, storage_at, u,
+        ADMIN, ALICE, BOB, CAROL, CHAIN_ID, POLICY_ID, TOKEN, allow0, anvil_owner,
+        assert_token_root as assert_root, bless_or_assert_gas, fund, give_role, signed_permit,
+        storage_at, u,
     },
     token::{Roots, Suite},
 };
@@ -471,12 +471,6 @@ const LOGIC: AssetV1 = AssetV1;
 // --- pinned storage hashes (bless with BLESS_GOLDEN=1; see module docs) --------
 
 const ROOT_FRESH: B256 = b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091");
-const ROOT_TRANSFER_FROM_WITH_MEMO: B256 =
-    b256!("d8a423aeeb838ccf840c3304426a44affa08f7e4c73dab6b6d0355ea9a93cb55");
-const ROOT_MINT_WITH_MEMO: B256 =
-    b256!("7d1fce256019cc70fd7f68fb4f6070aca3fb313f4a31ed99aa42acacc65affe8");
-const ROOT_BURN_WITH_MEMO: B256 =
-    b256!("f2dc0e262f62cde4e299e8d2bba339f9cd2d28cc25607a327553d324db6e7596");
 const ROOT_GRANT_UNCHECKED: B256 =
     b256!("3a3145f737b772e3f4cee5cf2c36531117a1e7b9891775d09371c777ed3922a9");
 
@@ -585,90 +579,19 @@ fn golden_v2_selectors_unknown_at_v1() {
 // transfer
 // ============================================================================
 
-type MemoRun = fn(&mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError>;
-
-fn run_transfer_from_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
-    seed(s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_allowance(ALICE, BOB, u(40)).unwrap();
-    });
-    op_privileged(
-        s,
-        BOB,
-        FakePolicyAccounting::new(),
-        IB20::transferFromWithMemoCall { from: ALICE, to: CAROL, amount: u(30), memo: MEMO }
-            .abi_encode(),
-    )
-}
-
-fn run_mint_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(0, BOB);
-    op_privileged(
-        s,
-        ADMIN,
-        policy,
-        IB20::mintWithMemoCall { to: BOB, amount: u(40), memo: MEMO }.abi_encode(),
-    )
-}
-
-fn run_burn_memo(s: &mut HashMapStorageProvider) -> Result<Bytes, BasePrecompileError> {
-    seed(s, |t| {
-        fund(t, ALICE, u(100));
-        give_role(t, B20TokenRole::Burn.id(), ALICE);
-    });
-    op(
-        s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20::burnWithMemoCall { amount: u(40), memo: MEMO }.abi_encode(),
-    )
-}
-
-fn assert_memo_variant_emits_transfer_then_memo(
-    label: &str,
-    root: B256,
-    run: MemoRun,
-    expected: Bytes,
-) {
-    let mut s = fresh();
-    let out = run(&mut s).unwrap();
-
-    assert_eq!(out, expected);
-    let events = s.get_events(TOKEN);
-    assert_eq!(events[events.len() - 2].topics()[0], IB20::Transfer::SIGNATURE_HASH);
-    assert_eq!(events[events.len() - 1].topics()[0], IB20::Memo::SIGNATURE_HASH);
-    assert_root(label, s, root);
-}
-
 #[test]
 fn golden_transfer_from_with_memo_emits_transfer_then_memo() {
-    assert_memo_variant_emits_transfer_then_memo(
-        "transfer_from_with_memo",
-        ROOT_TRANSFER_FROM_WITH_MEMO,
-        run_transfer_from_memo,
-        ok_true(),
-    );
+    SUITE.golden_transfer_from_with_memo();
 }
 
 #[test]
 fn golden_mint_with_memo_emits_transfer_then_memo() {
-    assert_memo_variant_emits_transfer_then_memo(
-        "mint_with_memo",
-        ROOT_MINT_WITH_MEMO,
-        run_mint_memo,
-        Bytes::new(),
-    );
+    SUITE.golden_mint_with_memo();
 }
 
 #[test]
 fn golden_burn_with_memo_emits_transfer_then_memo() {
-    assert_memo_variant_emits_transfer_then_memo(
-        "burn_with_memo",
-        ROOT_BURN_WITH_MEMO,
-        run_burn_memo,
-        Bytes::new(),
-    );
+    SUITE.golden_burn_with_memo();
 }
 
 // ============================================================================
