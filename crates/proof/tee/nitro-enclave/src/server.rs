@@ -10,10 +10,11 @@ use base_proof::{BootInfo, IntermediateRootSampler};
 use base_proof_client::Prologue;
 use base_proof_preimage::PreimageKey;
 use base_proof_primitives::{PerChainConfig, ProofJournal, ProofResult, Proposal};
+use rand_08::rngs::OsRng;
 use tracing::info;
 
 use crate::{
-    Ecdsa, NsmRng, NsmSession, ProofOracle, Signing,
+    Ecdsa, NsmSession, ProofOracle, Signing,
     error::{NitroError, NsmError, Result},
 };
 
@@ -83,9 +84,7 @@ impl Server {
 
         let tee_image_hash = keccak256(&pcr0);
 
-        let mut rng = NsmRng::new()
-            .ok_or_else(|| NsmError::SessionOpen("failed to initialize NSM RNG".into()))?;
-        let signer_key = Ecdsa::generate(&mut rng)?;
+        let signer_key = Self::generate_key_from_entropy(|| session.get_random(32))?;
 
         Ok(Self { pcr0, signer_key, tee_image_hash })
     }
@@ -100,10 +99,35 @@ impl Server {
                 info!("using signer key from environment variable");
                 Ecdsa::from_hex(&hex_key)?
             }
-            Err(_) => Ecdsa::generate(&mut NsmRng::default())?,
+            Err(_) => Ecdsa::generate(&mut OsRng)?,
         };
 
         Ok(Self { pcr0: Vec::new(), signer_key, tee_image_hash: B256::ZERO })
+    }
+
+    /// Generate an ECDSA signing key strictly from the provided hardware entropy source.
+    ///
+    /// Fails closed if the entropy source returns an error or empty/invalid bytes.
+    pub fn generate_key_from_entropy(
+        mut get_random_32: impl FnMut() -> Result<Vec<u8>>,
+    ) -> Result<PrivateKeySigner> {
+        const MAX_KEYGEN_ATTEMPTS: usize = 16;
+
+        for _ in 0..MAX_KEYGEN_ATTEMPTS {
+            let bytes = get_random_32()?;
+            if bytes.len() != 32 {
+                return Err(NsmError::Random(format!(
+                    "expected 32 random bytes from NSM, got {}",
+                    bytes.len()
+                ))
+                .into());
+            }
+            if let Ok(key) = Ecdsa::from_bytes(&bytes) {
+                return Ok(key);
+            }
+        }
+
+        Err(NsmError::Random("failed to derive valid secp256k1 key from NSM entropy".into()).into())
     }
 
     /// Check if the server is running in local mode.
@@ -340,5 +364,20 @@ mod tests {
             config_hash_for_chain(763360).unwrap(),
             b256!("d14ddabfc0ad1dd737d6e5917cf271fd479bd539c9b3d85a602589c679a9983a"),
         );
+    }
+
+    #[test]
+    fn generate_key_from_entropy_fails_closed_on_error_and_empty_bytes() {
+        let err = Server::generate_key_from_entropy(|| {
+            Err(NsmError::Random("hardware rng failed".into()).into())
+        })
+        .unwrap_err();
+        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
+
+        let err = Server::generate_key_from_entropy(|| Ok(Vec::new())).unwrap_err();
+        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
+
+        let key = Server::generate_key_from_entropy(|| Ok(vec![0x11; 32])).unwrap();
+        assert_eq!(Ecdsa::public_key_bytes(&key).len(), 65);
     }
 }
