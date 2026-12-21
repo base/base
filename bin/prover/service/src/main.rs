@@ -6,6 +6,7 @@
 use serde as _;
 
 mod cli;
+mod health;
 
 fn main() {
     let _ = base_cli_utils::DefaultTraceValues::default()

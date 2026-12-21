@@ -26,10 +26,15 @@ clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive", "std"] }
 base-cli-utils = { workspace = true, features = ["otlp"] }
 
-# RPC
+# RPC & HTTP
 jsonrpsee = { workspace = true, features = ["server"] }
+axum = { workspace = true, features = ["tokio", "http1"] }
+
+# Database
+sqlx = { workspace = true, features = ["postgres"] }
 
 # Async
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["full"] }
 
 # Tracing

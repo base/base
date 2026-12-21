@@ -64,10 +64,10 @@ fn assert_rpc_error_code(err: &ClientError, expected_code: i32) {
 async fn test_pool() -> PgPool {
     let url = std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://prover:prover@localhost:5433/prover".to_string());
-    DatabaseConfig { url, max_connections: 5, connection_timeout: Duration::from_secs(5) }
-        .init_pool()
-        .await
-        .expect("failed to connect to test database; is Postgres running?")
+    let mut config = DatabaseConfig::from_url(&url).expect("test DATABASE_URL should parse");
+    config.max_connections = 5;
+    config.connection_timeout = Duration::from_secs(5);
+    config.init_pool().await.expect("failed to connect to test database; is Postgres running?")
 }
 
 async fn test_repo() -> ProofRequestRepo {

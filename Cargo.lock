@@ -5910,6 +5910,7 @@ dependencies = [
 name = "base-prover-service-bin"
 version = "0.0.0"
 dependencies = [
+ "axum 0.8.9",
  "base-cli-utils",
  "base-prover-service",
  "base-prover-service-db",
@@ -5918,7 +5919,9 @@ dependencies = [
  "eyre",
  "jsonrpsee",
  "serde",
+ "sqlx",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
