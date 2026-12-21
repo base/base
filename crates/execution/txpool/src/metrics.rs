@@ -113,6 +113,10 @@ base_metrics::define_metrics! {
     dormant_transactions: gauge,
     #[describe("Times the validity pool discarded a non-empty dormancy index, making every dormant transaction ready")]
     dormancy_discards: counter,
+    #[describe("Wall time a seal spent waking the dormant transactions its block may have satisfied, in seconds; not recorded for a seal that found the dormancy index empty")]
+    dormancy_settle_seconds: histogram,
+    #[describe("Dormant transactions a seal woke because its block may have satisfied them; not recorded for a seal that found the dormancy index empty")]
+    dormancy_settle_wakes: histogram,
 }
 
 impl ValidityPoolMetrics {

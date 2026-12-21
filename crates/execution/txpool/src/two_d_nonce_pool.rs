@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
     ops::{Bound, Range},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::BlockNumHash;
@@ -24,11 +24,14 @@ use reth_transaction_pool::{
     identifier::{SenderId, TransactionId},
     pool::{AddedTransactionState, QueuedReason},
 };
-use revm::{database::TransitionState, state::EvmState};
+use revm::{
+    database::{BundleState, TransitionState},
+    state::EvmState,
+};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityClock,
+    ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -41,6 +44,11 @@ pub(crate) type LaneId = (Address, U256);
 /// block, and a validation spanning more than this many is left with an unknown
 /// balance and rejected; the sender can resubmit.
 pub(crate) const RECENT_BALANCE_BATCHES: usize = 8;
+
+/// Validity transactions woken, or pulled from the validity store, between
+/// two reads of the build's validity clock. A loop over validity transactions
+/// overruns the clock by at most one batch of them.
+pub(crate) const WAKE_BATCH: usize = 64;
 
 /// Where a lane's cursor stands relative to canonical state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -842,6 +850,9 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Replay ids of the nonce-free transactions that are not dormant.
     ready_nonce_free: IndexSet<B256>,
     dormancy: Dormancy,
+    /// Reads the time for the wakes that start a build. Tests replace it to
+    /// script how long those wakes take.
+    now: fn() -> Instant,
 }
 
 impl<T: BasePooledTx> TwoDNoncePool<T> {
@@ -868,7 +879,14 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ready_lanes: IndexSet::default(),
             ready_nonce_free: IndexSet::default(),
             dormancy: Dormancy::default(),
+            now: Instant::now,
         }
+    }
+
+    /// Replaces the time source of the wakes that start a build.
+    #[cfg(test)]
+    pub(crate) const fn set_now(&mut self, now: fn() -> Instant) {
+        self.now = now;
     }
 
     /// Applies admission and capacity limits. Call before inserting.
@@ -2483,26 +2501,22 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// owns the dormancy index until it seals or is abandoned. `None` while
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
-    /// writes and the block's height then wake what they may satisfy.
-    /// Otherwise it is discarded.
+    /// writes and the block's height then wake what they may satisfy, until
+    /// `clock`'s build-start allowance has passed. What they leave dormant is
+    /// settled when the build seals. Otherwise the index is discarded.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
+        clock: &ValidityClock,
     ) -> Option<u64> {
         if self.dormancy.owner.is_some() {
             return None;
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => {
-                let mut woken = self.dormancy.released_by(block_number);
-                woken.extend(self.dormancy.affected_by_transitions(transitions));
-                for hash in woken {
-                    self.wake(hash);
-                }
-            }
+            Some(transitions) => self.wake_at_build_start(block_number, transitions, clock),
             None => self.discard_dormancy(),
         }
         self.dormancy.builds += 1;
@@ -2511,30 +2525,89 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.owner
     }
 
+    /// Wakes the dormant transactions the height of build `block_number` or
+    /// its `pre_selection` writes may satisfy, a batch at a time, and charges
+    /// the time to `clock`.
+    ///
+    /// `clock`'s build-start allowance caps what the wakes are charged, not
+    /// how long they take. No batch starts once that much time has passed,
+    /// and no more than it is charged, so the wakes cannot spend the clock
+    /// before selection. The time they take beyond it, collecting what to
+    /// wake and finishing a batch, is not charged. With no allowance nothing
+    /// is woken or charged.
+    fn wake_at_build_start(
+        &mut self,
+        block_number: u64,
+        pre_selection: &TransitionState,
+        clock: &ValidityClock,
+    ) {
+        let allowance = clock.build_start_allowance();
+        if allowance.is_zero() || self.dormancy.is_empty() {
+            return;
+        }
+        let start = (self.now)();
+        let mut satisfied = self.dormancy.released_by(block_number);
+        satisfied.extend(self.dormancy.affected_by_transitions(pre_selection));
+        if satisfied.is_empty() {
+            return;
+        }
+        let mut elapsed = (self.now)().saturating_duration_since(start);
+        for batch in satisfied.chunks(WAKE_BATCH) {
+            if elapsed >= allowance {
+                break;
+            }
+            for hash in batch {
+                self.wake(*hash);
+            }
+            elapsed = (self.now)().saturating_duration_since(start);
+        }
+        clock.charge(elapsed.min(allowance));
+    }
+
     /// Ends build `build`, which sealed `block_hash`: the block becomes the
     /// tip, and each of `parked` that is still pooled with the predicate it
     /// failed, as a nonce-free transaction or the root of a lane anchored at
-    /// canonical state, becomes dormant. What the build carried is discarded
-    /// first when the index lost its tip mid-build. Ignored unless `build`
-    /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    /// canonical state, becomes dormant. What the build carried is settled
+    /// first: every entry the block's net writes, `written`, or its height
+    /// may satisfy is woken, whether or not the build woke it at the time,
+    /// so each entry left failed its predicate on the new tip. The carried
+    /// entries are discarded instead when the index lost its tip mid-build.
+    /// Ignored unless `build` owns the index.
+    pub(crate) fn seal_build(
+        &mut self,
+        build: u64,
+        block_hash: B256,
+        written: &BundleState,
+        parked: BuildParks,
+    ) {
         if self.dormancy.owner != Some(build) {
             return;
         }
         self.dormancy.owner = None;
         if self.dormancy.tip.is_none() {
             self.discard_dormancy();
+        } else if !self.dormancy.is_empty() {
+            let start = Instant::now();
+            let dormant = self.dormancy.len();
+            let mut satisfied = self.dormancy.released_by(self.dormancy.height);
+            satisfied.extend(self.dormancy.affected_by_bundle(written));
+            for hash in satisfied {
+                self.wake(hash);
+            }
+            ValidityPoolMetrics::dormancy_settle_seconds().record(start.elapsed().as_secs_f64());
+            ValidityPoolMetrics::dormancy_settle_wakes()
+                .record((dormant - self.dormancy.len()) as f64);
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
             self.dormancy.park(hash, slot, predicate);
+            // Dormancy changes whether a lane is ready and none of its other
+            // indexes, so the lane is not re-indexed.
             match slot {
-                DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
-                DormantSlot::NonceFree(replay_id) => {
-                    self.ready_nonce_free.swap_remove(&replay_id);
-                }
-            }
+                DormantSlot::Lane(lane_id) => self.ready_lanes.swap_remove(&lane_id),
+                DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.swap_remove(&replay_id),
+            };
         }
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
@@ -2601,17 +2674,29 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.affected_by_state(state)
     }
 
-    /// Wakes `hashes`, which a commit of build `build` may satisfy, returning
-    /// those that were dormant. Wakes nothing unless `build` owns the index.
+    /// Wakes `hashes`, which a commit of build `build` may satisfy, a batch
+    /// at a time until `budget` has passed since `start`, returning those
+    /// that were dormant. The first batch always runs. The rest stay dormant
+    /// until a later wake or the build's seal. Wakes nothing unless `build`
+    /// owns the index.
     pub(crate) fn wake_for_commit(
         &mut self,
         build: u64,
         hashes: &[TxHash],
+        start: Instant,
+        budget: Duration,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        hashes.iter().filter_map(|hash| self.wake(*hash)).collect()
+        let mut woken = Vec::new();
+        for batch in hashes.chunks(WAKE_BATCH) {
+            woken.extend(batch.iter().filter_map(|hash| self.wake(*hash)));
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        woken
     }
 
     /// The rest of the pending run `root` heads in `lane_id`, or `None` when
@@ -2632,10 +2717,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.get(&hash).cloned()
     }
 
-    /// Puts what was dormant in `slot` back into snapshots.
+    /// Puts what was dormant in `slot`, which the index no longer holds, back
+    /// into snapshots. Dormancy changes whether a lane is ready and none of
+    /// its other indexes, so the lane is not re-indexed.
     fn make_ready(&mut self, slot: DormantSlot) {
         match slot {
-            DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
+            DormantSlot::Lane(lane_id) => {
+                if self.lanes.get(&lane_id).is_some_and(|lane| lane.pending_len > 0) {
+                    self.ready_lanes.insert(lane_id);
+                }
+            }
             DormantSlot::NonceFree(replay_id) => {
                 if self.nonce_free.contains_key(&replay_id) {
                     self.ready_nonce_free.insert(replay_id);
