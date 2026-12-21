@@ -214,6 +214,32 @@ it, which is why raw ingress enables it only on nodes that do not build blocks. 
 for it. `benches/validity_pool_full.rs` measures a rejection with and without it, and what a
 concurrent reader pays while rejections are diagnosed.
 
+### Resubmitting a removed validity transaction
+
+The pool remembers the hash of a validity transaction that the chain or the node operator removed
+from the validity pool: one that a block mined, one that a canonical state change invalidated, one
+removed explicitly, and every validity transaction flushed after a reorg or a gap in the
+canonical-state feed (`InvalidationCause`). A transaction the pool drops on its own (expiry,
+replacement, capacity eviction) is not remembered.
+
+While a hash is remembered, the identical transaction is readmitted only when its sender signed
+the predicates it carries:
+
+- **Sender-signed predicates.** The resubmission is readmitted, subject to the usual validation.
+  A client that signs its predicates (see "Signed validity predicates" above) can resend the same
+  transaction and sidecar after a flush and needs nothing else.
+- **Unsigned predicates.** The resubmission is refused with `validity transaction resubmission
+  requires a sender signature`, whatever `--validity-signature-mode` is set to. The sender has to
+  sign the predicates, or sign a new transaction.
+- **No predicates.** The resubmission is refused with `validity transaction resubmission
+  refused`.
+
+`ValidityReadmissionGuard` holds the hashes in memory, in capped tiers; a full tier demotes or
+evicts its oldest entries. A hash is forgotten once its mined block is final, or once finality
+reaches the transaction's validity bound. Hashes remembered after a feed gap have no such time
+limit, because the pool cannot tell which of them the skipped blocks mined: they stay until they
+are seen mined or their tier's cap evicts them.
+
 ### Dormant validity transactions
 
 The native block builder parks a validity transaction whose predicate fails. Rather than offer

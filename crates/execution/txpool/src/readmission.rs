@@ -615,6 +615,10 @@ impl ValidityReadmissionGuard {
 
     /// Fails closed after canonical feed continuity is lost: remembers live
     /// hashes and promotes unsettled guard entries to `Abandoned`.
+    ///
+    /// The skipped updates may have mined any of them, so these entries are not
+    /// tied to a horizon: they stay until they are seen mined or the tier's cap
+    /// evicts the oldest.
     pub fn abandon_unsettled(&mut self, live: impl Iterator<Item = (TxHash, u64)>) {
         for (hash, horizon) in live {
             if let Some(idx) = self.entries.get(&hash).copied() {

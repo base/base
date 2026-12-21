@@ -754,6 +754,12 @@ where
     /// Clears every guarded transaction and the validity pool, attributing the
     /// flush to `cause` for metrics. Used for the two fail-safe bulk paths
     /// (reorg and feed gap).
+    ///
+    /// The readmission guard remembers every validity transaction the flush
+    /// removes, as it does after any other removal the chain causes. An
+    /// identical resubmission that carries the same sender-signed predicates is
+    /// readmitted. One with unsigned predicates is refused until the sender
+    /// signs them, and one without predicates is refused.
     pub fn invalidate_all_tracked_transactions(
         &self,
         cause: InvalidationCause,
@@ -1290,6 +1296,10 @@ where
     /// Fails closed after a canonical-state feed gap: live validity transactions
     /// and unsettled guard entries are remembered as abandoned rather than
     /// anchored to the pre-gap tip.
+    ///
+    /// The pool cannot tell which of them the skipped blocks mined, so their
+    /// hashes stay remembered until they are seen mined or the tier's cap
+    /// evicts them, not only until a horizon finalizes.
     fn snapshot_validity_feed_gap(&self) {
         let current_block = self.protocol_pool.block_info().last_seen_block_number;
         let validity = self.validity.pool.read();
@@ -15072,6 +15082,52 @@ mod tests {
         let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
         pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
         assert_eq!(pool.validity_readmission.read().tier_of(&hash), Some(crate::Tier::Abandoned));
+    }
+
+    /// Flushes a pooled validity transaction for `cause`, then resubmits the
+    /// identical transaction without predicates, with unsigned predicates, and
+    /// with sender-signed predicates.
+    async fn assert_flush_readmits_only_signed_resubmission(cause: InvalidationCause) {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert_eq!(pool.invalidate_all_tracked_transactions(cause).len(), 1);
+        assert_gone(&pool, hash);
+
+        let resubmission = || signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission().hash(), hash);
+        let error = pool
+            .add_transaction(TransactionOrigin::External, resubmission())
+            .await
+            .expect_err("a flushed validity hash must not return without predicates");
+        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+
+        let predicates = expiry_predicates();
+        let unsigned = resubmission().with_validity_predicates(predicates.clone());
+        let error = pool
+            .add_transaction(TransactionOrigin::External, unsigned)
+            .await
+            .expect_err("a flushed validity hash must not return with unsigned predicates");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
+        assert_gone(&pool, hash);
+
+        let signing_hash = ValidityAuthorization::signing_hash(test_chain_id(), hash, &predicates);
+        let signed = resubmission().with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signer.sign_hash_sync(&signing_hash).unwrap()),
+        });
+        assert_eq!(add(&pool, signed).await, hash);
+        assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn feed_gap_flush_readmits_only_signed_resubmission() {
+        assert_flush_readmits_only_signed_resubmission(InvalidationCause::FeedGap).await;
+    }
+
+    #[tokio::test]
+    async fn reorg_flush_readmits_only_signed_resubmission() {
+        assert_flush_readmits_only_signed_resubmission(InvalidationCause::Reorg).await;
     }
 
     #[tokio::test]
