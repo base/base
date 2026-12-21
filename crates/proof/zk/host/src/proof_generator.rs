@@ -411,8 +411,16 @@ where
                     sleep(self.normalized_poll_interval()).await;
                 }
                 ZkSessionState::Completed => {
-                    // The worker API rejects terminal session states, so completion is not
-                    // recorded; the stage resolves by returning its backend session id.
+                    if session_type == SessionType::Stark {
+                        handle
+                            .record(
+                                session_type,
+                                backend_session_id.clone(),
+                                BackendSessionState::Completed,
+                            )
+                            .await
+                            .map_err(|error| ZkProverError::Session(Box::new(error)))?;
+                    }
                     debug!(
                         session_id = %request.claim.session_id,
                         backend_session_id = %backend_session_id,
@@ -465,8 +473,8 @@ where
         session_type: SessionType,
         backend_session_id: &str,
     ) {
-        // Worker upsert rejects terminal states; poll branches log the failure
-        // detail, then Submitting makes the next claim replace this session.
+        // Worker upsert rejects Failed; poll branches log the failure detail,
+        // then Submitting makes the next claim replace this session.
         if let Err(error) = handle
             .record(session_type, backend_session_id.to_owned(), BackendSessionState::Submitting)
             .await
@@ -685,4 +693,304 @@ pub enum ProofGeneratorError {
         #[source]
         source: ProofSubmitterError,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        num::NonZeroU64,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use alloy_primitives::Address;
+    use async_trait::async_trait;
+    use base_proof_worker::ProofSubmitter;
+    use base_prover_service_client::{ProverServiceClientError, ProverWorkerProvider};
+    use base_prover_service_protocol::{
+        AbandonProofRequest, AbandonProofResponse, BackendSession, BackendSessionState,
+        GetNextProofRequest, GetNextProofResponse, GetProofSessionRequest, GetProofSessionResponse,
+        HeartbeatRequest, HeartbeatResponse, ProofJob, ProofJobStatus, ProofRequest,
+        ProofRequestKind, ProofResult, RecordProofSessionRequest, RecordProofSessionResponse,
+        SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, WorkerSubmitProofRequest,
+        WorkerSubmitProofResponse, ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
+    };
+    use chrono::{TimeDelta, Utc};
+
+    use super::{ProofGenerator, ProofGeneratorHeartbeatConfig};
+    use crate::{ZkProver, ZkProverError, ZkSessionState};
+
+    #[derive(Debug, Default)]
+    struct MockWorkerState {
+        stark_session: Option<BackendSession>,
+        snark_session: Option<BackendSession>,
+        recorded: Vec<(SessionType, String, BackendSessionState)>,
+        submitted: Vec<WorkerSubmitProofRequest>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct MockSessionWorkerClient {
+        state: Arc<Mutex<MockWorkerState>>,
+    }
+
+    impl MockSessionWorkerClient {
+        fn with_session(self, session_type: SessionType, session: BackendSession) -> Self {
+            let mut state = self.state.lock().unwrap();
+            match session_type {
+                SessionType::Stark => state.stark_session = Some(session),
+                SessionType::Snark => state.snark_session = Some(session),
+            }
+            drop(state);
+            self
+        }
+
+        fn recorded(&self) -> Vec<(SessionType, String, BackendSessionState)> {
+            self.state.lock().unwrap().recorded.clone()
+        }
+
+        fn submitted(&self) -> Vec<WorkerSubmitProofRequest> {
+            self.state.lock().unwrap().submitted.clone()
+        }
+    }
+
+    #[async_trait]
+    impl ProverWorkerProvider for MockSessionWorkerClient {
+        async fn get_next_proof(
+            &self,
+            _: GetNextProofRequest,
+        ) -> Result<GetNextProofResponse, ProverServiceClientError> {
+            unreachable!("proof generator tests do not poll get_next_proof")
+        }
+
+        async fn heartbeat(
+            &self,
+            request: HeartbeatRequest,
+        ) -> Result<HeartbeatResponse, ProverServiceClientError> {
+            Ok(HeartbeatResponse {
+                job: sample_snark_job(&request.session_id, &request.lock_id, &request.worker_id),
+            })
+        }
+
+        async fn abandon_proof(
+            &self,
+            request: AbandonProofRequest,
+        ) -> Result<AbandonProofResponse, ProverServiceClientError> {
+            Ok(AbandonProofResponse {
+                job: sample_snark_job(&request.session_id, &request.lock_id, &request.worker_id),
+            })
+        }
+
+        async fn submit_proof(
+            &self,
+            request: WorkerSubmitProofRequest,
+        ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError> {
+            let job = sample_snark_job(&request.session_id, &request.lock_id, &request.worker_id);
+            self.state.lock().unwrap().submitted.push(request);
+            Ok(WorkerSubmitProofResponse { job })
+        }
+
+        async fn get_proof_session(
+            &self,
+            request: GetProofSessionRequest,
+        ) -> Result<GetProofSessionResponse, ProverServiceClientError> {
+            let state = self.state.lock().unwrap();
+            let session = match request.session_type {
+                SessionType::Stark => state.stark_session.clone(),
+                SessionType::Snark => state.snark_session.clone(),
+            };
+            Ok(GetProofSessionResponse { session })
+        }
+
+        async fn record_proof_session(
+            &self,
+            request: RecordProofSessionRequest,
+        ) -> Result<RecordProofSessionResponse, ProverServiceClientError> {
+            let session = BackendSession {
+                backend_session_id: request.backend_session_id.clone(),
+                state: request.state,
+            };
+            let mut state = self.state.lock().unwrap();
+            state.recorded.push((request.session_type, request.backend_session_id, request.state));
+            match request.session_type {
+                SessionType::Stark => state.stark_session = Some(session.clone()),
+                SessionType::Snark => state.snark_session = Some(session.clone()),
+            }
+            Ok(RecordProofSessionResponse { session })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockProverCalls {
+        submit_calls: usize,
+        submit_next_inputs: Vec<String>,
+        polled: Vec<String>,
+        downloaded: Vec<(SessionType, String)>,
+    }
+
+    #[derive(Debug)]
+    struct ScriptedProver {
+        calls: Arc<Mutex<MockProverCalls>>,
+        poll_results: HashMap<String, ZkSessionState>,
+    }
+
+    impl ScriptedProver {
+        fn new(poll_results: HashMap<String, ZkSessionState>) -> Self {
+            Self { calls: Arc::new(Mutex::new(MockProverCalls::default())), poll_results }
+        }
+    }
+
+    #[async_trait]
+    impl ZkProver for ScriptedProver {
+        async fn submit(&self, _: &ZkProofRequest, _: &str) -> Result<String, ZkProverError> {
+            self.calls.lock().unwrap().submit_calls += 1;
+            Ok("stark-session-1".to_owned())
+        }
+
+        async fn submit_next(
+            &self,
+            _: &SnarkPlonkProofRequest,
+            _: &str,
+            completed_backend_session_id: &str,
+        ) -> Result<String, ZkProverError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .submit_next_inputs
+                .push(completed_backend_session_id.to_owned());
+            Ok("snark-session-1".to_owned())
+        }
+
+        async fn poll(&self, backend_session_id: &str) -> Result<ZkSessionState, ZkProverError> {
+            self.calls.lock().unwrap().polled.push(backend_session_id.to_owned());
+            Ok(self
+                .poll_results
+                .get(backend_session_id)
+                .cloned()
+                .unwrap_or(ZkSessionState::NotFound))
+        }
+
+        async fn download(
+            &self,
+            session_type: SessionType,
+            backend_session_id: &str,
+        ) -> Result<ProofResult, ZkProverError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .downloaded
+                .push((session_type, backend_session_id.to_owned()));
+            Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult {
+                proof: ZkProofResult {
+                    zk_vm: ZkVm::Sp1,
+                    proof: vec![0xde, 0xad, 0xbe, 0xef].into(),
+                    execution_stats: None,
+                },
+            }))
+        }
+    }
+
+    fn sample_snark_job(session_id: &str, lock_id: &str, worker_id: &str) -> ProofJob {
+        ProofJob {
+            session_id: session_id.to_owned(),
+            status: ProofJobStatus::Claimed,
+            attempt: 1,
+            worker_id: Some(worker_id.to_owned()),
+            lock_id: Some(lock_id.to_owned()),
+            lock_expires_at: Some(Utc::now() + TimeDelta::seconds(300)),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            completed_at: None,
+            error_message: None,
+            request: ProofRequest {
+                session_id: session_id.to_owned(),
+                request: ProofRequestKind::SnarkPlonk(SnarkPlonkProofRequest {
+                    proof: ZkProofRequest {
+                        start_block_number: 100,
+                        number_of_blocks_to_prove: 5,
+                        sequence_window: Some(50),
+                        l1_head: None,
+                        schedule_l2_block_number: None,
+                        intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+                        zk_vm: ZkVm::Sp1,
+                        zk_backend: ZkBackend::Cluster,
+                    },
+                    prover_address: Address::repeat_byte(0x11),
+                }),
+            },
+        }
+    }
+
+    fn build_generator(
+        client: MockSessionWorkerClient,
+        prover: Arc<ScriptedProver>,
+    ) -> ProofGenerator<MockSessionWorkerClient> {
+        let provers: HashMap<ZkBackend, Arc<dyn ZkProver>> =
+            HashMap::from([(ZkBackend::Cluster, prover as Arc<dyn ZkProver>)]);
+        let submitter = ProofSubmitter::new(client);
+        let heartbeat = ProofGeneratorHeartbeatConfig::new(Duration::from_secs(60), 300);
+        ProofGenerator::new(provers, submitter, heartbeat)
+            .with_poll_interval(Duration::from_millis(1))
+    }
+
+    #[tokio::test]
+    async fn snark_plonk_records_stark_completed_and_leaves_snark_completion_to_submit_proof() {
+        let client = MockSessionWorkerClient::default();
+        let prover = Arc::new(ScriptedProver::new(HashMap::from([
+            ("stark-session-1".to_owned(), ZkSessionState::Completed),
+            ("snark-session-1".to_owned(), ZkSessionState::Completed),
+        ])));
+        let generator = build_generator(client.clone(), Arc::clone(&prover));
+        let job = sample_snark_job("job-1", "lock-1", "worker-1");
+
+        generator.generate_and_submit(job).await.expect("snark generation should succeed");
+        generator.tasks.drain_submissions().await;
+
+        assert_eq!(
+            client.recorded(),
+            vec![
+                (SessionType::Stark, "stark-session-1".to_owned(), BackendSessionState::Running),
+                (SessionType::Stark, "stark-session-1".to_owned(), BackendSessionState::Completed),
+                (SessionType::Snark, "snark-session-1".to_owned(), BackendSessionState::Running),
+            ]
+        );
+        assert_eq!(client.submitted().len(), 1);
+        let calls = prover.calls.lock().unwrap();
+        assert_eq!(calls.submit_calls, 1);
+        assert_eq!(calls.submit_next_inputs, vec!["stark-session-1".to_owned()]);
+        assert_eq!(calls.downloaded, vec![(SessionType::Snark, "snark-session-1".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn snark_plonk_resumes_straight_into_snark_when_stark_is_completed() {
+        let client = MockSessionWorkerClient::default().with_session(
+            SessionType::Stark,
+            BackendSession {
+                backend_session_id: "stark-completed-prior".to_owned(),
+                state: BackendSessionState::Completed,
+            },
+        );
+        // Deliberately omit `stark-completed-prior` from `poll_results` so any accidental STARK
+        // re-poll returns `NotFound` and fails the test.
+        let prover = Arc::new(ScriptedProver::new(HashMap::from([(
+            "snark-session-1".to_owned(),
+            ZkSessionState::Completed,
+        )])));
+        let generator = build_generator(client.clone(), Arc::clone(&prover));
+        let job = sample_snark_job("job-2", "lock-2", "worker-2");
+
+        generator.generate_and_submit(job).await.expect("snark resume should succeed");
+        generator.tasks.drain_submissions().await;
+
+        assert_eq!(
+            client.recorded(),
+            vec![(SessionType::Snark, "snark-session-1".to_owned(), BackendSessionState::Running)]
+        );
+        assert_eq!(client.submitted().len(), 1);
+        let calls = prover.calls.lock().unwrap();
+        assert_eq!(calls.submit_calls, 0);
+        assert_eq!(calls.submit_next_inputs, vec!["stark-completed-prior".to_owned()]);
+        assert_eq!(calls.polled, vec!["snark-session-1".to_owned()]);
+        assert_eq!(calls.downloaded, vec![(SessionType::Snark, "snark-session-1".to_owned())]);
+    }
 }

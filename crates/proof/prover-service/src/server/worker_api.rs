@@ -420,7 +420,7 @@ impl ProverServiceServer {
         }
     }
 
-    /// Returns the active backend session recorded for a claimed proof job.
+    /// Returns the resumable (active or completed) backend session recorded for a claimed proof job.
     pub async fn get_proof_session_impl(
         &self,
         request: GetProofSessionRequest,
@@ -441,7 +441,7 @@ impl ProverServiceServer {
 
         let session = self
             .repo
-            .get_active_session(&session_id, request.session_type)
+            .get_resumable_session(&session_id, request.session_type)
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
 
@@ -540,6 +540,11 @@ impl ProverServiceServer {
                 "record_proof_session",
                 &request.session_id,
                 "backend session status is terminal",
+            )),
+            RecordSessionOutcome::NoActiveSession => Err(reject_ownership(
+                "record_proof_session",
+                &request.session_id,
+                "no active backend session to complete",
             )),
         }
     }

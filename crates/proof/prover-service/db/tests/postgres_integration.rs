@@ -1932,13 +1932,17 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
         .unwrap();
     assert!(matches!(updated, RecordSessionOutcome::Recorded(_)));
 
-    for status in [SessionStatus::Completed, SessionStatus::Failed] {
+    for (session_type, status) in [
+        (SessionType::Stark, SessionStatus::Failed),
+        (SessionType::Snark, SessionStatus::Completed),
+        (SessionType::Snark, SessionStatus::Failed),
+    ] {
         let terminal_status = repo
             .record_worker_proof_session(WorkerSessionUpsert {
                 session_id: session_id.clone(),
                 lock_id,
                 worker_id: "session-record-worker".to_owned(),
-                session_type: SessionType::Stark,
+                session_type,
                 backend_session_id: format!("cluster-proof-{}", Uuid::new_v4()),
                 status,
                 error_message: Some("terminal status should not be written".to_owned()),
@@ -1965,6 +1969,65 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
     assert_eq!(stored.status, SessionStatus::Running);
     assert!(stored.error_message.is_none());
     assert_eq!(stored.proof_request_id, id);
+
+    // Transitioning the active STARK session to COMPLETED sets completed_at and keeps it resumable.
+    let completed = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-record-worker".to_owned(),
+            session_type: SessionType::Stark,
+            backend_session_id: updated_backend_id.clone(),
+            status: SessionStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(completed) = completed else {
+        panic!("active STARK session should transition to COMPLETED, got {completed:?}");
+    };
+    assert_eq!(completed.backend_session_id, updated_backend_id);
+    assert_eq!(completed.status, SessionStatus::Completed);
+    assert!(completed.completed_at.is_some());
+    assert!(repo.get_active_session(&session_id, SessionType::Stark).await.unwrap().is_none());
+
+    let resumable = repo
+        .get_resumable_session(&session_id, SessionType::Stark)
+        .await
+        .unwrap()
+        .expect("completed STARK session should remain resumable");
+    assert_eq!(resumable.backend_session_id, updated_backend_id);
+    assert_eq!(resumable.status, SessionStatus::Completed);
+
+    // Retrying COMPLETED for the same backend session id is idempotent.
+    let idempotent = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-record-worker".to_owned(),
+            session_type: SessionType::Stark,
+            backend_session_id: updated_backend_id.clone(),
+            status: SessionStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(idempotent, RecordSessionOutcome::TerminalBackendSession(_)));
+
+    // Completing a new STARK backend session id with no active row is rejected.
+    let no_active = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-record-worker".to_owned(),
+            session_type: SessionType::Stark,
+            backend_session_id: format!("cluster-proof-{}", Uuid::new_v4()),
+            status: SessionStatus::Completed,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(no_active, RecordSessionOutcome::NoActiveSession));
 }
 
 #[tokio::test]
