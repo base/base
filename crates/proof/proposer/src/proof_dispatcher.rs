@@ -279,6 +279,10 @@ impl ProofDispatcher {
     /// finalized head in `sync_status`, stopping once `max_in_flight_proofs`
     /// ranges are in flight ahead of `confirmed` and advancing
     /// `dispatched_through` monotonically as each target is accepted.
+    ///
+    /// When saturated, rechecks the proposal interval at `confirmed` and resets
+    /// the cursor if the first in-flight target no longer matches (for example,
+    /// after a live `gameImpls` upgrade changes the interval).
     pub async fn tick(
         &self,
         current: &mut DispatcherCursor,
@@ -287,6 +291,9 @@ impl ProofDispatcher {
         dispatched_through: &AtomicU64,
     ) {
         current.advance_confirmed(confirmed);
+        if current.in_flight() >= self.max_in_flight_proofs.get() {
+            self.replan_if_interval_shifted(current, confirmed).await;
+        }
         Metrics::in_flight_proofs().set(current.in_flight() as f64);
 
         let finalized_head = sync_status.finalized_l2.number;
@@ -407,14 +414,47 @@ impl ProofDispatcher {
             current.backpressured = false;
         }
     }
+
+    async fn replan_if_interval_shifted(
+        &self,
+        current: &mut DispatcherCursor,
+        confirmed: &RecoveredState,
+    ) {
+        let Some(first_in_flight) = current.in_flight_targets.front().copied() else {
+            return;
+        };
+        let intervals = match self.intervals.for_starting_block(confirmed.l2_block_number).await {
+            Ok(intervals) => intervals,
+            Err(error) => {
+                Metrics::errors_total(error.metric_label()).increment(1);
+                warn!(
+                    starting_block = confirmed.l2_block_number,
+                    error = %error,
+                    "Failed to recheck saturated proposal interval, keeping cursor"
+                );
+                return;
+            }
+        };
+        let expected_target = confirmed.l2_block_number.checked_add(intervals.block_interval.get());
+        if expected_target != Some(first_in_flight) {
+            warn!(
+                confirmed_tip = confirmed.l2_block_number,
+                expected_target = ?expected_target,
+                first_in_flight,
+                "In-flight target mismatches proposal interval, resetting cursor"
+            );
+            *current = DispatcherCursor::from_recovered(confirmed);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, num::NonZeroU64};
+    use std::{collections::HashMap, num::NonZeroU64, sync::atomic::AtomicBool};
 
     use alloy_primitives::Address;
     use async_trait::async_trait;
+    use base_proof_contracts::ContractError;
     use base_prover_service_client::ProverServiceClientError;
     use base_prover_service_protocol::{
         DeleteProofsByTeeSignerRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
@@ -1104,5 +1144,120 @@ mod tests {
                 && ck.key().name() == "base_proposer.in_flight_proofs"
                 && matches!(value, DebugValue::Gauge(v) if v.into_inner().abs() < f64::EPSILON)
         }));
+    }
+
+    #[tokio::test]
+    async fn tick_replans_when_saturated_and_interval_grows_past_dispatched_window() {
+        let requester = Arc::new(MockProofRequester::default());
+        let sync_status = test_sync_status(1000, B256::ZERO);
+        let interval = Arc::new(AtomicU64::new(100));
+        let interval_reader = Arc::clone(&interval);
+        let mut verifier = base_proof_contracts::MockAggregateVerifierClient::new();
+        verifier.expect_read_intervals_for_starting_block().returning(move |_, _| {
+            let current = interval_reader.load(Ordering::Acquire);
+            Ok((current, current))
+        });
+        let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
+            Arc::new(crate::test_utils::MockDisputeGameFactory::default());
+        let intervals = Arc::new(IntervalResolver::new(Arc::new(verifier), factory, 0));
+        let dispatcher = ProofDispatcher::new(
+            Arc::<MockProofRequester>::clone(&requester),
+            Arc::new(MockL1::new(sync_status.finalized_l1.number)),
+            Arc::new(MockL2),
+            Arc::new(MockRollupClient {
+                sync_status: sync_status.clone(),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }),
+            intervals,
+            &DriverConfig {
+                max_in_flight_proofs: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let mut current = cursor();
+        let confirmed_100 = confirmed_at(100, current.output_root());
+        let dispatched_through = AtomicU64::new(0);
+
+        // First tick fills the 2-slot window with 200 and 300.
+        dispatcher.tick(&mut current, &confirmed_100, &sync_status, &dispatched_through).await;
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.in_flight(), 2);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 300);
+
+        // A live gameImpls upgrade grows the interval to 400 (> 2 * 100), so the collector's next
+        // target (500) lands above dispatched_through (300). The saturated dispatcher must replan
+        // from confirmed (100) and dispatch 500 and 900.
+        interval.store(400, Ordering::Release);
+        dispatcher.tick(&mut current, &confirmed_100, &sync_status, &dispatched_through).await;
+        assert_eq!(current.l2_block_number(), 900);
+        assert_eq!(current.in_flight(), 2);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 900);
+
+        let mut claimed_blocks: Vec<(B256, u64)> = requester
+            .requests
+            .lock()
+            .unwrap()
+            .values()
+            .map(|req| match &req.proof.request {
+                base_prover_service_protocol::ProofRequestKind::Tee(tee) => {
+                    (tee.proof.agreed_l2_output_root, tee.proof.claimed_l2_block_number)
+                }
+                _ => panic!("expected TEE proof request"),
+            })
+            .collect();
+        claimed_blocks.sort_by_key(|&(_, block)| block);
+        assert!(claimed_blocks.contains(&(confirmed_100.output_root, 500)));
+        assert!(claimed_blocks.iter().any(|&(_, block)| block == 900));
+    }
+
+    #[tokio::test]
+    async fn tick_keeps_cap_when_saturated_interval_recheck_fails() {
+        let requester = Arc::new(MockProofRequester::default());
+        let sync_status = test_sync_status(1000, B256::ZERO);
+        let fail_intervals = Arc::new(AtomicBool::new(false));
+        let fail_reader = Arc::clone(&fail_intervals);
+        let mut verifier = base_proof_contracts::MockAggregateVerifierClient::new();
+        verifier.expect_read_intervals_for_starting_block().returning(move |_, _| {
+            if fail_reader.load(Ordering::Acquire) {
+                return Err(ContractError::Validation("simulated interval RPC failure".into()));
+            }
+            Ok((100, 100))
+        });
+        let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
+            Arc::new(crate::test_utils::MockDisputeGameFactory::default());
+        let intervals = Arc::new(IntervalResolver::new(Arc::new(verifier), factory, 0));
+        let dispatcher = ProofDispatcher::new(
+            Arc::<MockProofRequester>::clone(&requester),
+            Arc::new(MockL1::new(sync_status.finalized_l1.number)),
+            Arc::new(MockL2),
+            Arc::new(MockRollupClient {
+                sync_status: sync_status.clone(),
+                output_roots: Default::default(),
+                max_safe_block: None,
+            }),
+            intervals,
+            &DriverConfig {
+                max_in_flight_proofs: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            },
+        );
+
+        let mut current = cursor();
+        let confirmed_100 = confirmed_at(100, current.output_root());
+        let dispatched_through = AtomicU64::new(0);
+
+        dispatcher.tick(&mut current, &confirmed_100, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 2);
+
+        // An interval lookup failure while saturated must keep the cursor capped instead of
+        // resetting and dispatching additional proofs.
+        fail_intervals.store(true, Ordering::Release);
+        dispatcher.tick(&mut current, &confirmed_100, &sync_status, &dispatched_through).await;
+        assert_eq!(requester.requests.lock().unwrap().len(), 2);
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.in_flight(), 2);
+        assert_eq!(dispatched_through.load(Ordering::Acquire), 300);
     }
 }
