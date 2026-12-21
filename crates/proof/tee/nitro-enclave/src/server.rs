@@ -1,5 +1,5 @@
 /// Enclave server — manages keys, attestation, signing, and proof execution.
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, atomic::AtomicBool};
 
 use alloy_primitives::{Address, B256, Bytes, keccak256, map::HashMap};
 use alloy_signer_local::PrivateKeySigner;
@@ -147,8 +147,19 @@ impl Server {
         &self,
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
     ) -> Result<ProofResult> {
+        self.prove_cancellable(preimages, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// Like [`Self::prove`], but cooperatively aborts preimage verification and oracle lookups
+    /// once `cancelled` becomes `true`.
+    pub async fn prove_cancellable(
+        &self,
+        preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<ProofResult> {
         let (journal, l1_origin_number) =
-            ProofOracle::run(preimages, |oracle| self.execute(oracle)).await?;
+            ProofOracle::run_cancellable(preimages, cancelled, |oracle| self.execute(oracle))
+                .await?;
 
         let signature = Signing::sign(&self.signer_key, &journal.encode())?;
 

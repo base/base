@@ -19,7 +19,7 @@ mod protocol;
 pub use protocol::{EnclaveFailure, EnclaveRequest, EnclaveResponse};
 
 mod handler;
-pub use handler::EnclaveHandler;
+pub use handler::{EnclaveHandler, ProofCancellation};
 
 mod client;
 pub use client::{EnclaveClient, EnclaveConnector, EnclaveLinkError};
