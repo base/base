@@ -4,15 +4,10 @@
 #[cfg(target_os = "zkvm")]
 sp1_zkvm::entrypoint!(main);
 
-use std::collections::HashMap;
-
 use alloy_consensus::Header;
-use alloy_primitives::{B256, Bytes, keccak256};
+use alloy_primitives::keccak256;
 use alloy_sol_types::SolValue;
-use base_proof_zk_utils::{
-    boot::BootInfoStruct,
-    types::{AggregationInputs, AggregationOutputs},
-};
+use base_proof_zk_utils::types::AggregationInputs;
 use sha2::{Digest, Sha256};
 
 /// Aggregation program entry point.
@@ -23,101 +18,18 @@ pub fn main() {
     // causes issues with the zkVM.
     let headers_bytes = sp1_zkvm::io::read_vec();
     let headers: Vec<Header> = serde_cbor::from_slice(&headers_bytes).unwrap();
-    assert!(!agg_inputs.boot_infos.is_empty());
-
-    // Confirm that the boot infos are sequential.
-    agg_inputs.boot_infos.windows(2).for_each(|pair| {
-        let (prev_boot_info, boot_info) = (&pair[0], &pair[1]);
-
-        // The claimed block of the previous boot info must be the L2 output root of the current
-        // boot.
-        assert_eq!(prev_boot_info.l2PostRoot, boot_info.l2PreRoot);
-
-        // The ending block of the previous range must match the starting block of the next range.
-        assert_eq!(prev_boot_info.l2BlockNumber, boot_info.l2PreBlockNumber);
-
-        // The rollup config must be the same for all the boot infos, to ensure they're
-        // from the same chain and span batch range.
-        assert_eq!(prev_boot_info.rollupConfigHash, boot_info.rollupConfigHash);
-        assert_eq!(prev_boot_info.scheduleId, boot_info.scheduleId);
-
-        // The concatenated intermediate roots must be sampled at one interval.
-        assert_eq!(prev_boot_info.intermediateBlockInterval, boot_info.intermediateBlockInterval);
-    });
+    let agg_outputs =
+        agg_inputs.verify_and_aggregate(&headers).expect("aggregation verification failed");
 
     // Verify each range program proof.
     agg_inputs.boot_infos.iter().for_each(|boot_info| {
-        // In the range program, the public values digest is just the hash of the ABI encoded
-        // boot info.
+        // The range program commits `BootInfoStruct` via `sp1_zkvm::io::commit`, which
+        // bincode-serializes the struct before SP1 computes its SHA-256 public values digest.
         let serialized_boot_info = bincode::serialize(&boot_info).unwrap();
         let pv_digest = Sha256::digest(serialized_boot_info);
 
         sp1_lib::verify::verify_sp1_proof(&agg_inputs.multi_block_vkey, &pv_digest.into());
     });
-
-    // Create a map of each l1 head in the [`BootInfoStruct`]'s to booleans
-    let mut l1_heads_map: HashMap<B256, bool> =
-        agg_inputs.boot_infos.iter().map(|boot_info| (boot_info.l1Head, false)).collect();
-
-    // Iterate through the headers in reverse order. The headers should be sequentially linked and
-    // include the l1 head of each boot info.
-    let mut current_hash = agg_inputs.latest_l1_checkpoint_head;
-    for header in headers.iter().rev() {
-        assert_eq!(current_hash, header.hash_slow());
-
-        // Mark the l1 head as found if it's in our map.
-        if let Some(found) = l1_heads_map.get_mut(&current_hash) {
-            *found = true;
-        }
-
-        current_hash = header.parent_hash;
-    }
-
-    // Check if all l1 heads were found in the chain.
-    for (l1_head, found) in &l1_heads_map {
-        assert!(*found, "l1 head {l1_head:?} not found in the provided header chain");
-    }
-
-    let first_boot_info = &agg_inputs.boot_infos[0];
-    let last_boot_info = &agg_inputs.boot_infos[agg_inputs.boot_infos.len() - 1];
-
-    // Consolidate the intermediate roots for all boot infos into a single Bytes.
-    let intermediate_roots: Bytes = agg_inputs
-        .boot_infos
-        .iter()
-        .flat_map(|boot_info| boot_info.intermediateRoots.iter().copied())
-        .collect::<Vec<u8>>()
-        .into();
-
-    // Consolidate the boot info into a single BootInfo struct that represents the range proven.
-    let final_boot_info = BootInfoStruct {
-        l2PreRoot: first_boot_info.l2PreRoot,
-        l2PreBlockNumber: first_boot_info.l2PreBlockNumber,
-        l2BlockNumber: last_boot_info.l2BlockNumber,
-        l2PostRoot: last_boot_info.l2PostRoot,
-        l1Head: agg_inputs.latest_l1_checkpoint_head,
-        rollupConfigHash: last_boot_info.rollupConfigHash,
-        scheduleId: last_boot_info.scheduleId,
-        intermediateBlockInterval: last_boot_info.intermediateBlockInterval,
-        intermediateRoots: intermediate_roots,
-    };
-
-    // Convert the range vkey to a B256.
-    let multi_block_vkey_b256 =
-        B256::from_slice(agg_inputs.multi_block_vkey.map(u32::to_be_bytes).as_flattened());
-
-    let agg_outputs = AggregationOutputs {
-        proverAddress: agg_inputs.prover_address,
-        l1Head: final_boot_info.l1Head,
-        l2PreRoot: final_boot_info.l2PreRoot,
-        startingL2SequenceNumber: final_boot_info.l2PreBlockNumber,
-        l2PostRoot: final_boot_info.l2PostRoot,
-        endingL2SequenceNumber: final_boot_info.l2BlockNumber,
-        intermediateRoots: final_boot_info.intermediateRoots,
-        rollupConfigHash: final_boot_info.rollupConfigHash,
-        imageHash: multi_block_vkey_b256,
-        scheduleId: final_boot_info.scheduleId,
-    };
 
     // Commit keccak256 of the packed encoding to match the on-chain verifier's
     // keccak256(abi.encodePacked(proposer, l1OriginHash, ...)) digest.

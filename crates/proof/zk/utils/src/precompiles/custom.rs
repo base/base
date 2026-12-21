@@ -1,17 +1,23 @@
 //! Custom crypto provider for KZG proof verification.
 
-use kzg_rs::{Bytes32, Bytes48, KzgProof, KzgSettings};
+use kzg_rs::{Bytes32, Bytes48, KzgProof, get_kzg_settings};
 use revm::precompile::{Crypto, PrecompileHalt};
+use spin::Once;
 
-/// Custom cryptography provider using kzg-rs for KZG proof verification.
-#[derive(Debug)]
-pub struct CustomCrypto {
-    kzg_settings: KzgSettings,
-}
+/// Custom cryptography provider using `kzg-rs` for KZG proof verification.
+///
+/// KZG trusted setup settings are lazily initialized and cached on first use via
+/// [`get_kzg_settings`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CustomCrypto;
 
-impl Default for CustomCrypto {
-    fn default() -> Self {
-        Self { kzg_settings: KzgSettings::load_trusted_setup_file().unwrap() }
+impl CustomCrypto {
+    /// Installs [`CustomCrypto`] as the global `revm` crypto provider once.
+    pub fn install() {
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            revm::precompile::install_crypto(Self);
+        });
     }
 }
 
@@ -30,7 +36,8 @@ impl Crypto for CustomCrypto {
         let proof =
             Bytes48::from_slice(proof).map_err(|_| PrecompileHalt::BlobVerifyKzgProofFailed)?;
 
-        let valid = KzgProof::verify_kzg_proof(&commitment, &z, &y, &proof, &self.kzg_settings)
+        let kzg_settings = get_kzg_settings();
+        let valid = KzgProof::verify_kzg_proof(&commitment, &z, &y, &proof, &kzg_settings)
             .map_err(|_| PrecompileHalt::BlobVerifyKzgProofFailed)?;
 
         if !valid {
@@ -38,5 +45,23 @@ impl Crypto for CustomCrypto {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_is_idempotent() {
+        CustomCrypto::install();
+        CustomCrypto::install();
+    }
+
+    #[test]
+    fn verify_kzg_proof_rejects_invalid_proof_with_cached_settings() {
+        let crypto = CustomCrypto;
+        let result = crypto.verify_kzg_proof(&[0u8; 32], &[0u8; 32], &[0u8; 48], &[0u8; 48]);
+        assert_eq!(result, Err(PrecompileHalt::BlobVerifyKzgProofFailed));
     }
 }
