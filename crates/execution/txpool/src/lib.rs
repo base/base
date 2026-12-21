@@ -85,6 +85,8 @@ pub use parking::{
 };
 
 mod pool;
+#[cfg(test)]
+pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
 pub use pool::{AccountStateDiff, BaseTransactionPool, ValidityDeparture};
 #[cfg(test)]
 pub use pool::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
