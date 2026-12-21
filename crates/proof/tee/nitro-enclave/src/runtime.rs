@@ -26,8 +26,14 @@ impl NitroEnclave {
     /// Create a new enclave runtime.
     pub fn new() -> eyre::Result<Self> {
         let server = Arc::new(Server::new()?);
-        info!(address = %server.signer_address(), "enclave initialized");
-        Ok(Self { handler: EnclaveHandler::new(server) })
+        let address = server.signer_address();
+        let handler = EnclaveHandler::new(server);
+        info!(
+            address = %address,
+            max_frame_bytes = handler.max_frame_bytes(),
+            "enclave initialized"
+        );
+        Ok(Self { handler })
     }
 
     /// Listen on vsock, prove blocks, return results.

@@ -9,7 +9,7 @@ use base_proof_primitives::ProofResult;
 use k256::ecdsa::VerifyingKey;
 use thiserror::Error;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, duplex},
+    io::{AsyncRead, AsyncWrite, duplex, split},
     time::timeout,
 };
 #[cfg(target_os = "linux")]
@@ -63,8 +63,8 @@ pub enum EnclaveConnector {
         /// Enclave vsock port.
         port: u32,
     },
-    /// An enclave [`Server`] in this process, reached over an in-memory stream.
-    InProcess(Arc<Server>),
+    /// An enclave [`EnclaveHandler`] in this process, reached over an in-memory stream.
+    InProcess(EnclaveHandler),
 }
 
 /// Client for one enclave over the Enclave link.
@@ -87,6 +87,12 @@ impl EnclaveClient {
     /// In-memory stream buffer; larger than one throttled frame write.
     const IN_PROCESS_BUFFER_BYTES: usize = 64 * 1024;
 
+    /// Deadline for reading a typed rejection frame after `Frame::write` fails with an I/O error.
+    const REJECTION_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
+    /// Upper bound on enclave response frame size (`ProofResult`, 65B pubkey, attestation doc).
+    const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
     /// Create a client for a Nitro Enclave at the given vsock endpoint.
     #[cfg(target_os = "linux")]
     pub const fn vsock(cid: u32, port: u32) -> Self {
@@ -94,8 +100,16 @@ impl EnclaveClient {
     }
 
     /// Create a client for an enclave server running in this process.
-    pub const fn in_process(server: Arc<Server>) -> Self {
-        Self { connector: EnclaveConnector::InProcess(server) }
+    ///
+    /// Uses an unbounded frame limit because there is no enclave memory boundary in-process and
+    /// non-Linux dev hosts lack `/proc/meminfo`.
+    pub fn in_process(server: Arc<Server>) -> Self {
+        Self {
+            connector: EnclaveConnector::InProcess(EnclaveHandler::with_max_frame_bytes(
+                server,
+                usize::MAX,
+            )),
+        }
     }
 
     /// Send witness preimages to the enclave and return the signed proof.
@@ -160,22 +174,55 @@ impl EnclaveClient {
     /// typed and legacy untyped enclave failures to [`EnclaveLinkError::Enclave`].
     /// Drops the request after writing, before waiting for the response.
     pub async fn exchange(
-        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
         request: EnclaveRequest,
         response_timeout: Option<Duration>,
     ) -> Result<EnclaveResponse, EnclaveLinkError> {
         request.validate()?;
         let operation = request.operation();
         let is_prove = matches!(request, EnclaveRequest::Prove(_));
-        Frame::write(&mut stream, &request).await?;
+        let (mut reader, mut writer) = split(stream);
+        let read_fut =
+            Frame::read_with_limit::<EnclaveResponse>(&mut reader, Self::MAX_RESPONSE_BYTES);
+        tokio::pin!(read_fut);
+
+        // Poll response reads concurrently with request writes (biased toward reads) so an early
+        // enclave rejection (`InvalidRequest` or `Busy`) cancels the upload immediately without
+        // waiting for a socket reset.
+        let early_response = {
+            let write_fut = Frame::write(&mut writer, &request);
+            tokio::pin!(write_fut);
+            tokio::select! {
+                biased;
+                read_result = &mut read_fut => Some(read_result),
+                write_result = &mut write_fut => match write_result {
+                    Ok(()) => None,
+                    Err(write_err @ TransportError::Io(_)) => {
+                        let limit = response_timeout.map_or(Self::REJECTION_READ_TIMEOUT, |d| {
+                            d.min(Self::REJECTION_READ_TIMEOUT)
+                        });
+                        match timeout(limit, &mut read_fut).await {
+                            Ok(Ok(
+                                response @ (EnclaveResponse::Failure(_)
+                                | EnclaveResponse::Error(_)),
+                            )) => Some(Ok(response)),
+                            _ => Some(Err(write_err)),
+                        }
+                    }
+                    Err(write_err) => Some(Err(write_err)),
+                },
+            }
+        };
         drop(request);
 
-        let read = Frame::read(&mut stream);
-        let response = match response_timeout {
-            Some(limit) => timeout(limit, read)
-                .await
-                .map_err(|_| EnclaveLinkError::Timeout { operation })??,
-            None => read.await?,
+        let response = match early_response {
+            Some(result) => result?,
+            None => match response_timeout {
+                Some(limit) => timeout(limit, read_fut)
+                    .await
+                    .map_err(|_| EnclaveLinkError::Timeout { operation })??,
+                None => read_fut.await?,
+            },
         };
 
         match response {
@@ -208,9 +255,8 @@ impl EnclaveClient {
                 .map_err(EnclaveLinkError::ConnectFailed)?;
                 Self::exchange(stream, request, response_timeout).await
             }
-            EnclaveConnector::InProcess(server) => {
+            EnclaveConnector::InProcess(handler) => {
                 let (stream, enclave_end) = duplex(Self::IN_PROCESS_BUFFER_BYTES);
-                let handler = EnclaveHandler::new(Arc::clone(server));
                 let exchange = Self::exchange(stream, request, response_timeout);
                 tokio::pin!(exchange);
                 tokio::select! {
@@ -232,12 +278,16 @@ mod tests {
     use std::{
         future::{Future, poll_fn},
         io::{self, Write},
+        pin::Pin,
         sync::Mutex,
-        task::Poll,
+        task::{Context, Poll},
     };
 
     use base_proof_preimage::PreimageKeyType;
-    use tokio::io::{AsyncReadExt, duplex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, ReadBuf, duplex},
+        net::{TcpListener, TcpStream},
+    };
 
     use super::*;
 
@@ -246,7 +296,7 @@ mod tests {
 
     impl Write for LogWriter {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
+            io::Write::write(&mut *self.0.lock().unwrap(), bytes)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -386,5 +436,211 @@ mod tests {
         assert!(
             matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Proof(ref m)) if m == "boom")
         );
+    }
+
+    /// Test stream whose write half immediately fails with `BrokenPipe`, after which the read half
+    /// yields a pre-buffered wire frame. Exercises the `BrokenPipe` rejection-recovery path in
+    /// [`EnclaveClient::exchange`] deterministically without relying on socket buffer timing.
+    struct BrokenWriteStream {
+        rx: Vec<u8>,
+        pos: usize,
+        write_failed: bool,
+    }
+
+    impl BrokenWriteStream {
+        const fn new(rx: Vec<u8>) -> Self {
+            Self { rx, pos: 0, write_failed: false }
+        }
+    }
+
+    impl AsyncRead for BrokenWriteStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.write_failed {
+                return Poll::Pending;
+            }
+            let remaining = &self.rx[self.pos..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for BrokenWriteStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_failed = true;
+            Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe")))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_write_recovers_buffered_rejection_frame() {
+        let mut wire = Vec::new();
+        Frame::write(&mut wire, &EnclaveResponse::Failure(EnclaveFailure::Busy)).await.unwrap();
+        let stream = BrokenWriteStream::new(wire);
+
+        let err = EnclaveClient::exchange(
+            stream,
+            EnclaveRequest::SignerPublicKey,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)),
+            "expected typed Busy rejection after BrokenPipe write, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_write_ignores_non_failure_reply_and_preserves_io_error() {
+        let mut wire = Vec::new();
+        Frame::write(&mut wire, &EnclaveResponse::SignerPublicKey(vec![0x04; 65])).await.unwrap();
+        let stream = BrokenWriteStream::new(wire);
+
+        let err = EnclaveClient::exchange(
+            stream,
+            EnclaveRequest::SignerPublicKey,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, EnclaveLinkError::Frame(TransportError::Io(_))), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn broken_write_without_rejection_preserves_io_error() {
+        let (host, enclave) = duplex(1024);
+        drop(enclave);
+
+        let key = PreimageKey::new([2; 32], PreimageKeyType::Local);
+        let request = EnclaveRequest::Prove(vec![(key, vec![0xCD; 64 * 1024])]);
+        let err = EnclaveClient::exchange(host, request, None).await.unwrap_err();
+        assert!(matches!(err, EnclaveLinkError::Frame(TransportError::Io(_))), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn oversized_request_cancels_upload_and_returns_typed_invalid_request() {
+        let handler =
+            EnclaveHandler::with_max_frame_bytes(Arc::new(Server::new_local().unwrap()), 64);
+        let (host, enclave) = duplex(1024);
+        let serve = tokio::spawn(async move { handler.serve(enclave).await });
+
+        let key = PreimageKey::new([1; 32], PreimageKeyType::Local);
+        let oversized = EnclaveRequest::Prove(vec![(key, vec![0xAB; 256 * 1024])]);
+        let err = EnclaveClient::exchange(host, oversized, None).await.unwrap_err();
+        serve.await.unwrap().unwrap();
+        assert!(
+            matches!(
+                err,
+                EnclaveLinkError::Enclave(EnclaveFailure::InvalidRequest(ref msg))
+                    if msg.contains("exceeds maximum 64 bytes")
+            ),
+            "expected typed InvalidRequest rejection, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_request_over_tcp_recovers_typed_invalid_request() {
+        let handler =
+            EnclaveHandler::with_max_frame_bytes(Arc::new(Server::new_local().unwrap()), 64);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            let (enclave, _) = listener.accept().await.unwrap();
+            handler.serve(enclave).await
+        });
+
+        let host = TcpStream::connect(addr).await.unwrap();
+        let key = PreimageKey::new([3; 32], PreimageKeyType::Local);
+        // Larger than kernel TCP buffers and the client's 896 KiB yield interval.
+        let oversized = EnclaveRequest::Prove(vec![(key, vec![0xAB; 4 * 1024 * 1024])]);
+        let err = EnclaveClient::exchange(host, oversized, None).await.unwrap_err();
+        serve.await.unwrap().unwrap();
+        assert!(
+            matches!(
+                err,
+                EnclaveLinkError::Enclave(EnclaveFailure::InvalidRequest(ref msg))
+                    if msg.contains("exceeds maximum 64 bytes")
+            ),
+            "expected typed InvalidRequest rejection over TCP, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_large_request_over_tcp_recovers_typed_busy() {
+        let handler = EnclaveHandler::with_max_frame_bytes(
+            Arc::new(Server::new_local().unwrap()),
+            4 * 1024 * 1024,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Connection 1 deterministically holds the single large-request permit without sleeping.
+        let (mut host1, enclave1) = duplex(64);
+        host1.write_u64((EnclaveHandler::CONTROL_FRAME_MAX_BYTES + 1) as u64).await.unwrap();
+        let serve1 = handler.serve(enclave1);
+        tokio::pin!(serve1);
+        let state = poll_fn(|cx| Poll::Ready(serve1.as_mut().poll(cx))).await;
+        assert!(state.is_pending());
+
+        // Connection 2 sends a valid-sized 2 MiB Prove frame over real TCP and receives Busy.
+        let h2 = handler.clone();
+        let serve2 = tokio::spawn(async move {
+            let (enclave2, _) = listener.accept().await.unwrap();
+            h2.serve(enclave2).await
+        });
+        let host2 = TcpStream::connect(addr).await.unwrap();
+        let key = PreimageKey::new([4; 32], PreimageKeyType::Local);
+        let second = EnclaveRequest::Prove(vec![(key, vec![0xCD; 2 * 1024 * 1024])]);
+        let err = EnclaveClient::exchange(host2, second, None).await.unwrap_err();
+        serve2.await.unwrap().unwrap();
+        assert!(
+            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)),
+            "expected typed Busy rejection over TCP, got {err:?}"
+        );
+
+        drop(host1);
+        let _ = serve1.await;
+    }
+
+    #[tokio::test]
+    async fn in_process_clones_share_large_request_gate() {
+        let first = client();
+        let second = first.clone();
+        let key = PreimageKey::new([5; 32], PreimageKeyType::Local);
+        let large = || vec![(key, vec![0xEF; EnclaveHandler::CONTROL_FRAME_MAX_BYTES + 1])];
+
+        // Two polls guarantee the duplex write has delivered the 8-byte header and the in-process
+        // handler has acquired the large-request gate regardless of `tokio::select!` poll order,
+        // while the 1 MiB+ payload still parks on the 64 KiB duplex buffer.
+        let mut prove1 = Box::pin(first.prove(large()));
+        for _ in 0..2 {
+            let state = poll_fn(|cx| Poll::Ready(prove1.as_mut().poll(cx))).await;
+            assert!(state.is_pending(), "first in-process prove must still be in flight");
+        }
+
+        let err = second.prove(large()).await.unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)),
+            "cloned in-process client must observe shared large-request gate, got {err:?}"
+        );
+        drop(prove1);
     }
 }
