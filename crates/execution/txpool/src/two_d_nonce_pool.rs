@@ -311,7 +311,7 @@ pub(crate) struct PruneMinedOutcome<T: BasePooledTx> {
 pub(crate) struct SidecarLimits {
     /// Count and byte caps across all sidecar transactions.
     pub capacity: SubPoolLimit,
-    /// Transactions one non-local sender may hold beyond its lane heads.
+    /// Per-sender transaction slot cap; one existing lane head may exceed it.
     pub max_account_slots: usize,
     /// Minimum `max_fee_per_gas` accepted, in wei.
     pub minimal_protocol_basefee: u64,
@@ -991,10 +991,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// the protocol floor, or a transaction from a non-local sender that already
     /// fills its slots. Replacements never add a slot.
     ///
-    /// Reth exempts an account's next nonce from the slot cap. A sender can open
-    /// any number of lanes, each with its own head, so only the head of a lane
-    /// already holding queued transactions is exempt; a head on a fresh lane
-    /// counts against the cap.
+    /// Reth exempts an account's next nonce from the slot cap, which lets an
+    /// account hold one transaction past it. A sender can open any number of
+    /// lanes, each with its own head, so only the head of a lane already
+    /// holding queued transactions is exempt, a head on a fresh lane counts
+    /// against the cap, and the exemption admits one transaction past the cap
+    /// per sender rather than one per lane.
     fn ensure_admissible(
         &self,
         transaction: &ValidPoolTransaction<T>,
@@ -1010,12 +1012,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ));
         }
         let sender = transaction.sender();
-        if !is_replacement
-            && !fills_existing_lane_head
-            && !self.limits.local_transactions.is_local(transaction.origin, &sender)
-            && self.usage.sender_count(&sender) >= self.limits.max_account_slots
-        {
-            return Err(PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)));
+        let local = &self.limits.local_transactions;
+        if !is_replacement && !local.is_local(transaction.origin, &sender) {
+            let limit = if fills_existing_lane_head {
+                self.limits.max_account_slots.saturating_add(1)
+            } else {
+                self.limits.max_account_slots
+            };
+            if self.usage.sender_count(&sender) >= limit {
+                return Err(PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)));
+            }
         }
         Ok(())
     }
@@ -3989,6 +3995,24 @@ mod tests {
         let replacement = signed_channel_tx(&signer, U256::from(1), 1, 2_000);
         let outcome = pool.insert_validated(valid_pool_transaction(replacement), 0).unwrap();
         assert!(outcome.replaced.is_some());
+    }
+
+    #[test]
+    fn sender_slot_cap_admits_one_lane_head_past_the_cap() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
+            .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
+        let signer = signer();
+        for nonce_key in 1..=2 {
+            let queued = signed_channel_tx(&signer, U256::from(nonce_key), 1, 1_000);
+            pool.insert_validated(valid_pool_transaction(queued), 0).unwrap();
+        }
+
+        let first_head = signed_channel_tx(&signer, U256::from(1), 0, 1_000);
+        pool.insert_validated(valid_pool_transaction(first_head), 0).unwrap();
+        let second_head = signed_channel_tx(&signer, U256::from(2), 0, 1_000);
+        let error = pool.insert_validated(valid_pool_transaction(second_head), 0).unwrap_err();
+        assert!(matches!(error.kind, PoolErrorKind::SpammerExceededCapacity(_)));
+        assert_eq!(pool.len(), 3);
     }
 
     #[test]

@@ -28,8 +28,24 @@ pub struct AttestationPlanner;
 impl AttestationPlanner {
     /// Authenticates every plan field against the pinned-root chain and signed payload.
     pub fn authenticate_registration_plan(plan: &RegistrationPlan) -> PlannerResult<()> {
+        Self::authenticate_registration_plan_inner(plan, PINNED_ROOT_CERT_HASH)
+    }
+
+    /// Authenticates every plan field against `pinned_root_cert_hash` and the signed payload.
+    #[cfg(test)]
+    pub(crate) fn authenticate_registration_plan_for_root(
+        plan: &RegistrationPlan,
+        pinned_root_cert_hash: B256,
+    ) -> PlannerResult<()> {
+        Self::authenticate_registration_plan_inner(plan, pinned_root_cert_hash)
+    }
+
+    fn authenticate_registration_plan_inner(
+        plan: &RegistrationPlan,
+        pinned_root_cert_hash: B256,
+    ) -> PlannerResult<()> {
         let envelope = NitroCose::sign1_from_tbs(&plan.attestation_tbs, &plan.signature)?;
-        let canonical = Self::prepare_registration_plan(&envelope)?;
+        let canonical = Self::prepare_registration_plan_inner(&envelope, pinned_root_cert_hash)?;
         if &canonical != plan {
             return Err(PlannerError::Attestation(
                 "registration plan does not match its signed payload".into(),
@@ -56,6 +72,22 @@ impl AttestationPlanner {
     /// Does not generate P-384 inverse hints or submit transactions. The signer is
     /// derived from attestation `public_key` (Base semantics), never from `user_data`.
     pub fn prepare_registration_plan(attestation: &[u8]) -> PlannerResult<RegistrationPlan> {
+        Self::prepare_registration_plan_inner(attestation, PINNED_ROOT_CERT_HASH)
+    }
+
+    /// Parses a raw `COSE_Sign1` Nitro attestation anchored to `pinned_root_cert_hash`.
+    #[cfg(test)]
+    pub(crate) fn prepare_registration_plan_for_root(
+        attestation: &[u8],
+        pinned_root_cert_hash: B256,
+    ) -> PlannerResult<RegistrationPlan> {
+        Self::prepare_registration_plan_inner(attestation, pinned_root_cert_hash)
+    }
+
+    fn prepare_registration_plan_inner(
+        attestation: &[u8],
+        pinned_root_cert_hash: B256,
+    ) -> PlannerResult<RegistrationPlan> {
         let cose = NitroCose::parse_sign1(attestation)?;
         // Intentional overlap with `AttestationVerifier::validate_attestation_content` below:
         // raw CBOR rejects duplicates/trailing bytes that deserialization would collapse or
@@ -86,7 +118,7 @@ impl AttestationPlanner {
 
         let root_cert = doc.cabundle[0].as_ref().to_vec();
         let root_hash = keccak256(&root_cert);
-        if root_hash != PINNED_ROOT_CERT_HASH {
+        if root_hash != pinned_root_cert_hash {
             return Err(PlannerError::Attestation(format!(
                 "attestation root certificate hash {root_hash} is not trusted"
             )));
