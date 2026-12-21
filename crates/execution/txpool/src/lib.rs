@@ -87,7 +87,7 @@ pub use parking::{
 mod pool;
 #[cfg(test)]
 pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
-pub use pool::{AccountStateDiff, BaseTransactionPool, ValidityDeparture};
+pub use pool::{AccountStateDiff, BaseTransactionPool, ValidationSnapshot, ValidityDeparture};
 #[cfg(test)]
 pub use pool::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
 
@@ -111,6 +111,11 @@ pub use builder::{
 mod wire;
 pub use wire::{
     ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
+};
+
+mod code_change_history;
+pub use code_change_history::{
+    CodeChangeHistory, MAX_RECENT_CODE_CHANGES, RECENT_CODE_CHANGE_BATCHES,
 };
 
 mod two_d_nonce_pool;

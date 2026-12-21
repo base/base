@@ -4,7 +4,10 @@ use alloy_primitives::{Bytes, keccak256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use base_proof_primitives::ECDSA_SIGNATURE_LENGTH;
-use k256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::hazmat::PrehashVerifier};
+use k256::{
+    ecdsa::{Signature, SigningKey, VerifyingKey, signature::hazmat::PrehashVerifier},
+    elliptic_curve::zeroize::Zeroizing,
+};
 use rand_08::CryptoRng;
 
 use crate::error::{CryptoError, ProposalError, Result};
@@ -18,6 +21,26 @@ impl Ecdsa {
     pub fn generate<R: CryptoRng + rand_08::RngCore>(rng: &mut R) -> Result<PrivateKeySigner> {
         let signing_key = SigningKey::random(rng);
         Ok(PrivateKeySigner::from_signing_key(signing_key))
+    }
+
+    /// Generate a signer by sampling 32-byte candidates from a fallible entropy source.
+    ///
+    /// Uses rejection sampling for secp256k1 scalars, zeroizes the raw key buffer on exit,
+    /// and fails closed if the entropy source errors or fails to yield a valid scalar.
+    pub fn generate_from_entropy(
+        mut fill_32: impl FnMut(&mut [u8; 32]) -> Result<()>,
+    ) -> Result<PrivateKeySigner> {
+        const MAX_KEYGEN_ATTEMPTS: usize = 16;
+
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        for _ in 0..MAX_KEYGEN_ATTEMPTS {
+            fill_32(&mut key_bytes)?;
+            if let Ok(key) = Self::from_bytes(key_bytes.as_slice()) {
+                return Ok(key);
+            }
+        }
+
+        Err(CryptoError::KeyGenerationExhausted(MAX_KEYGEN_ATTEMPTS).into())
     }
 
     /// Create a signer from a 32-byte private key.
@@ -89,7 +112,7 @@ mod tests {
     use rand_08::rngs::OsRng;
 
     use super::*;
-    use crate::NitroError;
+    use crate::{NitroError, NsmError};
 
     fn test_journal() -> ProofJournal {
         ProofJournal {
@@ -119,6 +142,42 @@ mod tests {
         let public_key = Ecdsa::public_key_bytes(&signer);
         assert_eq!(public_key.len(), 65);
         assert_eq!(public_key[0], 0x04);
+    }
+
+    #[test]
+    fn generate_from_entropy_fails_closed_on_error() {
+        let err = Ecdsa::generate_from_entropy(|_| {
+            Err(NsmError::Random("hardware rng failed".into()).into())
+        })
+        .unwrap_err();
+        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
+    }
+
+    #[test]
+    fn generate_from_entropy_retries_invalid_scalars_and_succeeds() {
+        let mut attempt = 0usize;
+        let key = Ecdsa::generate_from_entropy(|buf| {
+            attempt += 1;
+            match attempt {
+                1 => buf.fill(0x00),
+                2 => buf.fill(0xFF),
+                _ => buf.fill(0x11),
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempt, 3);
+        assert_eq!(Ecdsa::public_key_bytes(&key).len(), 65);
+    }
+
+    #[test]
+    fn generate_from_entropy_fails_after_max_attempts() {
+        let err = Ecdsa::generate_from_entropy(|buf| {
+            buf.fill(0);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, NitroError::Crypto(CryptoError::KeyGenerationExhausted(16))));
     }
 
     #[test]
