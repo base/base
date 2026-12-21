@@ -17,7 +17,9 @@ use std::{
 ///
 /// The clock is spent once the charged work reaches the cutoff, and it stays spent for the rest of
 /// the build. Work is charged after it is done, so a build always does its first piece of
-/// validity work, and the clock overruns by at most the piece that spends it.
+/// validity work, and the clock overruns by at most the piece that spends it. Work is charged in
+/// full, except the wakes that start a build: they are charged at most
+/// [`Self::build_start_allowance`], so they cannot spend the clock before selection.
 #[derive(Debug, Clone)]
 pub struct ValidityClock {
     cutoff: Duration,
@@ -58,8 +60,8 @@ impl ValidityClock {
         self.cutoff.saturating_sub(self.charged().unwrap_or_default())
     }
 
-    /// The most the wakes that start a build may use: half of the time left, so that they
-    /// leave the other half for selecting transactions.
+    /// The most the wakes that start a build may use, and the most they are charged: half of
+    /// the time left. Selection therefore keeps the other half however long those wakes take.
     pub fn build_start_allowance(&self) -> Duration {
         self.remaining() / 2
     }

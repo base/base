@@ -250,16 +250,20 @@ inclusion; dormancy only decides what the build sees.
   another store, the builder charges evaluating and parking them, and every wake is charged,
   starting with the wakes at build start. Work is charged once it is done and loops read the
   clock between batches, so a build overruns the budget by at most the piece of work or the
-  batch that spends it. Once the clock is spent the snapshot pulls no more validity
+  batch that spends it, and by what the wakes at build start take beyond their share, described
+  below. Once the clock is spent the snapshot pulls no more validity
   transactions, offers none and wakes no dormant one, so what is left in the pool costs the
   build nothing. Standard transactions are still offered, except one sequenced behind a validity
   transaction in its own lane, which waits with it for the next build. That includes a standard
   transaction behind a validity transaction that is already mined but still pooled; this is a
   known gap.
 - **Wakes during a build are best-effort.** A wake stops when the clock allows no more, and a
-  build with a spent clock skips it. The wakes at build start stop earlier, once they have used
-  half of the budget, so that a large set of released transactions leaves the other half for
-  selection. Nothing records a skipped or shortened wake.
+  build with a spent clock skips it. The wakes at build start may use half of the budget. They
+  run in batches of 64 and start no batch once that half has passed, and they are charged no
+  more than it, so selection keeps the other half however many transactions are released at
+  once. The time they take beyond their half, collecting the released transactions and
+  finishing the batch in progress, is not charged: a build can spend that much more than the
+  budget on validity transactions. Nothing records a skipped or shortened wake.
 - **Settle at seal.** A seal first wakes every dormant transaction the sealed block's height or
   its net state writes may satisfy, whether or not the build woke it at the time, and only then
   makes the build's parks dormant. Each entry left in the index read no location the block
