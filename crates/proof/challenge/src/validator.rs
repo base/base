@@ -62,6 +62,27 @@ pub enum ValidatorError {
         /// The actual number of intermediate roots provided.
         actual: usize,
     },
+    /// The block span is not divisible by the intermediate block interval.
+    #[error(
+        "block span {span} is not divisible by intermediate block interval {intermediate_block_interval}"
+    )]
+    UnalignedBlockSpan {
+        /// Difference between `l2_block_number` and `starting_block_number`.
+        span: u64,
+        /// Configured intermediate block interval.
+        intermediate_block_interval: u64,
+    },
+
+    /// The final intermediate output root does not match the game's claimed output root.
+    #[error(
+        "final intermediate root {last_intermediate_root} does not match claimed root {claimed_root}"
+    )]
+    ClaimedRootMismatch {
+        /// The final output root claimed by the dispute game.
+        claimed_root: B256,
+        /// The last root in `intermediate_roots`.
+        last_intermediate_root: B256,
+    },
 
     /// Arithmetic overflow in checkpoint calculation (adversarial onchain values).
     #[error("arithmetic overflow in checkpoint calculation at block {block_number}")]
@@ -321,71 +342,75 @@ impl<L2: L2Provider + ?Sized> OutputValidator<L2> {
     ///
     /// Returns [`ValidatorError::InvalidBlockRange`] if
     /// `starting_block_number >= l2_block_number` (degenerate block range),
-    /// [`ValidatorError::CheckpointCountMismatch`] if the provided
-    /// `intermediate_roots` length does not match the expected checkpoint count,
-    /// or [`ValidatorError::ArithmeticOverflow`] if checkpoint arithmetic overflows
+    /// [`ValidatorError::UnalignedBlockSpan`] if the block span is not divisible by
+    /// `intermediate_block_interval`, [`ValidatorError::CheckpointCountMismatch`] if the provided
+    /// `intermediate_roots` is empty or its length does not match the expected checkpoint count,
+    /// [`ValidatorError::ClaimedRootMismatch`] if the final intermediate root does not match
+    /// `claimed_root`, or [`ValidatorError::ArithmeticOverflow`] if checkpoint arithmetic overflows
     /// (possible with adversarial onchain values).
     pub async fn validate_intermediate_roots(
         &self,
         params: IntermediateValidationParams<'_>,
     ) -> Result<ValidationResult, ValidatorError> {
-        let IntermediateValidationParams {
-            game_address,
-            starting_block_number,
-            l2_block_number,
-            intermediate_block_interval,
-            claimed_root,
-            intermediate_roots,
-        } = params;
-        let intermediate_block_interval = intermediate_block_interval.get();
+        let intermediate_block_interval = params.intermediate_block_interval.get();
 
-        if starting_block_number >= l2_block_number {
+        if params.starting_block_number >= params.l2_block_number {
             return Err(ValidatorError::InvalidBlockRange {
-                starting_block_number,
-                l2_block_number,
+                starting_block_number: params.starting_block_number,
+                l2_block_number: params.l2_block_number,
             });
         }
 
-        // Compute expected checkpoint count so we can verify intermediate_roots
-        // covers every required block.
-        let span = l2_block_number - starting_block_number;
+        // Enforce that the game's span aligns with the intermediate checkpoint interval so every
+        // block range covers at least one checkpoint ending at `l2_block_number`.
+        let span = params.l2_block_number - params.starting_block_number;
+        if !span.is_multiple_of(intermediate_block_interval) {
+            return Err(ValidatorError::UnalignedBlockSpan { span, intermediate_block_interval });
+        }
+
         let expected_count = usize::try_from(span / intermediate_block_interval).map_err(|_| {
-            ValidatorError::ArithmeticOverflow { block_number: starting_block_number }
+            ValidatorError::ArithmeticOverflow { block_number: params.starting_block_number }
         })?;
 
-        if intermediate_roots.len() != expected_count {
+        if params.intermediate_roots.len() != expected_count {
             return Err(ValidatorError::CheckpointCountMismatch {
                 expected: expected_count,
-                actual: intermediate_roots.len(),
+                actual: params.intermediate_roots.len(),
             });
         }
 
-        if intermediate_roots.is_empty() {
-            return Ok(ValidationResult {
-                is_valid: true,
-                expected_root: claimed_root,
-                invalid_intermediate_index: None,
+        let Some(&last_intermediate_root) = params.intermediate_roots.last() else {
+            return Err(ValidatorError::CheckpointCountMismatch {
+                expected: expected_count,
+                actual: 0,
+            });
+        };
+
+        if last_intermediate_root != params.claimed_root {
+            return Err(ValidatorError::ClaimedRootMismatch {
+                claimed_root: params.claimed_root,
+                last_intermediate_root,
             });
         }
 
         info!(
-            game = %game_address,
-            starting_block = starting_block_number,
-            end_block = l2_block_number,
+            game = %params.game_address,
+            starting_block = params.starting_block_number,
+            end_block = params.l2_block_number,
             interval = intermediate_block_interval,
-            intermediate_count = intermediate_roots.len(),
+            intermediate_count = params.intermediate_roots.len(),
             "validating intermediate output roots"
         );
 
-        let mut block = starting_block_number;
-        let checkpoints = intermediate_roots.iter().copied().map(move |claimed_root| {
+        let mut block = params.starting_block_number;
+        let checkpoints = params.intermediate_roots.iter().copied().map(move |claimed_root| {
             block += intermediate_block_interval;
             (block, claimed_root)
         });
 
-        let mismatch = self.validate_output_roots(game_address, checkpoints).await?;
+        let mismatch = self.validate_output_roots(params.game_address, checkpoints).await?;
         let is_valid = mismatch.is_none();
-        let expected_root = mismatch.as_ref().map_or(claimed_root, |(_, root)| *root);
+        let expected_root = mismatch.as_ref().map_or(params.claimed_root, |(_, root)| *root);
         let invalid_intermediate_index = mismatch.map(|(idx, _)| idx);
 
         Ok(ValidationResult { is_valid, expected_root, invalid_intermediate_index })
@@ -459,8 +484,8 @@ mod tests {
     async fn test_validate_intermediate_roots_valid() {
         // starting_block = 90, l2_block = 100, interval = 5
         // Checkpoint blocks: 95, 100
-        let final_claimed = B256::repeat_byte(0xAA);
         let (provider, roots) = mock_with_blocks(&[95, 100]);
+        let final_claimed = roots[1];
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x03);
 
@@ -502,7 +527,7 @@ mod tests {
                 starting_block_number: 90,
                 l2_block_number: 100,
                 intermediate_block_interval: NonZeroU64::new(5).unwrap(),
-                claimed_root: B256::ZERO,
+                claimed_root: roots[1],
                 intermediate_roots: &roots,
             })
             .await
@@ -601,31 +626,99 @@ mod tests {
         );
     }
 
-    /// When zero intermediate checkpoints are expected, the function should
-    /// return a valid result even if the arithmetic would overflow.
+    /// Unaligned block spans (including `span < interval` where integer division would yield 0)
+    /// must be rejected instead of silently returning `is_valid: true`.
+    #[rstest]
+    #[case::span_shorter_than_interval(u64::MAX - 1, u64::MAX, NonZeroU64::MAX, 1)]
+    #[case::span_not_divisible(90, 99, NonZeroU64::new(5).unwrap(), 9)]
     #[tokio::test]
-    async fn test_arithmetic_overflow() {
+    async fn test_unaligned_block_span_rejected(
+        #[case] starting_block_number: u64,
+        #[case] l2_block_number: u64,
+        #[case] intermediate_block_interval: NonZeroU64,
+        #[case] expected_span: u64,
+    ) {
         let (provider, roots) = mock_with_blocks(&[]);
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x0A);
 
-        // starting_block near u64::MAX with interval that causes overflow
-        // span = l2_block_number - starting_block_number = u64::MAX - (u64::MAX - 1) = 1
-        // expected_count = 1 / u64::MAX = 0, so pass empty roots
         let result = validator
             .validate_intermediate_roots(IntermediateValidationParams {
                 game_address,
-                starting_block_number: u64::MAX - 1,
-                l2_block_number: u64::MAX,
-                intermediate_block_interval: NonZeroU64::MAX, // Would overflow: (u64::MAX-1) + u64::MAX, but no checkpoints needed
+                starting_block_number,
+                l2_block_number,
+                intermediate_block_interval,
                 claimed_root: B256::ZERO,
                 intermediate_roots: &roots,
             })
             .await;
 
-        let validation = result.expect("zero checkpoints should succeed without overflow");
-        assert!(validation.is_valid);
-        assert!(validation.invalid_intermediate_index.is_none());
+        assert!(
+            matches!(
+                result,
+                Err(ValidatorError::UnalignedBlockSpan { span, intermediate_block_interval: interval })
+                    if span == expected_span && interval == intermediate_block_interval.get()
+            ),
+            "expected UnalignedBlockSpan, got: {result:?}"
+        );
+    }
+
+    /// Empty intermediate roots are rejected even when the span is aligned.
+    #[tokio::test]
+    async fn test_empty_intermediate_roots_rejected() {
+        let provider = MockL2Provider::default();
+        let validator = OutputValidator::new(Arc::new(provider));
+        let game_address = Address::repeat_byte(0x09);
+
+        let result = validator
+            .validate_intermediate_roots(IntermediateValidationParams {
+                game_address,
+                starting_block_number: 90,
+                l2_block_number: 100,
+                intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+                claimed_root: B256::repeat_byte(0xAA),
+                intermediate_roots: &[],
+            })
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ValidatorError::CheckpointCountMismatch { expected: 2, actual: 0 })
+            ),
+            "expected CheckpointCountMismatch for empty roots, got: {result:?}"
+        );
+    }
+
+    /// A claimed root that differs from the final intermediate root must be rejected rather than
+    /// silently accepted as valid.
+    #[tokio::test]
+    async fn test_claimed_root_mismatch_rejected() {
+        let (provider, roots) = mock_with_blocks(&[95, 100]);
+        let validator = OutputValidator::new(Arc::new(provider));
+        let game_address = Address::repeat_byte(0x07);
+        let mismatched_claim = B256::repeat_byte(0xAA);
+        assert_ne!(mismatched_claim, roots[1]);
+
+        let result = validator
+            .validate_intermediate_roots(IntermediateValidationParams {
+                game_address,
+                starting_block_number: 90,
+                l2_block_number: 100,
+                intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+                claimed_root: mismatched_claim,
+                intermediate_roots: &roots,
+            })
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ValidatorError::ClaimedRootMismatch { claimed_root, last_intermediate_root })
+                    if claimed_root == mismatched_claim && last_intermediate_root == roots[1]
+            ),
+            "expected ClaimedRootMismatch, got: {result:?}"
+        );
     }
 
     /// Regression: when the final checkpoint equals `u64::MAX`, the loop should
@@ -648,7 +741,7 @@ mod tests {
                 starting_block_number: starting,
                 l2_block_number: l2,
                 intermediate_block_interval: interval,
-                claimed_root: B256::ZERO,
+                claimed_root: roots[1],
                 intermediate_roots: &roots,
             })
             .await;

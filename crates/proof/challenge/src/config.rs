@@ -21,8 +21,9 @@ pub struct ChallengerConfig {
     pub dispute_game_factory_addr: Address,
     /// Address of the `AnchorStateRegistry` contract on L1.
     pub anchor_state_registry_addr: Address,
-    /// Game type ID for `AggregateVerifier` dispute games.
-    pub game_type: u32,
+    /// Allowlisted game type IDs for `AggregateVerifier` dispute games (non-empty).
+    /// The first entry is used by the anchor updater.
+    pub game_types: Vec<u32>,
     /// Polling interval for new dispute games.
     pub poll_interval: Duration,
     /// URL of the ZK RPC endpoint.
@@ -71,6 +72,17 @@ impl ChallengerConfig {
             "anchor-state-registry-addr must be non-zero"
         );
 
+        ensure!(
+            !challenger.game_types.is_empty(),
+            "game-types must contain at least one game type"
+        );
+        let mut game_types = Vec::with_capacity(challenger.game_types.len());
+        for game_type in challenger.game_types {
+            if !game_types.contains(&game_type) {
+                game_types.push(game_type);
+            }
+        }
+
         for (duration, message) in [
             (challenger.poll_interval, "poll-interval must be greater than 0"),
             (challenger.zk_request_timeout, "zk-request-timeout must be greater than 0"),
@@ -97,7 +109,7 @@ impl ChallengerConfig {
             l2_eth_rpc: challenger.l2_eth_rpc,
             dispute_game_factory_addr: challenger.dispute_game_factory_addr,
             anchor_state_registry_addr: challenger.anchor_state_registry_addr,
-            game_type: challenger.game_type,
+            game_types,
             poll_interval: challenger.poll_interval,
             zk_rpc_url: challenger.zk_rpc_url,
             zk_request_timeout: challenger.zk_request_timeout,
@@ -136,8 +148,8 @@ mod tests {
             "0x1234567890123456789012345678901234567890",
             "--anchor-state-registry-addr",
             "0x2234567890123456789012345678901234567890",
-            "--game-type",
-            "1",
+            "--game-types",
+            "1,2,1",
             "--zk-rpc-url",
             "http://localhost:5000",
             "--private-key",
@@ -151,7 +163,7 @@ mod tests {
         let mut cli = minimal_cli();
         cli.metrics.port = 0;
         let config = ChallengerConfig::from_cli(cli).unwrap();
-        assert_eq!(config.game_type, 1);
+        assert_eq!(config.game_types, vec![1, 2]);
         assert_eq!(config.metrics.port, 0);
         assert!(matches!(config.signing, SignerConfig::Local { .. }));
         assert_eq!(config.tx_manager, TxManagerConfig::default());
@@ -159,7 +171,11 @@ mod tests {
 
     #[test]
     fn test_invalid_config_rejected() {
-        let cases: [InvalidConfigCase; 10] = [
+        let cases: [InvalidConfigCase; 11] = [
+            (
+                |cli| cli.challenger.game_types.clear(),
+                "game-types must contain at least one game type",
+            ),
             (
                 |cli| cli.challenger.poll_interval = Duration::ZERO,
                 "poll-interval must be greater than 0",

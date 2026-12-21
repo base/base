@@ -28,13 +28,22 @@ impl AttemptReporter {
                 }
                 AttemptUpdate::Ready(_) => {}
                 AttemptUpdate::NeedsRetry(reason) => Self::retry(game, reason),
-                AttemptUpdate::ZkDecodeError(error) => {
+                AttemptUpdate::BackedOff {
+                    retry_count,
+                    backoff,
+                    backoff_count,
+                    submission_failure,
+                } => {
+                    Self::submission_failure(game, submission_failure.as_ref());
                     warn!(
                         target: "base_challenger::proof_manager",
-                        error = %error,
                         game = %game,
-                        "failed to poll/submit pending proof"
-                    )
+                        retry_count = retry_count,
+                        backoff_secs = backoff.as_secs(),
+                        backoff_count = backoff_count,
+                        "proof retries exhausted, backing off before next attempt"
+                    );
+                    ChallengerMetrics::proof_retries_exhausted_total().increment(1);
                 }
                 AttemptUpdate::TeeSubmitRetry { count, limit, has_zk_fallback, error } => {
                     warn!(
@@ -128,16 +137,6 @@ impl AttemptReporter {
                         "dispute already resolved, dropping pending proof"
                     );
                 }
-                DropReason::RetriesExhausted { retry_count, submission_failure } => {
-                    Self::submission_failure(game, submission_failure.as_ref());
-                    warn!(
-                        target: "base_challenger::proof_manager",
-                        game = %game,
-                        retry_count = retry_count,
-                        "proof retries exhausted, dropping entry"
-                    );
-                    ChallengerMetrics::proof_retries_exhausted_total().increment(1);
-                }
                 DropReason::NoZkFallback { submission_failure } => {
                     Self::submission_failure(game, submission_failure.as_ref());
                     debug!(
@@ -158,9 +157,15 @@ impl AttemptReporter {
             },
             Action::Ignore(reason) => match reason {
                 IgnoreReason::InvalidParentGame | IgnoreReason::L1OriginTooOld => {
-                    let revert = match reason {
-                        IgnoreReason::InvalidParentGame => KnownRevert::InvalidParentGame,
-                        _ => KnownRevert::L1OriginTooOld,
+                    let (revert, reason_label) = match reason {
+                        IgnoreReason::InvalidParentGame => (
+                            KnownRevert::InvalidParentGame,
+                            ChallengerMetrics::IGNORE_REASON_INVALID_PARENT_GAME,
+                        ),
+                        _ => (
+                            KnownRevert::L1OriginTooOld,
+                            ChallengerMetrics::IGNORE_REASON_L1_ORIGIN_TOO_OLD,
+                        ),
                     };
                     let error = ChallengeSubmitError::KnownRevert(revert);
                     warn!(
@@ -170,6 +175,7 @@ impl AttemptReporter {
                         revert = ?revert,
                         "dispute cannot be resolved, ignoring game"
                     );
+                    ChallengerMetrics::dispute_game_ignored_total(reason_label).increment(1);
                 }
                 IgnoreReason::ZkInvalidProof { invalid_index } => {
                     let error = ChallengeSubmitError::KnownRevert(KnownRevert::InvalidProof);
@@ -184,6 +190,10 @@ impl AttemptReporter {
                          game until restart; it remains unchallenged"
                     );
                     ChallengerMetrics::zk_invalid_proof_total().increment(1);
+                    ChallengerMetrics::dispute_game_ignored_total(
+                        ChallengerMetrics::IGNORE_REASON_INVALID_PROOF,
+                    )
+                    .increment(1);
                 }
             },
         }
@@ -218,6 +228,15 @@ impl AttemptReporter {
                     "TEE proof validation failed, falling back to ZK"
                 );
                 ChallengerMetrics::PROOF_FAILURE_TEE_VALIDATION
+            }
+            RetryReason::ZkDecode(error) => {
+                warn!(
+                    target: "base_challenger::pending",
+                    game = %game,
+                    error = %error,
+                    "ZK proof decoding failed, will retry"
+                );
+                ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
             }
             RetryReason::ProverFailed(error_message) => {
                 warn!(
@@ -275,8 +294,10 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             AttemptReporter::action(
                 Address::ZERO,
-                &Action::Drop(DropReason::RetriesExhausted {
+                &Action::Wait(AttemptUpdate::BackedOff {
                     retry_count: 4,
+                    backoff: std::time::Duration::from_secs(30),
+                    backoff_count: 1,
                     submission_failure: None,
                 }),
             );
@@ -291,5 +312,40 @@ mod tests {
             None
         });
         assert_eq!(count, Some(1));
+    }
+
+    #[test]
+    fn permanent_rejections_emit_reason_labeled_quarantine_metrics() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Ignore(IgnoreReason::ZkInvalidProof { invalid_index: 1 }),
+            );
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Ignore(IgnoreReason::InvalidParentGame),
+            );
+            AttemptReporter::action(Address::ZERO, &Action::Ignore(IgnoreReason::L1OriginTooOld));
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        for reason in [
+            ChallengerMetrics::IGNORE_REASON_INVALID_PROOF,
+            ChallengerMetrics::IGNORE_REASON_INVALID_PARENT_GAME,
+            ChallengerMetrics::IGNORE_REASON_L1_ORIGIN_TOO_OLD,
+        ] {
+            let count = snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.dispute_game_ignored_total"
+                    && key.key().labels().any(|l| l.key() == "reason" && l.value() == reason)
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            });
+            assert_eq!(count, Some(1), "missing quarantine metric for {reason}");
+        }
     }
 }

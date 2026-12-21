@@ -5,14 +5,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use alloy_provider::{Provider, ProviderBuilder, RootProvider};
+use alloy_provider::{Provider, ProviderLayer};
 use base_balance_monitor::BalanceMonitorLayer;
-use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
 use base_proof_contracts::{
     AggregateVerifierClient, AggregateVerifierContractClient, AnchorStateRegistryClient,
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
-    resolve_intervals,
 };
 use base_proof_rpc::{L1Client, L1Provider, L2Client, L2Provider, RpcClientConfig};
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
@@ -38,41 +36,45 @@ impl ChallengerService {
     ///
     /// Returns an error if RPC clients cannot connect or onchain
     /// configuration is invalid.
-    pub async fn run(config: ChallengerConfig) -> Result<()> {
+    pub async fn run(config: ChallengerConfig, cancel: CancellationToken) -> Result<()> {
         // Install the default rustls CryptoProvider before any TLS connections are created.
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         info!(version = env!("CARGO_PKG_VERSION"), "Challenger starting");
 
-        let cancel = CancellationToken::new();
-        let signal_handle = RuntimeManager::install_signal_handler(cancel.clone());
+        // Drop guard ensures child tasks are cancelled even on startup error or panic.
+        let cancel_guard = cancel.clone().drop_guard();
 
         let sender_addr = config.signing.address();
         let l1_rpc_url = config.l1_eth_rpc.clone();
-        let l1_provider = if config.metrics.enabled {
+        let l1_client = Arc::new(
+            L1Client::new(RpcClientConfig::new(l1_rpc_url.clone()))
+                .map_err(|e| eyre::eyre!("failed to create L1 client: {e}"))?,
+        );
+        let l1_provider = l1_client.provider().clone();
+        let balance_monitor_handle = if config.metrics.enabled {
             let (layer, mut balance_rx) = BalanceMonitorLayer::new(
                 sender_addr,
                 cancel.clone(),
                 BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
             );
-            let provider = ProviderBuilder::new().layer(layer).connect_http(l1_rpc_url.clone());
-            tokio::spawn(async move {
+            let _ = layer.layer(l1_provider.clone());
+            info!(%sender_addr, "Balance monitor started");
+            Some(tokio::spawn(async move {
                 while balance_rx.changed().await.is_ok() {
                     ChallengerMetrics::account_balance_wei()
                         .set(f64::from(*balance_rx.borrow_and_update()));
                 }
-            });
-            info!(%sender_addr, "Balance monitor started");
-            provider
+            }))
         } else {
-            ProviderBuilder::new().connect_http(l1_rpc_url.clone())
+            None
         };
         let chain_id = l1_provider
             .get_chain_id()
             .await
             .map_err(|e| eyre::eyre!("failed to fetch L1 chain ID: {e}"))?;
         let tx_manager = SimpleTxManager::new(
-            l1_provider,
+            l1_provider.clone(),
             config.signing,
             config.tx_manager,
             chain_id,
@@ -82,35 +84,21 @@ impl ChallengerService {
         .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?;
         let submitter = ChallengeSubmitter::new(tx_manager);
 
-        let read_provider = RootProvider::new_http(l1_rpc_url.clone());
         let factory_client = DisputeGameFactoryContractClient::new(
             config.dispute_game_factory_addr,
-            read_provider.clone(),
+            l1_provider.clone(),
         );
         info!(
             address = %config.dispute_game_factory_addr,
             "DisputeGameFactory client initialized"
         );
 
-        let verifier_client = AggregateVerifierContractClient::new(read_provider.clone());
-        let anchor_registry_client = AnchorStateRegistryContractClient::new(
-            config.anchor_state_registry_addr,
-            read_provider,
-        );
+        let verifier_client = AggregateVerifierContractClient::new(l1_provider.clone());
+        let anchor_registry_client =
+            AnchorStateRegistryContractClient::new(config.anchor_state_registry_addr, l1_provider);
         info!(
             address = %config.anchor_state_registry_addr,
             "AnchorStateRegistry client initialized"
-        );
-        let anchor_block =
-            anchor_registry_client.anchor_snapshot().await?.anchor_root.l2_block_number;
-        let (block_interval, intermediate_block_interval) =
-            resolve_intervals(&factory_client, &verifier_client, config.game_type, anchor_block)
-                .await?;
-        info!(
-            anchor_block,
-            block_interval,
-            intermediate_block_interval,
-            "resolved proposal intervals at anchor block"
         );
 
         let factory_client: Arc<dyn DisputeGameFactoryClient> = Arc::new(factory_client);
@@ -126,14 +114,14 @@ impl ChallengerService {
         let proof_requester = Arc::new(ProofRequesterClient::connect(&proof_requester_config)?);
         info!(endpoint = %config.zk_rpc_url, "Prover-service requester client initialized");
 
-        let l1_client = L1Client::new(RpcClientConfig::new(l1_rpc_url.clone()))
-            .map_err(|e| eyre::eyre!("failed to create L1 client: {e}"))?;
-        let l1_provider: Arc<dyn L1Provider> = Arc::new(l1_client);
+        let l1_provider: Arc<dyn L1Provider> = l1_client;
 
+        let primary_game_type = config.game_types[0];
         let scanner = GameScanner::new(
             Arc::clone(&factory_client),
             Arc::clone(&verifier_client),
             Arc::clone(&anchor_registry_client),
+            config.game_types.clone(),
         );
 
         let anchor_updater = AnchorUpdater::new(
@@ -141,13 +129,14 @@ impl ChallengerService {
             Arc::clone(&anchor_registry_client),
             Arc::clone(&l2_client) as Arc<dyn L2Provider>,
             config.anchor_state_registry_addr,
-            config.game_type,
+            primary_game_type,
         );
 
         let bond_manager = if !config.bond_claim_addresses.is_empty() {
             Some(BondManager::new(
                 BondManagerConfig {
                     claim_addresses: config.bond_claim_addresses,
+                    allowed_game_types: config.game_types,
                     l1_rpc_url,
                     lookback: config.bond_discovery_lookback_games,
                     discovery_interval: config.bond_discovery_interval,
@@ -191,8 +180,6 @@ impl ChallengerService {
         ready.store(true, Ordering::SeqCst);
         info!("service is ready");
 
-        // Drop guard ensures child tasks are cancelled even if the driver panics.
-        let cancel_guard = cancel.clone().drop_guard();
         driver.run().await;
         drop(cancel_guard);
 
@@ -205,11 +192,10 @@ impl ChallengerService {
             Err(e) => warn!(error = %e, "Health server task panicked"),
         }
 
-        signal_handle.abort();
-        match signal_handle.await {
-            Ok(()) => {}
-            Err(e) if e.is_cancelled() => {}
-            Err(e) => warn!(error = %e, "Signal handler task panicked"),
+        if let Some(handle) = balance_monitor_handle
+            && let Err(e) = handle.await
+        {
+            warn!(error = %e, "Balance monitor task panicked");
         }
 
         info!("Service stopped");

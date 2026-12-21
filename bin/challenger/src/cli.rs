@@ -29,9 +29,9 @@ impl Cli {
                 base_challenger::ChallengerMetrics::up().set(1.0);
             })
             .wrap_err("failed to install Prometheus recorder")?;
-        base_cli_utils::RuntimeManager::new().run_until_ctrl_c(async move {
+        base_cli_utils::RuntimeManager::new().run_until_shutdown(|cancel| async move {
             base_cli_utils::LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
-            base_challenger::ChallengerService::run(config).await
+            base_challenger::ChallengerService::run(config, cancel).await
         })
     }
 }

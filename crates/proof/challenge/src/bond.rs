@@ -7,14 +7,15 @@ use std::{
 };
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::Address;
+use alloy_primitives::{Address, hex, keccak256};
 use base_proof_contracts::{
     AggregateVerifierClient, DelayedWETHClient, DelayedWETHContractClient,
-    DisputeGameFactoryClient, encode_claim_credit_calldata, encode_resolve_calldata,
+    DisputeGameFactoryClient, describe_revert, encode_claim_credit_calldata,
+    encode_resolve_calldata,
 };
 use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
-use base_tx_manager::TxManager;
+use base_tx_manager::{TxManager, TxManagerError};
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 
@@ -34,6 +35,8 @@ const FINALITY_METRIC_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct BondManagerConfig {
     /// Addresses whose bonds can be claimed.
     pub claim_addresses: Vec<Address>,
+    /// Allowlisted factory game type IDs eligible for bond resolution and claiming.
+    pub allowed_game_types: Vec<u32>,
     /// L1 RPC endpoint used to read the delayed WETH contract.
     pub l1_rpc_url: url::Url,
     /// Number of recent factory games to scan.
@@ -47,6 +50,7 @@ pub struct BondManagerConfig {
 /// Scans recent dispute games and claims any bonds that are ready onchain.
 pub struct BondManager<C: Clock> {
     claim_addresses: HashSet<Address>,
+    allowed_game_types: HashSet<u32>,
     weth_delay: Option<Duration>,
     l1_rpc_url: url::Url,
     clock: C,
@@ -74,9 +78,11 @@ impl<C: Clock> BondManager<C> {
         clock: C,
     ) -> Self {
         let set: HashSet<Address> = config.claim_addresses.into_iter().collect();
+        let allowed_game_types: HashSet<u32> = config.allowed_game_types.into_iter().collect();
         info!(count = set.len(), "bond manager initialized with claim addresses");
         Self {
             claim_addresses: set,
+            allowed_game_types,
             weth_delay: None,
             l1_rpc_url: config.l1_rpc_url,
             clock,
@@ -175,6 +181,14 @@ impl<C: Clock> BondManager<C> {
                 return None;
             }
         };
+        if !self.allowed_game_types.contains(&game_at.game_type) {
+            debug!(
+                index = index,
+                game_type = game_at.game_type,
+                "skipping bond evaluation for unconfigured game type"
+            );
+            return None;
+        }
         let game_address = game_at.proxy;
 
         let (bond_recipient, zk_prover) = match futures::try_join!(
@@ -278,8 +292,8 @@ impl<C: Clock> BondManager<C> {
     ) -> bool {
         match action {
             BondAction::Resolve(game_address) => {
-                match self.try_resolve(game_address, submitter).await {
-                    Ok(confirmed_at) => {
+                match self.try_resolve(game_address, verifier_client, submitter).await {
+                    Ok(Some(confirmed_at)) => {
                         if self.metrics_enabled {
                             self.record_finality_metric(
                                 game_address,
@@ -289,6 +303,7 @@ impl<C: Clock> BondManager<C> {
                             .await;
                         }
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         warn!(game = %game_address, error = %e, "failed to advance bond claim");
                     }
@@ -317,8 +332,9 @@ impl<C: Clock> BondManager<C> {
     async fn try_resolve<T: TxManager>(
         &self,
         game_address: Address,
+        verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
-    ) -> Result<u64, ChallengeSubmitError> {
+    ) -> Result<Option<u64>, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
         info!(game = %game_address, "submitting resolve transaction");
         match submitter.send_bond_tx(game_address, game_address, calldata).await {
@@ -327,13 +343,74 @@ impl<C: Clock> BondManager<C> {
                 info!(game = %game_address, tx_hash = %tx_hash, "resolve transaction confirmed");
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
-                Ok(confirmed_at)
+                Ok(Some(confirmed_at))
+            }
+            Err(e) if Self::is_already_resolved_error(&e) => {
+                info!(game = %game_address, error = %e, "game already resolved onchain");
+                ChallengerMetrics::resolve_tx_outcome_total(
+                    ChallengerMetrics::STATUS_ALREADY_RESOLVED,
+                )
+                .increment(1);
+                Ok(None)
+            }
+            Err(e) if Self::is_reverted_error(&e) => {
+                if matches!(e, ChallengeSubmitError::TxReverted { .. })
+                    && verifier_client.resolved_at(game_address).await.ok().is_some_and(|ts| ts > 0)
+                {
+                    info!(
+                        game = %game_address,
+                        error = %e,
+                        "resolve transaction reverted because game is already resolved onchain"
+                    );
+                    ChallengerMetrics::resolve_tx_outcome_total(
+                        ChallengerMetrics::STATUS_ALREADY_RESOLVED,
+                    )
+                    .increment(1);
+                    return Ok(None);
+                }
+                ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_REVERTED)
+                    .increment(1);
+                Err(e)
             }
             Err(e) => {
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                     .increment(1);
                 Err(e)
             }
+        }
+    }
+
+    const fn is_reverted_error(error: &ChallengeSubmitError) -> bool {
+        matches!(
+            error,
+            ChallengeSubmitError::TxReverted { .. }
+                | ChallengeSubmitError::KnownRevert(_)
+                | ChallengeSubmitError::TxManager(TxManagerError::ExecutionReverted { .. })
+        )
+    }
+
+    fn is_already_resolved_error(error: &ChallengeSubmitError) -> bool {
+        let claim_already_resolved_selector = &keccak256(b"ClaimAlreadyResolved()")[..4];
+        let game_not_in_progress_selector = &keccak256(b"GameNotInProgress()")[..4];
+        let contains_already_resolved = |text: &str| {
+            text.contains("ClaimAlreadyResolved")
+                || text.contains("GameNotInProgress")
+                || text.contains(&hex::encode(claim_already_resolved_selector))
+                || text.contains(&hex::encode(game_not_in_progress_selector))
+        };
+        match error {
+            ChallengeSubmitError::TxManager(TxManagerError::ExecutionReverted { reason, data }) => {
+                if reason.as_deref().is_some_and(contains_already_resolved) {
+                    return true;
+                }
+                data.as_ref().is_some_and(|bytes| {
+                    bytes.starts_with(claim_already_resolved_selector)
+                        || bytes.starts_with(game_not_in_progress_selector)
+                        || describe_revert(bytes).contains("ClaimAlreadyResolved")
+                })
+            }
+            ChallengeSubmitError::TxManager(other) => contains_already_resolved(&other.to_string()),
+            _ => false,
         }
     }
 
@@ -445,6 +522,10 @@ impl<C: Clock> BondManager<C> {
                 info!(game = %game_address, tx_hash = %tx_hash, step, "claimCredit transaction confirmed");
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
+            }
+            Err(e) if Self::is_reverted_error(e) => {
+                ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_REVERTED)
+                    .increment(1)
             }
             Err(_) => {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
@@ -566,6 +647,7 @@ mod tests {
         BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
                 l1_rpc_url: rpc_url,
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -736,6 +818,7 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -862,6 +945,7 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -915,6 +999,7 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
                 l1_rpc_url: rpc_url,
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -967,6 +1052,7 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -1024,6 +1110,7 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
                 l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback: 1000,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -1058,5 +1145,146 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3);
         assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(3)));
+    }
+
+    #[tokio::test]
+    async fn scan_skips_unconfigured_game_types() {
+        let claim_addr = claim_addr();
+        let resolvable = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(addr(1), resolvable)])));
+        let factory =
+            Arc::new(MockDisputeGameFactory::new(vec![factory_game(0, 99), factory_game(1, 7)]));
+        let (submitter, tx_manager) =
+            bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![7],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(1_000),
+        );
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+
+        let calls = tx_manager.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].to, Some(addr(1)));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn resolve_and_claim_credit_record_reverted_already_resolved_and_error_metrics() {
+        let claim_addr = claim_addr();
+        let resolve_state = game_state(Address::repeat_byte(0xDD), claim_addr, 0, false);
+        let unlock_state = game_state(claim_addr, Address::repeat_byte(0xDD), 100, false);
+        let claim_already_resolved =
+            alloy_primitives::Bytes::from(keccak256(b"ClaimAlreadyResolved()")[..4].to_vec());
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), resolve_state.clone()),
+            (addr(1), resolve_state.clone()),
+            (addr(2), resolve_state.clone()),
+            (addr(3), resolve_state),
+            (addr(4), unlock_state.clone()),
+            (addr(5), unlock_state),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 0),
+            factory_game(1, 0),
+            factory_game(2, 0),
+            factory_game(3, 0),
+            factory_game(4, 0),
+            factory_game(5, 0),
+        ]));
+        let (submitter, _) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(false, B256::ZERO)),
+            Err(TxManagerError::ExecutionReverted {
+                reason: None,
+                data: Some(claim_already_resolved),
+            }),
+            Ok(MockTxManager::receipt_with_status(false, B256::repeat_byte(0x01))),
+            Err(TxManagerError::NonceTooLow),
+            Ok(MockTxManager::receipt_with_status(false, B256::repeat_byte(0x02))),
+            Err(TxManagerError::NonceTooLow),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                allowed_game_types: vec![0],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback: 1000,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(1_000),
+        );
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                // addr(0): mined revert while unresolved -> resolve reverted
+                mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                // addr(1): ClaimAlreadyResolved selector -> resolve already_resolved
+                mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                // addr(2): mined revert after racing another resolver -> resolve already_resolved
+                verifier.games.lock().unwrap().get_mut(&addr(2)).unwrap().resolved_at = 1_001;
+                mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                // addr(3): transport/nonce error -> resolve error
+                mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                // addr(4): mined revert on unlock -> claim_credit reverted
+                mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                // addr(5): transport/nonce error on unlock -> claim_credit error
+                mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let count = |metric: &str, status: &str| {
+            snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == metric
+                    && key.key().labels().any(|l| l.key() == "status" && l.value() == status)
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            })
+        };
+        assert_eq!(
+            count("base_challenger.resolve_tx_outcome_total", ChallengerMetrics::STATUS_REVERTED),
+            Some(1),
+        );
+        assert_eq!(
+            count(
+                "base_challenger.resolve_tx_outcome_total",
+                ChallengerMetrics::STATUS_ALREADY_RESOLVED,
+            ),
+            Some(2),
+        );
+        assert_eq!(
+            count("base_challenger.resolve_tx_outcome_total", ChallengerMetrics::STATUS_ERROR),
+            Some(1),
+        );
+        assert_eq!(
+            count(
+                "base_challenger.claim_credit_tx_outcome_total",
+                ChallengerMetrics::STATUS_REVERTED,
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            count("base_challenger.claim_credit_tx_outcome_total", ChallengerMetrics::STATUS_ERROR),
+            Some(1),
+        );
     }
 }

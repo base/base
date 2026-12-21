@@ -32,7 +32,7 @@
 //! Games that are not `IN_PROGRESS` or have been fully nullified (both
 //! provers zero) are skipped.
 
-use std::{num::NonZeroU64, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU64, sync::Arc};
 
 use alloy_primitives::{Address, B256};
 use base_proof_contracts::{
@@ -129,6 +129,7 @@ pub struct GameScanner {
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     verifier_client: Arc<dyn AggregateVerifierClient>,
     anchor_registry_client: Arc<dyn AnchorStateRegistryClient>,
+    allowed_game_types: HashSet<u32>,
     /// Cached `(anchor_game, factory_index)` for the current anchor game.
     anchor_index: Option<(Address, u64)>,
 }
@@ -151,8 +152,15 @@ impl GameScanner {
         factory_client: Arc<dyn DisputeGameFactoryClient>,
         verifier_client: Arc<dyn AggregateVerifierClient>,
         anchor_registry_client: Arc<dyn AnchorStateRegistryClient>,
+        allowed_game_types: impl IntoIterator<Item = u32>,
     ) -> Self {
-        Self { factory_client, verifier_client, anchor_registry_client, anchor_index: None }
+        Self {
+            factory_client,
+            verifier_client,
+            anchor_registry_client,
+            allowed_game_types: allowed_game_types.into_iter().collect(),
+            anchor_index: None,
+        }
     }
 
     /// Scans for candidate games that need validation.
@@ -355,6 +363,14 @@ impl GameScanner {
     /// Returns a candidate when the game is actionable, otherwise `None`.
     pub async fn evaluate_game(&self, index: u64) -> Result<Option<CandidateGame>> {
         let factory = self.factory_client.game_at_index(index).await?;
+        if !self.allowed_game_types.contains(&factory.game_type) {
+            debug!(
+                index = index,
+                game_type = factory.game_type,
+                "skipping game with unconfigured game type"
+            );
+            return Ok(None);
+        }
 
         let status = self.verifier_client.status(factory.proxy).await?;
         if status != GameStatus::InProgress {
@@ -567,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn test_scan_happy_path() {
         // Game 0: type 1, IN_PROGRESS, TEE only -> candidate (InvalidTeeProposal)
-        // Game 1: type 99, IN_PROGRESS, TEE only -> candidate (all types scanned)
+        // Game 1: type 99, IN_PROGRESS, TEE only -> skipped (not in allowed game types)
         // Game 2: type 1, status=1 (not in progress) -> skipped
         // Game 3: type 1, IN_PROGRESS, TEE + ZK (dual proof) -> candidate (InvalidDualProposal)
         // Game 4: type 1, IN_PROGRESS, TEE only -> candidate (InvalidTeeProposal)
@@ -593,32 +609,31 @@ mod tests {
             factory,
             Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
             mock_anchor_registry(Address::ZERO),
+            [1],
         );
 
         let candidates = scanner.scan().await.unwrap();
 
-        // start = max(0, 5-1000) = 0, so games 0..=4 scanned
-        // Game 0: TEE only -> candidate. Game 1: TEE only -> candidate.
+        // Game 0: type 1, TEE only -> candidate.
+        // Game 1: type 99 -> skipped without querying verifier.
         // Game 2: status != 0 -> skipped.
         // Game 3: dual proof (TEE+ZK, no challenge) -> candidate.
         // Game 4: TEE only -> candidate.
-        assert_eq!(candidates.len(), 4);
+        assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].index, 0);
         assert_eq!(candidates[0].factory.game_type, 1);
         assert_eq!(candidates[0].info.l2_block_number, 100);
-        assert_eq!(candidates[1].index, 1);
-        assert_eq!(candidates[1].factory.game_type, 99);
-        assert_eq!(candidates[1].info.l2_block_number, 150);
-        assert_eq!(candidates[2].index, 3);
-        assert_eq!(candidates[2].category, GameCategory::InvalidDualProposal);
-        assert_eq!(candidates[3].index, 4);
-        assert_eq!(candidates[3].factory.game_type, 1);
-        assert_eq!(candidates[3].info.l2_block_number, 400);
+        assert_eq!(candidates[1].index, 3);
+        assert_eq!(candidates[1].category, GameCategory::InvalidDualProposal);
+        assert_eq!(candidates[2].index, 4);
+        assert_eq!(candidates[2].factory.game_type, 1);
+        assert_eq!(candidates[2].info.l2_block_number, 400);
+        assert_eq!(verifier.status_read_count(addr(1)), 0);
         // Existing games resolve through their own proxies, not the factory's current
         // implementation.
         let mut reads = verifier.intermediate_block_interval_reads.lock().unwrap().clone();
         reads.sort();
-        assert_eq!(reads, [addr(0), addr(1), addr(3), addr(4)]);
+        assert_eq!(reads, [addr(0), addr(3), addr(4)]);
     }
 
     /// Dual-proof games (TEE + ZK, no challenge) are now candidates.
@@ -642,7 +657,8 @@ mod tests {
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -661,7 +677,8 @@ mod tests {
         let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
         let verifier = Arc::new(MockAggregateVerifier::new(HashMap::new()));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -684,7 +701,7 @@ mod tests {
         let factory = Arc::new(MockDisputeGameFactory::new(games));
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(addr(96)));
+        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(addr(96)), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -709,6 +726,7 @@ mod tests {
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             verifier,
             mock_anchor_registry(Address::ZERO),
+            [1],
         );
 
         let (found, had_errors) = scanner.find_game_index(addr(target_index), 0, game_count).await;
@@ -741,6 +759,7 @@ mod tests {
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             verifier,
             mock_anchor_registry(Address::ZERO),
+            [1],
         );
 
         let (found, had_errors) = scanner.find_game_index(target, 0, 4).await;
@@ -769,6 +788,7 @@ mod tests {
             factory,
             verifier,
             Arc::clone(&anchor_registry) as Arc<dyn AnchorStateRegistryClient>,
+            [1],
         );
 
         let initial = scanner.scan().await.unwrap();
@@ -798,7 +818,8 @@ mod tests {
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         // Index 0 -> candidate. Index 1 errors -> skipped. Index 2 -> candidate.
         let candidates = scanner.scan().await.unwrap();
@@ -831,7 +852,8 @@ mod tests {
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -853,7 +875,8 @@ mod tests {
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -876,7 +899,8 @@ mod tests {
         verifier_games.insert(addr(0), state);
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -903,7 +927,8 @@ mod tests {
         );
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -921,7 +946,8 @@ mod tests {
         verifier_games.insert(addr(0), mock_state(GameStatus::InProgress, Address::ZERO, 100));
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -944,7 +970,8 @@ mod tests {
             .insert(addr(0), mock_state_with_tee(GameStatus::InProgress, zk_addr, tee_addr, 100));
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -984,7 +1011,8 @@ mod tests {
 
         let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
 
-        let mut scanner = GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO));
+        let mut scanner =
+            GameScanner::new(factory, verifier, mock_anchor_registry(Address::ZERO), [1]);
 
         let candidates = scanner.scan().await.unwrap();
 
@@ -1025,6 +1053,7 @@ mod tests {
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
             mock_anchor_registry(Address::ZERO),
+            [1],
         );
 
         // First tick: all three games are post-anchor and discovered.
@@ -1078,6 +1107,7 @@ mod tests {
             factory,
             Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
             mock_anchor_registry(Address::ZERO),
+            [1],
         );
 
         let candidates = scanner.scan().await.unwrap();
@@ -1091,5 +1121,31 @@ mod tests {
             2,
             "fast-cadence game must not inherit the slow-cadence interval"
         );
+    }
+
+    /// Multiple allowlisted game types are scanned while unrelated game types are skipped
+    /// without querying the verifier contract.
+    #[tokio::test]
+    async fn test_scan_allows_multiple_game_types_and_skips_others() {
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            factory_game(0, 10),
+            factory_game(1, 20),
+            factory_game(2, 30),
+        ]));
+        let mut verifier_games = HashMap::new();
+        verifier_games.insert(addr(0), mock_state(GameStatus::InProgress, Address::ZERO, 100));
+        verifier_games.insert(addr(2), mock_state(GameStatus::InProgress, Address::ZERO, 300));
+        let verifier = Arc::new(MockAggregateVerifier::new(verifier_games));
+        let mut scanner = GameScanner::new(
+            factory,
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
+            mock_anchor_registry(Address::ZERO),
+            [10, 30],
+        );
+
+        let candidates = scanner.scan().await.unwrap();
+
+        assert_eq!(candidates.iter().map(|c| c.index).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(verifier.status_read_count(addr(1)), 0);
     }
 }

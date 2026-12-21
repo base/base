@@ -49,14 +49,14 @@ base_metrics::define_metrics! {
     proof_retries_total: counter,
 
     #[describe(
-        "Total number of dispute attempts dropped after exceeding the maximum retry count"
+        "Total number of times dispute proof retries were exhausted and entered backoff"
     )]
     proof_retries_exhausted_total: counter,
 
     #[describe("Total number of retryable prover session failures by reason")]
     #[label(
         name = "reason",
-        default = ["timeout", "malformed", "failed", "tee_validation_failed"]
+        default = ["timeout", "malformed", "failed", "tee_validation_failed", "zk_decode_failed"]
     )]
     proof_session_failures_total: counter,
 
@@ -68,6 +68,15 @@ base_metrics::define_metrics! {
          the game is ignored, so any increase needs an operator"
     )]
     zk_invalid_proof_total: counter,
+
+    #[describe(
+        "Total number of dispute games ignored after permanent onchain rejections by reason"
+    )]
+    #[label(
+        name = "reason",
+        default = ["invalid_proof", "invalid_parent_game", "l1_origin_too_old"]
+    )]
+    dispute_game_ignored_total: counter,
 
     #[describe("Number of games ignored after terminal proof-submission reverts")]
     ignored_games: gauge,
@@ -183,6 +192,18 @@ impl ChallengerMetrics {
     /// (e.g. signature or root mismatch) and is being retried via the ZK
     /// fallback path.
     pub const PROOF_FAILURE_TEE_VALIDATION: &str = "tee_validation_failed";
+
+    /// Label value for a ZK proof whose response failed local receipt decoding.
+    pub const PROOF_FAILURE_ZK_DECODE: &str = "zk_decode_failed";
+
+    /// Label value for a game ignored after an onchain `InvalidProof` revert.
+    pub const IGNORE_REASON_INVALID_PROOF: &str = "invalid_proof";
+
+    /// Label value for a game ignored after an onchain `InvalidParentGame` revert.
+    pub const IGNORE_REASON_INVALID_PARENT_GAME: &str = "invalid_parent_game";
+
+    /// Label value for a game ignored after an onchain `L1OriginTooOld` revert.
+    pub const IGNORE_REASON_L1_ORIGIN_TOO_OLD: &str = "l1_origin_too_old";
 }
 
 #[cfg(all(test, feature = "metrics"))]
