@@ -31,5 +31,6 @@ mod runtime;
 #[cfg(target_os = "linux")]
 pub use runtime::NitroEnclave;
 pub use runtime::{
-    ACCEPT_ERROR_BACKOFF, ConnectionAcceptor, MAX_CONCURRENT_CONNECTIONS, PeerAddr, VSOCK_PORT,
+    ACCEPT_ERROR_BACKOFF, ConnectionAcceptor, MAX_CONCURRENT_CONNECTIONS,
+    MAX_CONSECUTIVE_ACCEPT_ERRORS, PeerAddr, VSOCK_PORT,
 };

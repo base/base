@@ -25,6 +25,10 @@ pub const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 /// Backoff delay after a transient `accept()` error before retrying.
 pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
+/// Maximum consecutive transient `accept()` errors before exiting so host supervision can restart
+/// a wedged enclave (e.g., on an unrecoverable file-descriptor leak).
+pub const MAX_CONSECUTIVE_ACCEPT_ERRORS: usize = 60;
+
 /// Peer address for an accepted enclave connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerAddr {
@@ -40,28 +44,40 @@ pub struct ConnectionAcceptor {
     handler: EnclaveHandler,
     max_connections: usize,
     accept_error_backoff: Duration,
+    max_consecutive_accept_errors: usize,
 }
 
 impl ConnectionAcceptor {
     /// Create an acceptor with the default connection limit and error backoff.
     #[must_use]
     pub const fn new(handler: EnclaveHandler) -> Self {
-        Self::with_limits(handler, MAX_CONCURRENT_CONNECTIONS, ACCEPT_ERROR_BACKOFF)
+        Self::with_limits(
+            handler,
+            MAX_CONCURRENT_CONNECTIONS,
+            ACCEPT_ERROR_BACKOFF,
+            MAX_CONSECUTIVE_ACCEPT_ERRORS,
+        )
     }
 
-    /// Create an acceptor with explicit concurrency limit and accept-error backoff.
+    /// Create an acceptor with explicit concurrency limit, accept-error backoff, and consecutive
+    /// transient error limit.
     ///
     /// # Panics
     ///
-    /// Panics if `max_connections` is zero.
+    /// Panics if `max_connections` or `max_consecutive_accept_errors` is zero.
     #[must_use]
     pub const fn with_limits(
         handler: EnclaveHandler,
         max_connections: usize,
         accept_error_backoff: Duration,
+        max_consecutive_accept_errors: usize,
     ) -> Self {
         assert!(max_connections > 0, "max_connections must be at least 1");
-        Self { handler, max_connections, accept_error_backoff }
+        assert!(
+            max_consecutive_accept_errors > 0,
+            "max_consecutive_accept_errors must be at least 1"
+        );
+        Self { handler, max_connections, accept_error_backoff, max_consecutive_accept_errors }
     }
 
     /// Returns true if an `accept()` error is transient and worth retrying after backoff.
@@ -112,6 +128,7 @@ impl ConnectionAcceptor {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let semaphore = Arc::new(Semaphore::new(self.max_connections));
+        let mut consecutive_transient_errors = 0usize;
 
         loop {
             let Ok(permit) = Arc::clone(&semaphore).acquire_owned().await else {
@@ -124,6 +141,7 @@ impl ConnectionAcceptor {
 
             match accepted {
                 Ok((stream, peer)) => {
+                    consecutive_transient_errors = 0;
                     debug!(cid = peer.cid, port = peer.port, "accepted connection");
                     let handler = self.handler.clone();
                     tokio::spawn(async move {
@@ -140,7 +158,20 @@ impl ConnectionAcceptor {
                 }
                 Err(e) if Self::is_transient_accept_error(&e) => {
                     drop(permit);
-                    warn!(error = %e, "transient accept error; backing off");
+                    consecutive_transient_errors += 1;
+                    if consecutive_transient_errors >= self.max_consecutive_accept_errors {
+                        warn!(
+                            error = %e,
+                            consecutive_errors = consecutive_transient_errors,
+                            "consecutive transient accept errors exceeded limit; exiting"
+                        );
+                        return Err(e);
+                    }
+                    warn!(
+                        error = %e,
+                        consecutive_errors = consecutive_transient_errors,
+                        "transient accept error; backing off"
+                    );
                     tokio::time::sleep(self.accept_error_backoff).await;
                 }
                 Err(e) => return Err(e),
@@ -212,7 +243,7 @@ mod tests {
             Ok((enclave, PeerAddr { cid: 3, port: 1001 })),
         ]);
 
-        let acceptor = ConnectionAcceptor::with_limits(handler, 4, Duration::from_millis(5));
+        let acceptor = ConnectionAcceptor::with_limits(handler, 4, Duration::from_millis(5), 3);
         let loop_task =
             tokio::spawn(
                 async move { acceptor.run(|| std::future::ready(events.pop_front())).await },
@@ -232,9 +263,23 @@ mod tests {
         let mut events: VecDeque<io::Result<(DuplexStream, PeerAddr)>> =
             VecDeque::from([Err(io::Error::new(io::ErrorKind::InvalidInput, "bad listener fd"))]);
 
-        let acceptor = ConnectionAcceptor::with_limits(handler, 4, Duration::from_millis(5));
+        let acceptor = ConnectionAcceptor::with_limits(handler, 4, Duration::from_millis(5), 3);
         let err = acceptor.run(|| std::future::ready(events.pop_front())).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn consecutive_transient_accept_errors_exit_after_limit() {
+        let handler = EnclaveHandler::new(Arc::new(Server::new_local().unwrap()));
+        let mut events: VecDeque<io::Result<(DuplexStream, PeerAddr)>> = VecDeque::from([
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "burst 1")),
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "burst 2")),
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "burst 3")),
+        ]);
+
+        let acceptor = ConnectionAcceptor::with_limits(handler, 4, Duration::from_millis(1), 3);
+        let err = acceptor.run(|| std::future::ready(events.pop_front())).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[tokio::test]
@@ -253,7 +298,7 @@ mod tests {
             (enclave3, PeerAddr { cid: 3, port: 3 }),
         ]);
 
-        let acceptor = ConnectionAcceptor::with_limits(handler, 2, Duration::from_millis(5));
+        let acceptor = ConnectionAcceptor::with_limits(handler, 2, Duration::from_millis(5), 3);
         let loop_task = tokio::spawn(async move {
             acceptor
                 .run(|| {
