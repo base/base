@@ -1199,6 +1199,26 @@ where
         .is_ok()
     }
 
+    /// Returns whether `validated` is a remembered validity hash whose sender
+    /// signature covers its current predicates.
+    ///
+    /// Validity admissions call this before they take `protocol_fee_update_lock`
+    /// and `protocol_admission_lock`: it hashes the predicates and recovers the
+    /// signer, and neither fee maintenance nor other admissions may wait on that
+    /// work. Hashes the guard does not remember skip the recovery. A hash first
+    /// remembered after this check is refused under the admission lock, and its
+    /// retry is verified here.
+    fn verified_validity_resubmission(&self, validated: &TransactionValidationOutcome<T>) -> bool {
+        self.validity_readmission_non_empty.load(Ordering::Acquire)
+            && validated.as_valid_transaction().is_some_and(|transaction| {
+                let hash = *transaction.transaction().hash();
+                // Bind the lookup so the guard's read lock is released before
+                // the signer is recovered.
+                let remembered = self.validity_readmission.read().contains(&hash);
+                remembered && Self::has_verified_validity_signature(transaction.transaction(), hash)
+            })
+    }
+
     fn validity_horizon(
         &self,
         transaction: &Arc<ValidPoolTransaction<T>>,
@@ -1869,15 +1889,18 @@ where
         };
         let validated = self.validator().validate_transaction(origin, transaction).await;
         if store != PoolStore::Validity {
-            return self
-                .add_validated_lane_transaction_guarded(store, validated, origin, snapshot, None);
+            return self.add_validated_lane_transaction_guarded(
+                store, validated, origin, snapshot, false, None,
+            );
         }
+        let validity_signature_verified = self.verified_validity_resubmission(&validated);
         let fee_guard = self.lock_protocol_fee_update().await;
         let result = self.add_validated_lane_transaction_guarded(
             store,
             validated,
             origin,
             snapshot,
+            validity_signature_verified,
             Some(fee_guard),
         );
         self.protocol_fee_update_released.notify_waiters();
@@ -2059,10 +2082,18 @@ where
         // Validity admissions take the fee lock before the admission lock, so
         // waiting for reth's fee update never stalls other admissions. Sidecar
         // admissions do not read the protocol fee snapshot and skip it.
+        let validity_signature_verified =
+            store == PoolStore::Validity && self.verified_validity_resubmission(&validated);
         let fee_guard =
             (store == PoolStore::Validity).then(|| self.protocol_fee_update_lock.lock());
-        let result = self
-            .add_validated_lane_transaction_guarded(store, validated, origin, snapshot, fee_guard);
+        let result = self.add_validated_lane_transaction_guarded(
+            store,
+            validated,
+            origin,
+            snapshot,
+            validity_signature_verified,
+            fee_guard,
+        );
         if store == PoolStore::Validity {
             self.protocol_fee_update_released.notify_waiters();
         }
@@ -2071,12 +2102,17 @@ where
 
     /// Inserts a validated lane transaction while the caller holds the fee lock
     /// for validity admissions.
+    ///
+    /// `validity_signature_verified` is the caller's
+    /// [`Self::verified_validity_resubmission`] result, computed before the fee
+    /// lock was taken.
     fn add_validated_lane_transaction_guarded(
         &self,
         store: PoolStore,
         validated: TransactionValidationOutcome<T>,
         origin: TransactionOrigin,
         snapshot: ValidationSnapshot,
+        validity_signature_verified: bool,
         fee_guard: Option<MutexGuard<'_, ()>>,
     ) -> PoolResult<AddedTransactionOutcome>
     where
@@ -2089,17 +2125,6 @@ where
         // a finite 2D-nonce-channel transaction has no time-based expiry, so
         // without this it would linger indefinitely.
         let block_expiry_bound = Self::validity_block_expiry_bound(&validated);
-        // Verify a remembered hash's sender signature before taking the global
-        // admission lock so a bogus signature cannot stall unrelated admissions.
-        // Other hashes skip the recovery. A hash first remembered after this
-        // check is refused below, and its retry is verified here.
-        let validity_signature_verified = store == PoolStore::Validity
-            && self.validity_readmission_non_empty.load(Ordering::Acquire)
-            && validated.as_valid_transaction().is_some_and(|transaction| {
-                let hash = *transaction.transaction().hash();
-                self.validity_readmission.read().contains(&hash)
-                    && Self::has_verified_validity_signature(transaction.transaction(), hash)
-            });
         let admission_guard = self.protocol_admission_lock.lock();
         if let Some(transaction) = validated.as_valid_transaction() {
             let hash = *transaction.transaction().hash();
