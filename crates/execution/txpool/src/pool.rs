@@ -1607,13 +1607,8 @@ where
         };
         let validated = self.validator().validate_transaction(origin, transaction).await;
         if store != PoolStore::Validity {
-            return self.add_validated_lane_transaction_guarded(
-                store,
-                validated,
-                origin,
-                snapshot,
-                None,
-            );
+            return self
+                .add_validated_lane_transaction_guarded(store, validated, origin, snapshot, None);
         }
         let fee_guard = self.lock_protocol_fee_update().await;
         let result = self.add_validated_lane_transaction_guarded(
@@ -1804,13 +1799,8 @@ where
         // admissions do not read the protocol fee snapshot and skip it.
         let fee_guard =
             (store == PoolStore::Validity).then(|| self.protocol_fee_update_lock.lock());
-        let result = self.add_validated_lane_transaction_guarded(
-            store,
-            validated,
-            origin,
-            snapshot,
-            fee_guard,
-        );
+        let result = self
+            .add_validated_lane_transaction_guarded(store, validated, origin, snapshot, fee_guard);
         if store == PoolStore::Validity {
             self.protocol_fee_update_released.notify_waiters();
         }
