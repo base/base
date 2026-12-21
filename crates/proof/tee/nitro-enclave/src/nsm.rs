@@ -128,13 +128,6 @@ impl NsmSession {
         Err(NsmError::Random("NSM not available".to_string()).into())
     }
 
-    /// Get `count` hardware random bytes from the NSM device.
-    pub fn get_random(&self, count: usize) -> Result<Vec<u8>> {
-        let mut result = vec![0u8; count];
-        self.fill_random(&mut result)?;
-        Ok(result)
-    }
-
     #[cfg(target_os = "linux")]
     fn request_random_chunk(fd: i32) -> Result<Vec<u8>> {
         match nsm_process_request(fd, Request::GetRandom) {
