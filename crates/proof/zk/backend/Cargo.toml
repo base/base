@@ -38,7 +38,7 @@ sp1-sdk = { workspace = true, features = ["network", "blocking", "profiling"] }
 backoff.workspace = true
 async-trait.workspace = true
 tokio-util.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 # error handling
 anyhow.workspace = true

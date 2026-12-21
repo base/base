@@ -5,10 +5,12 @@
 //! the stateless worker can later download the completed proof.
 
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use alloy_primitives::{B256, keccak256};
 use async_trait::async_trait;
 use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
@@ -29,6 +31,7 @@ use sp1_sdk::{
     HashableKey, ProofFromNetwork, SP1ProofWithPublicValues, SP1Stdin, SP1VerifyingKey,
     network::proto::types::ProofMode,
 };
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -101,8 +104,6 @@ impl std::fmt::Debug for ClusterZkProverConfig {
 /// Artifact storage backend for cluster proofs.
 #[derive(Clone)]
 pub enum ClusterArtifactStore {
-    /// Redis-backed storage.
-    Redis(sp1_cluster_artifact::redis::RedisArtifactClient),
     /// S3-backed storage.
     S3(sp1_cluster_artifact::s3::S3ArtifactClient),
 }
@@ -119,9 +120,9 @@ pub struct ClusterProofConfig {
     pub cluster_rpc: String,
     /// Artifact storage backend.
     pub artifact_store: ClusterArtifactStore,
-    /// The raw `ArtifactStoreConfig` used to construct per-call `ProofRequestConfig`.
+    /// The raw `ArtifactStoreConfig` describing the configured artifact store.
     pub artifact_store_config: sp1_cluster_utils::ArtifactStoreConfig,
-    /// Cached gRPC client for polling only. `create_request()` constructs its own internally.
+    /// Shared gRPC client used for cluster proof submission, polling, and cancellation.
     pub service_client: ClusterServiceClient,
 }
 
@@ -153,11 +154,70 @@ impl ClusterSessionId {
     }
 }
 
+/// Concurrent cache mapping ELF content hashes to uploaded cluster program artifact IDs.
+///
+/// Ensures each distinct ELF binary is uploaded to the cluster artifact store at most once per
+/// process, coalescing concurrent uploads for the same ELF and retrying after transient failures.
+#[derive(Clone, Debug, Default)]
+pub struct ElfArtifactCache {
+    entries: Arc<Mutex<HashMap<B256, Arc<OnceCell<String>>>>>,
+}
+
+impl ElfArtifactCache {
+    /// Create an empty ELF artifact cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the cached program artifact ID for `elf`, uploading it once on first use.
+    pub async fn get_or_upload<A>(
+        &self,
+        artifact_client: &A,
+        elf: &[u8],
+        stage: &str,
+    ) -> Result<String, ZkProverError>
+    where
+        A: sp1_prover_types::ArtifactClient,
+    {
+        let elf_hash = keccak256(elf);
+        let cell = {
+            let mut entries = self
+                .entries
+                .lock()
+                .map_err(|e| backend_error!("ELF artifact cache lock poisoned: {e}"))?;
+            Arc::clone(entries.entry(elf_hash).or_insert_with(|| Arc::new(OnceCell::new())))
+        };
+
+        let artifact_id = cell
+            .get_or_try_init(|| async {
+                let elf_id = artifact_client
+                    .create_artifact()
+                    .map_err(|e| backend_error!("failed to create {stage} ELF artifact: {e}"))?;
+                artifact_client
+                    .upload_with_type(&elf_id, ArtifactType::Program, elf.to_vec())
+                    .await
+                    .map_err(|e| backend_error!("failed to upload {stage} ELF: {e}"))?;
+                let artifact_id = elf_id.to_id();
+                info!(
+                    stage = stage,
+                    elf_hash = %elf_hash,
+                    program_artifact_id = %artifact_id,
+                    "uploaded and cached SP1 ELF artifact"
+                );
+                Ok(artifact_id)
+            })
+            .await?;
+
+        Ok(artifact_id.clone())
+    }
+}
+
 /// [`ZkProver`] backed by an SP1 prover cluster.
 #[derive(Clone)]
 pub struct ClusterZkProver {
     provider: OpSuccinctWitnessProvider,
     config: ClusterZkProverConfig,
+    elf_cache: ElfArtifactCache,
 }
 
 impl std::fmt::Debug for ClusterZkProver {
@@ -171,8 +231,8 @@ impl ClusterZkProver {
     pub const MAX_SUBMIT_ATTEMPTS: u64 = 8;
 
     /// Create a cluster prover with a witness provider and cluster config.
-    pub const fn new(provider: OpSuccinctWitnessProvider, config: ClusterZkProverConfig) -> Self {
-        Self { provider, config }
+    pub fn new(provider: OpSuccinctWitnessProvider, config: ClusterZkProverConfig) -> Self {
+        Self { provider, config, elf_cache: ElfArtifactCache::new() }
     }
 
     /// Builds an SP1 cluster backend.
@@ -232,8 +292,8 @@ impl ClusterZkProver {
         let Some(service_client) = SuccinctZkProverBuilder::complete_unless_cancelled(
             cancel,
             async {
-                // The upstream constructor consumes the endpoint string, and the proof config
-                // needs to retain it for request submission.
+                // The upstream constructor consumes the endpoint string; clone so the proof config
+                // retains the configured endpoint alongside the shared service client.
                 ClusterServiceClient::new(cluster_rpc.clone(), None).await.map_err(|error| {
                     SuccinctZkProverBuildError::boxed_operation(
                         "failed to create SP1 cluster client",
@@ -631,10 +691,6 @@ impl ClusterZkProver {
         proof_mode: ProofMode,
     ) -> Result<ClusterSessionId, ZkProverError> {
         match &self.config.cluster.artifact_store {
-            ClusterArtifactStore::Redis(client) => {
-                self.create_cluster_request_with_client(client.clone(), proof_id, stdin, proof_mode)
-                    .await
-            }
             ClusterArtifactStore::S3(client) => {
                 self.create_cluster_request_with_client(client.clone(), proof_id, stdin, proof_mode)
                     .await
@@ -675,13 +731,8 @@ impl ClusterZkProver {
             }
         };
 
-        let elf_id = artifact_client
-            .create_artifact()
-            .map_err(|e| backend_error!("failed to create {stage} ELF artifact: {e}"))?;
-        artifact_client
-            .upload_with_type(&elf_id, ArtifactType::Program, elf.to_vec())
-            .await
-            .map_err(|e| backend_error!("failed to upload {stage} ELF: {e}"))?;
+        let program_artifact_id =
+            self.elf_cache.get_or_upload(&artifact_client, elf, stage).await?;
 
         let stdin_id = artifact_client
             .create_artifact()
@@ -703,7 +754,7 @@ impl ClusterZkProver {
 
         let request = ProofRequestCreateRequest {
             proof_id: proof_id.clone(),
-            program_artifact_id: elf_id.to_id(),
+            program_artifact_id,
             stdin_artifact_id: stdin_id.to_id(),
             options_artifact_id: Some((proof_mode as i32).to_string()),
             proof_artifact_id: Some(proof_output_id.clone()),
@@ -800,9 +851,6 @@ impl ClusterZkProver {
     ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
         let proof_output_id = Artifact::from(session.proof_output_id.clone());
         let proof: ProofFromNetwork = match &self.config.cluster.artifact_store {
-            ClusterArtifactStore::Redis(client) => {
-                client.download_with_type(&proof_output_id, ArtifactType::Proof).await
-            }
             ClusterArtifactStore::S3(client) => {
                 client.download_with_type(&proof_output_id, ArtifactType::Proof).await
             }
@@ -810,6 +858,54 @@ impl ClusterZkProver {
         .map_err(|e| backend_error!("failed to download cluster proof artifact: {e}"))?;
 
         Ok(proof.into())
+    }
+
+    /// Map a fetched cluster proof request proto to the host [`ZkSessionState`].
+    pub fn session_state_from_request(
+        req: &ClusterProtoProofRequest,
+    ) -> Result<ZkSessionState, ZkProverError> {
+        let proof_status = Self::cluster_proof_status(req)?;
+        match proof_status {
+            ProofRequestStatus::Completed => Ok(ZkSessionState::Completed),
+            ProofRequestStatus::Failed => {
+                Ok(ZkSessionState::Failed(Self::format_cluster_failure(req)))
+            }
+            ProofRequestStatus::Cancelled => {
+                Ok(ZkSessionState::Failed("proof generation cancelled".to_owned()))
+            }
+            ProofRequestStatus::Pending => {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|e| backend_error!("invalid unix timestamp: {e}"))?
+                    .as_secs();
+                if req.deadline <= now {
+                    warn!(
+                        proof_id = %req.id,
+                        deadline = req.deadline,
+                        now = now,
+                        "cluster proof request deadline elapsed"
+                    );
+                    return Ok(ZkSessionState::Failed(format!(
+                        "cluster proof {} deadline elapsed before being picked up",
+                        req.id
+                    )));
+                }
+
+                Ok(ZkSessionState::Running)
+            }
+            ProofRequestStatus::Unspecified => {
+                error!(
+                    proof_id = %req.id,
+                    proof_status = %proof_status.as_str_name(),
+                    "unexpected cluster proof status"
+                );
+                Err(backend_error!(
+                    "unexpected cluster proof status for {}: {}",
+                    req.id,
+                    proof_status.as_str_name()
+                ))
+            }
+        }
     }
 }
 
@@ -832,48 +928,7 @@ impl ZkProver for ClusterZkProver {
             return Ok(ZkSessionState::NotFound);
         };
 
-        let proof_status = Self::cluster_proof_status(&req)?;
-        match proof_status {
-            ProofRequestStatus::Completed => Ok(ZkSessionState::Completed),
-            ProofRequestStatus::Failed => {
-                Ok(ZkSessionState::Failed(Self::format_cluster_failure(&req)))
-            }
-            ProofRequestStatus::Cancelled => {
-                Ok(ZkSessionState::Failed("proof generation cancelled".to_owned()))
-            }
-            ProofRequestStatus::Pending => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|e| backend_error!("invalid unix timestamp: {e}"))?
-                    .as_secs();
-                if req.deadline <= now {
-                    warn!(
-                        proof_id = %session.proof_id,
-                        deadline = req.deadline,
-                        now = now,
-                        "cluster proof request deadline elapsed"
-                    );
-                    return Ok(ZkSessionState::Failed(format!(
-                        "cluster proof {} deadline elapsed before being picked up",
-                        session.proof_id
-                    )));
-                }
-
-                Ok(ZkSessionState::Running)
-            }
-            ProofRequestStatus::Unspecified => {
-                error!(
-                    proof_id = %session.proof_id,
-                    proof_status = %proof_status.as_str_name(),
-                    "unexpected cluster proof status"
-                );
-                Err(backend_error!(
-                    "unexpected cluster proof status for {}: {}",
-                    session.proof_id,
-                    proof_status.as_str_name()
-                ))
-            }
-        }
+        Self::session_state_from_request(&req)
     }
 
     async fn cancel(&self, backend_session_id: &str) -> Result<(), ZkProverError> {
@@ -929,15 +984,115 @@ impl ZkProver for ClusterZkProver {
 
 #[cfg(test)]
 mod tests {
-    use super::ClusterZkProver;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use anyhow::anyhow;
+    use base_proof_zk_host::ZkSessionState;
+    use sp1_cluster_common::proto::{
+        ExecutionFailureCause, ExecutionResult, ExecutionStatus,
+        ProofRequest as ClusterProtoProofRequest, ProofRequestStatus,
+    };
+    use sp1_prover_types::{Artifact, ArtifactClient, ArtifactId, ArtifactType};
+    use tokio::sync::Notify;
+
+    use super::{ClusterSessionId, ClusterZkProver, ElfArtifactCache};
+
+    #[derive(Clone, Default)]
+    struct FakeArtifactClient {
+        uploads: Arc<AtomicUsize>,
+        next_id: Arc<AtomicUsize>,
+        fail_first: Arc<AtomicUsize>,
+        upload_started: Option<Arc<Notify>>,
+        release_upload: Option<Arc<Notify>>,
+    }
+
+    impl ArtifactClient for FakeArtifactClient {
+        async fn upload_raw(
+            &self,
+            _artifact: &impl ArtifactId,
+            _artifact_type: ArtifactType,
+            _data: Vec<u8>,
+        ) -> anyhow::Result<()> {
+            let attempt = self.uploads.fetch_add(1, Ordering::SeqCst);
+            if let Some(started) = &self.upload_started {
+                started.notify_waiters();
+            }
+            if let Some(release) = &self.release_upload {
+                release.notified().await;
+            }
+            if attempt < self.fail_first.load(Ordering::SeqCst) {
+                return Err(anyhow!("transient S3 upload error"));
+            }
+            Ok(())
+        }
+
+        async fn download_raw(
+            &self,
+            _artifact: &impl ArtifactId,
+            _artifact_type: ArtifactType,
+        ) -> anyhow::Result<Vec<u8>> {
+            unimplemented!("not used by ELF cache tests")
+        }
+
+        async fn exists(
+            &self,
+            _artifact: &impl ArtifactId,
+            _artifact_type: ArtifactType,
+        ) -> anyhow::Result<bool> {
+            unimplemented!("not used by ELF cache tests")
+        }
+
+        async fn delete(
+            &self,
+            _artifact: &impl ArtifactId,
+            _artifact_type: ArtifactType,
+        ) -> anyhow::Result<()> {
+            unimplemented!("not used by ELF cache tests")
+        }
+
+        async fn delete_batch(
+            &self,
+            _artifacts: &[impl ArtifactId],
+            _artifact_type: ArtifactType,
+        ) -> anyhow::Result<()> {
+            unimplemented!("not used by ELF cache tests")
+        }
+
+        fn create_artifact(&self) -> anyhow::Result<Artifact> {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            Ok(Artifact::from(format!("artifact-{id}")))
+        }
+    }
+
+    fn unix_now() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    fn proto_request(status: i32, deadline: u64) -> ClusterProtoProofRequest {
+        ClusterProtoProofRequest {
+            id: "prover_service_session-1".to_owned(),
+            proof_status: status,
+            deadline,
+            proof_artifact_id: Some("artifact-proof-1".to_owned()),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn proof_id_for_attempt_uses_retry_suffix_after_first_attempt() {
         let first = ClusterZkProver::proof_id_for_attempt("session-1", 0);
-        let retry = ClusterZkProver::proof_id_for_attempt("session-1", 2);
+        let retry_one = ClusterZkProver::proof_id_for_attempt("session-1", 1);
+        let retry_two = ClusterZkProver::proof_id_for_attempt("session-1", 2);
 
         assert_eq!(first, "prover_service_session-1");
-        assert_eq!(retry, "prover_service_session-1_retry_2");
+        assert_eq!(retry_one, "prover_service_session-1_retry_1");
+        assert_eq!(retry_two, "prover_service_session-1_retry_2");
     }
 
     #[test]
@@ -947,5 +1102,273 @@ mod tests {
 
         assert_eq!(first, "prover_service_session-1_aggregation");
         assert_eq!(retry, "prover_service_session-1_aggregation_retry_2");
+    }
+
+    #[test]
+    fn cluster_session_id_round_trips_and_rejects_invalid_json() {
+        let id = ClusterSessionId {
+            proof_id: "prover_service_session-1".to_owned(),
+            proof_output_id: "artifact-42".to_owned(),
+        };
+
+        let encoded = id.to_backend_session_id().unwrap();
+        assert_eq!(ClusterSessionId::parse(&encoded).unwrap(), id);
+        assert!(ClusterSessionId::parse("not-json").is_err());
+    }
+
+    #[test]
+    fn is_missing_cluster_request_status_classifies_grpc_codes() {
+        assert!(ClusterZkProver::is_missing_cluster_request_status(
+            i32::from(tonic::Code::NotFound),
+            "proof not found"
+        ));
+        assert!(ClusterZkProver::is_missing_cluster_request_status(
+            i32::from(tonic::Code::Internal),
+            "Failed to get proof request: no rows returned by a query that expected to return at least one row"
+        ));
+        assert!(!ClusterZkProver::is_missing_cluster_request_status(
+            i32::from(tonic::Code::Internal),
+            "Failed to get proof request: database connection reset"
+        ));
+        assert!(!ClusterZkProver::is_missing_cluster_request_status(
+            i32::from(tonic::Code::Internal),
+            "no rows returned"
+        ));
+        assert!(!ClusterZkProver::is_missing_cluster_request_status(
+            i32::from(tonic::Code::Unavailable),
+            "Failed to get proof request: no rows returned"
+        ));
+    }
+
+    #[test]
+    fn cluster_proof_status_rejects_unknown_discriminants() {
+        assert_eq!(
+            ClusterZkProver::cluster_proof_status(&proto_request(
+                ProofRequestStatus::Completed as i32,
+                0
+            ))
+            .unwrap(),
+            ProofRequestStatus::Completed
+        );
+        assert!(ClusterZkProver::cluster_proof_status(&proto_request(999, 0)).is_err());
+    }
+
+    #[test]
+    fn validate_existing_cluster_request_handles_all_statuses() {
+        let future = unix_now() + 600;
+        let past = unix_now().saturating_sub(10);
+
+        assert_eq!(
+            ClusterZkProver::validate_existing_cluster_request(&proto_request(
+                ProofRequestStatus::Completed as i32,
+                past
+            ))
+            .unwrap(),
+            ProofRequestStatus::Completed
+        );
+        assert_eq!(
+            ClusterZkProver::validate_existing_cluster_request(&proto_request(
+                ProofRequestStatus::Pending as i32,
+                future
+            ))
+            .unwrap(),
+            ProofRequestStatus::Pending
+        );
+        assert!(
+            ClusterZkProver::validate_existing_cluster_request(&proto_request(
+                ProofRequestStatus::Pending as i32,
+                past
+            ))
+            .is_err()
+        );
+        assert!(
+            ClusterZkProver::validate_existing_cluster_request(&proto_request(
+                ProofRequestStatus::Failed as i32,
+                future
+            ))
+            .is_err()
+        );
+        assert!(
+            ClusterZkProver::validate_existing_cluster_request(&proto_request(
+                ProofRequestStatus::Cancelled as i32,
+                future
+            ))
+            .is_err()
+        );
+        assert!(
+            ClusterZkProver::validate_existing_cluster_request(&proto_request(
+                ProofRequestStatus::Unspecified as i32,
+                future
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn session_state_from_request_maps_cluster_statuses() {
+        let future = unix_now() + 600;
+        let past = unix_now().saturating_sub(10);
+
+        assert_eq!(
+            ClusterZkProver::session_state_from_request(&proto_request(
+                ProofRequestStatus::Completed as i32,
+                past
+            ))
+            .unwrap(),
+            ZkSessionState::Completed
+        );
+        assert_eq!(
+            ClusterZkProver::session_state_from_request(&proto_request(
+                ProofRequestStatus::Pending as i32,
+                future
+            ))
+            .unwrap(),
+            ZkSessionState::Running
+        );
+        assert!(matches!(
+            ClusterZkProver::session_state_from_request(&proto_request(
+                ProofRequestStatus::Pending as i32,
+                past
+            ))
+            .unwrap(),
+            ZkSessionState::Failed(msg) if msg.contains("deadline elapsed")
+        ));
+        assert_eq!(
+            ClusterZkProver::session_state_from_request(&proto_request(
+                ProofRequestStatus::Cancelled as i32,
+                future
+            ))
+            .unwrap(),
+            ZkSessionState::Failed("proof generation cancelled".to_owned())
+        );
+        assert!(matches!(
+            ClusterZkProver::session_state_from_request(&proto_request(
+                ProofRequestStatus::Failed as i32,
+                future
+            ))
+            .unwrap(),
+            ZkSessionState::Failed(msg) if msg.contains("proof generation failed")
+        ));
+        assert!(
+            ClusterZkProver::session_state_from_request(&proto_request(
+                ProofRequestStatus::Unspecified as i32,
+                future
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn session_id_from_request_requires_proof_artifact_id() {
+        let req = proto_request(ProofRequestStatus::Completed as i32, 0);
+        assert_eq!(
+            ClusterZkProver::session_id_from_request(&req).unwrap(),
+            ClusterSessionId {
+                proof_id: "prover_service_session-1".to_owned(),
+                proof_output_id: "artifact-proof-1".to_owned(),
+            }
+        );
+
+        let mut missing = req;
+        missing.proof_artifact_id = None;
+        assert!(ClusterZkProver::session_id_from_request(&missing).is_err());
+    }
+
+    #[test]
+    fn format_cluster_failure_includes_execution_and_metadata_fields() {
+        let minimal = proto_request(ProofRequestStatus::Failed as i32, 0);
+        assert_eq!(ClusterZkProver::format_cluster_failure(&minimal), "proof generation failed");
+
+        let mut detailed = minimal;
+        detailed.execution_result = Some(ExecutionResult {
+            status: ExecutionStatus::Unexecuted as i32,
+            failure_cause: ExecutionFailureCause::ExceededCycleLimit as i32,
+            cycles: 1_000,
+            gas: 2_500,
+            ..Default::default()
+        });
+        detailed.metadata = "worker-7".to_owned();
+        detailed.extra_data = Some("oom".to_owned());
+
+        let formatted = ClusterZkProver::format_cluster_failure(&detailed);
+        assert!(
+            formatted.contains(&format!(
+                "execution_status={}",
+                ExecutionStatus::Unexecuted.as_str_name()
+            )),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains(&format!(
+                "failure_cause={}",
+                ExecutionFailureCause::ExceededCycleLimit.as_str_name()
+            )),
+            "{formatted}"
+        );
+        assert!(formatted.contains("cycles=1000"), "{formatted}");
+        assert!(formatted.contains("gas=2500"), "{formatted}");
+        assert!(formatted.contains("metadata=worker-7"), "{formatted}");
+        assert!(formatted.contains("extra_data=oom"), "{formatted}");
+    }
+
+    #[tokio::test]
+    async fn elf_cache_reuses_uploaded_artifact_per_elf_hash() {
+        let cache = ElfArtifactCache::new();
+        let client = FakeArtifactClient::default();
+
+        let range_id_1 = cache.get_or_upload(&client, b"range-elf-bytes", "range").await.unwrap();
+        let range_id_2 =
+            cache.clone().get_or_upload(&client, b"range-elf-bytes", "range").await.unwrap();
+        let agg_id =
+            cache.get_or_upload(&client, b"aggregation-elf-bytes", "aggregation").await.unwrap();
+
+        assert_eq!(range_id_1, range_id_2);
+        assert_ne!(range_id_1, agg_id);
+        assert_eq!(client.uploads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn elf_cache_coalesces_concurrent_uploads_for_same_elf() {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let client = FakeArtifactClient {
+            upload_started: Some(Arc::clone(&started)),
+            release_upload: Some(Arc::clone(&release)),
+            ..Default::default()
+        };
+        let cache = ElfArtifactCache::new();
+
+        let c1 = cache.clone();
+        let cl1 = client.clone();
+        let t1 = tokio::spawn(async move { c1.get_or_upload(&cl1, b"shared-elf", "range").await });
+
+        started.notified().await;
+
+        let c2 = cache.clone();
+        let cl2 = client.clone();
+        let t2 = tokio::spawn(async move { c2.get_or_upload(&cl2, b"shared-elf", "range").await });
+
+        tokio::task::yield_now().await;
+        release.notify_waiters();
+
+        let id1 = t1.await.unwrap().unwrap();
+        let id2 = t2.await.unwrap().unwrap();
+        assert_eq!(id1, id2);
+        assert_eq!(client.uploads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn elf_cache_retries_after_transient_upload_failure() {
+        let client =
+            FakeArtifactClient { fail_first: Arc::new(AtomicUsize::new(1)), ..Default::default() };
+        let cache = ElfArtifactCache::new();
+
+        assert!(cache.get_or_upload(&client, b"flaky-elf", "range").await.is_err());
+
+        let id1 = cache.get_or_upload(&client, b"flaky-elf", "range").await.unwrap();
+        let id2 = cache.get_or_upload(&client, b"flaky-elf", "range").await.unwrap();
+
+        assert_eq!(id1, id2);
+        assert_eq!(client.uploads.load(Ordering::SeqCst), 2);
     }
 }
