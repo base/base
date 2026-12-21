@@ -2829,9 +2829,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let mut replay_ids = Vec::new();
         for hash in self.usage.sender_hashes.get(&sender).into_iter().flatten() {
             if let Some(transaction) = self.hashes.get(hash) {
-                if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
+                if transaction.transaction.is_base_tx_nonce_free() {
+                    // The replay id hashes the transaction, so it is computed
+                    // only for a candidate to re-rank.
                     if set(transaction, payable(transaction, U512::ZERO)) {
-                        replay_ids.push(replay_id);
+                        replay_ids.extend(transaction.transaction.base_tx_replay_id());
                     }
                 } else if let Some(nonce_key) = self.lane_key(&transaction.transaction) {
                     lanes.insert((sender, nonce_key));
