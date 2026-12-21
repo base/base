@@ -228,6 +228,8 @@ impl DatabaseConfig {
 mod tests {
     use std::{collections::HashMap, ffi::OsString};
 
+    use sqlx::ConnectOptions;
+
     use super::*;
 
     fn base_env() -> HashMap<&'static str, &'static str> {
@@ -244,6 +246,33 @@ mod tests {
         DatabaseConfig::from_env_lookup(|key| {
             env.get(key).map(|value| (*value).to_string()).ok_or(VarError::NotPresent)
         })
+    }
+
+    fn percent_decode(input: &str) -> String {
+        let mut bytes = Vec::with_capacity(input.len());
+        let mut raw = input.as_bytes().iter().copied();
+        while let Some(byte) = raw.next() {
+            if byte == b'%' {
+                let hi = raw.next().expect("percent-encoded sequence must have high hex nibble");
+                let lo = raw.next().expect("percent-encoded sequence must have low hex nibble");
+                let hex = [hi, lo];
+                let hex_str =
+                    std::str::from_utf8(&hex).expect("percent-encoded hex nibbles must be ASCII");
+                bytes.push(
+                    u8::from_str_radix(hex_str, 16)
+                        .expect("percent-encoded sequence must be valid hex"),
+                );
+            } else {
+                bytes.push(byte);
+            }
+        }
+        String::from_utf8(bytes).expect("decoded password must be valid UTF-8")
+    }
+
+    fn options_password(options: &PgConnectOptions) -> String {
+        let url = options.to_url_lossy();
+        let encoded = url.password().expect("connect options should carry password");
+        percent_decode(encoded)
     }
 
     #[test]
@@ -269,6 +298,7 @@ mod tests {
         assert_eq!(options.get_database(), Some("prover"));
         assert_eq!(options.get_username(), "prover_user");
         assert!(matches!(options.get_ssl_mode(), PgSslMode::Require));
+        assert_eq!(options_password(&options), special_password);
 
         let debug_output = format!("{config:?}");
         assert!(!debug_output.contains(special_password), "Debug output must not leak password");
@@ -337,6 +367,7 @@ mod tests {
         env.insert("POSTGRES_PASSWORD", padded_password);
         let config = from_map(&env).expect("space-padded password should be accepted");
         assert_eq!(config.password, padded_password);
+        assert_eq!(options_password(&config.connect_options()), padded_password);
 
         // Mounted secret files commonly carry a trailing newline that URL parsing used to strip.
         let secret_marker = "do-not-leak-password";
