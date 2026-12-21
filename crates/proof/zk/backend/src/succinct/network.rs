@@ -9,13 +9,14 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
+use base_proof_succinct_elfs::AGGREGATION_ELF;
 use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
     ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
     ZkProofResult, ZkVm,
 };
 use sp1_sdk::{
-    HashableKey, NetworkProver, ProveRequest, Prover, ProverClient, ProvingKey,
+    Elf, HashableKey, NetworkProver, ProveRequest, Prover, ProverClient, ProvingKey,
     SP1ProofWithPublicValues, SP1ProvingKey,
     network::{
         NetworkMode,
@@ -31,7 +32,7 @@ use tracing::{error, info};
 
 use crate::succinct::{
     OpSuccinctWitnessProvider, SuccinctRpcConfig, SuccinctZkProverBuildError,
-    SuccinctZkProverBuilder,
+    SuccinctZkProverBuilder, get_range_elf_embedded,
 };
 
 macro_rules! backend_error {
@@ -151,25 +152,28 @@ impl NetworkZkProver {
         } = config;
 
         info!(backend = "network", "using Succinct SP1 Network backend");
-        info!("computing range and aggregation proving keys");
-        let Some((range_pk, _range_vk, aggregation_pk, _aggregation_vk)) =
-            SuccinctZkProverBuilder::complete_unless_cancelled(
-                cancel,
-                async {
-                    super::utils::cluster_setup_keys().await.map_err(|error| {
-                        SuccinctZkProverBuildError::boxed_operation(
-                            "failed to compute proving keys",
-                            error.into_boxed_dyn_error(),
-                        )
-                    })
-                },
-                "proving_keys",
-            )
-            .await?
+        info!("computing range and aggregation verification keys");
+        let Some((range_vk, aggregation_vk)) = SuccinctZkProverBuilder::complete_unless_cancelled(
+            cancel,
+            async {
+                super::utils::cluster_setup_vkeys().await.map_err(|error| {
+                    SuccinctZkProverBuildError::boxed_operation(
+                        "failed to compute proof verification keys",
+                        error.into_boxed_dyn_error(),
+                    )
+                })
+            },
+            "proof_verification_keys",
+        )
+        .await?
         else {
             return Ok(None);
         };
-        info!("range and aggregation proving keys computed successfully");
+        // `NetworkProver::prove` takes `&SP1ProvingKey`, which is a `(SP1VerifyingKey, Elf)` pair.
+        // Constructing it from `LightProver` vkeys avoids initializing `CpuProver` at startup.
+        let range_pk = SP1ProvingKey::new(range_vk, Elf::Static(get_range_elf_embedded()));
+        let aggregation_pk = SP1ProvingKey::new(aggregation_vk, Elf::Static(AGGREGATION_ELF));
+        info!("range and aggregation verification keys computed successfully");
 
         let provider = match witness_provider {
             Some(provider) => provider,
