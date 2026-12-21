@@ -12227,12 +12227,12 @@ mod tests {
             assert_eq!(sorted(offered(&pool, &begin(&pool, 3))), sorted(parked));
         }
 
-        /// The wakes that start a build may use half of its validity budget. Here they wake one
-        /// batch, and by the time it is done more than the whole budget has passed. They stop
-        /// there and are charged their half and no more, so selection still offers validity
-        /// transactions, the woken batch among them. The transactions left dormant are woken
-        /// when the build seals, by the block's height or its writes, so the next build offers
-        /// them all. A build that wakes nothing charges nothing.
+        /// The wakes that start a build are charged at most half of its validity budget. Here
+        /// they wake one batch, and by the time it is done more than the whole budget has passed.
+        /// They stop there and are charged their half and no more, so selection still offers
+        /// validity transactions, the woken batch among them. The transactions left dormant are
+        /// woken when the build seals, by the block's height or its writes, so the next build
+        /// offers them all. A build that wakes nothing charges nothing.
         #[rstest]
         #[case::block_number(from_block_two(), TransitionState::default(), BundleState::default())]
         #[case::pre_selection_write(slot_is_one(), TransitionState::single(

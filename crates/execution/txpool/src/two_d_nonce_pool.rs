@@ -2501,9 +2501,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// owns the dormancy index until it seals or is abandoned. `None` while
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
-    /// writes and the block's height then wake what they may satisfy, within
-    /// `clock`'s build-start allowance. What they leave dormant is settled
-    /// when the build seals. Otherwise the index is discarded.
+    /// writes and the block's height then wake what they may satisfy, until
+    /// `clock`'s build-start allowance has passed. What they leave dormant is
+    /// settled when the build seals. Otherwise the index is discarded.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
@@ -2529,11 +2529,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// its `pre_selection` writes may satisfy, a batch at a time, and charges
     /// the time to `clock`.
     ///
-    /// The wakes may use `clock`'s build-start allowance. No batch starts
-    /// once that much time has passed, and no more than it is charged, so the
-    /// wakes cannot spend the clock before selection. The time they take
-    /// beyond it, collecting what to wake and finishing a batch, is not
-    /// charged. With no allowance nothing is woken or charged.
+    /// `clock`'s build-start allowance caps what the wakes are charged, not
+    /// how long they take. No batch starts once that much time has passed,
+    /// and no more than it is charged, so the wakes cannot spend the clock
+    /// before selection. The time they take beyond it, collecting what to
+    /// wake and finishing a batch, is not charged. With no allowance nothing
+    /// is woken or charged.
     fn wake_at_build_start(
         &mut self,
         block_number: u64,

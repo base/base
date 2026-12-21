@@ -127,9 +127,10 @@ where
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
     /// before it takes its snapshot. The build may spend `cutoff` on validity transactions; the
-    /// wakes that start it are the first charge on the returned build's clock, and they use and
-    /// are charged at most half of it. Returns `None` if the pool has no index or another build
-    /// owns it.
+    /// wakes that start it are the first charge on the returned build's clock, and they are
+    /// charged at most half of it. They can take longer than that half: what to wake is
+    /// collected before the first check of the limit, and a batch of 64 that has started
+    /// finishes. Returns `None` if the pool has no index or another build owns it.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
