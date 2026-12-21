@@ -2587,12 +2587,15 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.discard_dormancy();
         } else if !self.dormancy.is_empty() {
             let start = Instant::now();
+            let dormant = self.dormancy.len();
             let mut satisfied = self.dormancy.released_by(self.dormancy.height);
             satisfied.extend(self.dormancy.affected_by_bundle(written));
             for hash in satisfied {
                 self.wake(hash);
             }
             ValidityPoolMetrics::dormancy_settle_seconds().record(start.elapsed().as_secs_f64());
+            ValidityPoolMetrics::dormancy_settle_wakes()
+                .record((dormant - self.dormancy.len()) as f64);
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
