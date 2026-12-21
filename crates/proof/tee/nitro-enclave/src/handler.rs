@@ -9,7 +9,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     runtime::Handle,
     sync::Semaphore,
     time::timeout,
@@ -99,13 +99,27 @@ impl EnclaveHandler {
         let request: EnclaveRequest = timeout(REQUEST_READ_TIMEOUT, Frame::read(&mut stream))
             .await
             .map_err(|_| TransportError::Timeout)??;
-        let response = self.respond(request).await;
+        let response = self.respond(request, &mut stream).await?;
         Frame::write(&mut stream, &response).await
     }
 
-    async fn respond(&self, request: EnclaveRequest) -> EnclaveResponse {
+    async fn wait_for_peer_disconnect(stream: &mut (impl AsyncRead + Unpin)) {
+        let mut buf = [0u8; 1];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    async fn respond(
+        &self,
+        request: EnclaveRequest,
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> TransportResult<EnclaveResponse> {
         if let Err(failure) = request.validate() {
-            return EnclaveResponse::Failure(failure);
+            return Ok(EnclaveResponse::Failure(failure));
         }
 
         match request {
@@ -119,31 +133,38 @@ impl EnclaveHandler {
                 );
                 let Ok(permit) = Arc::clone(&self.prove_semaphore).try_acquire_owned() else {
                     drop(preimages);
-                    return EnclaveResponse::Failure(EnclaveFailure::Proof(
-                        "enclave busy: another proof is already in progress".into(),
-                    ));
+                    return Ok(EnclaveResponse::Failure(EnclaveFailure::Busy));
                 };
                 let server = Arc::clone(&self.server);
                 let handle = Handle::current();
                 let mut cancel = ProofCancellation::new();
                 let cancel_flag = cancel.flag();
-                let result = tokio::task::spawn_blocking(move || {
+                let prove_task = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     handle.block_on(server.prove_cancellable(preimages, cancel_flag))
-                })
-                .await;
+                });
+                let result = tokio::select! {
+                    result = prove_task => result,
+                    () = Self::wait_for_peer_disconnect(stream) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "peer disconnected while proving",
+                        )
+                        .into());
+                    }
+                };
                 cancel.disarm();
-                match result {
+                Ok(match result {
                     Ok(Ok(result)) => EnclaveResponse::Prove(Box::new(result)),
                     Ok(Err(e)) => EnclaveResponse::Failure(EnclaveFailure::Proof(e.to_string())),
                     Err(e) => EnclaveResponse::Failure(EnclaveFailure::Proof(format!(
                         "proof task failed: {e}"
                     ))),
-                }
+                })
             }
             EnclaveRequest::SignerPublicKey => {
                 info!("received signer public key request");
-                EnclaveResponse::SignerPublicKey(self.server.signer_public_key())
+                Ok(EnclaveResponse::SignerPublicKey(self.server.signer_public_key()))
             }
             EnclaveRequest::SignerAttestation { user_data, nonce } => {
                 info!(
@@ -154,19 +175,21 @@ impl EnclaveHandler {
                 // NSM calls are blocking FFI. `spawn_blocking` keeps them off the async
                 // executor on both multi-thread and current-thread runtimes.
                 let server = Arc::clone(&self.server);
-                match tokio::task::spawn_blocking(move || {
-                    server.signer_attestation(user_data, nonce)
-                })
-                .await
-                {
-                    Ok(Ok(doc)) => EnclaveResponse::SignerAttestation(doc),
-                    Ok(Err(e)) => {
-                        EnclaveResponse::Failure(EnclaveFailure::Attestation(e.to_string()))
-                    }
-                    Err(e) => EnclaveResponse::Failure(EnclaveFailure::Attestation(format!(
-                        "attestation task failed: {e}"
-                    ))),
-                }
+                Ok(
+                    match tokio::task::spawn_blocking(move || {
+                        server.signer_attestation(user_data, nonce)
+                    })
+                    .await
+                    {
+                        Ok(Ok(doc)) => EnclaveResponse::SignerAttestation(doc),
+                        Ok(Err(e)) => {
+                            EnclaveResponse::Failure(EnclaveFailure::Attestation(e.to_string()))
+                        }
+                        Err(e) => EnclaveResponse::Failure(EnclaveFailure::Attestation(format!(
+                            "attestation task failed: {e}"
+                        ))),
+                    },
+                )
             }
         }
     }
@@ -276,7 +299,7 @@ mod tests {
         let response: EnclaveResponse =
             timeout(Duration::from_secs(2), Frame::read(&mut host)).await.unwrap().unwrap();
         assert!(
-            matches!(response, EnclaveResponse::Failure(EnclaveFailure::Proof(ref msg)) if msg.contains("busy")),
+            matches!(response, EnclaveResponse::Failure(EnclaveFailure::Busy)),
             "expected busy rejection, got {response:?}"
         );
         serve.await.unwrap().unwrap();
@@ -286,7 +309,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn dropping_serve_cancels_blocking_prove_and_releases_permit_on_exit() {
+    async fn peer_disconnect_cancels_in_flight_blocking_prove() {
         let handler = EnclaveHandler::new(Arc::new(Server::new_local().unwrap()));
         let preimages = cpu_heavy_preimages(512, 32 * 1024);
 
@@ -304,10 +327,19 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
 
-        // Abort the async serve task; ProofCancellation signals the blocking thread to stop,
-        // and the permit is released only once the blocking thread actually exits.
-        prove_task.abort();
-        let _ = prove_task.await;
+        // Drop the peer side of the stream (simulating a vsock disconnect) without aborting
+        // `serve`. `serve` must detect EOF, return ConnectionReset, and signal cancellation.
+        drop(prove_host);
+
+        let err = timeout(Duration::from_secs(2), prove_task)
+            .await
+            .expect("serve must stop promptly on peer disconnect")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, TransportError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::ConnectionReset),
+            "expected ConnectionReset on peer disconnect, got {err:?}"
+        );
 
         let cancel_start = tokio::time::Instant::now();
         while handler.is_proving() {

@@ -421,7 +421,7 @@ mod tests {
 
         let err = client.prove(Vec::new()).await.unwrap_err();
         assert!(
-            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Proof(ref msg)) if msg.contains("busy")),
+            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)),
             "expected busy rejection, got {err:?}"
         );
 

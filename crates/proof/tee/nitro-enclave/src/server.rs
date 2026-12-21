@@ -352,4 +352,16 @@ mod tests {
             b256!("d14ddabfc0ad1dd737d6e5917cf271fd479bd539c9b3d85a602589c679a9983a"),
         );
     }
+
+    #[tokio::test]
+    async fn prove_cancellable_returns_cancelled_when_flag_is_set() {
+        let server = Server::new_local().unwrap();
+        let key = PreimageKey::new([0x11; 32], base_proof_preimage::PreimageKeyType::Keccak256);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let err = server
+            .prove_cancellable(vec![(key, b"invalid hash".to_vec())], cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NitroError::Cancelled), "expected Cancelled, got {err:?}");
+    }
 }

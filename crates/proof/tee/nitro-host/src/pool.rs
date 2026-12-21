@@ -4,22 +4,22 @@ use std::{fmt, sync::Arc};
 
 use base_proof_host::{ProverConfig, ProverError, ProverService};
 use base_proof_primitives::{ProofRequest, ProofResult};
-use base_proof_tee_nitro_enclave::EnclaveClient;
+use base_proof_tee_nitro_enclave::{EnclaveClient, EnclaveFailure, EnclaveLinkError};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
 use super::{
-    NitroBackend,
+    NitroBackend, NitroHostError,
     registration::{RegistrationChecker, RegistrationError},
 };
 
 /// Maximum number of concurrent proof requests per enclave.
 ///
-/// Proving is CPU- and memory-intensive. The enclave does not reject concurrent
-/// requests itself; it would serialize them under load, adding queueing latency
-/// and resource pressure. The pool enforces the limit host-side so callers can
-/// back off and retry instead of piling up.
+/// Proving is CPU- and memory-intensive. The host pool enforces the limit before
+/// sending witnesses so callers can back off and retry instead of uploading
+/// multi-GiB payloads to a busy enclave; enclave-side [`EnclaveFailure::Busy`]
+/// rejections also map to [`NitroEnclavePoolError::Busy`].
 pub const MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE: usize = 1;
 
 struct EnclaveService {
@@ -107,7 +107,16 @@ impl NitroEnclavePool {
         let l2_block = request.claimed_l2_block_number;
         let (enclave, _permit) = self.acquire_enclave(l2_block).await?;
 
-        enclave.service.prove_block(request).await.map_err(NitroEnclavePoolError::Prover)
+        enclave.service.prove_block(request).await.map_err(Self::map_prover_error)
+    }
+
+    fn map_prover_error(err: ProverError<NitroBackend>) -> NitroEnclavePoolError {
+        match err {
+            ProverError::Backend(NitroHostError::Link(EnclaveLinkError::Enclave(
+                EnclaveFailure::Busy,
+            ))) => NitroEnclavePoolError::Busy,
+            other => NitroEnclavePoolError::Prover(other),
+        }
     }
 
     async fn acquire_enclave(
@@ -389,5 +398,13 @@ mod tests {
                 first_mismatch_index: Some(0),
             }
         ));
+    }
+
+    #[test]
+    fn maps_enclave_busy_failure_to_pool_busy_error() {
+        let err = ProverError::<NitroBackend>::Backend(NitroHostError::Link(
+            EnclaveLinkError::Enclave(EnclaveFailure::Busy),
+        ));
+        assert!(NitroEnclavePool::map_prover_error(err).is_busy());
     }
 }
