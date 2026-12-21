@@ -16,7 +16,7 @@ use base_observability_events::{GlobalTransactionEventWriter, TransactionEventGa
 use base_shadow_indexer::{ShadowIndexerConfig, ShadowIndexerExtension};
 use base_txpool_rpc::{
     SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
-    TxPoolRpcExtension,
+    TxPoolRpcExtension, ValidityBalanceConfig,
 };
 
 type BuilderCli = Cli<Args>;
@@ -61,6 +61,7 @@ fn main() {
             .transpose()?;
 
         let builder_api_config = builder_args.builder_api_config();
+        let validity_balance = ValidityBalanceConfig::try_from(&builder_args.validity_balance)?;
         let shadow_indexer_config = ShadowIndexerConfig::try_from(&builder_args.shadow_indexer)?;
         let builder_config = builder_args.into_builder_config(Arc::clone(&metering_provider))?;
         let da_config = builder_config.da_config.clone();
@@ -81,6 +82,7 @@ fn main() {
             SendRawTransactionValidityConfig {
                 max_validity_predicates: builder_api_config.max_validity_predicates,
                 validity_signature_mode: builder_api_config.validity_signature_mode,
+                validity_balance,
                 ..Default::default()
             },
         );

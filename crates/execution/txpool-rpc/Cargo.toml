@@ -36,6 +36,7 @@ alloy-primitives = { workspace = true, features = ["serde"] }
 jsonrpsee.workspace = true
 
 # misc
+eyre.workspace = true
 serde.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["sync"] }
@@ -48,7 +49,6 @@ base-execution-chainspec.workspace = true
 base-execution-evm.workspace = true
 base-test-utils.workspace = true
 
-eyre.workspace = true
 rstest.workspace = true
 metrics.workspace = true
 httpmock.workspace = true

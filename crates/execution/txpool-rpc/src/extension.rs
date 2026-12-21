@@ -2,9 +2,11 @@
 
 use base_execution_rpc::SequencerClient;
 pub use base_execution_txpool::{
-    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
+    DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES, ValidityBalanceConfig,
+    ValidityBalanceMode, ValiditySignatureMode,
 };
 use base_node_runner::{BaseNodeExtension, BaseRpcContext, FromExtensionConfig, NodeHooks};
+use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_rpc_server_types::RethRpcModule;
 
 use crate::{
@@ -58,6 +60,8 @@ pub struct SendRawTransactionValidityConfig {
     /// Explain pool-full (`-32003`) rejections in the error (default: off). Enable it only on
     /// nodes that do not build blocks: writers of the validity pool wait for the explanation.
     pub pool_full_diagnosis: bool,
+    /// Minimum ETH/USDC balance gate policy at raw ingress (default: off).
+    pub validity_balance: ValidityBalanceConfig,
     /// Upstream sequencer RPC for query nodes that proxy rather than build transactions.
     pub sequencer_url: Option<String>,
     /// HTTP headers sent to the upstream sequencer, in `name=value` form.
@@ -71,6 +75,7 @@ impl Default for SendRawTransactionValidityConfig {
             max_validity_expiry_secs: DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
             validity_signature_mode: ValiditySignatureMode::Off,
             pool_full_diagnosis: false,
+            validity_balance: ValidityBalanceConfig::default(),
             sequencer_url: None,
             sequencer_headers: Vec::new(),
         }
@@ -87,6 +92,10 @@ impl BaseNodeExtension for SendRawTransactionValidityExtension {
     fn apply(self: Box<Self>, builder: NodeHooks) -> NodeHooks {
         let config = self.config;
         builder.add_rpc_module(move |ctx: &mut BaseRpcContext<'_>| {
+            config
+                .validity_balance
+                .validate_for_node(ctx.provider().chain_spec().chain().id())
+                .map_err(|msg| eyre::eyre!(msg))?;
             let transaction_sender = ctx.registry.eth_api().eth_api().tx_batch_sender().clone();
             let mut api = SendRawTransactionValidityApiImpl::with_validity_limits(
                 ctx.provider().clone(),
@@ -95,7 +104,8 @@ impl BaseNodeExtension for SendRawTransactionValidityExtension {
                 transaction_sender,
             )
             .with_validity_signature_mode(config.validity_signature_mode)
-            .with_pool_full_diagnosis(config.pool_full_diagnosis);
+            .with_pool_full_diagnosis(config.pool_full_diagnosis)
+            .with_validity_balance_config(config.validity_balance);
             if let Some(url) = &config.sequencer_url {
                 api = api.with_sequencer_client(SequencerClient::new_http_with_headers(
                     url,

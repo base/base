@@ -164,6 +164,22 @@ base_metrics::define_metrics! {
 }
 
 base_metrics::define_metrics! {
+    txpool.validity_balance,
+    struct = ValidityBalanceMetrics,
+    #[describe("Validity submissions that passed the minimum ETH/USDC balance check at ingress")]
+    #[label(name = "mode", default = ["shadow", "enforce"])]
+    #[label(name = "asset", default = ["eth", "usdc"])]
+    accepted: counter,
+    #[describe("Validity submissions that failed the minimum balance check at ingress")]
+    #[label(name = "mode", default = ["shadow", "enforce"])]
+    #[label(name = "reason", default = ["insufficient_balance"])]
+    rejected: counter,
+    #[describe("Validity balance checks that could not read local state; admitted in shadow mode")]
+    #[label(name = "mode", default = ["shadow", "enforce"])]
+    state_read_failed: counter,
+}
+
+base_metrics::define_metrics! {
     txpool.validator,
     struct = ValidatorMetrics,
     #[describe("End-to-end mempool validation wall time by transaction kind")]

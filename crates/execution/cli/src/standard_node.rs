@@ -2,6 +2,7 @@
 
 use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
+use alloy_primitives::U256;
 use base_builder_metering::{
     DEFAULT_METERING_STORE_MAX_CAPACITY, DEFAULT_METERING_STORE_TTL_SECS, MeteringStore,
     MeteringStoreExtension,
@@ -31,7 +32,7 @@ use base_tx_forwarding::{
 use base_txpool_rpc::{
     DEFAULT_MAX_VALIDITY_EXPIRY_SECS, DEFAULT_MAX_VALIDITY_PREDICATES,
     SendRawTransactionValidityConfig, SendRawTransactionValidityExtension, TxPoolRpcConfig,
-    TxPoolRpcExtension, ValiditySignatureMode,
+    TxPoolRpcExtension, ValidityBalanceConfig, ValidityBalanceMode, ValiditySignatureMode,
 };
 use base_txpool_tracing::{TxPoolExtension, TxpoolConfig};
 use base_upgrade_signal::{
@@ -43,6 +44,40 @@ use url::Url;
 use crate::upgrade_signal::{
     ExecutionUpgradeSignal, ExecutionUpgradeSignalConfig, ExecutionUpgradeSignalRuntimeExtension,
 };
+
+/// CLI arguments for the validity ingress minimum ETH/USDC balance gate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, clap::Args)]
+pub struct ValidityBalanceArgs {
+    /// Rollout mode for the validity minimum-balance gate (`off`, `shadow`, or `enforce`).
+    #[arg(
+        id = "validity_min_balance_mode",
+        long = "validity-min-balance-mode",
+        default_value_t = ValidityBalanceMode::Off
+    )]
+    pub mode: ValidityBalanceMode,
+
+    /// Minimum native ETH balance (in wei) required to satisfy the ETH branch.
+    #[arg(id = "validity_min_eth_wei", long = "validity-min-eth-wei")]
+    pub min_eth_wei: Option<U256>,
+
+    /// Minimum USDC balance (in 6-decimal base units, e.g. `5000000000` = 5,000 USDC).
+    #[arg(id = "validity_min_usdc_units", long = "validity-min-usdc-units")]
+    pub min_usdc_units: Option<U256>,
+}
+
+impl TryFrom<&ValidityBalanceArgs> for ValidityBalanceConfig {
+    type Error = eyre::Report;
+
+    fn try_from(args: &ValidityBalanceArgs) -> Result<Self, Self::Error> {
+        let config = Self {
+            mode: args.mode,
+            min_eth_wei: args.min_eth_wei,
+            min_usdc_units: args.min_usdc_units,
+        };
+        config.validate().map_err(|msg| eyre::eyre!("{msg}"))?;
+        Ok(config)
+    }
+}
 
 /// CLI arguments for metering RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Default, clap::Args)]
@@ -336,6 +371,10 @@ pub struct RpcStandardNodeArgs {
         default_value_t = DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
     )]
     pub validity_max_expiry_secs: u64,
+
+    /// Minimum ETH/USDC balance gate configuration for validity transaction ingress.
+    #[command(flatten)]
+    pub validity_balance: ValidityBalanceArgs,
 
     /// Serve `payer_getTerms` and `payer_sendTransaction`, forwarding them to the sequencer URL,
     /// which routes them to the payer.
@@ -760,6 +799,12 @@ impl StandardBaseRethNode {
         runner.install_ext::<MeteringExtension>(metering_config);
         runner.install_ext::<ShadowIndexerExtension>((&args.shadow_indexer).try_into()?);
         let tx_forwarding_config: TxForwardingConfig = (&args).into();
+        let validity_balance = ValidityBalanceConfig::try_from(&args.rpc.validity_balance)?;
+        if validity_balance.mode != ValidityBalanceMode::Off && !args.rpc.enable_tx_forwarding {
+            return Err(eyre::eyre!(
+                "validity balance gate requires --enable-tx-forwarding; plain and proxying query nodes do not enforce it"
+            ));
+        }
         // Query nodes proxy validity metadata to their sequencer; forwarders submit locally.
         if args.rpc.enable_tx_forwarding || args.rpc.rollup_args.sequencer.is_some() {
             runner.install_ext::<SendRawTransactionValidityExtension>(
@@ -770,6 +815,7 @@ impl StandardBaseRethNode {
                     // Forwarding nodes admit locally and do not build blocks, so they can afford
                     // to explain pool-full rejections; query nodes proxy to their sequencer.
                     pool_full_diagnosis: args.rpc.enable_tx_forwarding,
+                    validity_balance,
                     sequencer_url: args
                         .rpc
                         .rollup_args
@@ -975,6 +1021,7 @@ mod tests {
             validity_max_predicates: DEFAULT_MAX_VALIDITY_PREDICATES,
             validity_signature_mode: ValiditySignatureMode::Off,
             validity_max_expiry_secs: DEFAULT_MAX_VALIDITY_EXPIRY_SECS,
+            validity_balance: ValidityBalanceArgs::default(),
             builder_rpc_urls: Vec::new(),
             tx_forwarding_resend_after_ms: DEFAULT_RESEND_AFTER_MS,
             tx_forwarding_batch_size: DEFAULT_MAX_BATCH_SIZE,
@@ -1589,5 +1636,31 @@ mod tests {
 
         StandardBaseRethNode::runner(args)
             .expect("STATE_ and unknown schedule names must not fail opcode parse");
+    }
+
+    #[test]
+    fn validity_balance_args_parse_and_validate() {
+        let args = CommandParser::<RpcStandardNodeArgs>::parse_from([
+            "base-reth",
+            "--validity-min-balance-mode",
+            "enforce",
+            "--validity-min-eth-wei",
+            "3500000000000000000",
+            "--validity-min-usdc-units",
+            "5000000000",
+        ])
+        .args;
+        let config = ValidityBalanceConfig::try_from(&args.validity_balance).unwrap();
+        assert_eq!(config.mode, ValidityBalanceMode::Enforce);
+        assert_eq!(config.min_eth_wei, Some(U256::from(3_500_000_000_000_000_000u128)));
+        assert_eq!(config.min_usdc_units, Some(U256::from(5_000_000_000u64)));
+
+        let missing_threshold = CommandParser::<RpcStandardNodeArgs>::parse_from([
+            "base-reth",
+            "--validity-min-balance-mode",
+            "shadow",
+        ])
+        .args;
+        assert!(ValidityBalanceConfig::try_from(&missing_threshold.validity_balance).is_err());
     }
 }
