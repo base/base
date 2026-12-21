@@ -13,7 +13,7 @@ mod crypto;
 pub use crypto::{Ecdsa, Signing};
 
 mod nsm;
-pub use nsm::{NsmRng, NsmSession};
+pub use nsm::NsmSession;
 
 mod protocol;
 pub use protocol::{EnclaveFailure, EnclaveRequest, EnclaveResponse};
