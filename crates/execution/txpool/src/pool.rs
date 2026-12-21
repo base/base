@@ -1581,6 +1581,11 @@ where
                 if self.validity_readmission_non_empty.load(Ordering::Acquire)
                     && self.validity_readmission.read().contains(&hash)
                 {
+                    // A remembered hash the validity pool still holds is a
+                    // duplicate submission, not a resubmission.
+                    if validity.contains(&hash) {
+                        return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                    }
                     return Err(PoolError::other(
                         hash,
                         "validity transaction resubmission refused",
@@ -2144,11 +2149,19 @@ where
                 return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
             }
             if store == PoolStore::Validity
-                && self.validity_readmission_non_empty.load(Ordering::Acquire)
-                && self.validity_readmission.read().contains(&hash)
                 && !validity_signature_verified
+                && self.validity_readmission_non_empty.load(Ordering::Acquire)
             {
-                return Err(PoolError::other(hash, VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE));
+                // Lock order: validity pool before the readmission guard.
+                let validity = self.validity.pool.read();
+                if self.validity_readmission.read().contains(&hash) {
+                    // A remembered hash the validity pool still holds is a
+                    // duplicate submission, not a resubmission.
+                    if validity.contains(&hash) {
+                        return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                    }
+                    return Err(PoolError::other(hash, VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE));
+                }
             }
             if let Some(bound) = block_expiry_bound {
                 let canonical_head = self
@@ -15131,6 +15144,23 @@ mod tests {
     #[tokio::test]
     async fn reorg_flush_readmits_only_signed_resubmission() {
         assert_flush_readmits_only_signed_resubmission(InvalidationCause::Reorg).await;
+    }
+
+    #[tokio::test]
+    async fn pooled_remembered_validity_transaction_reports_already_imported() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        // A non-contiguous commit remembers the transaction while it stays pooled.
+        canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert!(pool.validity_readmission.read().contains(&hash));
+        assert_store(&pool, hash, PoolStore::Validity);
+
+        let error = add_err(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
+        let error = add_err(&pool, signed_1559_with_fees(&signer, 0, 1_000, 1_000)).await;
+        assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
+        assert_store(&pool, hash, PoolStore::Validity);
     }
 
     #[tokio::test]

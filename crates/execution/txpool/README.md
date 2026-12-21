@@ -234,6 +234,9 @@ the predicates it carries:
 - **No predicates.** The resubmission is refused with `validity transaction resubmission
   refused`.
 
+A transaction the validity pool still holds is not a resubmission. Sending it again reports that
+it is already imported, whether or not the pool also remembers its hash.
+
 `ValidityReadmissionGuard` holds the hashes in memory, in capped tiers; a full tier demotes or
 evicts its oldest entries. A hash is forgotten once its mined block is final, or once finality
 reaches the transaction's validity bound. Hashes remembered after a feed gap have no such time
