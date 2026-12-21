@@ -157,7 +157,7 @@ impl ProofRequestRepo {
                     SET status = $1,
                         error_message = COALESCE(error_message, $2),
                         completed_at = NOW()
-                    WHERE proof_request_id = $3 AND status IN ($4, $5)
+                    WHERE proof_request_id = $3 AND status IN ($4, $5, $6)
                     "#,
                 )
                 .bind(SessionStatus::Failed)
@@ -165,6 +165,7 @@ impl ProofRequestRepo {
                 .bind(existing_id)
                 .bind(SessionStatus::Submitting)
                 .bind(SessionStatus::Running)
+                .bind(SessionStatus::Completed)
                 .execute(&mut *tx)
                 .await?;
 
@@ -972,16 +973,54 @@ impl ProofRequestRepo {
         row.as_ref().map(ProofSession::from_row).transpose()
     }
 
+    /// Get the resumable (`SUBMITTING`, `RUNNING`, or `COMPLETED`) backend session for a public
+    /// proof `session_id` and `session_type`.
+    ///
+    /// Active rows take precedence over completed rows so an in-flight session is always resumed
+    /// first; a completed `STARK` session lets a reclaimed multi-stage job skip straight to SNARK
+    /// aggregation without re-polling a potentially purged STARK artifact.
+    pub async fn get_resumable_session(
+        &self,
+        session_id: &str,
+        session_type: SessionType,
+    ) -> Result<Option<ProofSession>> {
+        let session_id = canonical_session_id(session_id)
+            .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
+
+        let row = sqlx::query(
+            r#"
+            SELECT ps.id, ps.proof_request_id, ps.session_type, ps.backend_session_id,
+                   ps.status, ps.error_message, ps.metadata, ps.created_at, ps.completed_at
+            FROM proof_sessions ps
+            JOIN proof_requests pr ON pr.id = ps.proof_request_id
+            WHERE COALESCE(pr.session_id, pr.id::text) = $1
+              AND ps.session_type = $2
+              AND ps.status IN ('SUBMITTING', 'RUNNING', 'COMPLETED')
+            ORDER BY
+                CASE WHEN ps.status IN ('SUBMITTING', 'RUNNING') THEN 0 ELSE 1 END,
+                ps.id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(&session_id)
+        .bind(session_type)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(ProofSession::from_row).transpose()
+    }
+
     /// Record (insert or update) the backend session for a claimed worker job.
     ///
     /// Authorized via the worker fencing token like [`Self::heartbeat_proof_job`],
     /// then upserts the single active `(proof_request_id, session_type)` row
-    /// guarded by migration `009`'s partial unique index.
+    /// guarded by migration `009`'s partial unique index, or transitions an active
+    /// [`SessionType::Stark`] row to [`SessionStatus::Completed`].
     pub async fn record_worker_proof_session(
         &self,
         req: WorkerSessionUpsert,
     ) -> Result<RecordSessionOutcome> {
-        if req.status.is_terminal() {
+        if !req.allows_status() {
             return Ok(RecordSessionOutcome::TerminalSessionStatus);
         }
 
@@ -1085,7 +1124,8 @@ impl ProofRequestRepo {
                 UPDATE proof_sessions
                 SET backend_session_id = $1,
                     status = $2,
-                    error_message = $4
+                    error_message = $4,
+                    completed_at = CASE WHEN $2 = 'COMPLETED' THEN NOW() ELSE NULL END
                 WHERE id = $3
                   AND status IN ('SUBMITTING', 'RUNNING')
                 RETURNING id, proof_request_id, session_type, backend_session_id,
@@ -1104,6 +1144,8 @@ impl ProofRequestRepo {
                         .into(),
                 )
             })?
+        } else if req.status == SessionStatus::Completed {
+            return Ok(RecordSessionOutcome::NoActiveSession);
         } else {
             sqlx::query(
                 r#"

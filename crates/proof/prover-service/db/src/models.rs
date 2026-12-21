@@ -827,6 +827,22 @@ pub struct WorkerSessionUpsert {
     pub error_message: Option<String>,
 }
 
+impl WorkerSessionUpsert {
+    /// Returns whether the worker API permits recording this `(session_type, status)` pair.
+    ///
+    /// Active states (`SUBMITTING`, `RUNNING`) are allowed for any session type.
+    /// `COMPLETED` is allowed only for [`SessionType::Stark`] so multi-stage jobs can
+    /// persist range-proof completion before starting SNARK aggregation; SNARK completion
+    /// and `FAILED` terminalization remain owned by `submit_proof` and job failure paths.
+    pub const fn allows_status(&self) -> bool {
+        match (self.session_type, self.status) {
+            (_, SessionStatus::Submitting | SessionStatus::Running)
+            | (SessionType::Stark, SessionStatus::Completed) => true,
+            (SessionType::Snark, SessionStatus::Completed) | (_, SessionStatus::Failed) => false,
+        }
+    }
+}
+
 /// Outcome of attempting to record a backend session for a worker job.
 #[derive(Debug, Clone)]
 pub enum RecordSessionOutcome {
@@ -846,8 +862,10 @@ pub enum RecordSessionOutcome {
     Terminal,
     /// The job was cancelled by a requester.
     Cancelled,
-    /// The requested session status is terminal and must be coordinated with job completion.
+    /// The requested session status is disallowed for the worker API.
     TerminalSessionStatus,
+    /// A `Completed` transition had no active (`SUBMITTING` or `RUNNING`) session row.
+    NoActiveSession,
 }
 
 /// Result of checking a worker's fencing token against a claimed job's lock.
@@ -1191,6 +1209,29 @@ mod tests {
         let missing_expiry =
             ClaimAuth::classify(claimed(Some(lock), Some(worker), None), lock, worker, now);
         assert_eq!(missing_expiry, ClaimAuth::Expired);
+    }
+
+    #[test]
+    fn worker_session_upsert_allows_only_active_states_and_stark_completion() {
+        let upsert = |session_type, status| WorkerSessionUpsert {
+            session_id: Uuid::new_v4().to_string(),
+            lock_id: Uuid::new_v4(),
+            worker_id: "worker-1".to_owned(),
+            session_type,
+            backend_session_id: "backend-1".to_owned(),
+            status,
+            error_message: None,
+        };
+
+        assert!(upsert(SessionType::Stark, SessionStatus::Submitting).allows_status());
+        assert!(upsert(SessionType::Stark, SessionStatus::Running).allows_status());
+        assert!(upsert(SessionType::Stark, SessionStatus::Completed).allows_status());
+        assert!(!upsert(SessionType::Stark, SessionStatus::Failed).allows_status());
+
+        assert!(upsert(SessionType::Snark, SessionStatus::Submitting).allows_status());
+        assert!(upsert(SessionType::Snark, SessionStatus::Running).allows_status());
+        assert!(!upsert(SessionType::Snark, SessionStatus::Completed).allows_status());
+        assert!(!upsert(SessionType::Snark, SessionStatus::Failed).allows_status());
     }
 
     fn pg_encoded<T: for<'q> sqlx::Encode<'q, sqlx::Postgres>>(value: T) -> String {
