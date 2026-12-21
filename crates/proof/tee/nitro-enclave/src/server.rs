@@ -10,7 +10,6 @@ use base_proof::{BootInfo, IntermediateRootSampler};
 use base_proof_client::Prologue;
 use base_proof_preimage::PreimageKey;
 use base_proof_primitives::{PerChainConfig, ProofJournal, ProofResult, Proposal};
-use k256::elliptic_curve::zeroize::Zeroizing;
 use rand_08::rngs::OsRng;
 use tracing::info;
 
@@ -85,7 +84,7 @@ impl Server {
 
         let tee_image_hash = keccak256(&pcr0);
 
-        let signer_key = Self::generate_key_from_entropy(|buf| session.fill_random(buf))?;
+        let signer_key = Ecdsa::generate_from_entropy(|buf| session.fill_random(buf))?;
 
         Ok(Self { pcr0, signer_key, tee_image_hash })
     }
@@ -104,26 +103,6 @@ impl Server {
         };
 
         Ok(Self { pcr0: Vec::new(), signer_key, tee_image_hash: B256::ZERO })
-    }
-
-    /// Generate an ECDSA signing key strictly from the provided hardware entropy source.
-    ///
-    /// Uses rejection sampling for secp256k1 scalars and zeroizes the raw key buffer before
-    /// returning. Fails closed if the entropy source errors or fails to yield a valid scalar.
-    fn generate_key_from_entropy(
-        mut fill_32: impl FnMut(&mut [u8; 32]) -> Result<()>,
-    ) -> Result<PrivateKeySigner> {
-        const MAX_KEYGEN_ATTEMPTS: usize = 16;
-
-        let mut key_bytes = Zeroizing::new([0u8; 32]);
-        for _ in 0..MAX_KEYGEN_ATTEMPTS {
-            fill_32(&mut key_bytes)?;
-            if let Ok(key) = Ecdsa::from_bytes(key_bytes.as_slice()) {
-                return Ok(key);
-            }
-        }
-
-        Err(NsmError::Random("failed to derive valid secp256k1 key from NSM entropy".into()).into())
     }
 
     /// Check if the server is running in local mode.
@@ -360,41 +339,5 @@ mod tests {
             config_hash_for_chain(763360).unwrap(),
             b256!("d14ddabfc0ad1dd737d6e5917cf271fd479bd539c9b3d85a602589c679a9983a"),
         );
-    }
-
-    #[test]
-    fn generate_key_from_entropy_fails_closed_on_error() {
-        let err = Server::generate_key_from_entropy(|_| {
-            Err(NsmError::Random("hardware rng failed".into()).into())
-        })
-        .unwrap_err();
-        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
-    }
-
-    #[test]
-    fn generate_key_from_entropy_retries_invalid_scalar_and_succeeds() {
-        let mut attempt = 0usize;
-        let key = Server::generate_key_from_entropy(|buf| {
-            attempt += 1;
-            if attempt == 1 {
-                buf.fill(0);
-            } else {
-                buf.fill(0x11);
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(attempt, 2);
-        assert_eq!(Ecdsa::public_key_bytes(&key).len(), 65);
-    }
-
-    #[test]
-    fn generate_key_from_entropy_fails_after_max_attempts() {
-        let err = Server::generate_key_from_entropy(|buf| {
-            buf.fill(0);
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
     }
 }

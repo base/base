@@ -5,14 +5,10 @@ use aws_nitro_enclaves_nsm_api::api::{Request, Response};
 #[cfg(target_os = "linux")]
 use aws_nitro_enclaves_nsm_api::driver::{nsm_exit, nsm_init, nsm_process_request};
 #[cfg(any(target_os = "linux", test))]
-use k256::elliptic_curve::zeroize::Zeroize;
+use k256::elliptic_curve::zeroize::{Zeroize, Zeroizing};
 use tracing::debug;
 
 use crate::error::{NsmError, Result};
-
-// ---------------------------------------------------------------------------
-// NsmSession
-// ---------------------------------------------------------------------------
 
 /// A session with the Nitro Secure Module.
 ///
@@ -116,7 +112,9 @@ impl NsmSession {
 
     /// Fill `dest` with hardware random bytes from the NSM device.
     ///
-    /// Fails closed if NSM returns an error or an empty buffer, zeroizing `dest` on failure.
+    /// Fails closed if NSM returns an error or an empty buffer, zeroizing `dest` on failure and
+    /// zeroizing each decoded NSM chunk after copying. Note that `aws-nitro-enclaves-nsm-api`'s
+    /// internal `ioctl` stack buffer is outside this crate's control.
     #[cfg(target_os = "linux")]
     pub fn fill_random(&self, dest: &mut [u8]) -> Result<()> {
         Self::fill_random_from(dest, || Self::request_random_chunk(self.fd))
@@ -146,7 +144,7 @@ impl NsmSession {
     ) -> Result<()> {
         let mut filled = 0;
         while filled < dest.len() {
-            let mut random = match next_chunk() {
+            let random = Zeroizing::new(match next_chunk() {
                 Ok(chunk) if !chunk.is_empty() => chunk,
                 Ok(_) => {
                     dest.zeroize();
@@ -158,11 +156,10 @@ impl NsmSession {
                     dest.zeroize();
                     return Err(err);
                 }
-            };
+            });
             let remaining = dest.len() - filled;
             let to_copy = remaining.min(random.len());
             dest[filled..filled + to_copy].copy_from_slice(&random[..to_copy]);
-            random.zeroize();
             filled += to_copy;
         }
         Ok(())
@@ -175,6 +172,7 @@ impl Drop for NsmSession {
         nsm_exit(self.fd);
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
