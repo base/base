@@ -9781,6 +9781,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validity_pool_account_slots_bound_sequential_head_inserts() {
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_account_slots(2));
+        let signer = funded_signer(&client);
+        let channel = U256::from(3);
+        add(&pool, validity_base_tx(&signer, channel, 3, 1_000)).await;
+        add(&pool, validity_base_tx(&signer, U256::from(4), 3, 1_000)).await;
+        let now = INTEGRATION_POOL_NOW_MS;
+        for (nonce, expiry) in [(0, now + 5_000), (1, now + 3_000), (2, now + 1_000)] {
+            add(&pool, self_paid_eoa_base_tx(&signer, channel, nonce, expiry, 1_000)).await;
+        }
+
+        commit_block(&pool, 1, Vec::new(), Vec::new());
+        add(&pool, validity_base_tx(&signer, channel, 2, 1_000)).await;
+        commit_block(&pool, 2, Vec::new(), Vec::new());
+        let error = add_err(&pool, validity_base_tx(&signer, channel, 1, 1_000)).await;
+        assert!(
+            matches!(error, PoolErrorKind::SpammerExceededCapacity(address) if address == signer.address()),
+            "{error:?}"
+        );
+        assert_eq!(pool.validity_pool_occupancy().0, 3);
+    }
+
+    #[tokio::test]
+    async fn validity_pool_account_slots_allow_one_lane_head_per_sender() {
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_account_slots(2));
+        let signer = funded_signer(&client);
+        let (lane_a, lane_b) = (U256::from(3), U256::from(4));
+        add(&pool, validity_base_tx(&signer, lane_a, 1, 1_000)).await;
+        add(&pool, validity_base_tx(&signer, lane_b, 1, 1_000)).await;
+        let head_a = add(&pool, validity_base_tx(&signer, lane_a, 0, 1_000)).await;
+
+        let error = add_err(&pool, validity_base_tx(&signer, lane_b, 0, 1_000)).await;
+        assert!(
+            matches!(error, PoolErrorKind::SpammerExceededCapacity(address) if address == signer.address()),
+            "{error:?}"
+        );
+        commit_block(&pool, 1, Vec::new(), Vec::new());
+        assert_store(&pool, head_a, PoolStore::Validity);
+        let error = add_err(&pool, validity_base_tx(&signer, lane_b, 0, 1_001)).await;
+        assert!(
+            matches!(error, PoolErrorKind::SpammerExceededCapacity(address) if address == signer.address()),
+            "{error:?}"
+        );
+        assert_eq!(pool.validity_pool_occupancy().0, 3);
+    }
+
+    #[tokio::test]
+    async fn validity_pool_account_slots_count_cross_store_head_inserts() {
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_account_slots(2));
+        let signer = funded_signer(&client);
+        let (lane_a, lane_b) = (U256::from(3), U256::from(4));
+        let sidecar_b0 = add(&pool, self_paid_eoa_base_tx(&signer, lane_b, 0, 0, 1_000)).await;
+        add(&pool, validity_base_tx(&signer, lane_b, 1, 1_000)).await;
+        add(&pool, validity_base_tx(&signer, lane_a, 1, 1_000)).await;
+        add(&pool, validity_base_tx(&signer, lane_a, 0, 1_000)).await;
+
+        let error = add_err(&pool, validity_base_tx(&signer, lane_b, 0, 1_100)).await;
+        assert!(
+            matches!(error, PoolErrorKind::SpammerExceededCapacity(address) if address == signer.address()),
+            "{error:?}"
+        );
+        assert_store(&pool, sidecar_b0, PoolStore::Sidecar);
+        assert_eq!(pool.validity_pool_occupancy().0, 3);
+    }
+
+    #[tokio::test]
+    async fn validity_pool_account_slots_bound_repeated_cross_store_inserts() {
+        let (pool, client) = build_integration_pool();
+        let pool =
+            pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_account_slots(2));
+        let signer = funded_signer(&client);
+        let (lane_a, lane_b) = (U256::from(3), U256::from(4));
+        add(&pool, validity_base_tx(&signer, lane_a, 5, 1_000)).await;
+        add(&pool, validity_base_tx(&signer, lane_b, 5, 1_000)).await;
+        add(&pool, self_paid_eoa_base_tx(&signer, lane_a, 0, 0, 1_000)).await;
+        add(&pool, self_paid_eoa_base_tx(&signer, lane_a, 1, 0, 1_000)).await;
+        let inserted = add(&pool, validity_base_tx(&signer, lane_a, 1, 2_000)).await;
+        assert_store(&pool, inserted, PoolStore::Validity);
+        assert_eq!(pool.validity_pool_occupancy().0, 3);
+
+        let error = add_err(&pool, validity_base_tx(&signer, lane_a, 0, 2_000)).await;
+        assert!(
+            matches!(error, PoolErrorKind::SpammerExceededCapacity(address) if address == signer.address()),
+            "{error:?}"
+        );
+        assert_eq!(pool.validity_pool_occupancy().0, 3);
+    }
+
+    #[tokio::test]
     async fn validity_lanes_behind_an_unexecutable_sidecar_head_are_evicted_first() {
         let (pool, client) = build_integration_pool();
         let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(2));
