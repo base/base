@@ -96,9 +96,10 @@ impl<'a> CertChain<'a> {
                     "certificate {i}: self-issued certificate is only allowed at the trust anchor"
                 )));
             }
-
-            // Skip validation for trusted prefix certs.
+            // Skip validation for trusted prefix certs, but still enforce pathLenConstraint
+            // for any ancestor CA in the trusted prefix (RFC 5280 §4.2.1.9).
             if i < trusted_prefix_len {
+                Self::check_path_len_constraint(&parsed.cert, i, self.certs.len())?;
                 continue;
             }
 
@@ -112,7 +113,7 @@ impl<'a> CertChain<'a> {
             // Validate validity period.
             Self::check_validity(&parsed.cert, timestamp, i)?;
 
-            // Validate issuer/subject chain consistency and path length.
+            // Validate issuer/subject chain consistency.
             if i > 0 {
                 let parent_cert = &self.certs[i - 1].cert;
 
@@ -121,26 +122,10 @@ impl<'a> CertChain<'a> {
                         "certificate {i}: issuer does not match parent subject"
                     )));
                 }
-
-                // Check path length constraint from parent's basicConstraints.
-                let parent_bc = parent_cert.basic_constraints().map_err(|e| {
-                    VerifierError::CertificateVerification(format!(
-                        "certificate {}: parent basicConstraints parse: {e}",
-                        i - 1
-                    ))
-                })?;
-                if let Some(bc) = parent_bc {
-                    let remaining = self.certs.len() - 1 - i;
-                    if let Some(max) = bc.value.path_len_constraint
-                        && (remaining as u32) > max
-                    {
-                        return Err(VerifierError::CertificateVerification(format!(
-                            "certificate {i}: path length constraint violated \
-                             (max={max}, remaining intermediates={remaining})"
-                        )));
-                    }
-                }
             }
+
+            // Enforce pathLenConstraint for non-leaf CAs (RFC 5280 §4.2.1.9).
+            Self::check_path_len_constraint(&parsed.cert, i, self.certs.len())?;
 
             // Verify signature (parent signs child, root is self-signed).
             let parent = if i == 0 { &parsed.cert } else { &self.certs[i - 1].cert };
@@ -168,6 +153,15 @@ impl<'a> CertChain<'a> {
     /// - `basicConstraints`: `cA` must be `false` (or absent)
     /// - `keyUsage`: must include `digital_signature` if present
     fn validate_cert_content(cert: &X509Certificate<'_>, is_leaf: bool) -> Result<()> {
+        // RFC 5280 §4.1.1.2 / §4.1.2.3: outer signatureAlgorithm must match tbsCertificate.signature.
+        if cert.signature_algorithm != cert.tbs_certificate.signature {
+            return Err(VerifierError::CertificateVerification(format!(
+                "signatureAlgorithm ({}) does not match tbsCertificate.signature ({})",
+                cert.signature_algorithm.oid(),
+                cert.tbs_certificate.signature.oid(),
+            )));
+        }
+
         // Check algorithm is ECDSA-SHA384 over P384.
         let sig_oid = cert.signature_algorithm.oid();
         if *sig_oid != OID_SIG_ECDSA_WITH_SHA384 {
@@ -279,6 +273,34 @@ impl<'a> CertChain<'a> {
         Ok(())
     }
 
+    /// Enforces RFC 5280 §4.2.1.9 `pathLenConstraint` for an ancestor CA at `cert_index`.
+    fn check_path_len_constraint(
+        cert: &X509Certificate<'_>,
+        cert_index: usize,
+        chain_len: usize,
+    ) -> Result<()> {
+        if cert_index + 1 >= chain_len {
+            return Ok(());
+        }
+        let bc = cert.basic_constraints().map_err(|e| {
+            VerifierError::CertificateVerification(format!(
+                "certificate {cert_index}: basicConstraints parse: {e}"
+            ))
+        })?;
+        if let Some(bc) = bc {
+            let remaining_intermediates = chain_len - 2 - cert_index;
+            if let Some(max) = bc.value.path_len_constraint
+                && remaining_intermediates > max as usize
+            {
+                return Err(VerifierError::CertificateVerification(format!(
+                    "certificate {cert_index}: path length constraint violated \
+                     (max={max}, remaining intermediates={remaining_intermediates})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Verifies that `parent` signed the `child` certificate using P384/ECDSA-SHA384.
     fn verify_signature(
         parent: &X509Certificate<'_>,
@@ -314,6 +336,7 @@ impl<'a> CertChain<'a> {
 
 #[cfg(test)]
 mod tests {
+    use p384::ecdsa::{DerSignature, SigningKey, signature::Signer};
     use rstest::{fixture, rstest};
 
     use super::*;
@@ -576,5 +599,194 @@ mod tests {
         // Expiries must be identical regardless of trusted prefix length,
         // since notAfter is extracted unconditionally for all certs.
         assert_eq!(expiries_prefix4, expiries_all);
+    }
+
+    // ── Synthetic X.509 helpers for RFC 5280 edge-case tests ────────────
+
+    /// DER-encoded `AlgorithmIdentifier` for `ecdsa-with-SHA384` (OID 1.2.840.10045.4.3.3).
+    const ECDSA_SHA384_ALG_ID: [u8; 12] =
+        [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+
+    /// DER-encoded `AlgorithmIdentifier` for `ecdsa-with-SHA256` (OID 1.2.840.10045.4.3.2).
+    const ECDSA_SHA256_ALG_ID: [u8; 12] =
+        [0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+    /// DER-encoded `AlgorithmIdentifier` for EC public key on curve P-384 (`secp384r1`).
+    const EC_P384_PUBKEY_ALG_ID: [u8; 18] = [
+        0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81,
+        0x04, 0x00, 0x22,
+    ];
+
+    fn deterministic_p384_key(seed: u8) -> SigningKey {
+        let mut bytes = [0u8; 48];
+        bytes[0] = seed;
+        bytes[47] = seed;
+        SigningKey::from_slice(&bytes).unwrap()
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 4 + content.len());
+        out.push(tag);
+        if content.len() < 0x80 {
+            out.push(content.len() as u8);
+        } else if content.len() <= 0xff {
+            out.extend_from_slice(&[0x81, content.len() as u8]);
+        } else {
+            out.extend_from_slice(&[0x82, (content.len() >> 8) as u8, content.len() as u8]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn der_cn_name(cn: &str) -> Vec<u8> {
+        let mut attr = der_tlv(0x06, &[0x55, 0x04, 0x03]);
+        attr.extend_from_slice(&der_tlv(0x0c, cn.as_bytes()));
+        der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &attr)))
+    }
+
+    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+        let mut content = Vec::with_capacity(bytes.len() + 1);
+        content.push(0x00);
+        content.extend_from_slice(bytes);
+        der_tlv(0x03, &content)
+    }
+
+    fn der_extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+        let mut content = der_tlv(0x06, oid);
+        if critical {
+            content.extend_from_slice(&[0x01, 0x01, 0xff]);
+        }
+        content.extend_from_slice(&der_tlv(0x04, value));
+        der_tlv(0x30, &content)
+    }
+
+    fn build_synthetic_cert(
+        serial: u8,
+        (issuer_dn, issuer_key): (&[u8], &SigningKey),
+        (subject_dn, subject_key): (&[u8], &SigningKey),
+        is_ca: bool,
+        path_len: Option<u8>,
+        (tbs_sig_alg_id, outer_sig_alg_id): (&[u8], &[u8]),
+    ) -> Vec<u8> {
+        let mut tbs_content = Vec::new();
+        tbs_content.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]); // v3
+        tbs_content.extend_from_slice(&der_tlv(0x02, &[serial]));
+        tbs_content.extend_from_slice(tbs_sig_alg_id);
+        tbs_content.extend_from_slice(issuer_dn);
+        let mut validity = Vec::new();
+        validity.extend_from_slice(b"\x17\x0d200101000000Z");
+        validity.extend_from_slice(b"\x18\x0f20500101000000Z");
+        tbs_content.extend_from_slice(&der_tlv(0x30, &validity));
+        tbs_content.extend_from_slice(subject_dn);
+
+        let pubkey_bytes = subject_key.verifying_key().to_encoded_point(false);
+        let mut spki = EC_P384_PUBKEY_ALG_ID.to_vec();
+        spki.extend_from_slice(&der_bit_string(pubkey_bytes.as_bytes()));
+        tbs_content.extend_from_slice(&der_tlv(0x30, &spki));
+
+        let mut extensions = Vec::new();
+        let bc_val = if is_ca {
+            let mut bc = vec![0x01, 0x01, 0xff]; // cA = TRUE
+            if let Some(len) = path_len {
+                bc.extend_from_slice(&der_tlv(0x02, &[len]));
+            }
+            der_tlv(0x30, &bc)
+        } else {
+            der_tlv(0x30, &[])
+        };
+        extensions.extend_from_slice(&der_extension(&[0x55, 0x1d, 0x13], true, &bc_val));
+        let ku_val: &[u8] =
+            if is_ca { &[0x03, 0x02, 0x01, 0x86] } else { &[0x03, 0x02, 0x07, 0x80] };
+        extensions.extend_from_slice(&der_extension(&[0x55, 0x1d, 0x0f], true, ku_val));
+        tbs_content.extend_from_slice(&der_tlv(0xa3, &der_tlv(0x30, &extensions)));
+
+        let tbs = der_tlv(0x30, &tbs_content);
+        let sig: DerSignature = issuer_key.sign(&tbs);
+        let mut cert_content = tbs;
+        cert_content.extend_from_slice(outer_sig_alg_id);
+        cert_content.extend_from_slice(&der_bit_string(sig.as_bytes()));
+        der_tlv(0x30, &cert_content)
+    }
+
+    #[rstest]
+    #[case::no_trusted_prefix(0)]
+    #[case::root_trusted(1)]
+    #[case::root_and_inter1_trusted(2)]
+    #[case::all_cas_trusted(3)]
+    #[case::all_trusted(4)]
+    fn ancestor_path_len_constraint_violation_rejected(#[case] trusted_prefix_len: usize) {
+        let root_key = deterministic_p384_key(0x11);
+        let inter1_key = deterministic_p384_key(0x22);
+        let inter2_key = deterministic_p384_key(0x33);
+        let leaf_key = deterministic_p384_key(0x44);
+
+        let root_dn = der_cn_name("root");
+        let inter1_dn = der_cn_name("inter1");
+        let inter2_dn = der_cn_name("inter2");
+        let leaf_dn = der_cn_name("leaf");
+
+        // Root sets pathLenConstraint=1, but 2 intermediates (inter1, inter2) follow before leaf.
+        // inter1 has no pathLenConstraint, so checking only immediate parents when trusted_prefix_len > 0
+        // would miss the ancestor violation.
+        let root = build_synthetic_cert(
+            1,
+            (&root_dn, &root_key),
+            (&root_dn, &root_key),
+            true,
+            Some(1),
+            (&ECDSA_SHA384_ALG_ID, &ECDSA_SHA384_ALG_ID),
+        );
+        let inter1 = build_synthetic_cert(
+            2,
+            (&root_dn, &root_key),
+            (&inter1_dn, &inter1_key),
+            true,
+            None,
+            (&ECDSA_SHA384_ALG_ID, &ECDSA_SHA384_ALG_ID),
+        );
+        let inter2 = build_synthetic_cert(
+            3,
+            (&inter1_dn, &inter1_key),
+            (&inter2_dn, &inter2_key),
+            true,
+            Some(0),
+            (&ECDSA_SHA384_ALG_ID, &ECDSA_SHA384_ALG_ID),
+        );
+        let leaf = build_synthetic_cert(
+            4,
+            (&inter2_dn, &inter2_key),
+            (&leaf_dn, &leaf_key),
+            false,
+            None,
+            (&ECDSA_SHA384_ALG_ID, &ECDSA_SHA384_ALG_ID),
+        );
+
+        let refs = [root.as_slice(), inter1.as_slice(), inter2.as_slice(), leaf.as_slice()];
+        let chain = CertChain::from_der(&refs).unwrap();
+        let err = chain.verify_chain(trusted_prefix_len, VALID_TIMESTAMP_MS).unwrap_err();
+        assert!(
+            err.to_string().contains("path length constraint violated"),
+            "expected pathLenConstraint error, got: {err}"
+        );
+    }
+
+    #[rstest]
+    fn mismatched_outer_and_tbs_signature_algorithm_rejected() {
+        let root_key = deterministic_p384_key(0x55);
+        let root_dn = der_cn_name("mismatched-sig-alg-root");
+        let cert = build_synthetic_cert(
+            1,
+            (&root_dn, &root_key),
+            (&root_dn, &root_key),
+            true,
+            None,
+            (&ECDSA_SHA256_ALG_ID, &ECDSA_SHA384_ALG_ID),
+        );
+        let chain = CertChain::from_der(&[cert.as_slice()]).unwrap();
+        let err = chain.verify_chain(0, VALID_TIMESTAMP_MS).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match tbsCertificate.signature"),
+            "expected signatureAlgorithm mismatch error, got: {err}"
+        );
     }
 }
