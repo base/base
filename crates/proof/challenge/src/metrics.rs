@@ -22,6 +22,18 @@ base_metrics::define_metrics! {
     #[describe("Total number of validation errors")]
     validation_errors_total: counter,
 
+    #[describe("Total number of structural game validation errors by reason")]
+    #[label(
+        name = "reason",
+        default = [
+            "invalid_block_range",
+            "unaligned_block_span",
+            "checkpoint_count_mismatch",
+            "claimed_root_mismatch",
+        ]
+    )]
+    structural_validation_errors_total: counter,
+
     #[describe("Latency in seconds for output root validation")]
     validation_latency_seconds: histogram,
 
@@ -183,6 +195,19 @@ impl ChallengerMetrics {
     /// (e.g. signature or root mismatch) and is being retried via the ZK
     /// fallback path.
     pub const PROOF_FAILURE_TEE_VALIDATION: &str = "tee_validation_failed";
+
+    /// Label value when `starting_block_number >= l2_block_number`.
+    pub const STRUCTURAL_ERROR_INVALID_BLOCK_RANGE: &str = "invalid_block_range";
+
+    /// Label value when `(l2_block_number - starting_block_number)` is not a multiple of
+    /// `intermediate_block_interval`.
+    pub const STRUCTURAL_ERROR_UNALIGNED_BLOCK_SPAN: &str = "unaligned_block_span";
+
+    /// Label value when `intermediate_roots.len()` disagrees with the expected checkpoint count.
+    pub const STRUCTURAL_ERROR_CHECKPOINT_COUNT_MISMATCH: &str = "checkpoint_count_mismatch";
+
+    /// Label value when the final intermediate root disagrees with the game's `claimed_root`.
+    pub const STRUCTURAL_ERROR_CLAIMED_ROOT_MISMATCH: &str = "claimed_root_mismatch";
 }
 
 #[cfg(all(test, feature = "metrics"))]

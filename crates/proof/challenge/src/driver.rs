@@ -169,8 +169,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
 
         for candidate in candidates {
             let index = candidate.index;
+            let game = candidate.factory.proxy;
             if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
-                warn!(error = %e, game_index = index, "failed to process candidate");
+                warn!(game = %game, game_index = index, error = %e, "failed to process candidate");
             }
         }
 
@@ -226,8 +227,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
 
     /// Fetches intermediate roots and validates them against the local L2 node.
     ///
-    /// Returns `Ok(Some(result))` when validation completes, or `Ok(None)`
-    /// when a transient error means the game should be retried next tick.
+    /// Returns `Ok(Some(result))` when validation completes, `Ok(None)` when a block is not yet
+    /// available or a transient error means the game should be skipped until the next tick, or
+    /// `Err` on contract or structural validation errors (logged and retried next tick by `step`).
     async fn validate_game(
         &self,
         candidate: &CandidateGame,
@@ -257,9 +259,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                     );
                     Ok(None)
                 }
-                ValidatorError::CheckpointCountMismatch { .. }
-                | ValidatorError::InvalidBlockRange { .. } => Err(e.into()),
-                _ => {
+                ValidatorError::InvalidBlockRange { .. }
+                | ValidatorError::UnalignedBlockSpan { .. }
+                | ValidatorError::ClaimedRootMismatch { .. }
+                | ValidatorError::CheckpointCountMismatch { .. }
+                | ValidatorError::ArithmeticOverflow { .. } => Err(e.into()),
+                ValidatorError::HeaderHashMismatch { .. }
+                | ValidatorError::AccountProofFailed { .. }
+                | ValidatorError::Rpc(_) => {
                     warn!(
                         game = %game_address,
                         error = %e,

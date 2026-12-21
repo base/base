@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -140,6 +140,56 @@ impl RollupProvider for MockRollupClient {
     }
     async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
         self.output_at_block(block_number).await
+    }
+}
+
+/// Rollup provider fake whose `sync_status` panics once armed.
+///
+/// Hand-rolled instead of `mockall::automock` because pipeline panic tests arm the panic
+/// concurrently while `ProvingPipeline` and `SimpleTxManager` hold an in-flight L1 transaction.
+#[derive(Debug)]
+pub struct PanicOnDemandRollup {
+    inner: MockRollupClient,
+    /// When `true`, the next `sync_status()` call panics with the configured message.
+    pub should_panic: AtomicBool,
+    panic_message: &'static str,
+}
+
+impl PanicOnDemandRollup {
+    /// Creates a fake that panics immediately on every `sync_status()` call.
+    pub fn always(panic_message: &'static str) -> Self {
+        Self {
+            inner: MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            should_panic: AtomicBool::new(true),
+            panic_message,
+        }
+    }
+
+    /// Creates a fake backed by `inner` that starts disarmed and panics once `should_panic` is set.
+    pub const fn toggleable(inner: MockRollupClient, panic_message: &'static str) -> Self {
+        Self { inner, should_panic: AtomicBool::new(false), panic_message }
+    }
+}
+
+#[async_trait]
+impl RollupProvider for PanicOnDemandRollup {
+    async fn sync_status(&self) -> RpcResult<SyncStatus> {
+        if self.should_panic.load(Ordering::SeqCst) {
+            panic!("{}", self.panic_message);
+        }
+        self.inner.sync_status().await
+    }
+
+    async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.output_at_block(block_number).await
+    }
+
+    async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.fresh_output_at_block(block_number).await
     }
 }
 

@@ -247,6 +247,28 @@ async fn estimate_gas_includes_sponsored_payer_authentication() -> eyre::Result<
     Ok(())
 }
 
+/// `eth_estimateGas` and `eth_call` reject a `payerAuth` without a `payer`, as
+/// pool admission rejects a self-paid transaction carrying one, rather than
+/// simulating the request without it.
+#[tokio::test]
+async fn simulation_rejects_payer_auth_without_payer() -> eyre::Result<()> {
+    let (_harness, client) = setup().await?;
+    let alice: Address = Account::Alice.address();
+    let request =
+        json!({ "from": alice, "calls": [], "payerAuth": hex::encode_prefixed([0xff; 65]) });
+
+    for method in ["eth_estimateGas", "eth_call"] {
+        let result: Result<serde_json::Value, _> =
+            client.request(method, (&request, "latest")).await;
+        let err_str = result.expect_err("a payerAuth without a payer must error").to_string();
+        assert!(
+            err_str.contains("-32602") && err_str.contains("malformed payer authorization"),
+            "{method}: expected INVALID_PARAMS for the payer authorization, got: {err_str}"
+        );
+    }
+    Ok(())
+}
+
 /// A Base transaction `eth_estimateGas` whose phased call reverts must fail like the
 /// standard estimator: the simulation surfaces an execution error rather than a
 /// gas number for a call that would not succeed. The transaction would still be

@@ -26,12 +26,12 @@ use eyre::{Result, WrapErr};
 use jsonrpsee::server::ServerHandle;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     BoundAdminServer, Metrics,
     config::ProposerConfig,
-    driver::{DriverConfig, PipelineHandle, ProposerDriverControl},
+    driver::{DriverConfig, DriverControlError, PipelineHandle, ProposerDriverControl},
     output_proposer::{OutputProposer, ProposalSubmitter},
     pipeline::ProvingPipeline,
     proof_collector::ProofCollector,
@@ -396,12 +396,12 @@ impl ProposerService {
         let (health_exited, health_exit) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                info!("Shutdown signal received, stopping service...");
+                info!("Shutdown requested, stopping service...");
                 (false, None)
             }
             result = &mut health_handle => {
                 if cancel.is_cancelled() {
-                    info!("Shutdown signal received, stopping service...");
+                    info!("Shutdown requested, stopping service...");
                     Self::log_health_shutdown_result(result);
                     (true, None)
                 } else {
@@ -427,9 +427,21 @@ impl ProposerService {
         close_tx_manager();
 
         // Unconditional: a run that exited on the shutdown signal still needs joining.
-        if let Err(e) = driver_handle.stop_proposer().await {
-            info!(reason = %e, "Proposer driver was already stopped");
-        }
+        let pipeline_panic = match driver_handle.stop_proposer().await {
+            Ok(()) => None,
+            Err(DriverControlError::NotRunning) => {
+                info!("Proposer driver was already stopped");
+                None
+            }
+            Err(DriverControlError::Panicked(panic)) => {
+                error!(panic = %panic, "Proving pipeline panicked during run");
+                Some(panic)
+            }
+            Err(err) => {
+                warn!(error = %err, "Unexpected error stopping proposer driver");
+                None
+            }
+        };
 
         if let Some(admin_server) = admin_server {
             admin_server.stopped().await;
@@ -449,6 +461,9 @@ impl ProposerService {
         info!("Service stopped");
         if let Some(err) = health_exit {
             return Err(err);
+        }
+        if let Some(panic) = pipeline_panic {
+            return Err(DriverControlError::Panicked(panic).into());
         }
         Ok(())
     }
@@ -497,8 +512,8 @@ mod tests {
         proof_adapter::ProposerProofAdapter,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockProofRequester, MockRollupClient, test_anchor_root, test_fixed_interval_resolver,
-            test_proof_request, test_sync_status,
+            MockProofRequester, MockRollupClient, PanicOnDemandRollup, test_anchor_root,
+            test_fixed_interval_resolver, test_proof_request, test_sync_status,
         },
     };
 
@@ -780,6 +795,30 @@ mod tests {
         assert!(!ready.load(Ordering::SeqCst));
     }
 
+    #[tokio::test]
+    async fn run_until_shutdown_succeeds_when_driver_already_stopped() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(|| Err(DriverControlError::NotRunning));
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            &driver,
+            || {},
+            None,
+            health_handle,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "shutdown when already stopped should return Ok: {result:?}");
+        assert!(!ready.load(Ordering::SeqCst));
+    }
+
     /// Hand-rolled fake because `mockall::automock` cannot pause inside an
     /// `#[async_trait]` method while the test observes `admin_server.stopped()` concurrently.
     #[derive(Debug, Default)]
@@ -790,11 +829,11 @@ mod tests {
 
     #[async_trait]
     impl ProposerDriverControl for BlockingStopDriver {
-        async fn start_proposer(&self) -> Result<(), String> {
+        async fn start_proposer(&self) -> Result<(), DriverControlError> {
             Ok(())
         }
 
-        async fn stop_proposer(&self) -> Result<(), String> {
+        async fn stop_proposer(&self) -> Result<(), DriverControlError> {
             self.entered.notify_one();
             self.released.cancelled().await;
             Ok(())
@@ -1047,7 +1086,9 @@ mod tests {
         (addr, tx_published)
     }
 
-    async fn run_real_tx_manager_shutdown_scenario() {
+    async fn spawn_real_tx_manager_pipeline<R: base_proof_rpc::RollupProvider + 'static>(
+        rollup: Arc<R>,
+    ) -> (SimpleTxManager<HttpProvider>, PipelineHandle<R>, CancellationToken) {
         let (rpc_addr, tx_published) = spawn_stalled_l1_tx_rpc().await;
         let provider = RootProvider::new_http(
             format!("http://{rpc_addr}").parse().expect("valid loopback URL"),
@@ -1083,11 +1124,6 @@ mod tests {
 
         let l1 = Arc::new(MockL1::new(1000));
         let l2 = Arc::new(MockL2);
-        let rollup = Arc::new(MockRollupClient {
-            sync_status: test_sync_status(200, B256::ZERO),
-            output_roots: HashMap::new(),
-            max_safe_block: None,
-        });
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
             Arc::new(MockAnchorStateRegistry {
                 anchor_root: test_anchor_root(0),
@@ -1109,13 +1145,13 @@ mod tests {
             Arc::clone(&proof_requester) as Arc<dyn ProofRequesterProvider>,
             Arc::<MockL1>::clone(&l1),
             l2,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             Arc::clone(&intervals),
             config.proposer_address,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             Arc::clone(&factory),
             verifier,
             Arc::clone(&intervals),
@@ -1127,7 +1163,7 @@ mod tests {
                 anchor_state_registry_address: config.anchor_state_registry_address,
                 scan_concurrency: config.recovery_scan_concurrency,
             },
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             anchor_registry,
             factory,
             Arc::clone(&intervals),
@@ -1148,6 +1184,16 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), published)
             .await
             .expect("SimpleTxManager should publish the proposal transaction");
+        (tx_manager, driver, cancel)
+    }
+
+    async fn run_real_tx_manager_shutdown_scenario() {
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let (tx_manager, driver, cancel) = spawn_real_tx_manager_pipeline(rollup).await;
 
         let ready = AtomicBool::new(true);
         let health_handle = tokio::spawn(async { Ok(()) });
@@ -1197,5 +1243,54 @@ mod tests {
             !errors_incremented,
             "clean shutdown via SimpleTxManager::close() must not increment errors_total",
         );
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_closes_real_tx_manager_and_errors_on_pipeline_panic() {
+        let rollup = Arc::new(PanicOnDemandRollup::toggleable(
+            MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            "simulated recovery panic with in-flight tx",
+        ));
+        let (tx_manager, driver, cancel) =
+            spawn_real_tx_manager_pipeline(Arc::clone(&rollup)).await;
+
+        // Trigger a recovery panic while `SimpleTxManager` is awaiting the L1 receipt.
+        // Without any external cancel signal, the service must cancel shutdown, close the
+        // tx manager to unblock the in-flight tx cleanly, drain the pipeline, and return Err.
+        rollup.should_panic.store(true, Ordering::SeqCst);
+
+        let ready = AtomicBool::new(true);
+        let health_cancel = cancel.clone();
+        let health_handle = tokio::spawn(async move {
+            health_cancel.cancelled().await;
+            Ok(())
+        });
+        let tx_manager_for_close = tx_manager.clone();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                &driver,
+                move || tx_manager_for_close.close(),
+                None,
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("pipeline panic must close real SimpleTxManager and exit before tx_send_timeout")
+        .expect_err("pipeline panic must fail ProposerService");
+
+        assert!(err.to_string().contains("recovery loop panicked"), "got: {err}");
+        assert!(err.to_string().contains("simulated recovery panic"), "got: {err}");
+        assert!(cancel.is_cancelled());
+        assert!(!ready.load(Ordering::SeqCst));
+        assert!(tx_manager.is_closed(), "tx_manager should be closed by panic shutdown");
+        assert!(!driver.is_running(), "pipeline should be stopped after panic shutdown");
     }
 }

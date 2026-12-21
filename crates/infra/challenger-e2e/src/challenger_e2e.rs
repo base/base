@@ -81,6 +81,9 @@ const VALIDATIONS: &str = "base_challenger_validation_latency_seconds_count";
 /// challenger actually validated.
 const VALIDATION_ERRORS: &str = "base_challenger_validation_errors_total";
 
+/// Structural validation errors emitted when a game fails parameter or root-claim checks.
+const STRUCTURAL_VALIDATION_ERRORS: &str = "base_challenger_structural_validation_errors_total";
+
 /// A game the challenger has been observed to accept, plus its root count.
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
@@ -1859,6 +1862,12 @@ impl ChallengerE2e {
                  carries a genuinely invalid game"
             );
         }
+        let structural_before = before.sum(STRUCTURAL_VALIDATION_ERRORS);
+        ensure!(
+            structural_before == 0.0,
+            "{STRUCTURAL_VALIDATION_ERRORS} is already {structural_before} on the first completed \
+             scan; the challenger rejected a valid game as structurally malformed"
+        );
 
         Self::observe(config.quiet_window, "the challenger against an unmodified fork").await;
         let after = Scrape::fetch(&config.challenger_metrics_url).await?;
@@ -1871,6 +1880,13 @@ impl ChallengerE2e {
         // counter leaves the validations that actually computed a root.
         let attempted = after.sum(VALIDATIONS) - before.sum(VALIDATIONS);
         let failed = after.sum(VALIDATION_ERRORS) - before.sum(VALIDATION_ERRORS);
+        let structural_errors =
+            after.sum(STRUCTURAL_VALIDATION_ERRORS) - before.sum(STRUCTURAL_VALIDATION_ERRORS);
+        ensure!(
+            structural_errors == 0.0,
+            "{STRUCTURAL_VALIDATION_ERRORS} advanced by {structural_errors} while every game on \
+             the fork was valid"
+        );
         let validated = attempted - failed;
         let scanned = after.sum("base_challenger_games_scanned_total")
             - before.sum("base_challenger_games_scanned_total");
@@ -2451,10 +2467,11 @@ impl ChallengerE2e {
         };
         error.wrap_err(format!(
             "challenger counters at timeout: invalid={} validation_errors={} \
-             nullify_submitted={} nullify_reverted={} challenge_submitted={} \
-             challenge_reverted={} pending_proofs={}",
+             structural_validation_errors={} nullify_submitted={} nullify_reverted={} \
+             challenge_submitted={} challenge_reverted={} pending_proofs={}",
             scrape.sum("base_challenger_games_invalid_total"),
             scrape.sum("base_challenger_validation_errors_total"),
+            scrape.sum(STRUCTURAL_VALIDATION_ERRORS),
             scrape.sum("base_challenger_nullify_tx_submitted_total"),
             scrape.label_sum("base_challenger_nullify_tx_outcome_total", "reverted"),
             scrape.sum("base_challenger_challenge_tx_submitted_total"),

@@ -35,20 +35,18 @@ use base_runtime::TokioRuntime;
 use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
 use rstest::rstest;
 use tokio_util::sync::CancellationToken;
+use tracing::{Event as TracingEvent, Level, field::Field, instrument::WithSubscriber};
+use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
 const STORAGE_HASH: B256 = B256::repeat_byte(0xBB);
 const ZK_PROVER_ADDR: Address = Address::new([0xCC; 20]);
 const DEFAULT_TX_HASH: B256 = B256::repeat_byte(0xDD);
 const BOGUS_ROOT: B256 = B256::repeat_byte(0xFF);
-const BOGUS_CLAIM: B256 = B256::repeat_byte(0x01);
 
-/// Returns a base [`MockGameState`] with standard test defaults.
-/// Override individual fields with struct update syntax:
-/// `MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(20) }`.
-fn game_state(l2_block_number: u64) -> MockGameState {
+fn game_state_with_claim(l2_block_number: u64, root_claim: B256) -> MockGameState {
     MockGameState {
         game_info: base_proof_contracts::GameInfo {
-            root_claim: BOGUS_CLAIM,
+            root_claim,
             l2_block_number,
             parent_address: Address::ZERO,
         },
@@ -56,6 +54,13 @@ fn game_state(l2_block_number: u64) -> MockGameState {
         l1_head: DEFAULT_L1_HEAD,
         ..Default::default()
     }
+}
+
+/// Returns a base [`MockGameState`] with standard test defaults.
+/// Override individual fields with struct update syntax:
+/// `MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(20) }`.
+fn game_state(l2_block_number: u64) -> MockGameState {
+    game_state_with_claim(l2_block_number, BOGUS_ROOT)
 }
 
 /// Builds a test driver with the given mocks.
@@ -232,7 +237,7 @@ fn valid_tee_proposal(root_15: B256, root_20: B256) -> MockGameState {
     MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
         intermediate_output_roots: vec![root_15, root_20],
-        ..game_state(20)
+        ..game_state_with_claim(20, root_20)
     }
 }
 
@@ -311,19 +316,20 @@ fn complete_zk_proof(zk: &MockZkProofProvider) {
 
 #[tokio::test]
 async fn test_step_valid_proposals_are_skipped() {
-    for game_state in [
-        MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state(14) },
-        MockGameState { zk_prover: ZK_PROVER_ADDR, ..game_state(14) },
-        MockGameState {
-            tee_prover: DEFAULT_TEE_PROVER,
-            zk_prover: ZK_PROVER_ADDR,
-            ..game_state(14)
-        },
+    let (l2, _, root_15, root_20) = base_game_mocks();
+    let valid_base = MockGameState {
+        intermediate_output_roots: vec![root_15, root_20],
+        ..game_state_with_claim(20, root_20)
+    };
+    for state in [
+        MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..valid_base.clone() },
+        MockGameState { zk_prover: ZK_PROVER_ADDR, ..valid_base.clone() },
+        MockGameState { tee_prover: DEFAULT_TEE_PROVER, zk_prover: ZK_PROVER_ADDR, ..valid_base },
     ] {
         let mut driver = test_driver(
             single_game_factory(),
-            single_game_verifier(game_state),
-            default_l2(),
+            single_game_verifier(state),
+            Arc::clone(&l2),
             default_zk_prover(),
             default_tx_manager(),
         );
@@ -341,7 +347,7 @@ async fn test_step_validation_error_blocks_not_available() {
     let factory = single_game_factory();
     let verifier = single_game_verifier(MockGameState {
         tee_prover: DEFAULT_TEE_PROVER,
-        intermediate_output_roots: vec![BOGUS_ROOT, B256::repeat_byte(0xEE)],
+        intermediate_output_roots: vec![B256::repeat_byte(0xEE), BOGUS_ROOT],
         ..game_state(20)
     });
 
@@ -353,6 +359,108 @@ async fn test_step_validation_error_blocks_not_available() {
     let mut driver = test_driver(factory, verifier, l2, default_zk_prover(), default_tx_manager());
 
     driver.step().await.unwrap();
+}
+
+#[derive(Debug)]
+struct CapturedWarn {
+    fields: HashMap<String, String>,
+}
+
+struct CaptureWarns(Arc<Mutex<Vec<CapturedWarn>>>);
+
+impl Layer<Registry> for CaptureWarns {
+    fn on_event(&self, event: &TracingEvent<'_>, _context: Context<'_, Registry>) {
+        if *event.metadata().level() != Level::WARN {
+            return;
+        }
+        let mut fields = HashMap::new();
+        event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        self.0.lock().unwrap().push(CapturedWarn { fields });
+    }
+}
+
+#[tokio::test]
+async fn test_step_unaligned_and_mismatched_claim_games_are_not_cached_valid() {
+    let (l2, factory, root_15, root_20) = finalized_game_mocks(Some(20));
+    for (state, expected_checkpoints) in [
+        (
+            MockGameState { tee_prover: DEFAULT_TEE_PROVER, ..game_state_with_claim(14, root_20) },
+            vec![],
+        ),
+        (
+            MockGameState {
+                tee_prover: DEFAULT_TEE_PROVER,
+                intermediate_output_roots: vec![root_15, root_20],
+                ..game_state_with_claim(20, BOGUS_ROOT)
+            },
+            vec![BlockNumberOrTag::Number(15), BlockNumberOrTag::Number(20)],
+        ),
+    ] {
+        l2.header_requests.lock().unwrap().clear();
+        let warns = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = Registry::default().with(CaptureWarns(Arc::clone(&warns)));
+        let mut driver = test_driver(
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            single_game_verifier(state),
+            Arc::clone(&l2),
+            default_zk_prover(),
+            default_tx_manager(),
+        );
+
+        driver.step().with_subscriber(subscriber).await.unwrap();
+
+        assert!(!driver.valid_games.contains(&addr(0)));
+        assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+        let requests = l2.header_requests.lock().unwrap().clone();
+        let finalized_pos = requests
+            .iter()
+            .position(|tag| *tag == BlockNumberOrTag::Finalized)
+            .expect("driver.step must read the finalized L2 head before validation");
+        let validation_requests = &requests[finalized_pos + 1..];
+        assert_eq!(validation_requests.len(), expected_checkpoints.len());
+        for block in &expected_checkpoints {
+            assert!(
+                validation_requests.contains(block),
+                "missing header request for {block:?} in {validation_requests:?}"
+            );
+        }
+        let warns = warns.lock().unwrap();
+        assert_eq!(warns.len(), 1, "expected one candidate failure warning, got {warns:?}");
+        assert_eq!(warns[0].fields["game"], addr(0).to_string());
+    }
+}
+
+/// A game whose final intermediate root is wrong is still disputed even when `root_claim` remains
+/// canonical (matching how `challenger-e2e` / `Checkpoint::patch` corrupts CWIA roots on Anvil).
+#[tokio::test]
+async fn test_step_disputes_invalid_final_root_when_claimed_root_is_canonical() {
+    let (l2, factory, root_15, root_20) = finalized_game_mocks(Some(20));
+    let verifier = single_game_verifier(MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state_with_claim(20, root_20)
+    });
+    let zk = succeeded_zk_prover();
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    driver.step().await.unwrap();
+    assert!(!driver.valid_games.contains(&addr(0)));
+    assert_zk_requests(&zk, 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }
 
 /// A valid game is revalidated every poll until its L2 block is finalized, then skipped.
