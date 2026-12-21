@@ -4,7 +4,8 @@
 use aws_nitro_enclaves_nsm_api::api::{Request, Response};
 #[cfg(target_os = "linux")]
 use aws_nitro_enclaves_nsm_api::driver::{nsm_exit, nsm_init, nsm_process_request};
-use rand_08::{CryptoRng, RngCore};
+#[cfg(any(target_os = "linux", test))]
+use k256::elliptic_curve::zeroize::Zeroize;
 use tracing::debug;
 
 use crate::error::{NsmError, Result};
@@ -113,37 +114,65 @@ impl NsmSession {
         Err(NsmError::Attestation("NSM not available".to_string()).into())
     }
 
-    /// Get random bytes from the NSM device.
+    /// Fill `dest` with hardware random bytes from the NSM device.
+    ///
+    /// Fails closed if NSM returns an error or an empty buffer, zeroizing `dest` on failure.
     #[cfg(target_os = "linux")]
+    pub fn fill_random(&self, dest: &mut [u8]) -> Result<()> {
+        Self::fill_random_from(dest, || Self::request_random_chunk(self.fd))
+    }
+
+    /// Fill `dest` with random bytes - stub for non-Linux platforms.
+    #[cfg(not(target_os = "linux"))]
+    pub fn fill_random(&self, _dest: &mut [u8]) -> Result<()> {
+        Err(NsmError::Random("NSM not available".to_string()).into())
+    }
+
+    /// Get `count` hardware random bytes from the NSM device.
     pub fn get_random(&self, count: usize) -> Result<Vec<u8>> {
-        let mut result = Vec::with_capacity(count);
-
-        while result.len() < count {
-            let request = Request::GetRandom;
-            let response = nsm_process_request(self.fd, request);
-
-            match response {
-                Response::GetRandom { random } => {
-                    let remaining = count - result.len();
-                    let to_copy = remaining.min(random.len());
-                    result.extend_from_slice(&random[..to_copy]);
-                }
-                Response::Error(err) => {
-                    return Err(NsmError::Random(format!("{err:?}")).into());
-                }
-                _ => {
-                    return Err(NsmError::Random("unexpected response".to_string()).into());
-                }
-            }
-        }
-
+        let mut result = vec![0u8; count];
+        self.fill_random(&mut result)?;
         Ok(result)
     }
 
-    /// Get random bytes - stub for non-Linux platforms.
-    #[cfg(not(target_os = "linux"))]
-    pub fn get_random(&self, _count: usize) -> Result<Vec<u8>> {
-        Err(NsmError::Random("NSM not available".to_string()).into())
+    #[cfg(target_os = "linux")]
+    fn request_random_chunk(fd: i32) -> Result<Vec<u8>> {
+        match nsm_process_request(fd, Request::GetRandom) {
+            Response::GetRandom { random } => Ok(random),
+            Response::Error(err) => Err(NsmError::Random(format!("{err:?}")).into()),
+            _ => Err(NsmError::Random("unexpected response".to_string()).into()),
+        }
+    }
+
+    /// Fill `dest` from an NSM entropy source, failing closed on errors or empty chunks and
+    /// zeroizing transient chunks and partial fills on error.
+    #[cfg(any(target_os = "linux", test))]
+    fn fill_random_from(
+        dest: &mut [u8],
+        mut next_chunk: impl FnMut() -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let mut filled = 0;
+        while filled < dest.len() {
+            let mut random = match next_chunk() {
+                Ok(chunk) if !chunk.is_empty() => chunk,
+                Ok(_) => {
+                    dest.zeroize();
+                    return Err(
+                        NsmError::Random("NSM returned empty random buffer".to_string()).into()
+                    );
+                }
+                Err(err) => {
+                    dest.zeroize();
+                    return Err(err);
+                }
+            };
+            let remaining = dest.len() - filled;
+            let to_copy = remaining.min(random.len());
+            dest[filled..filled + to_copy].copy_from_slice(&random[..to_copy]);
+            random.zeroize();
+            filled += to_copy;
+        }
+        Ok(())
     }
 }
 
@@ -153,147 +182,10 @@ impl Drop for NsmSession {
         nsm_exit(self.fd);
     }
 }
-
-// ---------------------------------------------------------------------------
-// NsmRng
-// ---------------------------------------------------------------------------
-
-/// A cryptographically secure random number generator backed by NSM.
-///
-/// On Linux, uses the NSM hardware RNG.
-/// On non-Linux platforms, falls back to the OS RNG.
-#[derive(Debug)]
-pub struct NsmRng {
-    #[cfg(target_os = "linux")]
-    fd: i32,
-    #[cfg(not(target_os = "linux"))]
-    inner: rand_08::rngs::ThreadRng,
-}
-
-impl NsmRng {
-    /// Create a new NSM-backed RNG.
-    ///
-    /// On Linux, opens an NSM session for random number generation.
-    /// On other platforms, falls back to the thread RNG.
-    #[cfg(target_os = "linux")]
-    pub fn new() -> Option<Self> {
-        let fd = nsm_init();
-        if fd < 0 { None } else { Some(Self { fd }) }
-    }
-
-    /// Create a new NSM-backed RNG.
-    ///
-    /// On non-Linux platforms, always returns a fallback RNG.
-    #[cfg(not(target_os = "linux"))]
-    pub fn new() -> Option<Self> {
-        Some(Self { inner: rand_08::thread_rng() })
-    }
-
-    /// Create a fallback RNG using the OS random source.
-    #[cfg(not(target_os = "linux"))]
-    pub fn fallback() -> Self {
-        Self { inner: rand_08::thread_rng() }
-    }
-
-    /// Create a fallback RNG using the OS random source.
-    ///
-    /// On Linux, uses fd = -1 as a sentinel value. The `fill_bytes`
-    /// implementation checks for this and falls back to `OsRng`.
-    #[cfg(target_os = "linux")]
-    pub const fn fallback() -> Self {
-        Self { fd: -1 }
-    }
-}
-
-impl Default for NsmRng {
-    fn default() -> Self {
-        Self::new().unwrap_or_else(Self::fallback)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for NsmRng {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            nsm_exit(self.fd);
-        }
-    }
-}
-
-impl RngCore for NsmRng {
-    #[cfg(target_os = "linux")]
-    fn next_u32(&mut self) -> u32 {
-        let mut bytes = [0u8; 4];
-        self.fill_bytes(&mut bytes);
-        u32::from_le_bytes(bytes)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn next_u32(&mut self) -> u32 {
-        self.inner.next_u32()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn next_u64(&mut self) -> u64 {
-        let mut bytes = [0u8; 8];
-        self.fill_bytes(&mut bytes);
-        u64::from_le_bytes(bytes)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn next_u64(&mut self) -> u64 {
-        self.inner.next_u64()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        if self.fd < 0 {
-            rand_08::rngs::OsRng.fill_bytes(dest);
-            return;
-        }
-
-        let mut filled = 0;
-        while filled < dest.len() {
-            let request = Request::GetRandom;
-            let response = nsm_process_request(self.fd, request);
-
-            match response {
-                Response::GetRandom { random } => {
-                    let remaining = dest.len() - filled;
-                    let to_copy = remaining.min(random.len());
-                    dest[filled..filled + to_copy].copy_from_slice(&random[..to_copy]);
-                    filled += to_copy;
-                }
-                _ => {
-                    rand_08::rngs::OsRng.fill_bytes(&mut dest[filled..]);
-                    return;
-                }
-            }
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.inner.fill_bytes(dest);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_08::Error> {
-        self.fill_bytes(dest);
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), rand_08::Error> {
-        self.inner.try_fill_bytes(dest)
-    }
-}
-
-impl CryptoRng for NsmRng {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NitroError;
 
     #[test]
     #[cfg(not(target_os = "linux"))]
@@ -303,15 +195,36 @@ mod tests {
     }
 
     #[test]
-    fn test_nsm_rng_fill_bytes() {
-        let mut rng = NsmRng::default();
-        let mut bytes = [0u8; 32];
-        rng.fill_bytes(&mut bytes);
+    fn fill_random_from_succeeds_across_multiple_chunks() {
+        let mut chunks = vec![vec![1u8, 2, 3], vec![4, 5, 6, 7]].into_iter();
+        let mut dest = [0u8; 5];
+        NsmSession::fill_random_from(&mut dest, || Ok(chunks.next().unwrap())).unwrap();
+        assert_eq!(dest, [1, 2, 3, 4, 5]);
     }
 
     #[test]
-    fn test_nsm_rng_next_u64() {
-        let mut rng = NsmRng::default();
-        let _ = rng.next_u64();
+    fn fill_random_from_fails_closed_on_empty_chunk() {
+        let mut dest = [0u8; 32];
+        let err = NsmSession::fill_random_from(&mut dest, || Ok(Vec::new())).unwrap_err();
+        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
+    }
+
+    #[test]
+    fn fill_random_from_fails_closed_on_error() {
+        let mut dest = [0u8; 32];
+        let err = NsmSession::fill_random_from(&mut dest, || {
+            Err(NsmError::Random("device failure".into()).into())
+        })
+        .unwrap_err();
+        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
+    }
+
+    #[test]
+    fn fill_random_from_zeroizes_partial_fill_on_failure() {
+        let mut iter = vec![Ok(vec![0xAA; 16]), Ok(Vec::new())].into_iter();
+        let mut dest = [0u8; 32];
+        let err = NsmSession::fill_random_from(&mut dest, || iter.next().unwrap()).unwrap_err();
+        assert!(matches!(err, NitroError::Nsm(NsmError::Random(_))));
+        assert_eq!(dest, [0u8; 32]);
     }
 }
