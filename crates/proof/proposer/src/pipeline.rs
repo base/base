@@ -23,7 +23,7 @@ use crate::{
     driver::{DriverConfig, RecoveredState},
     output_proposer::ProposalOutcome,
     proof_collector::{CollectorOutcome, ProofCollector},
-    proof_dispatcher::ProofDispatcher,
+    proof_dispatcher::{DispatcherCursor, ProofDispatcher},
     proof_recovery::{ProofRecovery, ProofRecoveryCache},
 };
 
@@ -156,6 +156,7 @@ where
             let session_tip = Mutex::new(None::<u64>);
             let first_panic = OnceLock::new();
             let (recovery_tx, recovery_rx) = watch::channel::<Option<RecoverySnapshot>>(None);
+            let (collected_tx, collected_rx) = watch::channel::<Option<RecoveredState>>(None);
 
             let session_cancel = cancel.child_token();
 
@@ -177,6 +178,7 @@ where
                     "dispatcher loop",
                     self.dispatcher_loop(
                         recovery_rx.clone(),
+                        collected_rx,
                         &dispatched_through,
                         &session_cancel,
                     ),
@@ -187,6 +189,7 @@ where
                     "collector loop",
                     self.collector_loop(
                         recovery_rx,
+                        collected_tx,
                         &session_cancel,
                         &dispatched_through,
                         &session_tip,
@@ -284,43 +287,71 @@ where
 
     async fn dispatcher_loop(
         &self,
-        mut rx: watch::Receiver<Option<RecoverySnapshot>>,
+        mut recovery_rx: watch::Receiver<Option<RecoverySnapshot>>,
+        mut collected_rx: watch::Receiver<Option<RecoveredState>>,
         dispatched_through: &AtomicU64,
         session_cancel: &CancellationToken,
     ) {
         let _session_guard = session_cancel.clone().drop_guard();
-        let mut cursor: Option<RecoveredState> = None;
+        let mut latest_snapshot: Option<RecoverySnapshot> = None;
+        let mut cursor: Option<DispatcherCursor> = None;
 
         while !session_cancel.is_cancelled() {
-            match session_cancel.run_until_cancelled(rx.changed()).await {
-                Some(Ok(())) => {}
-                Some(Err(_)) | None => return,
+            tokio::select! {
+                biased;
+                () = session_cancel.cancelled() => break,
+                res = recovery_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    latest_snapshot = recovery_rx.borrow_and_update().clone();
+                }
+                res = collected_rx.changed(), if latest_snapshot.is_some() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
             }
-            let Some(snapshot) = rx.borrow_and_update().clone() else {
+            // Coalesce a recovery snapshot that arrived alongside a collector update.
+            if recovery_rx.has_changed().unwrap_or(false) {
+                latest_snapshot = recovery_rx.borrow_and_update().clone();
+            }
+            let Some(snapshot) = latest_snapshot.as_ref() else {
                 continue;
+            };
+            let latest_collected = *collected_rx.borrow_and_update();
+            let confirmed = match latest_collected {
+                Some(collected)
+                    if collected.l2_block_number > snapshot.recovered.l2_block_number =>
+                {
+                    collected
+                }
+                _ => snapshot.recovered,
             };
 
             let _tick_timer = base_metrics::timed!(Metrics::tick_duration_seconds());
-            Self::advance_dispatcher_cursor(&mut cursor, snapshot.recovered);
             let current =
-                cursor.as_mut().expect("dispatcher cursor initialized from recovered state");
+                cursor.get_or_insert_with(|| DispatcherCursor::from_recovered(&confirmed));
             if session_cancel
                 .run_until_cancelled(self.proof_dispatcher.tick(
                     current,
+                    &confirmed,
                     &snapshot.sync_status,
                     dispatched_through,
                 ))
                 .await
                 .is_none()
             {
-                return;
+                break;
             }
         }
+        Metrics::in_flight_proofs().set(0.0);
     }
 
     async fn collector_loop(
         &self,
         mut rx: watch::Receiver<Option<RecoverySnapshot>>,
+        collected_tx: watch::Sender<Option<RecoveredState>>,
         session_cancel: &CancellationToken,
         dispatched_through: &AtomicU64,
         session_tip: &Mutex<Option<u64>>,
@@ -386,6 +417,7 @@ where
 
                 if current.l2_block_number > before_block {
                     Self::record_tip(session_tip, current.l2_block_number);
+                    let _ = collected_tx.send(Some(*current));
                     // Snapshots published before or during our submission cannot confirm
                     // the game we just submitted, so only count later polls toward divergence.
                     cursor_advanced_at_seq =
@@ -416,21 +448,6 @@ where
     fn record_tip(session_tip: &Mutex<Option<u64>>, block: u64) {
         let mut guard = session_tip.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(guard.map_or(block, |prev| prev.max(block)));
-    }
-
-    const fn advance_dispatcher_cursor(
-        cursor: &mut Option<RecoveredState>,
-        recovered: RecoveredState,
-    ) {
-        match cursor.as_mut() {
-            Some(current) if recovered.l2_block_number > current.l2_block_number => {
-                *current = recovered;
-            }
-            Some(_) => {}
-            None => {
-                *cursor = Some(recovered);
-            }
-        }
     }
 
     /// Reconciles the collector's in-memory cursor against the latest recovery snapshot.
@@ -520,6 +537,7 @@ mod tests {
 
     use std::{
         collections::HashMap,
+        num::NonZeroUsize,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -929,7 +947,7 @@ mod tests {
             l2,
             Arc::<R>::clone(&rollup),
             Arc::clone(&intervals),
-            config.proposer_address,
+            &config,
         );
         let proof_recovery = Arc::new(ProofRecovery::new(
             ProofRecoveryConfig {
@@ -1677,5 +1695,82 @@ mod tests {
             sync_calls_at_panic,
             "pipeline must not restart recovery after a panic",
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatcher_respects_max_in_flight_proofs_and_refills_immediately_on_submission() {
+        let requester = Arc::new(GatedProofRequester::new(0));
+        let rollup = Arc::new(CountingRollupClient::new(500));
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let proposer =
+            Arc::new(RecordingOutputProposer::new(Arc::clone(&factory_state), ProposalFault::None));
+        let poll_interval = Duration::from_secs(5);
+        let pipeline = build_pipeline(
+            DriverConfig {
+                poll_interval,
+                max_in_flight_proofs: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::clone(&rollup),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+        );
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        // Tick 0 and tick 1: proofs are unready, so lookahead stays capped at 2 ranges.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200]);
+        tokio::time::sleep(poll_interval).await;
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200]);
+
+        // Submitting block 100 frees one slot; collector wakes dispatcher immediately within
+        // the same poll cycle (one poll_interval, not two) to dispatch 300 and stop at 2 in flight.
+        requester.ready_through.store(100, Ordering::SeqCst);
+        tokio::time::sleep(poll_interval).await;
+        assert_eq!(*proposer.submitted.lock().unwrap(), vec![(100, Address::ZERO)]);
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200, 300]);
+
+        cancel.cancel();
+        handle.await.unwrap().expect("pipeline should stop cleanly on cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dry_run_pipeline_advances_past_max_in_flight_proofs_via_collected_channel() {
+        let requester = Arc::new(GatedProofRequester::new(400));
+        let rollup = Arc::new(CountingRollupClient::new(400));
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let poll_interval = Duration::from_secs(5);
+        let pipeline = build_pipeline(
+            DriverConfig {
+                poll_interval,
+                max_in_flight_proofs: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::clone(&rollup),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            Arc::new(DryRunProposer),
+        );
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        // Onchain recovery stays at 0 in dry-run, yet collector updates free capacity and wake
+        // the dispatcher to dispatch 300 and 400 without re-dispatching 100 or 200.
+        tokio::time::sleep(poll_interval + Duration::from_secs(1)).await;
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200, 300, 400]);
+        assert!(factory_state.lock().unwrap().games.is_empty());
+
+        cancel.cancel();
+        handle.await.unwrap().expect("dry-run pipeline should stop cleanly on cancel");
     }
 }

@@ -232,7 +232,7 @@ mod tests {
                 Arc::new(MockL2),
                 Arc::<MockRollupClient>::clone(&rollup_client),
                 Arc::clone(&intervals),
-                proposer_address,
+                &DriverConfig { proposer_address, ..Default::default() },
             );
             let submitter = ProofSubmitter::new(
                 Arc::new(DryRunProposer),
@@ -255,10 +255,12 @@ mod tests {
                 output_root: B256::repeat_byte(0x03),
                 l2_block_number: 100,
             };
-            let mut dispatch_cursor = initial;
+            let mut dispatch_cursor = crate::DispatcherCursor::from_recovered(&initial);
             let sync_status = test_sync_status(200, B256::ZERO);
             let dispatched_through = AtomicU64::new(0);
-            dispatcher.tick(&mut dispatch_cursor, &sync_status, &dispatched_through).await;
+            dispatcher
+                .tick(&mut dispatch_cursor, &initial, &sync_status, &dispatched_through)
+                .await;
 
             let expected_session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
                 agreed_l2_output_root: initial.output_root,

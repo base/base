@@ -81,6 +81,7 @@ impl ProposerService {
             rpc_timeout = ?config.rpc_timeout,
             health_addr = %config.health_addr,
             admin_addr = ?config.admin_addr,
+            max_in_flight_proofs = config.max_in_flight_proofs.get(),
             "Resolved configuration"
         );
 
@@ -310,6 +311,7 @@ impl ProposerService {
         let driver_config = DriverConfig {
             poll_interval: config.poll_interval,
             recovery_scan_concurrency: config.recovery_scan_concurrency,
+            max_in_flight_proofs: config.max_in_flight_proofs,
             game_type: config.game_type,
             proposer_address: proposer_address.unwrap_or_default(),
             anchor_state_registry_address: config.anchor_state_registry_addr,
@@ -320,7 +322,7 @@ impl ProposerService {
             Arc::<L2Client>::clone(&l2_client),
             Arc::<RollupClient>::clone(&rollup_client),
             Arc::clone(&intervals),
-            driver_config.proposer_address,
+            &driver_config,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
@@ -1147,7 +1149,7 @@ mod tests {
             l2,
             Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             Arc::clone(&intervals),
-            config.proposer_address,
+            &config,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
