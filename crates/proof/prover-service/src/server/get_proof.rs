@@ -1,6 +1,5 @@
 use base_prover_service_db::{
     ProofRequest, ProofStatus as DbProofStatus, SessionStatus as DbSessionStatus,
-    canonical_session_id,
 };
 use base_prover_service_protocol::{
     ExecutionStats, GetProofRequest, GetProofResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
@@ -12,7 +11,10 @@ use uuid::Uuid;
 
 use crate::{
     OP_SUCCINCT_DRY_RUN_METADATA_KEY, OP_SUCCINCT_EXECUTION_STATS_METADATA_KEY,
-    server::{ProverServiceServer, internal, invalid_argument, not_found, record_rpc_result},
+    server::{
+        ProverServiceServer, database_error, internal, not_found, record_rpc_result,
+        validate_session_id,
+    },
 };
 
 fn execution_stats_from_metadata(metadata: &serde_json::Value) -> Option<ExecutionStats> {
@@ -48,7 +50,7 @@ impl ProverServiceServer {
             .repo
             .get_sessions_for_request(proof_request_id)
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?;
+            .map_err(|e| database_error("get_sessions_for_request", e))?;
 
         Ok(sessions
             .iter()
@@ -78,13 +80,12 @@ impl ProverServiceServer {
     }
 
     async fn get_proof_inner(&self, request: GetProofRequest) -> RpcResult<GetProofResponse> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
         let proof_req = self
             .repo
             .get_by_session_id(&session_id)
             .await
-            .map_err(|e| internal(format!("Database error: {e}")))?
+            .map_err(|e| database_error("get_proof", e))?
             .ok_or_else(|| not_found(PROOF_REQUEST_NOT_FOUND_MESSAGE))?;
         let proof_request_id = proof_req.id;
         info!(
@@ -108,7 +109,9 @@ impl ProverServiceServer {
 
 #[cfg(test)]
 mod tests {
-    use base_prover_service_db::{ApiProofType, ProofRequest, ProofType, ZkVmKind};
+    use base_prover_service_db::{
+        ApiProofType, ProofRequest, ProofType, ZkVmKind, canonical_session_id,
+    };
     use chrono::Utc;
     use uuid::Uuid;
 

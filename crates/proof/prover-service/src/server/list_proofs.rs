@@ -5,7 +5,7 @@ use base_prover_service_protocol::{ListProofsRequest, ListProofsResponse, ProofS
 use jsonrpsee::core::RpcResult;
 use tracing::debug;
 
-use crate::server::{ProverServiceServer, internal, invalid_argument, record_rpc_result};
+use crate::server::{ProverServiceServer, database_error, invalid_argument, record_rpc_result};
 
 const MAX_LIMIT: u64 = 1000;
 const DEFAULT_LIMIT: u64 = 50;
@@ -40,7 +40,7 @@ impl ProverServiceServer {
             .repo
             .list_with_offset(&status_filter, page)
             .await
-            .map_err(|e| internal(format!("database error: {e}")))?;
+            .map_err(|e| database_error("list_proofs", e))?;
 
         let summaries: Vec<ProofSummary> = proofs.into_iter().map(ProofSummary::from).collect();
 

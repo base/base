@@ -539,8 +539,8 @@ mod tests {
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
     use base_prover_service_protocol::{
-        DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-        ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
+        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
+        GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
         ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
     #[cfg(feature = "metrics")]
@@ -588,6 +588,13 @@ mod tests {
             _request: GetProofRequest,
         ) -> Result<GetProofResponse, ProverServiceClientError> {
             Err(ProverServiceClientError::Timeout("simulated poll failure".into()))
+        }
+
+        async fn cancel_proof_request(
+            &self,
+            _request: CancelProofRequest,
+        ) -> Result<(), ProverServiceClientError> {
+            unimplemented!("pipeline tests do not cancel proofs")
         }
 
         async fn delete_proof_request(
@@ -708,6 +715,13 @@ mod tests {
                 });
             }
             Ok(response)
+        }
+
+        async fn cancel_proof_request(
+            &self,
+            request: CancelProofRequest,
+        ) -> Result<(), ProverServiceClientError> {
+            self.inner.cancel_proof_request(request).await
         }
 
         async fn delete_proof_request(

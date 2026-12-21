@@ -2,16 +2,18 @@
 
 use std::fmt;
 
-use base_prover_service_db::ProofRequestRepo;
+use base_prover_service_db::{ProofRequestRepo, canonical_session_id};
 use base_prover_service_protocol::{
-    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-    GetProofResponse, ListProofsRequest, ListProofsResponse, ProveBlockRangeRequest,
-    ProveBlockRangeResponse, ProverRequesterApiServer,
+    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+    ERROR_FAILED_PRECONDITION, ERROR_NOT_FOUND, ERROR_PROOF_CANCELLED, ERROR_RESOURCE_EXHAUSTED,
+    ERROR_UNAVAILABLE, GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer,
 };
 use jsonrpsee::{
     core::{RpcResult, async_trait},
     types::{ErrorCode, ErrorObjectOwned},
 };
+use tracing::error;
 
 use crate::WorkerQueueConfig;
 
@@ -22,11 +24,16 @@ mod list_proofs;
 mod prove_block_range;
 mod worker_api;
 
-const ERROR_NOT_FOUND: i32 = -32004;
-const ERROR_UNAVAILABLE: i32 = -32014;
-const ERROR_RESOURCE_EXHAUSTED: i32 = -32016;
-const ERROR_FAILED_PRECONDITION: i32 = -32017;
-const ERROR_PROOF_CANCELLED: i32 = -32018;
+/// Maximum accepted length in Unicode scalar values for a `session_id` at the RPC boundary.
+const MAX_SESSION_ID_CHARS: usize = 256;
+/// Maximum accepted length in Unicode scalar values for a `worker_id` at the RPC boundary.
+const MAX_WORKER_ID_CHARS: usize = 256;
+/// Maximum accepted byte length for `backend_session_id`, matching the `VARCHAR(255)` column.
+const MAX_BACKEND_SESSION_ID_BYTES: usize = 255;
+/// Maximum accepted byte length for an `abandon_proof` error message.
+const MAX_ABANDON_ERROR_MESSAGE_BYTES: usize = 8192;
+/// Opaque JSON-RPC error message returned when a database operation fails.
+const INTERNAL_DATABASE_ERROR_MESSAGE: &str = "Internal database error";
 
 /// Lock duration tuning for the worker job API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +209,56 @@ fn internal(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(ErrorCode::InternalError.code(), message.into(), None::<()>)
 }
 
+fn database_error(operation: &str, error: impl fmt::Display) -> ErrorObjectOwned {
+    error!(operation = %operation, error = %error, "prover-service database operation failed");
+    internal(INTERNAL_DATABASE_ERROR_MESSAGE)
+}
+
+fn validate_session_id(session_id: &str) -> RpcResult<String> {
+    if session_id.trim().is_empty() {
+        return Err(invalid_argument("session_id must not be empty or whitespace-only"));
+    }
+    if session_id.chars().count() > MAX_SESSION_ID_CHARS {
+        return Err(invalid_argument(format!(
+            "session_id must not exceed {MAX_SESSION_ID_CHARS} characters"
+        )));
+    }
+    canonical_session_id(session_id).map_err(|e| invalid_argument(format!("{e}")))
+}
+
+fn validate_worker_id(worker_id: &str) -> RpcResult<()> {
+    if worker_id.trim().is_empty() {
+        return Err(invalid_argument("worker_id must not be empty or whitespace-only"));
+    }
+    if worker_id.chars().count() > MAX_WORKER_ID_CHARS {
+        return Err(invalid_argument(format!(
+            "worker_id must not exceed {MAX_WORKER_ID_CHARS} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_backend_session_id(backend_session_id: &str) -> RpcResult<()> {
+    if backend_session_id.trim().is_empty() {
+        return Err(invalid_argument("backend_session_id must not be empty or whitespace-only"));
+    }
+    if backend_session_id.len() > MAX_BACKEND_SESSION_ID_BYTES {
+        return Err(invalid_argument(format!(
+            "backend_session_id must not exceed {MAX_BACKEND_SESSION_ID_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_abandon_error_message(error_message: &str) -> RpcResult<()> {
+    if error_message.len() > MAX_ABANDON_ERROR_MESSAGE_BYTES {
+        return Err(invalid_argument(format!(
+            "error_message must not exceed {MAX_ABANDON_ERROR_MESSAGE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn unavailable(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(ERROR_UNAVAILABLE, message.into(), None::<()>)
 }
@@ -241,24 +298,22 @@ fn record_rpc_result<T>(method: &str, start: std::time::Instant, result: &RpcRes
     crate::metrics::record_response_latency(method, success, elapsed_ms);
 }
 
-fn record_worker_rpc_result<T>(
-    method: &str,
-    start: std::time::Instant,
-    result: &RpcResult<T>,
-    worker_id: &str,
-) {
-    let (success, status_code) = match result {
-        Ok(_) => (true, "OK"),
-        Err(error) => (false, rpc_status_code_str(error.code())),
-    };
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-    crate::metrics::inc_worker_requests(method, success, status_code, worker_id);
-    crate::metrics::record_response_latency(method, success, elapsed_ms);
-}
-
 #[cfg(test)]
 mod tests {
-    use super::WorkerApiConfig;
+    use jsonrpsee::types::ErrorCode;
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+    use uuid::Uuid;
+
+    use super::{
+        INTERNAL_DATABASE_ERROR_MESSAGE, MAX_ABANDON_ERROR_MESSAGE_BYTES,
+        MAX_BACKEND_SESSION_ID_BYTES, MAX_SESSION_ID_CHARS, MAX_WORKER_ID_CHARS, WorkerApiConfig,
+        database_error, record_rpc_result, validate_abandon_error_message,
+        validate_backend_session_id, validate_session_id, validate_worker_id,
+    };
+    use crate::metrics::REQUESTS;
 
     const VALID: WorkerApiConfig = WorkerApiConfig {
         default_lock_duration_seconds: 300,
@@ -338,5 +393,98 @@ mod tests {
     #[should_panic(expected = "max lock duration must not exceed max ZK claim age")]
     fn worker_api_config_new_validates() {
         let _ = WorkerApiConfig::new(300, 3600, 7200, 1800);
+    }
+
+    #[test]
+    fn database_error_redacts_underlying_error_details() {
+        let err = database_error(
+            "get_proof",
+            "error returned from database: relation \"proof_requests\" does not exist (host=10.0.0.5)",
+        );
+        assert_eq!(err.code(), ErrorCode::InternalError.code());
+        assert_eq!(err.message(), INTERNAL_DATABASE_ERROR_MESSAGE);
+        assert!(err.data().is_none());
+        assert!(!err.message().contains("proof_requests"));
+        assert!(!err.message().contains("10.0.0.5"));
+    }
+
+    #[test]
+    fn validate_session_id_enforces_non_empty_and_length_bounds() {
+        let id = Uuid::new_v4();
+        assert_eq!(validate_session_id(&id.to_string().to_uppercase()).unwrap(), id.to_string());
+        assert_eq!(
+            validate_session_id(&"s".repeat(MAX_SESSION_ID_CHARS)).unwrap().len(),
+            MAX_SESSION_ID_CHARS
+        );
+
+        for invalid in ["", "   ", "\t\n", &"s".repeat(MAX_SESSION_ID_CHARS + 1)] {
+            let err = validate_session_id(invalid).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidParams.code());
+        }
+    }
+
+    #[test]
+    fn validate_worker_id_enforces_non_empty_and_length_bounds() {
+        assert!(validate_worker_id("worker-1").is_ok());
+        assert!(validate_worker_id(&"w".repeat(MAX_WORKER_ID_CHARS)).is_ok());
+
+        for invalid in ["", "   ", "\n\t", &"w".repeat(MAX_WORKER_ID_CHARS + 1)] {
+            let err = validate_worker_id(invalid).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidParams.code());
+        }
+    }
+
+    #[test]
+    fn validate_backend_session_id_enforces_non_empty_and_byte_bounds() {
+        assert!(validate_backend_session_id("sp1-req-123").is_ok());
+        assert!(validate_backend_session_id(&"b".repeat(MAX_BACKEND_SESSION_ID_BYTES)).is_ok());
+
+        for invalid in ["", "   ", &"b".repeat(MAX_BACKEND_SESSION_ID_BYTES + 1)] {
+            let err = validate_backend_session_id(invalid).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidParams.code());
+        }
+    }
+
+    #[test]
+    fn validate_abandon_error_message_enforces_byte_bound() {
+        assert!(validate_abandon_error_message("").is_ok());
+        assert!(
+            validate_abandon_error_message(&"e".repeat(MAX_ABANDON_ERROR_MESSAGE_BYTES)).is_ok()
+        );
+
+        let err = validate_abandon_error_message(&"e".repeat(MAX_ABANDON_ERROR_MESSAGE_BYTES + 1))
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidParams.code());
+    }
+
+    #[test]
+    fn record_rpc_result_emits_uniform_bounded_request_labels() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let ok: jsonrpsee::core::RpcResult<()> = Ok(());
+
+        metrics::with_local_recorder(&recorder, || {
+            record_rpc_result("Heartbeat", std::time::Instant::now(), &ok);
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            snapshot.iter().find_map(|(ck, _, _, value)| {
+                if ck.kind() != MetricKind::Counter || ck.key().name() != REQUESTS {
+                    return None;
+                }
+                let labels: Vec<_> =
+                    ck.key().labels().map(|label| (label.key(), label.value())).collect();
+                assert_eq!(
+                    labels,
+                    [("method", "Heartbeat"), ("success", "true"), ("status_code", "OK")],
+                );
+                match value {
+                    DebugValue::Counter(value) => Some(*value),
+                    _ => None,
+                }
+            }),
+            Some(1),
+        );
     }
 }

@@ -13,6 +13,21 @@ pub const PROOF_REQUEST_NOT_FOUND_MESSAGE: &str = "Proof request not found";
 /// Failure message stored when a proof request is cancelled.
 pub const PROOF_REQUEST_CANCELLED_MESSAGE: &str = "Proof request cancelled by requester";
 
+/// JSON-RPC code used by the prover service when the requested session does not exist.
+pub const ERROR_NOT_FOUND: i32 = -32004;
+
+/// JSON-RPC code used by the prover service when a dependency is unavailable.
+pub const ERROR_UNAVAILABLE: i32 = -32014;
+
+/// JSON-RPC code used by the prover service when the proof request retry budget is exhausted.
+pub const ERROR_RESOURCE_EXHAUSTED: i32 = -32016;
+
+/// JSON-RPC code used by the prover service for failed preconditions.
+pub const ERROR_FAILED_PRECONDITION: i32 = -32017;
+
+/// JSON-RPC code used when a requester cancelled a claimed proof job.
+pub const ERROR_PROOF_CANCELLED: i32 = -32018;
+
 /// JSON-RPC error message returned when a session id is reused for a different request.
 #[derive(Debug, Clone, Copy)]
 pub struct ProofRequestIdCollisionMessage;

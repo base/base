@@ -294,8 +294,9 @@ mod tests {
     use async_trait::async_trait;
     use base_prover_service_client::ProverServiceClientError;
     use base_prover_service_protocol::{
-        DeleteProofsByTeeSignerRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
-        PROOF_REQUEST_NOT_FOUND_MESSAGE, ProveBlockRangeRequest, ProveBlockRangeResponse,
+        CancelProofRequest, DeleteProofsByTeeSignerRequest, GetProofResponse, ListProofsRequest,
+        ListProofsResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE, ProveBlockRangeRequest,
+        ProveBlockRangeResponse,
     };
     use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
     use mockall::Sequence;
@@ -319,6 +320,10 @@ mod tests {
                 &self,
                 request: GetProofRequest,
             ) -> Result<GetProofResponse, ProverServiceClientError>;
+            async fn cancel_proof_request(
+                &self,
+                request: CancelProofRequest,
+            ) -> Result<(), ProverServiceClientError>;
             async fn delete_proof_request(
                 &self,
                 request: DeleteProofRequest,

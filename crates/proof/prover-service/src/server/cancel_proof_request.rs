@@ -1,4 +1,4 @@
-use base_prover_service_db::{CancelProofRequestOutcome, canonical_session_id};
+use base_prover_service_db::CancelProofRequestOutcome;
 use base_prover_service_protocol::{CancelProofRequest, PROOF_REQUEST_NOT_FOUND_MESSAGE};
 use jsonrpsee::core::RpcResult;
 use tracing::info;
@@ -6,8 +6,8 @@ use tracing::info;
 use crate::{
     metrics,
     server::{
-        ProverServiceServer, failed_precondition, internal, invalid_argument, not_found,
-        record_rpc_result,
+        ProverServiceServer, database_error, failed_precondition, not_found, record_rpc_result,
+        validate_session_id,
     },
 };
 
@@ -22,8 +22,7 @@ impl ProverServiceServer {
     }
 
     async fn cancel_proof_request_inner(&self, request: CancelProofRequest) -> RpcResult<()> {
-        let session_id = canonical_session_id(&request.session_id)
-            .map_err(|e| invalid_argument(format!("{e}")))?;
+        let session_id = validate_session_id(&request.session_id)?;
         match self.repo.cancel_proof_request_by_session_id(&session_id).await {
             Ok(CancelProofRequestOutcome::Cancelled(job)) => {
                 metrics::record_terminal_proof_job(metrics::PROOF_STATUS_FAILED, &job);
@@ -42,7 +41,7 @@ impl ProverServiceServer {
                     "session_id {session_id}: proof request status is {status}, expected a queued or running request"
                 )))
             }
-            Err(e) => Err(internal(format!("Database error: {e}"))),
+            Err(e) => Err(database_error("cancel_proof_request", e)),
         }
     }
 }
