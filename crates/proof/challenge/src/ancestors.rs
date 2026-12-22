@@ -519,7 +519,8 @@ impl AncestorResolver {
     /// Returns up to `slots` of `candidates`: first retaining any `unattempted` fallbacks from the
     /// previous scan that still appear in `candidates` (in their queue order, without advancing
     /// `fallback_cursor`), then rotating `fallback_cursor` across `candidates` (skipping retained
-    /// entries) for the remaining slots.
+    /// entries) for the remaining slots. If surviving `unattempted` entries exceed `slots`, resets
+    /// `fallback_cursor` to the first dropped entry so the next scan resumes there.
     fn admit_fallbacks(
         &mut self,
         candidates: &[Address],
@@ -534,12 +535,18 @@ impl AncestorResolver {
         let mut admitted_set = HashSet::with_capacity(candidates.len().min(slots));
 
         for &target in unattempted {
+            if !candidate_set.contains(&target) || admitted_set.contains(&target) {
+                continue;
+            }
             if admitted.len() == slots {
-                break;
+                self.fallback_cursor = candidates
+                    .iter()
+                    .position(|&candidate| candidate == target)
+                    .expect("target checked in candidate_set");
+                return admitted;
             }
-            if candidate_set.contains(&target) && admitted_set.insert(target) {
-                admitted.push(target);
-            }
+            admitted_set.insert(target);
+            admitted.push(target);
         }
         if admitted.len() == slots {
             return admitted;
@@ -1089,5 +1096,21 @@ mod tests {
         assert_eq!(growing.admit_fallbacks(&[f0, f1, f2], &[], 2), vec![f0, f1]);
         assert_eq!(growing.admit_fallbacks(&[f0, f1, f2], &[], 2), vec![f2, f0]);
         assert_eq!(growing.admit_fallbacks(&[f0, f1, f2, f3], &[f0], 1), vec![f0]);
+    }
+
+    #[test]
+    fn admit_fallbacks_resumes_at_first_overflowed_unattempted_when_slots_shrink() {
+        let mut resolver = AncestorResolver::new(Address::repeat_byte(0xAA));
+        let (f1, f2, f3, f4) = (addr(1), addr(2), addr(3), addr(4));
+        let candidates = [f1, f2, f3, f4];
+
+        // Scan 1: admits [F1, F2] and moves cursor to F3.
+        assert_eq!(resolver.admit_fallbacks(&candidates, &[], 2), vec![f1, f2]);
+        // Scan 2: slots shrinks to 1 while both [F1, F2] are unattempted -> keeps F1 and sets
+        // cursor back to F2 so F2 runs on the next scan rather than waiting a full rotation.
+        assert_eq!(resolver.admit_fallbacks(&candidates, &[f1, f2], 1), vec![f1]);
+        // Scan 3: F1 was attempted -> cursor resumes at F2, then F3 on Scan 4.
+        assert_eq!(resolver.admit_fallbacks(&candidates, &[], 1), vec![f2]);
+        assert_eq!(resolver.admit_fallbacks(&candidates, &[], 1), vec![f3]);
     }
 }
