@@ -5460,17 +5460,17 @@ mod tests {
         let _ = gate_tx.send(());
     }
 
-    /// 64-iteration PUSH1/SUB/JUMPI loop (~1.7k gas, hundreds of opcode steps) so enforce-mode
-    /// deadlines trigger deterministically when paired with a 1ns deadline and step interval 1.
+    /// 500k-iteration PUSH3/SUB/JUMPI loop (~13M gas, ~3.5M opcode steps) so enforce-mode
+    /// deadlines trigger deterministically while plain 21k transfers finish far under 50ms.
     fn loop_contract_bytecode() -> Bytes {
         Bytes::from_static(&[
-            0x60, 0x40, // PUSH1 64
-            0x5b, // JUMPDEST (pc = 2)
+            0x62, 0x07, 0xa1, 0x20, // PUSH3 500_000
+            0x5b, // JUMPDEST (pc = 4)
             0x60, 0x01, // PUSH1 1
             0x90, // SWAP1
             0x03, // SUB
             0x80, // DUP1
-            0x60, 0x02, // PUSH1 2
+            0x60, 0x04, // PUSH1 4
             0x57, // JUMPI
             0x00, // STOP
         ])
@@ -6020,10 +6020,22 @@ mod tests {
     }
 
     fn contract_call_from(sender: Address, nonce: u64, to: Address) -> BasePooledTransaction {
-        let transaction = pool_transaction_to(nonce, to, U256::ZERO);
-        let encoded_len = transaction.encoded_length();
+        let envelope = BaseTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 8_453,
+                nonce,
+                gas_limit: 20_000_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(to),
+                value: U256::ZERO,
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let encoded_len = envelope.encode_2718_len();
         BasePooledTransaction::new(
-            Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
+            Recovered::new_unchecked(envelope.into_inner(), sender),
             encoded_len,
         )
     }
@@ -6066,9 +6078,9 @@ mod tests {
         );
         let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig {
             mode: LookaheadMode::Enforce,
-            deadline: Duration::from_nanos(1),
+            deadline: Duration::from_millis(50),
             deadline_check_interval_steps: 1,
-            deadline_min_gas_limit: 0,
+            deadline_min_gas_limit: 200_000,
             stuck_grace: Duration::from_secs(5),
             max_drops_per_build: 4,
             ..LookaheadConfig::default()
@@ -6148,17 +6160,22 @@ mod tests {
             builder_config,
         );
 
-        let outcome = builder.try_build(enforce_build_args(&ctx)).expect("enforce build seals");
-        scout_started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("scout entered blocked iterator");
+        let args = enforce_build_args(&ctx);
+        let seal_handle = args.cancel.clone();
+        let seal_thread = std::thread::spawn(move || {
+            scout_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("scout entered blocked iterator");
+            seal_handle.request_finalization();
+        });
+        let outcome = builder.try_build(args).expect("enforce build seals");
+        assert_eq!(runtime.eviction_stats().completed, 0, "sealed while eviction stayed blocked");
+        let _ = scout_release_tx.send(());
+        let _ = evict_release_tx.send(());
+        seal_thread.join().expect("seal thread joins");
         assert!(payload_tx_hashes(outcome).is_empty(), "strict prefix seals smaller on-time block");
         assert!(pool.dormancy_dropped(), "strict prefix must discard dormancy unsealed");
         assert!(pool.dormancy_sealed().is_none());
-        assert_eq!(runtime.eviction_stats().completed, 0, "sealed while eviction stayed blocked");
-
-        let _ = scout_release_tx.send(());
-        let _ = evict_release_tx.send(());
     }
 
     #[test]
@@ -6190,9 +6207,9 @@ mod tests {
         );
         let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig {
             mode: LookaheadMode::Enforce,
-            deadline: Duration::from_nanos(1),
+            deadline: Duration::from_millis(50),
             deadline_check_interval_steps: 1,
-            deadline_min_gas_limit: 0,
+            deadline_min_gas_limit: 200_000,
             stuck_grace: Duration::from_secs(5),
             max_drops_per_build: 4,
             ..LookaheadConfig::default()
@@ -6248,18 +6265,28 @@ mod tests {
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let progress = Arc::new(LookaheadProgress::new());
         let dropped_hash = TxHash::repeat_byte(0xaa);
-        let shared_drops = Arc::new(Mutex::new(vec![base_execution_lookahead::LookaheadDrop {
+        let drop_entry = base_execution_lookahead::LookaheadDrop {
             tx_hash: dropped_hash,
             sender: Address::repeat_byte(0x01),
             nonce: 0,
             reason: base_execution_lookahead::LookaheadDropReason::Interrupted,
             evm_duration: Duration::from_millis(20),
-        }]));
+        };
+        let output_drop = drop_entry.clone();
+        let shared_drops = Arc::new(Mutex::new(vec![drop_entry]));
         let epoch = runtime.decide_path().epoch;
         let worker = runtime
-            .try_spawn(move || Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(20))))
+            .try_spawn(move || {
+                let mut output = LookaheadScoutOutput::cancelled(Duration::from_millis(20));
+                output.drops.push(output_drop);
+                Ok(output)
+            })
             .ok()
             .expect("spawn scout");
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() && Instant::now() < wait_until {
+            std::thread::yield_now();
+        }
         let mut handle = LookaheadBuildHandle::new(
             worker,
             stop_handle,
