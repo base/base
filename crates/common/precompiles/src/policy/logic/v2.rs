@@ -149,8 +149,23 @@ impl PolicyRegistryV2 {
         Ok(())
     }
 
+    /// Evaluates one child of a composite. The write path rejects composite children (see
+    /// [`Self::validate_composite_child_policies`]); this guard enforces that rule on read even
+    /// if storage bypassed validation (e.g. an RPC state override), which bounds evaluation depth.
+    fn is_authorized_child<S: PolicyAccounting>(
+        &self,
+        storage: &S,
+        child: u64,
+        account: Address,
+    ) -> Result<bool> {
+        if Self::is_composite(child) {
+            return Ok(false);
+        }
+        self.is_authorized(storage, child, account)
+    }
+
     /// Evaluates a UNION (OR) composite over its live child set: authorized if any child
-    /// authorizes. An empty set is unauthorized.
+    /// authorizes. An empty set is unauthorized. A composite child counts as unauthorized.
     fn is_authorized_union<S: PolicyAccounting>(
         &self,
         storage: &S,
@@ -158,7 +173,7 @@ impl PolicyRegistryV2 {
         account: Address,
     ) -> Result<bool> {
         for child in storage.read_children(policy_id)? {
-            if self.is_authorized(storage, child, account)? {
+            if self.is_authorized_child(storage, child, account)? {
                 return Ok(true);
             }
         }
@@ -166,7 +181,7 @@ impl PolicyRegistryV2 {
     }
 
     /// Evaluates an INTERSECT (AND) composite over its live child set: authorized only if every
-    /// child authorizes. An empty set is authorized.
+    /// child authorizes. An empty set is authorized. A composite child fails the intersection.
     fn is_authorized_intersect<S: PolicyAccounting>(
         &self,
         storage: &S,
@@ -174,7 +189,7 @@ impl PolicyRegistryV2 {
         account: Address,
     ) -> Result<bool> {
         for child in storage.read_children(policy_id)? {
-            if !self.is_authorized(storage, child, account)? {
+            if !self.is_authorized_child(storage, child, account)? {
                 return Ok(false);
             }
         }

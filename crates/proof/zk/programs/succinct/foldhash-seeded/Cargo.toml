@@ -1,0 +1,21 @@
+[package]
+# Named `foldhash` so the guest workspace can patch crates.io foldhash with it.
+name = "foldhash"
+version = "0.2.0"
+publish = false
+description = "SP1-guest foldhash 0.2.0 whose RandomState is keyed by a seed the guest takes from its input"
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT AND Zlib"
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Compatibility no-ops for upstream `alloy-primitives`/`hashbrown` feature
+# forwarding; `src/fast.rs` unconditionally uses `std::sync::OnceLock`
+# (SP1 zkVM ships `std`).
+default = ["std"]
+std = []
+nightly = []

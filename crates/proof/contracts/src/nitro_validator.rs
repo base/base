@@ -33,9 +33,8 @@ pub struct NitroValidatorContractClient {
 }
 
 impl NitroValidatorContractClient {
-    /// Creates a client for the validator returned by the Registry.
-    pub fn new(address: Address, l1_rpc_url: url::Url) -> Self {
-        let provider = RootProvider::new_http(l1_rpc_url);
+    /// Creates a client for the validator returned by the Registry on an existing L1 provider.
+    pub const fn new(address: Address, provider: RootProvider) -> Self {
         let contract = INitroValidator::INitroValidatorInstance::new(address, provider);
         Self { contract }
     }

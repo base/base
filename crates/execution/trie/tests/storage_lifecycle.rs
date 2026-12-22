@@ -6,19 +6,20 @@ use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
 use alloy_primitives::{Address, B256, U256};
 use base_execution_trie::{
     BaseProofsBatchSession, BaseProofsBatchStateProviderRef, BaseProofsBatchStore,
-    BaseProofsInitialStateStore, BaseProofsStorage, BlockStateDiff, MdbxProofsStorage,
-    RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
+    BaseProofsInitialStateStore, BaseProofsStorage, BlockStateDiff, RocksdbProofsStorage,
+    provider::BaseProofsStateProviderRef,
 };
 use reth_primitives_traits::Account;
 use reth_provider::{
-    HashedPostStateProvider, StateProvider, StateRootProvider, noop::NoopProvider,
+    HashedPostStateProvider, StateProofProvider, StateProvider, StateRootProvider,
+    noop::NoopProvider,
 };
 use reth_revm::{
     db::{AccountStatus, BundleAccount, BundleState, states::StorageSlot},
     state::AccountInfo,
 };
 use reth_trie_common::{
-    EMPTY_ROOT_HASH, TrieInput,
+    EMPTY_ROOT_HASH, ExecutionWitnessMode, TrieInput,
     root::{state_root_unhashed, storage_root_unhashed},
 };
 use tempfile::TempDir;
@@ -218,16 +219,27 @@ impl StorageLifecycle {
                 BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
             Self::assert_state(&provider, number, recreated);
         }
-    }
-}
 
-/// MDBX must retain historical proofs across committed and transaction-local destruction.
-#[test]
-pub fn storage_lifecycle_mdbx() {
-    for batched in [false, true] {
-        for recreated in [false, true] {
-            let dir = TempDir::new().unwrap();
-            StorageLifecycle::run(MdbxProofsStorage::new(dir.path()).unwrap(), batched, recreated);
+        let witnesses = |number| {
+            let provider =
+                BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
+            let target = provider.hashed_post_state(&Self::bundle(3, recreated)).unwrap();
+            [ExecutionWitnessMode::Legacy, ExecutionWitnessMode::Canonical].map(|mode| {
+                let mut nodes =
+                    provider.witness(TrieInput::default(), target.clone(), mode).unwrap();
+                nodes.sort_unstable();
+                nodes
+            })
+        };
+        let before = [2, 3].map(witnesses);
+        assert!(before[1].iter().all(|nodes| !nodes.is_empty()));
+
+        store.prune_earliest_state(Self::block(2)).unwrap();
+        for (number, expected_witnesses) in [2, 3].into_iter().zip(before) {
+            let provider =
+                BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
+            Self::assert_state(&provider, number, recreated);
+            assert_eq!(witnesses(number), expected_witnesses, "witness at block {number}");
         }
     }
 }

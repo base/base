@@ -27,6 +27,8 @@ pub enum ScriptedOutcome {
     Retryable,
     /// Invalid request.
     Fatal,
+    /// Request rejected because the server state does not match its precondition.
+    FailedPrecondition,
     /// Normal response.
     #[default]
     Success,
@@ -67,6 +69,11 @@ impl Script {
             ScriptedOutcome::Fatal => Err(ErrorObjectOwned::owned(
                 ErrorCode::InvalidParams.code(),
                 format!("{context} is invalid"),
+                None::<()>,
+            )),
+            ScriptedOutcome::FailedPrecondition => Err(ErrorObjectOwned::owned(
+                ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                format!("{context} failed precondition"),
                 None::<()>,
             )),
         }

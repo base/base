@@ -37,10 +37,12 @@ mod nonce;
 pub use nonce::{NonceLease, NonceManager};
 
 mod manager;
-pub use manager::{ConfirmedTx, PreparedTx, SimpleTxManager};
+pub use manager::{ConfirmedTx, NonceMode, PreparedTx, SimpleTxManager};
 
 mod metrics;
-pub use metrics::{BaseTxMetrics, NoopTxMetrics, SendOutcome, TxManagerMetrics, TxMetrics};
+pub use metrics::{
+    BaseTxMetrics, NoopTxMetrics, PendingTxReplacement, SendOutcome, TxManagerMetrics, TxMetrics,
+};
 
 mod blob;
 #[cfg(feature = "kzg")]

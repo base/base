@@ -12,3 +12,20 @@ fencing, heartbeats, and guarded proof submission.
 
 External workers claim both ZK and TEE jobs directly from `proof_requests`.
 `proof_sessions` remains available for backend-specific ZK session tracking.
+
+## Configuration
+
+`DatabaseConfig::from_env` builds `PgConnectOptions` directly from environment
+variables. Values are passed to `PostgreSQL` verbatim without URL escaping or
+percent-decoding.
+
+| Variable                           | Required | Default   | Description                                                                                                       |
+| ---------------------------------- | -------- | --------- | ----------------------------------------------------------------------------------------------------------------- |
+| `POSTGRES_HOST`                    | Yes      | -         | `PostgreSQL` hostname or IP address (non-empty, no leading/trailing whitespace).                                  |
+| `POSTGRES_PORT`                    | Yes      | -         | `PostgreSQL` port (`1..=65535`).                                                                                  |
+| `POSTGRES_DB`                      | Yes      | -         | Database name (non-empty, no leading/trailing whitespace).                                                        |
+| `POSTGRES_USER`                    | Yes      | -         | Role to authenticate as (non-empty, no leading/trailing whitespace).                                              |
+| `POSTGRES_PASSWORD`                | Yes      | -         | Password for `POSTGRES_USER` (non-empty, no `\t`, `\n`, or `\r`).                                                 |
+| `POSTGRES_SSLMODE`                 | No       | `require` | `PostgreSQL` TLS mode (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; honors `PGSSLROOTCERT`). |
+| `POSTGRES_MAX_CONNECTIONS`         | No       | `10`      | Maximum pool connections (`>= 1`).                                                                                |
+| `POSTGRES_CONNECTION_TIMEOUT_SECS` | No       | `30`      | Connection acquire timeout in seconds (`>= 1`).                                                                   |

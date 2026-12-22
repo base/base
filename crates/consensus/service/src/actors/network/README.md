@@ -5,6 +5,16 @@ for unsafe-block propagation and discv5 for peer discovery. Production code
 constructs it from a `NetworkBuilder`; tests can bypass sockets by calling
 `NetworkActor::with_transport` with an in-process `GossipTransport`.
 
+The production receive loop yields after a gossip, discovery, or maintenance
+event that produces no unsafe block. This lets the actor poll its other
+branches, including publishing and P2P RPC. It does not cap the time spent
+processing an individual event or waiting for signing or the engine.
+
+`opp2p_peerStats` shares the actor loop and also waits for a discovery reply.
+The local actor test checks that the request completes alongside queued
+publish work and ready maintenance timers. It does not verify conductor
+health timeouts, leadership changes, or failover.
+
 ### Example
 
 > **Warning**

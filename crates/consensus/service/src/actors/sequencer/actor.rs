@@ -13,6 +13,7 @@ use base_consensus_derive::AttributesBuilder;
 use base_consensus_engine::{InsertTaskError, SynchronizeTaskError};
 use base_consensus_rpc::SequencerAdminAPIError;
 use base_protocol::{L2BlockInfo, to_system_config_from_payload};
+use futures::future::BoxFuture;
 use tokio::{
     select,
     sync::{broadcast, mpsc, oneshot},
@@ -20,10 +21,11 @@ use tokio::{
     time::Interval,
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
+use tracing::Instrument;
 
 use crate::{
     CancellableContext, Metrics, NodeActor, NodeOperatingMode, ResetReason, SequencerAdminQuery,
-    UnsafePayloadGossipClient,
+    UnsafePayloadGossipClient, UnsafePayloadGossipClientError,
     actors::{
         SequencerEngineClient,
         engine::{EngineClientError, EngineClientResult},
@@ -97,9 +99,9 @@ pub struct SequencerActor<
     /// extending historical state sets the head's age to pace blocks without changing timestamps.
     pub schedule_delay: Duration,
     /// A client to asynchronously sign and gossip built payloads to the network actor.
-    pub unsafe_payload_gossip_client: UnsafePayloadGossipClient_,
+    pub unsafe_payload_gossip_client: Arc<UnsafePayloadGossipClient_>,
     /// In-flight seal pipeline. [`Some`] while a sealed payload is being committed,
-    /// gossiped, and inserted. [`None`] when idle.
+    /// inserted. [`None`] when no local seal is in flight.
     pub sealer: Option<PayloadSealer>,
     /// Stashed response sender for a pending `stop_sequencer` call that is waiting
     /// for the in-flight seal pipeline to complete before responding.
@@ -509,6 +511,28 @@ where
         build_ticker: &mut ScheduledTicker,
         result: Result<SealStepOutcome, SealStepError>,
     ) -> Result<(), SequencerActorError> {
+        // A refusal applies only to this attempt. If an earlier attempt may have committed
+        // the payload, keep retrying rather than reporting a successful stop at the old head.
+        if !self.is_active
+            && let Err(SealStepError::Conductor(err)) = &result
+            && let Some(reason) = err.rejection_reason()
+            && self.sealer.as_ref().is_some_and(|sealer| !sealer.commit_outcome_unknown)
+        {
+            if let Some(sealer) = self.sealer.take() {
+                let payload = &sealer.envelope.execution_payload;
+                warn!(
+                    target: "sequencer",
+                    reason,
+                    block_number = payload.block_number(),
+                    block_hash = %payload.block_hash(),
+                    "Dropping uncommitted sealed payload after sequencer stop"
+                );
+            }
+            Metrics::sequencer_stop_dropped_seals_total().increment(1);
+            self.respond_pending_stop().await;
+            return Ok(());
+        }
+
         match result {
             Ok(SealStepOutcome::Inserted(inserted_head)) => {
                 let reconcile = match shadow.as_mut() {
@@ -569,7 +593,7 @@ where
                     build_ticker.reset_at(self.block_deadline(inserted_head.block_info.number));
                 }
             }
-            Ok(SealStepOutcome::Pending) => {}
+            Ok(SealStepOutcome::Committed) => {}
             Err(err) => {
                 // Never drop a seal the conductor already committed, or the next tick could build a
                 // conflicting block at that height.
@@ -603,6 +627,7 @@ where
                     build_ticker.reset_immediately();
                 } else {
                     let step = self.sealer.as_ref().map(|s| s.state.label()).unwrap_or("unknown");
+                    Metrics::sequencer_seal_step_retries_total(step).increment(1);
                     warn!(target: "sequencer", error = ?err, step, "Seal step failed, will retry");
                 }
             }
@@ -862,8 +887,21 @@ where
         let mut reconciliation_ticker =
             tokio::time::interval(Duration::from_secs(self.rollup_config.block_time));
         reconciliation_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // One owned send, polled by this actor. Dropping the loop drops a blocked send.
+        let mut pending_gossip: Option<BoxFuture<'_, Result<(), UnsafePayloadGossipClientError>>> =
+            None;
+        let mut gossip_error = None;
 
         loop {
+            // The queue cannot recover from a closed receiver. Finish local insertion and its
+            // completion bookkeeping before reporting the failure to the node supervisor.
+            if self.sealer.is_none()
+                && let Some(error) = gossip_error.take()
+            {
+                return Err(SequencerActorError::PayloadGossip(error));
+            }
+            let gossip_in_flight = pending_gossip.is_some();
+            let seal_in_flight = self.sealer.is_some();
             select! {
                 biased;
                 _ = self.cancellation_token.cancelled() => {
@@ -872,9 +910,6 @@ where
                     }
                     info!(target: "sequencer", "Received shutdown signal. Exiting sequencer task.");
                     return Ok(());
-                }
-                Some(query) = self.admin_api_rx.recv() => {
-                    self.handle_admin_query_tick(&mut pipeline, &mut shadow, &mut build_ticker, query).await?;
                 }
                 _ = reconciliation_ticker.tick(), if shadow.as_ref().is_some_and(|s| s.is_awaiting_reconciliation() && s.reconciliation_task.is_none()) && self.sealer.is_none() => {
                     let shadow_state = shadow.as_mut().expect("reconciliation target checked");
@@ -895,19 +930,69 @@ where
                         task_result,
                     ).await?;
                 }
-                // Drive the seal pipeline (commit → gossip → insert) one step per iteration.
-                // The ticker arm is gated on `sealer.is_none()` so the two are mutually
-                // exclusive — when a seal is in-flight the ticker cannot fire and interrupt it.
-                Some(result) = async {
-                    match self.sealer.as_mut() {
-                        Some(s) => Some(s.step(
-                            &self.conductor,
-                            &self.unsafe_payload_gossip_client,
-                            &self.engine_client,
-                        ).await),
-                        None => std::future::pending().await,
+                // Poll gossip first to preserve early handoff when the queue has room. A full
+                // queue leaves the send pending without blocking insertion or admin requests.
+                _ = async {
+                    let send = pending_gossip.as_mut().expect("pending gossip checked");
+                    gossip_error = send.await.err();
+                    pending_gossip = None;
+                    if seal_in_flight {
+                        // A completed send must not cancel an insertion awaiting its engine ack.
+                        std::future::pending::<()>().await;
+                    }
+                }, if gossip_in_flight => {}
+                // Keep one commit or insertion future alive across read-only queries. Poll
+                // the step first so status reads cannot delay an already-ready completion.
+                event = async {
+                    let Some(sealer) = self.sealer.as_mut() else {
+                        return match self.admin_api_rx.recv().await {
+                            Some(query) => Err(query),
+                            None => std::future::pending().await,
+                        };
+                    };
+                    let step = sealer.step(&self.conductor, &self.engine_client);
+                    tokio::pin!(step);
+                    loop {
+                        select! {
+                            biased;
+                            result = &mut step => break Ok(result),
+                            Some(query) = self.admin_api_rx.recv() => {
+                                let response = match query {
+                                    SequencerAdminQuery::SequencerActive(tx) => tx.send(Ok(self.is_active)),
+                                    SequencerAdminQuery::ConductorEnabled(tx) => tx.send(Ok(self.conductor.is_some())),
+                                    SequencerAdminQuery::RecoveryMode(tx) => tx.send(Ok(self.recovery_mode.get())),
+                                    query => break Err(query),
+                                };
+                                if response.is_err() {
+                                    warn!(target: "sequencer", "Failed to send response for read-only admin query");
+                                }
+                            }
+                        }
+                        // Keep the nested loop cooperative even when the admin queue stays ready.
+                        tokio::task::consume_budget().await;
                     }
                 } => {
+                    let result = match event {
+                        Ok(result) => result,
+                        Err(query) => {
+                            self.handle_admin_query_tick(&mut pipeline, &mut shadow, &mut build_ticker, query).await?;
+                            continue;
+                        }
+                    };
+                    if matches!(result, Ok(SealStepOutcome::Committed)) {
+                        debug_assert!(pending_gossip.is_none());
+                        let sealer = self.sealer.as_ref().expect("commit requires an active sealer");
+                        let payload = sealer.envelope.clone();
+                        let client = Arc::clone(&self.unsafe_payload_gossip_client);
+                        let seal_span = sealer.seal_span.clone();
+                        pending_gossip = Some(Box::pin(async move {
+                            let start = Instant::now();
+                            client.schedule_execution_payload_gossip(payload).await?;
+                            Metrics::sequencer_seal_step_duration("gossip").record(start.elapsed());
+                            Ok(())
+                        }.instrument(seal_span)));
+                    }
+                    let step_failed = result.is_err();
                     self.handle_seal_step_result(
                         &mut pipeline,
                         &mut shadow,
@@ -915,13 +1000,19 @@ where
                         &mut build_ticker,
                         result,
                     ).await?;
+                    // A failed step clears the sealer only when the engine cannot insert the
+                    // payload. Drop its undelivered handoff too, so the rejected payload is not
+                    // published and the rebuild does not wait for the queue.
+                    if step_failed && self.sealer.is_none() {
+                        pending_gossip = None;
+                    }
                 }
                 ready = async {
                     match self.payload_ready.as_mut() {
                         Some(receiver) => receiver.recv().await,
                         None => std::future::pending().await,
                     }
-                }, if self.sealer.is_none() => {
+                }, if self.sealer.is_none() && !gossip_in_flight => {
                     match ready {
                         Ok(ready) => self.handle_payload_ready(ready, &mut pipeline, &mut build_ticker),
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -934,13 +1025,9 @@ where
                         Err(broadcast::error::RecvError::Closed) => self.payload_ready = None,
                     }
                 }
-                // Tick is gated on `self.sealer.is_none()` to make the ticker and sealer arms
-                // mutually exclusive. In catch-up mode reset_immediately() fires every tick,
-                // making the ticker Poll::Ready at the same time as the sealer's step().await
-                // is Poll::Pending. Disabling the ticker while a seal is in-flight lets the
-                // sealer arm complete all three steps (commit → gossip → insert) before the
-                // next block starts, so the canonical head actually advances.
-                _ = build_ticker.tick(), if self.is_active && self.sealer.is_none() && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) => {
+                // Do not start another seal while one is in flight or its gossip send is still
+                // pending. This bounds memory and preserves FIFO without delaying insertion.
+                _ = build_ticker.tick(), if self.is_active && self.sealer.is_none() && !gossip_in_flight && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) => {
                     let shadow_funding = shadow
                         .as_ref()
                         .filter(|state| state.cycle.is_at_start())
@@ -1045,7 +1132,7 @@ mod tests {
             rollup_config: config,
             seal_offset: base_protocol::DEFAULT_SEAL_OFFSET,
             schedule_delay: Duration::ZERO,
-            unsafe_payload_gossip_client: MockUnsafePayloadGossipClient::new(),
+            unsafe_payload_gossip_client: Arc::new(MockUnsafePayloadGossipClient::new()),
             sealer: None,
             pending_stop: None,
             payload_ready: None,
@@ -1206,7 +1293,7 @@ mod tests {
             rollup_config: config,
             seal_offset: base_protocol::DEFAULT_SEAL_OFFSET,
             schedule_delay: Duration::ZERO,
-            unsafe_payload_gossip_client: gossip,
+            unsafe_payload_gossip_client: Arc::new(gossip),
             sealer: None,
             pending_stop: None,
             payload_ready: None,

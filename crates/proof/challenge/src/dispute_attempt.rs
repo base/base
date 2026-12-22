@@ -10,6 +10,8 @@
 //! Events that don't match the current phase are inert.
 //! Pass the response time to `apply` for `ReproveStarted`; it starts the new
 //! session's timeout without changing the tick. Other events ignore `apply`'s clock.
+//! A `Reprove` says whether the ZK session's reset is still available. If
+//! executing it spends the reset, apply `ZkSessionReset` before `ReproveStarted`.
 //!
 //! If a `Submit` or `Reprove` result is never applied, the next tick rechecks
 //! the chain before retrying the action. An unapplied reprove spends no retry
@@ -133,6 +135,10 @@ pub enum Event {
     Submitted(Result<(), ChallengeSubmitError>),
     /// Result of starting the requested reprove.
     ReproveStarted(Result<String, eyre::Report>),
+    /// The ZK session's one reset was used, either while starting the attempt
+    /// or while executing a reprove. Apply it before that reprove's
+    /// `ReproveStarted`. Accepted in every phase; it returns `Wait(Pending)`.
+    ZkSessionReset,
 }
 
 /// Reporting data accompanying a wait; use `need` to determine the next step.
@@ -254,6 +260,8 @@ pub struct AttemptReprove {
     pub fallback: bool,
     /// TEE submission failure, when retry handling began at submission.
     pub submission_failure: Option<TeeSubmissionFailure>,
+    /// Whether the ZK session may still be reset while starting this reprove.
+    pub session_reset: SessionReset,
 }
 
 /// Policy result; the caller performs all effects.
@@ -335,6 +343,22 @@ pub enum AttemptPhase {
     Done,
 }
 
+/// Whether a retry-exhausted prover session may still be deleted and resubmitted.
+///
+/// The prover service refuses to requeue a failed session once its own retry
+/// budget is spent. Deleting the session lets the same deterministic session id
+/// be proved again after a prover outage. Each session gets one reset per
+/// attempt, spent on the first such refusal whether the session is then deleted,
+/// replayed, or left alone (a cancelled session is never deleted), so a prover that keeps failing falls back to the
+/// attempt's retry policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionReset {
+    /// The session has not been reset in this attempt.
+    Available,
+    /// The session was reset, or its reset was tried, in this attempt.
+    Spent,
+}
+
 /// One game's dispute attempt across prover sessions and proof sources.
 #[derive(Debug)]
 pub struct DisputeAttempt {
@@ -342,6 +366,7 @@ pub struct DisputeAttempt {
     limits: AttemptLimits,
     source: AttemptSource,
     phase: AttemptPhase,
+    zk_session_reset: SessionReset,
     tick: Option<Instant>,
     polled: bool,
     checked_chain: bool,
@@ -368,6 +393,7 @@ impl DisputeAttempt {
             polled: false,
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
+            zk_session_reset: SessionReset::Available,
         }
     }
 
@@ -388,6 +414,7 @@ impl DisputeAttempt {
             polled: false,
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
+            zk_session_reset: SessionReset::Available,
         }
     }
 
@@ -607,6 +634,10 @@ impl DisputeAttempt {
                     }
                 }
             }
+            Event::ZkSessionReset => {
+                self.zk_session_reset = SessionReset::Spent;
+                Action::Wait(AttemptUpdate::Pending)
+            }
             _ => Action::Wait(AttemptUpdate::Pending),
         }
     }
@@ -659,6 +690,7 @@ impl DisputeAttempt {
             retry_count,
             fallback,
             submission_failure,
+            session_reset: self.zk_session_reset,
         })
     }
 }
@@ -758,6 +790,7 @@ mod tests {
             status: ProofStatus::Succeeded,
             result: Some(result),
             error_message: None,
+            generation: None,
         }))
     }
 
@@ -1163,6 +1196,51 @@ mod tests {
         }
     }
 
+    fn retry_reprove(attempt: &mut DisputeAttempt, now: Instant) -> SessionReset {
+        attempt.apply(response(ProofStatus::Failed), now);
+        let Action::Reprove(reprove) = attempt.apply(chain(), now) else {
+            panic!("expected a reprove");
+        };
+        reprove.session_reset
+    }
+
+    #[test]
+    fn zk_session_reset_is_spent_only_by_its_event() {
+        let now = Instant::now();
+        let mut attempt = zk(now);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Available);
+        assert!(matches!(
+            attempt.apply(Event::ZkSessionReset, now),
+            Action::Wait(AttemptUpdate::Pending)
+        ));
+        assert!(matches!(
+            attempt.apply(Event::ReproveStarted(Ok("reset".into())), now),
+            Action::Wait(AttemptUpdate::ReproveStarted { .. })
+        ));
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
+    #[test]
+    fn zk_session_reset_before_the_attempt_starts_stays_spent() {
+        let now = Instant::now();
+        let mut attempt = zk(now);
+        attempt.apply(Event::ZkSessionReset, now);
+        assert!(matches!(attempt.need(now), Need::PollProver(session) if session == "first"));
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+        attempt.apply(Event::ReproveStarted(Ok("next".into())), now);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
+    #[test]
+    fn tee_fallback_reprove_offers_the_zk_session_reset() {
+        let now = Instant::now();
+        let mut attempt = tee(now, true);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Available);
+        attempt.apply(Event::ZkSessionReset, now);
+        attempt.apply(Event::ReproveStarted(Ok("zk".into())), now);
+        assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
     fn chain() -> Event {
         Event::ChainState {
             status: GameStatus::InProgress,
@@ -1175,6 +1253,7 @@ mod tests {
             status,
             result: None,
             error_message: Some("prover failed".into()),
+            generation: None,
         }))
     }
 
@@ -1626,5 +1705,61 @@ mod tests {
                 assert!(matches!(need, Need::PollProver(id) if id == "first"));
             }
         }
+    }
+
+    #[test]
+    fn send_timeout_rechecks_chain_and_drops_already_resolved_game() {
+        let now = Instant::now();
+        let next_tick = now + Duration::from_secs(1);
+
+        let mut zk_attempt = zk(now);
+        assert!(matches!(
+            zk_attempt.apply(success(false), now),
+            Action::Wait(AttemptUpdate::Ready(AttemptProofSource::Zk))
+        ));
+        assert!(matches!(
+            zk_attempt.apply(
+                Event::Submitted(Err(ChallengeSubmitError::TxManager(TxManagerError::SendTimeout))),
+                now,
+            ),
+            Action::Wait(AttemptUpdate::ZkSubmitRetry(_))
+        ));
+        assert!(matches!(zk_attempt.need(next_tick), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            zk_attempt.apply(
+                Event::ChainState {
+                    status: GameStatus::InProgress,
+                    tee_prover: Address::repeat_byte(0x11),
+                    zk_prover: Address::repeat_byte(0x22),
+                },
+                next_tick,
+            ),
+            Action::Drop(DropReason::AlreadyResolved { intent: DisputeIntent::Challenge, .. })
+        ));
+
+        let mut tee_attempt = tee(now, true);
+        assert!(matches!(
+            tee_attempt.apply(success(true), now),
+            Action::Wait(AttemptUpdate::Ready(AttemptProofSource::Tee))
+        ));
+        assert!(matches!(
+            tee_attempt.apply(
+                Event::Submitted(Err(ChallengeSubmitError::TxManager(TxManagerError::SendTimeout))),
+                now,
+            ),
+            Action::Wait(AttemptUpdate::TeeSubmitRetry { count: 1, .. })
+        ));
+        assert!(matches!(tee_attempt.need(next_tick), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            tee_attempt.apply(
+                Event::ChainState {
+                    status: GameStatus::InProgress,
+                    tee_prover: Address::ZERO,
+                    zk_prover: Address::ZERO,
+                },
+                next_tick,
+            ),
+            Action::Drop(DropReason::AlreadyResolved { intent: DisputeIntent::Nullify, .. })
+        ));
     }
 }

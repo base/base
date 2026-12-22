@@ -242,7 +242,9 @@ to land as a ZK challenge; after a TEE nullify they are logged as skipped.
 `all` ends with **Bonds**, after the bystander check because it patches a game
 outside the ones under test. The challenger is released with
 `BASE_CHALLENGER_BOND_CLAIM_ADDRESSES` set to its own key, as production claims
-for its own, and a 5s bond scan over the games from the oldest one under test.
+for its own, and a 5s bond scan whose
+`BASE_CHALLENGER_BOND_DISCOVERY_LOOKBACK_DURATION` is the oldest game under
+test's age plus a day, so the scan reaches that game for the whole run.
 Bonds takes the game the challenger won — in progress, challenged, with the
 challenger as ZK prover; B after Path 4's follow-up — and requires the full
 claim:
@@ -251,8 +253,12 @@ claim:
    nullified, because `resolve` refutes the proof of a nullified verifier,
    here the challenger's winning challenge. The game's `expectedResolution`
    (5 days after the challenge) is set to now, and its parent, if still in
-   progress, to `DEFENDER_WINS`. `resolve` requires a resolved parent, and the challenger
-   never resolves a game whose bond is someone else's.
+   progress, is made to read as resolved: `status` `DEFENDER_WINS` and a nonzero
+   `resolvedAt`. `resolve` requires a resolved parent. The fixture supplies a
+   resolved parent so the bond scenario doesn't depend on whether or when the
+   parent becomes resolvable; the challenger's own ancestor resolution (an
+   ancestor that is over, or one whose parent counts as `CHALLENGER_WINS`) is
+   covered by its unit tests.
 2. The challenger must `resolve` the game (`CHALLENGER_WINS`, bond recipient =
    the challenger) and send the first `claimCredit`, which unlocks the bond.
 3. The driver moves the `DelayedWETH` withdrawal's start back by the delay

@@ -125,6 +125,8 @@ pub async fn setup_with_first_publish_action(
 pub enum FirstPublishAction {
     /// Returns a JSON-RPC `nonce too high` error without forwarding to Anvil.
     NonceTooHigh,
+    /// Returns a JSON-RPC `already known` error without forwarding to Anvil.
+    AlreadyKnown,
     /// Hangs before forwarding to Anvil.
     HangBeforeNode,
     /// Forwards to Anvil and then hangs before returning the answer.
@@ -158,7 +160,12 @@ impl tower::Service<RequestPacket> for InterceptFirstPublish {
         }
         let entered = Arc::clone(&self.entered);
         match self.action {
-            FirstPublishAction::NonceTooHigh => {
+            FirstPublishAction::NonceTooHigh | FirstPublishAction::AlreadyKnown => {
+                let message = if matches!(self.action, FirstPublishAction::NonceTooHigh) {
+                    "nonce too high"
+                } else {
+                    "already known"
+                };
                 let id = match request {
                     RequestPacket::Single(req) => req.id().clone(),
                     RequestPacket::Batch(_) => unreachable!("single RPC requests only"),
@@ -169,7 +176,7 @@ impl tower::Service<RequestPacket> for InterceptFirstPublish {
                         id,
                         payload: ResponsePayload::Failure(ErrorPayload {
                             code: -32000,
-                            message: "nonce too high".into(),
+                            message: message.into(),
                             data: None,
                         }),
                     }))
@@ -305,7 +312,7 @@ pub async fn publish_simple_tx(
     let prepared = manager.craft_tx(&candidate, None).await.expect("should craft tx");
     let send_state = SendState::new(SAFE_ABORT_DEPTH).expect("should create send state");
     let raw_tx = prepared.raw_tx;
-    let tx_hash = manager.publish_tx(&send_state, &raw_tx, None).await.expect("should publish tx");
+    let tx_hash = manager.publish_tx(&send_state, &raw_tx).await.expect("should publish tx");
     (tx_hash, send_state, raw_tx)
 }
 

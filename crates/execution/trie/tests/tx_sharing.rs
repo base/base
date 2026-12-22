@@ -1,12 +1,8 @@
-//! Verifies that the production overlay paths acquire exactly one MDBX
-//! read-only transaction per request.
+//! Verifies that the production overlay paths acquire exactly one
+//! read-only snapshot per request.
 //!
-//! Each `Proof::overlay_*`, `TrieWitness::overlay_witness`, `StateRoot::overlay_*`,
-//! and `StorageRoot::overlay_root` call must acquire its own transaction at entry
-//! and reuse it across every internal cursor open. Acquiring more than one tx
-//! per request reintroduces the libmdbx `lck_rdt_lock` mutex contention that
-//! reth PR #22631 fixes upstream and that this crate fixes locally for
-//! `v1.11.4`.
+//! Standalone proof and root calls reuse one transaction across their cursors.
+//! Execution state reads and witness generation reuse the provider's pinned transaction.
 //!
 //! This test runs only with the `metrics` feature because the
 //! [`BaseProofsStorage`] alias resolves to [`BaseProofsStorageWithMetrics`]
@@ -16,19 +12,19 @@
 
 use std::sync::Arc;
 
-use alloy_eips::BlockNumHash;
+use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
 use alloy_primitives::{
     Address, B256, U256, keccak256,
     map::{B256Map, B256Set},
 };
 use base_execution_trie::{
-    BaseProofsInitialStateStore, BaseProofsStorage, MdbxProofsStorage,
-    provider::BaseProofsStateProviderRef,
+    BaseProofsInitialStateStore, BaseProofsStorage, BaseProofsStore, BlockStateDiff,
+    RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
 };
 use reth_primitives_traits::Account;
 use reth_provider::{
-    AccountReader, StateProofProvider, StateProvider, StateRootProvider, StorageRootProvider,
-    noop::NoopProvider,
+    AccountReader, ProviderError, StateProofProvider, StateProvider, StateRootProvider,
+    StorageRootProvider, noop::NoopProvider,
 };
 use reth_trie_common::{
     ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProofTargets, MultiProofTargetsV2,
@@ -63,15 +59,15 @@ fn seed_layout() -> Vec<(Address, Vec<B256>)> {
         .collect()
 }
 
-/// Builds an MDBX-backed storage seeded with several accounts and storage
+/// Builds a `RocksDB`-backed storage seeded with several accounts and storage
 /// slots so cursor walks have non-trivial work to do.
 ///
 /// Returns the temp dir (must be kept alive for the duration of the test) and
 /// the wrapped storage so the test can read its `tx_acquisitions` counter
 /// before and after each call.
-fn setup() -> (TempDir, BaseProofsStorage<Arc<MdbxProofsStorage>>) {
+fn setup() -> (TempDir, BaseProofsStorage<Arc<RocksdbProofsStorage>>) {
     let dir = TempDir::new().expect("temp dir");
-    let mdbx = Arc::new(MdbxProofsStorage::new(dir.path()).expect("mdbx env"));
+    let store = Arc::new(RocksdbProofsStorage::new(dir.path()).expect("rocksdb"));
 
     let mut hashed_accounts = Vec::with_capacity(ACCOUNTS as usize);
     for (i, (address, slots)) in seed_layout().into_iter().enumerate() {
@@ -88,14 +84,14 @@ fn setup() -> (TempDir, BaseProofsStorage<Arc<MdbxProofsStorage>>) {
             .enumerate()
             .map(|(j, slot)| (keccak256(slot), U256::from(42 + j as u64)))
             .collect();
-        mdbx.store_hashed_storages(hashed_address, hashed_slots).expect("store hashed storages");
+        store.store_hashed_storages(hashed_address, hashed_slots).expect("store hashed storages");
     }
-    mdbx.store_hashed_accounts(hashed_accounts).expect("store hashed accounts");
+    store.store_hashed_accounts(hashed_accounts).expect("store hashed accounts");
 
-    mdbx.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).expect("anchor");
-    mdbx.commit_initial_state().expect("commit");
+    store.set_initial_state_anchor(BlockNumHash::new(0, B256::ZERO)).expect("anchor");
+    store.commit_initial_state().expect("commit");
 
-    (dir, BaseProofsStorage::from(mdbx))
+    (dir, BaseProofsStorage::from(store))
 }
 
 /// Builds [`MultiProofTargets`] covering every seeded account and slot so the
@@ -137,7 +133,7 @@ fn full_post_state() -> HashedPostState {
 
 /// Asserts that `body` causes exactly `expected` increments on `storage.tx_acquisitions()`.
 fn assert_tx_acquisitions<F>(
-    storage: &BaseProofsStorage<Arc<MdbxProofsStorage>>,
+    storage: &BaseProofsStorage<Arc<RocksdbProofsStorage>>,
     expected: u64,
     label: &str,
     body: F,
@@ -198,11 +194,14 @@ fn multiproof_v2_uses_one_snapshot_and_matches_account_proofs() {
 }
 
 #[test]
-fn witness_acquires_one_tx_per_call() {
+fn witness_reuses_the_execution_state_transaction() {
     let (_dir, storage) = setup();
     let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
 
-    assert_tx_acquisitions(&storage, 1, "witness", || {
+    let (address, slots) = seed_layout().into_iter().next().expect("seed");
+    assert_tx_acquisitions(&storage, 1, "execution state and witness", || {
+        assert!(provider.basic_account(&address).expect("account").is_some());
+        assert_eq!(provider.storage(address, slots[0]).expect("storage"), Some(U256::from(42)));
         provider
             .witness(
                 TrieInput::from_state(full_post_state()),
@@ -210,6 +209,77 @@ fn witness_acquires_one_tx_per_call() {
                 ExecutionWitnessMode::default(),
             )
             .expect("witness");
+    });
+}
+
+#[test]
+fn witness_keeps_the_parent_snapshot_after_a_block_is_appended() {
+    let (_dir, storage) = setup();
+    let provider_at =
+        |number| BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
+    let witness = |provider: &BaseProofsStateProviderRef<'_, _>| {
+        let mut nodes = provider
+            .witness(TrieInput::default(), full_post_state(), ExecutionWitnessMode::default())
+            .expect("witness");
+        nodes.sort_unstable();
+        nodes
+    };
+    let expected = witness(&provider_at(0));
+    assert!(!expected.is_empty());
+
+    let parent = provider_at(0);
+    let (address, _) = seed_layout().into_iter().next().expect("seed");
+    let mut account = parent.basic_account(&address).expect("account read").expect("account");
+    account.balance += U256::from(1);
+    let mut post_state = HashedPostState::default();
+    post_state.accounts.insert(keccak256(address), Some(account));
+    let (_, updates) = parent.state_root_with_updates(post_state.clone()).expect("state root");
+    storage
+        .store_trie_updates(
+            BlockWithParent::new(B256::ZERO, NumHash::new(1, B256::repeat_byte(1))),
+            BlockStateDiff {
+                sorted_trie_updates: updates.into_sorted(),
+                sorted_post_state: post_state.into_sorted(),
+            },
+        )
+        .expect("append block");
+    assert_eq!(provider_at(1).basic_account(&address).unwrap(), Some(account));
+
+    assert_tx_acquisitions(&storage, 0, "pinned parent witness", || {
+        assert_eq!(witness(&parent), expected);
+        assert_eq!(witness(&parent), expected);
+    });
+    drop(parent);
+    assert_tx_acquisitions(&storage, 1, "fresh parent witness", || {
+        assert_eq!(witness(&provider_at(0)), expected);
+    });
+}
+
+#[test]
+fn witness_propagates_a_proof_error_without_replacing_the_snapshot() {
+    let (_dir, storage) = setup();
+    let parent = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
+    let (address, slots) = seed_layout().into_iter().next().expect("seed");
+    assert!(parent.basic_account(&address).expect("account read").is_some());
+
+    let hashed_address = keccak256(address);
+    let mut invalid_target = HashedPostState::default();
+    invalid_target
+        .storages
+        .insert(hashed_address, HashedStorage::from_iter([(keccak256(slots[0]), U256::from(42))]));
+    assert_tx_acquisitions(&storage, 0, "witness error and subsequent valid witness", || {
+        let error = parent
+            .witness(TrieInput::default(), invalid_target, ExecutionWitnessMode::default())
+            .expect_err("a storage target without an account must fail");
+        assert!(
+            matches!(&error, ProviderError::TrieWitnessError(message)
+            if message == &format!("missing account {hashed_address}")),
+            "{error}"
+        );
+        let nodes = parent
+            .witness(TrieInput::default(), full_post_state(), ExecutionWitnessMode::default())
+            .expect("valid witness after proof error");
+        assert!(!nodes.is_empty());
     });
 }
 

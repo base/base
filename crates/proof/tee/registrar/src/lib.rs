@@ -39,12 +39,12 @@ pub use registration_tasks::{PendingRegistration, RegistrationTaskSet};
 
 mod signer_manager;
 pub use signer_manager::{
-    CacheTxAttempt, DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, SignerManager,
-    SignerManagerConfig,
+    CacheTxAttempt, CertManagerResolver, DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS,
+    SignerManager, SignerManagerConfig,
 };
 
 mod service;
-pub use service::RegistrarConfig;
+pub use service::{RegistrarConfig, RegistryCertManagerResolver};
 
 mod traits;
 pub use traits::{EnclaveEndpointClient, InstanceDiscovery};
