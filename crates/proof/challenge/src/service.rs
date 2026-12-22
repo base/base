@@ -11,8 +11,8 @@ use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
 use base_proof_contracts::{
     AggregateVerifierClient, AggregateVerifierContractClient, AnchorStateRegistryClient,
-    AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
-    resolve_intervals,
+    AnchorStateRegistryContractClient, DelayedWETHClient, DelayedWETHContractClient,
+    DisputeGameFactoryClient, DisputeGameFactoryContractClient, resolve_intervals,
 };
 use base_proof_rpc::{L1Client, L1Provider, L2Client, L2Provider, RpcClientConfig};
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
@@ -114,7 +114,7 @@ impl ChallengerService {
         let verifier_client = AggregateVerifierContractClient::new(read_provider.clone());
         let anchor_registry_client = AnchorStateRegistryContractClient::new(
             config.anchor_state_registry_addr,
-            read_provider,
+            read_provider.clone(),
         );
         info!(
             address = %config.anchor_state_registry_addr,
@@ -145,7 +145,7 @@ impl ChallengerService {
         let proof_requester = Arc::new(ProofRequesterClient::connect(&proof_requester_config)?);
         info!(endpoint = %config.zk_rpc_url, "Prover-service requester client initialized");
 
-        let l1_client = L1Client::new(RpcClientConfig::new(l1_rpc_url.clone()))
+        let l1_client = L1Client::new(RpcClientConfig::new(l1_rpc_url))
             .map_err(|e| eyre::eyre!("failed to create L1 client: {e}"))?;
         let l1_provider: Arc<dyn L1Provider> = Arc::new(l1_client);
 
@@ -174,13 +174,14 @@ impl ChallengerService {
             Some(BondManager::new(
                 BondManagerConfig {
                     claim_addresses: config.bond_claim_addresses,
-                    l1_rpc_url,
                     lookback_duration: config.bond_discovery_lookback_duration,
                     discovery_interval: config.bond_discovery_interval,
                     metrics_enabled: config.metrics.enabled,
                     anchor_state_registry: config.anchor_state_registry_addr,
                 },
                 Arc::clone(&factory_client),
+                Arc::new(DelayedWETHContractClient::new(read_provider))
+                    as Arc<dyn DelayedWETHClient>,
                 Arc::clone(&l2_client) as Arc<dyn L2Provider>,
                 TokioRuntime::new(),
             ))

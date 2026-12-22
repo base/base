@@ -9,9 +9,9 @@ use std::{
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
 use base_proof_contracts::{
-    AggregateVerifierClient, DelayedWETHClient, DelayedWETHContractClient,
-    DisputeGameFactoryClient, GameStatus, claim_already_resolved_selector,
-    encode_claim_credit_calldata, encode_resolve_calldata, parent_game_not_resolved_selector,
+    AggregateVerifierClient, DelayedWETHClient, DisputeGameFactoryClient, GameStatus,
+    claim_already_resolved_selector, encode_claim_credit_calldata, encode_resolve_calldata,
+    parent_game_not_resolved_selector,
 };
 use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
@@ -76,8 +76,6 @@ const FINALITY_METRIC_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct BondManagerConfig {
     /// Addresses whose bonds can be claimed.
     pub claim_addresses: Vec<Address>,
-    /// L1 RPC endpoint used to read the delayed WETH contract.
-    pub l1_rpc_url: url::Url,
     /// How far back, by factory creation time, discovery looks for games.
     ///
     /// Must cover the longest time a game can still need a bond action after
@@ -115,8 +113,8 @@ impl BondAction {
 /// Scans recent dispute games and claims any bonds that are ready onchain.
 pub struct BondManager<C: Clock> {
     claim_addresses: HashSet<Address>,
-    weth_delay: Option<Duration>,
-    l1_rpc_url: url::Url,
+    weth_delays: HashMap<Address, Duration>,
+    weth_client: Arc<dyn DelayedWETHClient>,
     clock: C,
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     l2_provider: Arc<dyn L2Provider>,
@@ -146,6 +144,7 @@ impl<C: Clock> BondManager<C> {
     pub fn new(
         config: BondManagerConfig,
         factory_client: Arc<dyn DisputeGameFactoryClient>,
+        weth_client: Arc<dyn DelayedWETHClient>,
         l2_provider: Arc<dyn L2Provider>,
         clock: C,
     ) -> Self {
@@ -153,8 +152,8 @@ impl<C: Clock> BondManager<C> {
         info!(count = set.len(), "bond manager initialized with claim addresses");
         Self {
             claim_addresses: set,
-            weth_delay: None,
-            l1_rpc_url: config.l1_rpc_url,
+            weth_delays: HashMap::new(),
+            weth_client,
             clock,
             factory_client,
             l2_provider,
@@ -719,11 +718,13 @@ impl<C: Clock> BondManager<C> {
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
     ) -> eyre::Result<bool> {
-        let (weth_client, delay) =
-            self.weth_client_and_delay(verifier_client, game_address).await?;
+        let weth_address = verifier_client.delayed_weth(game_address).await?;
+        let delay = self.weth_delay(weth_address).await?;
 
-        let delay_started_at =
-            weth_client.withdrawal_timestamp(game_address, bond_recipient).await?;
+        let delay_started_at = self
+            .weth_client
+            .withdrawal_timestamp(weth_address, game_address, bond_recipient)
+            .await?;
         if delay_started_at == 0 {
             debug!(game = %game_address, recipient = %bond_recipient, "bond marked unlocked without DelayedWETH withdrawal state");
             return Ok(false);
@@ -771,22 +772,15 @@ impl<C: Clock> BondManager<C> {
         result.map(|_| ())
     }
 
-    async fn weth_client_and_delay(
-        &mut self,
-        verifier_client: &dyn AggregateVerifierClient,
-        game_address: Address,
-    ) -> eyre::Result<(DelayedWETHContractClient, Duration)> {
-        let weth_address = verifier_client.delayed_weth(game_address).await?;
-        let weth_client = DelayedWETHContractClient::new(weth_address, self.l1_rpc_url.clone())?;
+    async fn weth_delay(&mut self, weth_address: Address) -> eyre::Result<Duration> {
+        if let Some(&delay) = self.weth_delays.get(&weth_address) {
+            return Ok(delay);
+        }
 
-        let Some(delay) = self.weth_delay else {
-            let delay = weth_client.delay().await?;
-            info!(delay_secs = delay.as_secs(), "DelayedWETH delay configured");
-            self.weth_delay = Some(delay);
-            return Ok((weth_client, delay));
-        };
-
-        Ok((weth_client, delay))
+        let delay = self.weth_client.delay(weth_address).await?;
+        info!(weth = %weth_address, delay_secs = delay.as_secs(), "DelayedWETH delay configured");
+        self.weth_delays.insert(weth_address, delay);
+        Ok(delay)
     }
 }
 
@@ -795,18 +789,15 @@ mod tests {
     use std::{
         collections::HashMap,
         future::Future,
-        io::{ErrorKind, Read, Write},
-        net::TcpListener,
         pin::Pin,
         sync::{
             Arc,
             atomic::{AtomicU64, Ordering},
         },
-        thread,
     };
 
     use alloy_primitives::B256;
-    use base_proof_contracts::GameAtIndex;
+    use base_proof_contracts::{GameAtIndex, MockDelayedWETHClient};
     use base_tx_manager::test_utils::MockTxManager;
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
@@ -903,28 +894,28 @@ mod tests {
 
     fn manager(
         claim_addr: Address,
-        rpc_url: url::Url,
+        weth_client: Arc<dyn DelayedWETHClient>,
         clock: FixedClock,
         metrics_enabled: bool,
     ) -> BondManager<FixedClock> {
         let games = vec![game_created_at(0, clock.wall_unix)];
-        manager_with_games(claim_addr, rpc_url, clock, metrics_enabled, games)
+        manager_with_games(claim_addr, weth_client, clock, metrics_enabled, games)
     }
 
     fn manager_with_games(
         claim_addr: Address,
-        rpc_url: url::Url,
+        weth_client: Arc<dyn DelayedWETHClient>,
         clock: FixedClock,
         metrics_enabled: bool,
         games: Vec<base_proof_contracts::GameAtIndex>,
     ) -> BondManager<FixedClock> {
         let factory = Arc::new(MockDisputeGameFactory::new(games));
-        manager_with_factory(claim_addr, rpc_url, clock, metrics_enabled, factory)
+        manager_with_factory(claim_addr, weth_client, clock, metrics_enabled, factory)
     }
 
     fn manager_with_factory(
         claim_addr: Address,
-        rpc_url: url::Url,
+        weth_client: Arc<dyn DelayedWETHClient>,
         clock: FixedClock,
         metrics_enabled: bool,
         factory: Arc<MockDisputeGameFactory>,
@@ -935,13 +926,13 @@ mod tests {
         BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: rpc_url,
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            weth_client,
             Arc::new(l2_provider),
             clock,
         )
@@ -981,81 +972,17 @@ mod tests {
         }
     }
 
-    fn rpc_id(request: &str) -> &str {
-        let Some((_, tail)) = request.split_once("\"id\"") else {
-            return "0";
-        };
-        let Some((_, value)) = tail.split_once(':') else {
-            return "0";
-        };
-        value
-            .trim_start()
-            .split([',', '}'])
-            .next()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .unwrap_or("0")
-    }
-
-    fn content_length(request: &str) -> Option<usize> {
-        request.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().ok())?
-        })
-    }
-
-    fn u256(value: u64) -> String {
-        format!("{value:064x}")
-    }
-
-    fn delayed_weth_rpc(results: Vec<String>) -> (url::Url, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
-        let handle = thread::spawn(move || {
-            for result in results {
-                let mut stream = (0..100)
-                    .find_map(|_| match listener.accept() {
-                        Ok((stream, _)) => Some(stream),
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(10));
-                            None
-                        }
-                        Err(e) => panic!("accept failed: {e}"),
-                    })
-                    .expect("timed out waiting for DelayedWETH request");
-                let mut request = Vec::new();
-                let mut buffer = [0; 1024];
-                loop {
-                    let read = stream.read(&mut buffer).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                    let text = String::from_utf8_lossy(&request);
-                    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
-                        continue;
-                    };
-                    if body.len() >= content_length(headers).unwrap_or(0) {
-                        break;
-                    }
-                }
-
-                let request = String::from_utf8_lossy(&request);
-                let body = format!(
-                    r#"{{"jsonrpc":"2.0","id":{},"result":"0x{}"}}"#,
-                    rpc_id(&request),
-                    result
-                );
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body,
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-            }
-        });
-        (url, handle)
+    fn mock_weth_client(delay_secs: u64, unlocked_at: u64) -> Arc<dyn DelayedWETHClient> {
+        let mut mock = MockDelayedWETHClient::new();
+        mock.expect_delay()
+            .withf(|&weth| weth == addr(9))
+            .times(1)
+            .returning(move |_| Ok(Duration::from_secs(delay_secs)));
+        mock.expect_withdrawal_timestamp()
+            .withf(|&weth, &owner, &guy| weth == addr(9) && owner == addr(0) && guy == claim_addr())
+            .times(1)
+            .returning(move |_, _, _| Ok(unlocked_at));
+        Arc::new(mock)
     }
 
     #[tokio::test]
@@ -1067,7 +994,7 @@ mod tests {
             bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1091,7 +1018,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             true,
         );
@@ -1138,13 +1065,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: true,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(l2_provider),
             fixed_clock(2_000_000_000),
         );
@@ -1182,7 +1109,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(vec![]);
         let mut mgr = manager(
             Address::ZERO,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1201,7 +1128,7 @@ mod tests {
             bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1216,13 +1143,10 @@ mod tests {
         let claim_addr = claim_addr();
         let state = game_state(claim_addr, Address::ZERO, 2_000_000_000, true);
         let verifier = verifier(state);
-        let (rpc_url, handle) =
-            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
         let (submitter, tx_manager) = resolving_submitter(&verifier, vec![]);
-        let mut mgr = manager(claim_addr, rpc_url, fixed_clock(150), false);
+        let mut mgr = manager(claim_addr, mock_weth_client(60, 100), fixed_clock(150), false);
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
-        handle.join().unwrap();
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
         assert!(tx_manager.recorded_calls().is_empty());
@@ -1233,19 +1157,84 @@ mod tests {
         let claim_addr = claim_addr();
         let state = game_state(claim_addr, Address::ZERO, 2_000_000_000, true);
         let verifier = verifier(state);
-        let (rpc_url, handle) =
-            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
         let (submitter, tx_manager) = resolving_submitter(
             &verifier,
             vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))],
         );
-        let mut mgr = manager(claim_addr, rpc_url, fixed_clock(160), false);
+        let mut mgr = manager(claim_addr, mock_weth_client(60, 100), fixed_clock(160), false);
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
-        handle.join().unwrap();
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
         assert_eq!(tx_manager.recorded_calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scan_caches_delayed_weth_delay_per_contract_address() {
+        let claim_addr = claim_addr();
+        let weth_a = addr(9);
+        let weth_b = addr(10);
+        let mut state_a = game_state(claim_addr, Address::ZERO, 2_000_000_000, true);
+        state_a.delayed_weth = weth_a;
+        let mut state_b = game_state(claim_addr, Address::ZERO, 2_000_000_000, true);
+        state_b.delayed_weth = weth_b;
+        let mut state_c = game_state(claim_addr, Address::ZERO, 2_000_000_000, true);
+        state_c.delayed_weth = weth_a;
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), state_a),
+            (addr(1), state_b),
+            (addr(2), state_c),
+        ])));
+        let games = vec![game_created_at(0, 180), game_created_at(1, 180), game_created_at(2, 180)];
+        let mut weth_mock = MockDelayedWETHClient::new();
+        weth_mock
+            .expect_delay()
+            .withf(move |&weth| weth == weth_a)
+            .times(1)
+            .returning(|_| Ok(Duration::from_secs(60)));
+        weth_mock
+            .expect_delay()
+            .withf(move |&weth| weth == weth_b)
+            .times(1)
+            .returning(|_| Ok(Duration::from_secs(120)));
+        weth_mock
+            .expect_withdrawal_timestamp()
+            .withf(move |&weth, &owner, &guy| {
+                weth == weth_a && owner == addr(0) && guy == claim_addr
+            })
+            .times(1)
+            .returning(|_, _, _| Ok(100));
+        weth_mock
+            .expect_withdrawal_timestamp()
+            .withf(move |&weth, &owner, &guy| {
+                weth == weth_b && owner == addr(1) && guy == claim_addr
+            })
+            .times(1)
+            .returning(|_, _, _| Ok(100));
+        weth_mock
+            .expect_withdrawal_timestamp()
+            .withf(move |&weth, &owner, &guy| {
+                weth == weth_a && owner == addr(2) && guy == claim_addr
+            })
+            .times(1)
+            .returning(|_, _, _| Ok(100));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
+        ]);
+        let mut mgr =
+            manager_with_games(claim_addr, Arc::new(weth_mock), fixed_clock(180), false, games);
+
+        // Step 1: addr(0) uses weth_a (ready at 160 <= 180) and withdraws.
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
+
+        // Step 2: addr(1) uses weth_b (ready at 220 > 180) and waits, so the step advances to
+        // addr(2), which reuses the cached weth_a delay without a second delay() RPC.
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(2)));
     }
 
     #[tokio::test]
@@ -1274,13 +1263,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             fixed_clock(2_000_000_000),
         );
@@ -1320,8 +1309,6 @@ mod tests {
             game_created_at(1, 150),
             game_created_at(2, 150),
         ]));
-        let (rpc_url, handle) =
-            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(100))]);
         let (submitter, tx_manager) = bond_submitter(vec![
             Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
             Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
@@ -1329,19 +1316,18 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: rpc_url,
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            mock_weth_client(60, 100),
             Arc::new(MockL2Provider::default()),
             fixed_clock(150),
         );
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
-        handle.join().unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(1)));
 
@@ -1372,13 +1358,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -1433,13 +1419,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             fixed_clock(1_000),
         );
@@ -1502,7 +1488,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1569,7 +1555,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(20));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..fillers + 2).map(|index| game_created_at(index, 2_000_000_000)).collect(),
@@ -1623,7 +1609,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1648,7 +1634,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1680,7 +1666,7 @@ mod tests {
         );
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
@@ -1711,7 +1697,7 @@ mod tests {
             bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1735,7 +1721,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(2));
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             true,
         );
@@ -1792,7 +1778,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(2));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             true,
             vec![game_created_at(1, 2_000_000_000), game_created_at(2, 2_000_000_000)],
@@ -1827,7 +1813,7 @@ mod tests {
     ) -> (Vec<Address>, usize) {
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             true,
             games,
@@ -1967,7 +1953,7 @@ mod tests {
             bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -1993,7 +1979,7 @@ mod tests {
             bond_submitter(vec![Ok(MockTxManager::receipt_with_status(true, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2026,7 +2012,7 @@ mod tests {
         );
         let mut mgr = manager_with_games(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             vec![
@@ -2073,7 +2059,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2104,7 +2090,7 @@ mod tests {
         );
         let mut mgr = manager_with_games(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
@@ -2146,7 +2132,7 @@ mod tests {
         );
         let mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..=blocked_count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
@@ -2246,7 +2232,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2280,7 +2266,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4));
         let mut mgr = manager(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2321,7 +2307,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(vec![]);
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
@@ -2361,7 +2347,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(8));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2387,7 +2373,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(8));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2428,7 +2414,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(2 * count as usize));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..count)
@@ -2453,7 +2439,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(2 * depth));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2476,7 +2462,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(receipts));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2570,7 +2556,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2629,7 +2615,7 @@ mod tests {
             bond_submitter(vec![Ok(MockTxManager::receipt_with_status(false, B256::ZERO))]);
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2776,7 +2762,7 @@ mod tests {
         );
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2824,7 +2810,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
@@ -2860,7 +2846,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(1));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -2889,7 +2875,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
@@ -2951,7 +2937,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..=owned_count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
@@ -3025,7 +3011,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..=owned_count).map(|index| game_created_at(index, 2_000_000_000)).collect(),
@@ -3109,7 +3095,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..owned_count)
@@ -3192,7 +3178,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..owned_count)
@@ -3301,7 +3287,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             (0..owned_count)
@@ -3382,7 +3368,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(100));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3433,7 +3419,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(100));
         let mut mgr = manager_with_games(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
@@ -3493,7 +3479,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(depth + 1));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3518,7 +3504,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4 * depth));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3551,7 +3537,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(40 * depth));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3604,7 +3590,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(20));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3648,7 +3634,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3670,7 +3656,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3692,7 +3678,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3726,7 +3712,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(4));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3755,7 +3741,7 @@ mod tests {
         let (submitter, tx_manager) = bond_submitter(many_receipts(3));
         let mut mgr = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3837,7 +3823,7 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, many_receipts(depth + 1));
         let mut first = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3850,7 +3836,7 @@ mod tests {
 
         let mut restarted = manager(
             claim_addr(),
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
         );
@@ -3909,7 +3895,7 @@ mod tests {
         }));
         let mut mgr = manager_with_factory(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(2_000_000_000),
             false,
             factory,
@@ -3987,7 +3973,7 @@ mod tests {
         ));
         let mut mgr = manager_with_factory(
             claim_addr,
-            "http://localhost:8545".parse().unwrap(),
+            Arc::new(MockDelayedWETHClient::new()),
             fixed_clock(NOW),
             false,
             factory,
@@ -4013,23 +3999,22 @@ mod tests {
             Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
             Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
         ]);
-        let new_manager = |rpc_url: url::Url| {
+        let new_manager = |weth_client: Arc<dyn DelayedWETHClient>| {
             BondManager::new(
                 BondManagerConfig {
                     claim_addresses: vec![claim_addr],
-                    l1_rpc_url: rpc_url,
                     lookback_duration: LOOKBACK_DURATION,
                     discovery_interval: Duration::ZERO,
                     metrics_enabled: false,
                     anchor_state_registry: registry_addr(),
                 },
                 Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+                weth_client,
                 Arc::new(MockL2Provider::default()),
                 fixed_clock(NOW + 3_600),
             )
         };
-        let local_rpc: url::Url = "http://localhost:8545".parse().unwrap();
-        let mut mgr = new_manager(local_rpc.clone());
+        let mut mgr = new_manager(Arc::new(MockDelayedWETHClient::new()));
 
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert!(tx_manager.recorded_calls().is_empty());
@@ -4043,7 +4028,10 @@ mod tests {
         mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1, "resolve after later games");
 
-        new_manager(local_rpc).discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        new_manager(Arc::new(MockDelayedWETHClient::new()))
+            .discover_claimable_games(&*verifier, &submitter)
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2, "resolve after restart");
 
         state.resolved_at = NOW;
@@ -4053,10 +4041,10 @@ mod tests {
 
         state.bond_unlocked = true;
         verifier.update_game(addr(0), state);
-        let (rpc_url, handle) =
-            delayed_weth_rpc(vec![u256(60), format!("{}{}", u256(1), u256(NOW))]);
-        new_manager(rpc_url).discover_claimable_games(&*verifier, &submitter).await.unwrap();
-        handle.join().unwrap();
+        new_manager(mock_weth_client(60, NOW))
+            .discover_claimable_games(&*verifier, &submitter)
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 4, "withdraw after restart");
     }
 
@@ -4102,13 +4090,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             fixed_clock(NOW),
         );

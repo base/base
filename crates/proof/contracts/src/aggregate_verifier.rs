@@ -7,8 +7,9 @@
 //! [`encode_nullify_calldata`] or `challenge` via
 //! [`encode_challenge_calldata`].
 
+use alloy_eips::BlockId;
 use alloy_primitives::{Address, B256, Bytes, U256, hex};
-use alloy_provider::RootProvider;
+use alloy_provider::{Provider, RootProvider};
 use alloy_sol_types::{SolCall, SolError, SolInterface, sol};
 use async_trait::async_trait;
 
@@ -17,6 +18,9 @@ use crate::{
     anchor_state_registry::{AnchorPreflight, AnchorRoot, IAnchorStateRegistry},
     dispute_game_factory::DisputeGameFactoryClient,
 };
+
+/// Error context for a failed `anchor_preflight()` read through Multicall3.
+const ANCHOR_PREFLIGHT_MULTICALL_FAILED: &str = "anchor_preflight multicall failed";
 
 /// The first `AggregateVerifier` version that exposes `intervalsForStartingBlock`.
 ///
@@ -609,6 +613,17 @@ impl AggregateVerifierContractClient {
             contract_call!(self.contract(verifier_address).version().call(), "version failed")?;
         Ok(supports_fork_aware_intervals(&version))
     }
+
+    fn decode_preflight_subcall<T, E: std::fmt::Display>(
+        result: Result<T, E>,
+        method: &str,
+    ) -> Result<T, ContractError> {
+        result.map_err(|failure| {
+            ContractError::validation(format!(
+                "{ANCHOR_PREFLIGHT_MULTICALL_FAILED}: {method}: {failure}"
+            ))
+        })
+    }
 }
 
 #[async_trait]
@@ -887,25 +902,29 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
         let contract =
             IAnchorStateRegistry::IAnchorStateRegistryInstance::new(asr_address, &self.provider);
 
-        let (blacklisted, retired, respected, paused, anchor) = futures::try_join!(
-            async {
-                contract_call!(
-                    contract.isGameBlacklisted(game_address).call(),
-                    "isGameBlacklisted failed"
-                )
-            },
-            async {
-                contract_call!(contract.isGameRetired(game_address).call(), "isGameRetired failed")
-            },
-            async {
-                contract_call!(
-                    contract.isGameRespected(game_address).call(),
-                    "isGameRespected failed"
-                )
-            },
-            async { contract_call!(contract.paused().call(), "paused failed") },
-            async { contract_call!(contract.getAnchorRoot().call(), "getAnchorRoot failed") },
-        )?;
+        // All five reads run inside one Multicall3 `eth_call`, so a single node
+        // evaluates them against one state. Every sub-call must succeed or
+        // Multicall3 reverts the whole batch.
+        let (blacklisted, retired, respected, paused, anchor) = self
+            .provider
+            .multicall()
+            .add(contract.isGameBlacklisted(game_address))
+            .add(contract.isGameRetired(game_address))
+            .add(contract.isGameRespected(game_address))
+            .add(contract.paused())
+            .add(contract.getAnchorRoot())
+            .block(BlockId::latest())
+            .aggregate3()
+            .await
+            .map_err(|error| {
+                ContractError::call(ANCHOR_PREFLIGHT_MULTICALL_FAILED, error.into())
+            })?;
+
+        let blacklisted = Self::decode_preflight_subcall(blacklisted, "isGameBlacklisted")?;
+        let retired = Self::decode_preflight_subcall(retired, "isGameRetired")?;
+        let respected = Self::decode_preflight_subcall(respected, "isGameRespected")?;
+        let paused = Self::decode_preflight_subcall(paused, "paused")?;
+        let anchor = Self::decode_preflight_subcall(anchor, "getAnchorRoot")?;
 
         let l2_block_number: u64 = anchor
             .l2SequenceNumber
@@ -1037,7 +1056,18 @@ pub fn encode_claim_credit_calldata() -> Bytes {
 #[cfg(test)]
 mod tests {
 
+    use alloy_primitives::{address, b256};
+    use alloy_provider::bindings::IMulticall3::Result as Call3Result;
+    use httpmock::MockServer;
+    use serde_json::json;
+
     use super::*;
+    use crate::test_utils::{decode_aggregate3_call, encode_aggregate3_results, mock_rpc_sequence};
+
+    const ASR: Address = address!("0x4444444444444444444444444444444444444444");
+    const GAME: Address = address!("0x5555555555555555555555555555555555555555");
+    const ANCHOR_ROOT: B256 =
+        b256!("0x2222222222222222222222222222222222222222222222222222222222222222");
 
     #[test]
     fn test_supports_fork_aware_intervals_gates_on_0_3_0() {
@@ -1232,5 +1262,198 @@ mod tests {
         assert_eq!(challenge.intermediate_root_index, U256::from(4));
 
         assert!(decode_dispute_calldata(&encode_resolve_calldata()).is_none());
+    }
+
+    #[tokio::test]
+    async fn anchor_preflight_reads_all_five_values_in_one_multicall() {
+        let server = MockServer::start_async().await;
+        let payload = encode_aggregate3_results(vec![
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameBlacklistedCall::abi_encode_returns(&false)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameRetiredCall::abi_encode_returns(&false)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameRespectedCall::abi_encode_returns(&true)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::pausedCall::abi_encode_returns(&false).into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::getAnchorRootCall::abi_encode_returns(
+                    &IAnchorStateRegistry::getAnchorRootReturn {
+                        root: ANCHOR_ROOT,
+                        l2SequenceNumber: U256::from(1234u64),
+                    },
+                )
+                .into(),
+            },
+        ]);
+        let (eth_calls, other_requests) =
+            mock_rpc_sequence(&server, vec![json!({ "result": payload })]).await;
+        let client = AggregateVerifierContractClient::new(RootProvider::new_http(
+            server.url("/").parse().unwrap(),
+        ));
+
+        let preflight = client.anchor_preflight(ASR, GAME).await.unwrap();
+
+        other_requests.assert_calls_async(0).await;
+        assert_eq!(
+            preflight,
+            AnchorPreflight {
+                blacklisted: false,
+                retired: false,
+                respected: true,
+                paused: false,
+                anchor_root: AnchorRoot { root: ANCHOR_ROOT, l2_block_number: 1234 },
+            }
+        );
+
+        let eth_calls = eth_calls.lock().unwrap();
+        assert_eq!(eth_calls.len(), 1);
+        let aggregate3 = decode_aggregate3_call(&eth_calls[0]);
+        assert_eq!(aggregate3.calls.len(), 5);
+        let expected_calldata = [
+            IAnchorStateRegistry::isGameBlacklistedCall { game: GAME }.abi_encode(),
+            IAnchorStateRegistry::isGameRetiredCall { game: GAME }.abi_encode(),
+            IAnchorStateRegistry::isGameRespectedCall { game: GAME }.abi_encode(),
+            IAnchorStateRegistry::pausedCall {}.abi_encode(),
+            IAnchorStateRegistry::getAnchorRootCall {}.abi_encode(),
+        ];
+        for (sub_call, calldata) in aggregate3.calls.iter().zip(expected_calldata) {
+            assert_eq!(sub_call.target, ASR);
+            assert!(!sub_call.allowFailure, "anchor_preflight sub-calls must not allow failure");
+            assert_eq!(sub_call.callData.as_ref(), calldata.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn anchor_preflight_fails_when_multicall3_is_not_deployed() {
+        let server = MockServer::start_async().await;
+        let (eth_calls, other_requests) =
+            mock_rpc_sequence(&server, vec![json!({ "result": "0x" })]).await;
+        let client = AggregateVerifierContractClient::new(RootProvider::new_http(
+            server.url("/").parse().unwrap(),
+        ));
+
+        let error = client.anchor_preflight(ASR, GAME).await.unwrap_err();
+
+        other_requests.assert_calls_async(0).await;
+        assert_eq!(eth_calls.lock().unwrap().len(), 1);
+        assert!(matches!(error, ContractError::Call { .. }), "{error:?}");
+        assert!(error.to_string().starts_with(ANCHOR_PREFLIGHT_MULTICALL_FAILED), "{error}");
+    }
+
+    #[tokio::test]
+    async fn anchor_preflight_fails_when_multicall3_reverts() {
+        let server = MockServer::start_async().await;
+        let (eth_calls, other_requests) = mock_rpc_sequence(
+            &server,
+            vec![json!({ "error": { "code": 3, "message": "execution reverted", "data": "0x" } })],
+        )
+        .await;
+        let client = AggregateVerifierContractClient::new(RootProvider::new_http(
+            server.url("/").parse().unwrap(),
+        ));
+
+        let error = client.anchor_preflight(ASR, GAME).await.unwrap_err();
+
+        other_requests.assert_calls_async(0).await;
+        assert_eq!(eth_calls.lock().unwrap().len(), 1);
+        assert!(matches!(error, ContractError::Call { .. }), "{error:?}");
+        assert!(error.to_string().starts_with(ANCHOR_PREFLIGHT_MULTICALL_FAILED), "{error}");
+    }
+
+    #[tokio::test]
+    async fn anchor_preflight_rejects_malformed_subcall_return_and_u64_overflow() {
+        let server = MockServer::start_async().await;
+        let malformed = encode_aggregate3_results(vec![
+            Call3Result { success: true, returnData: Bytes::new() },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameRetiredCall::abi_encode_returns(&false)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameRespectedCall::abi_encode_returns(&true)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::pausedCall::abi_encode_returns(&false).into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::getAnchorRootCall::abi_encode_returns(
+                    &IAnchorStateRegistry::getAnchorRootReturn {
+                        root: ANCHOR_ROOT,
+                        l2SequenceNumber: U256::from(1234u64),
+                    },
+                )
+                .into(),
+            },
+        ]);
+        let overflow = encode_aggregate3_results(vec![
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameBlacklistedCall::abi_encode_returns(&false)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameRetiredCall::abi_encode_returns(&false)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::isGameRespectedCall::abi_encode_returns(&true)
+                    .into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::pausedCall::abi_encode_returns(&false).into(),
+            },
+            Call3Result {
+                success: true,
+                returnData: IAnchorStateRegistry::getAnchorRootCall::abi_encode_returns(
+                    &IAnchorStateRegistry::getAnchorRootReturn {
+                        root: ANCHOR_ROOT,
+                        l2SequenceNumber: U256::MAX,
+                    },
+                )
+                .into(),
+            },
+        ]);
+        let (eth_calls, other_requests) = mock_rpc_sequence(
+            &server,
+            vec![json!({ "result": malformed }), json!({ "result": overflow })],
+        )
+        .await;
+        let client = AggregateVerifierContractClient::new(RootProvider::new_http(
+            server.url("/").parse().unwrap(),
+        ));
+
+        let decode_err = client.anchor_preflight(ASR, GAME).await.unwrap_err();
+        assert!(matches!(decode_err, ContractError::Validation(_)), "{decode_err:?}");
+        assert!(decode_err.to_string().contains("isGameBlacklisted"), "{decode_err}");
+
+        let overflow_err = client.anchor_preflight(ASR, GAME).await.unwrap_err();
+        assert!(matches!(overflow_err, ContractError::Validation(_)), "{overflow_err:?}");
+        assert!(
+            overflow_err.to_string().contains("anchor l2SequenceNumber overflows u64"),
+            "{overflow_err}"
+        );
+        assert_eq!(eth_calls.lock().unwrap().len(), 2);
+        other_requests.assert_calls_async(0).await;
     }
 }
