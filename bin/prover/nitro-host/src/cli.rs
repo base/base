@@ -48,10 +48,6 @@ use uuid::Uuid;
 base_cli_utils::define_log_args!("BASE_PROVER_NITRO_HOST");
 base_cli_utils::define_metrics_args!("BASE_PROVER_NITRO_HOST", 7300);
 
-/// Parent tracing target for the Nitro enclave crate.
-#[cfg(any(target_os = "linux", test))]
-const ENCLAVE_LOG_PARENT_TARGET: &str = "base_proof_tee_nitro_enclave";
-
 /// Tracing target for Enclave link frame debug logs.
 #[cfg(any(target_os = "linux", test))]
 const ENCLAVE_TRANSPORT_LOG_TARGET: &str = "base_proof_tee_nitro_enclave::transport";
@@ -331,8 +327,14 @@ impl Cli {
         rust_log: Option<&str>,
     ) -> bool {
         let mut has_valid_directive = false;
-        let mut root_level: Option<LevelFilter> = None;
-        let mut parent_level: Option<LevelFilter> = None;
+        let mut best_match: Option<(usize, LevelFilter)> = None;
+        let mut record_prefix = |target: &str, level: LevelFilter| {
+            if ENCLAVE_TRANSPORT_LOG_TARGET.starts_with(target)
+                && best_match.is_none_or(|(len, _)| target.len() >= len)
+            {
+                best_match = Some((target.len(), level));
+            }
+        };
 
         if let Some(spec) = rust_log {
             for raw in spec.split(',') {
@@ -351,29 +353,27 @@ impl Cli {
                     if target.contains('[') {
                         continue;
                     }
-                    match target {
-                        ENCLAVE_TRANSPORT_LOG_TARGET => return false,
-                        ENCLAVE_LOG_PARENT_TARGET => parent_level = Some(level),
-                        _ => {}
+                    if target == ENCLAVE_TRANSPORT_LOG_TARGET {
+                        return false;
                     }
+                    record_prefix(target, level);
                 } else if let Ok(level) = entry.parse::<LevelFilter>() {
                     has_valid_directive = true;
-                    root_level = Some(level);
+                    record_prefix("", level);
                 } else if entry.contains('[') {
                     has_valid_directive = true;
                 } else if Self::is_valid_target_directive(entry) {
                     has_valid_directive = true;
-                    match entry {
-                        ENCLAVE_TRANSPORT_LOG_TARGET => return false,
-                        ENCLAVE_LOG_PARENT_TARGET => parent_level = Some(LevelFilter::TRACE),
-                        _ => {}
+                    if entry == ENCLAVE_TRANSPORT_LOG_TARGET {
+                        return false;
                     }
+                    record_prefix(entry, LevelFilter::TRACE);
                 }
             }
         }
 
         let effective = if has_valid_directive {
-            parent_level.or(root_level).unwrap_or(LevelFilter::OFF)
+            best_match.map_or(LevelFilter::OFF, |(_, level)| level)
         } else {
             global_level
         };
@@ -703,6 +703,24 @@ mod tests {
             true,
         );
         assert!(parent_trace.contains("transport trace"), "{parent_trace}");
+
+        let prefix_trace =
+            capture_with_filter(LevelFilter::INFO, Some("info,base_proof_tee=trace"), true);
+        assert!(prefix_trace.contains("transport trace"), "{prefix_trace}");
+
+        let reversed_prefix_trace =
+            capture_with_filter(LevelFilter::INFO, Some("base_proof_tee=trace,info"), true);
+        assert!(reversed_prefix_trace.contains("transport trace"), "{reversed_prefix_trace}");
+
+        let narrower_warn_overrides_prefix_trace = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee=trace,base_proof_tee_nitro_enclave=warn"),
+            true,
+        );
+        assert!(
+            narrower_warn_overrides_prefix_trace.contains("frame write start"),
+            "{narrower_warn_overrides_prefix_trace}"
+        );
 
         // Parent crate set quieter than debug still gets transport=debug when the flag is set.
         let parent_warn = capture_with_filter(
