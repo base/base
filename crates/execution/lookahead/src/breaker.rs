@@ -16,9 +16,9 @@ pub enum LookaheadFailureKind {
     /// The scout channel closed without returning a summary.
     Disconnected,
     /// The follower observed a state divergence against the scout.
+    Divergence,
     /// Scout execution failed after setup (for example during pre-execution or selection).
     Execution,
-    Divergence,
 }
 
 impl LookaheadFailureKind {
@@ -28,8 +28,8 @@ impl LookaheadFailureKind {
             Self::Panic => "panic",
             Self::Setup => "setup",
             Self::Disconnected => "disconnected",
-            Self::Execution => "execution",
             Self::Divergence => "divergence",
+            Self::Execution => "execution",
         }
     }
 }
