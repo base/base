@@ -191,17 +191,23 @@ impl LookaheadBreaker {
         }
     }
 
-    /// Returns a `HalfOpen` probe to `Open` with zero cooloff when a build ends inconclusively
-    /// (for example due to a stuck worker or drop cap) without a breaker-eligible failure.
+    /// Records an inconclusive build outcome for the given admission `epoch` (for example due to a
+    /// stuck worker, seal truncation, or drop cap) without a breaker-eligible failure.
     ///
-    /// Outcomes from an earlier epoch are ignored.
-    pub const fn cancel_probe(&mut self, epoch: u64) {
+    /// When `HalfOpen`, returns the breaker to `Open` with zero cooloff so the next eligible build
+    /// can probe immediately. When `Closed`, advances the rolling window with a non-failure entry
+    /// so earlier failures age out. Outcomes from an earlier epoch are ignored.
+    pub fn cancel_probe(&mut self, epoch: u64) {
         if epoch != self.epoch {
             return;
         }
-        if matches!(self.state, BreakerState::HalfOpen) {
-            self.state = BreakerState::Open { remaining_builds: 0 };
-            self.epoch = self.epoch.wrapping_add(1);
+        match self.state {
+            BreakerState::HalfOpen => {
+                self.state = BreakerState::Open { remaining_builds: 0 };
+                self.epoch = self.epoch.wrapping_add(1);
+            }
+            BreakerState::Closed => self.push_outcome(false),
+            BreakerState::Open { .. } => {}
         }
     }
 
@@ -338,5 +344,27 @@ mod tests {
         breaker.record_success(probe.epoch);
         assert!(!breaker.is_open());
         assert_eq!(breaker.acquire().decision, LookaheadBreakerDecision::Allow);
+    }
+
+    #[test]
+    fn inconclusive_builds_advance_rolling_window_and_age_out_old_failures() {
+        let mut breaker = LookaheadBreaker::with_window(3, 3, 2);
+        let p = breaker.acquire();
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert_eq!(breaker.window_failures(), 2);
+        // First inconclusive build fills the 3-build window without opening or clearing.
+        breaker.cancel_probe(p.epoch);
+        assert_eq!(breaker.window_failures(), 2);
+        assert!(!breaker.is_open());
+        // Next two inconclusive builds push both old failures out of the rolling window.
+        breaker.cancel_probe(p.epoch);
+        assert_eq!(breaker.window_failures(), 1);
+        breaker.cancel_probe(p.epoch);
+        assert_eq!(breaker.window_failures(), 0);
+        // A new failure now stays well below the threshold of 3.
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert_eq!(breaker.window_failures(), 1);
+        assert!(!breaker.is_open());
     }
 }

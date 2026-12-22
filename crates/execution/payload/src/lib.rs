@@ -53,9 +53,13 @@ pub use base_execution_lookahead::{
     LookaheadMode,
 };
 pub use lookahead_build::{
-    DEFAULT_UNBOUNDED_SCOUT_WAIT, LookaheadBuildHandle, LookaheadCurrentSlot,
-    LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput,
-    LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts, SlotRecordingTransactions,
+    LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot, LookaheadPathDecision,
+    LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput, LookaheadStitchOutcome,
+    ScoutBlockBuilder, ScoutSummaryParts, SlotRecordingTransactions,
+};
+mod lookahead_outcome;
+pub use lookahead_outcome::{
+    LookaheadScoutResult, LookaheadVerdict, PendingScoutOutcome, ScoutDormancy, ScoutPoll, ScoutRun,
 };
 
 mod metrics;
@@ -80,3 +84,6 @@ pub use types::BasePayloadTypes;
 
 pub mod validator;
 pub use validator::BaseExecutionPayloadValidator;
+
+#[cfg(test)]
+pub mod test_utils;

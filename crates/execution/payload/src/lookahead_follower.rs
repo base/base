@@ -7,14 +7,18 @@ use std::{
 };
 
 use alloy_primitives::{Address, TxHash};
-use base_execution_lookahead::{AcceptedTx, LookaheadProgress, LookaheadReceiver};
+use base_execution_lookahead::{
+    AcceptedTx, LookaheadDivergenceCause, LookaheadProgress, LookaheadReceiver,
+};
+use base_execution_txpool::ValidityClock;
 use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use reth_payload_util::PayloadTransactions;
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
+use revm::state::EvmState;
 use tracing::{trace, warn};
 
-use crate::ParkablePayloadTransactions;
+use crate::{LookaheadConsiderations, ParkablePayloadTransactions};
 
 /// Default slice duration while waiting on the scout channel before rechecking stop signals.
 pub const DEFAULT_FOLLOWER_POLL_INTERVAL: Duration = Duration::from_micros(500);
@@ -40,6 +44,16 @@ impl LookaheadFollowerDivergence {
             Self::Invalid => "invalid",
             Self::Skipped => "excluded",
             Self::GasMismatch => "gas_mismatch",
+        }
+    }
+
+    /// Returns the metric cause for this divergence.
+    pub const fn metric_cause(self) -> LookaheadDivergenceCause {
+        match self {
+            Self::Parked => LookaheadDivergenceCause::Parked,
+            Self::Invalid => LookaheadDivergenceCause::Invalid,
+            Self::Skipped => LookaheadDivergenceCause::Excluded,
+            Self::GasMismatch => LookaheadDivergenceCause::GasMismatch,
         }
     }
 }
@@ -120,6 +134,7 @@ where
     stuck_timeout: Option<Duration>,
     current: Option<AcceptedTx<Arc<ValidPoolTransaction<T>>>>,
     stats: LookaheadFollowerStats,
+    considerations: LookaheadConsiderations,
     stopped: bool,
 }
 
@@ -142,6 +157,7 @@ where
             stuck_timeout,
             current: None,
             stats: LookaheadFollowerStats::default(),
+            considerations: LookaheadConsiderations::default(),
             stopped: false,
         }
     }
@@ -149,6 +165,12 @@ where
     /// Overrides the slice duration between stop and stuck checks while waiting on an empty queue.
     pub const fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
+        self
+    }
+
+    /// Reads the validity consideration indexes assigned by the scout from `considerations`.
+    pub fn with_considerations(mut self, considerations: LookaheadConsiderations) -> Self {
+        self.considerations = considerations;
         self
     }
 
@@ -365,6 +387,14 @@ where
         self.stop_with(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::Skipped));
         false
     }
+
+    fn consideration_index(&self) -> Option<u64> {
+        self.current.as_ref().and_then(|item| self.considerations.get(item.tx.hash()))
+    }
+
+    fn check_committed_gas(&mut self, cumulative_gas: u64) {
+        self.check_gas_parity(cumulative_gas);
+    }
 }
 
 impl<T> PayloadTransactions for &mut LookaheadFollower<'_, T>
@@ -396,12 +426,36 @@ where
         (**self).mark_current_committed();
     }
 
+    fn mark_current_skipped(&mut self) {
+        (**self).mark_current_skipped();
+    }
+
     fn promote(&mut self, transaction_hash: TxHash) -> bool {
         (**self).promote(transaction_hash)
     }
 
     fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
         (**self).discard_parked(transaction_hash)
+    }
+
+    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+        (**self).wake_by_state(state)
+    }
+
+    fn set_validity_clock(&mut self, clock: ValidityClock) {
+        (**self).set_validity_clock(clock);
+    }
+
+    fn set_consideration_index(&mut self, index: u64) {
+        (**self).set_consideration_index(index);
+    }
+
+    fn consideration_index(&self) -> Option<u64> {
+        (**self).consideration_index()
+    }
+
+    fn check_committed_gas(&mut self, cumulative_gas: u64) {
+        (**self).check_committed_gas(cumulative_gas);
     }
 }
 
@@ -411,7 +465,7 @@ mod tests {
     use alloy_eips::Encodable2718;
     use alloy_primitives::{Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
-    use base_execution_lookahead::LookaheadChannel;
+    use base_execution_lookahead::{LookaheadChannel, LookaheadStopHandle};
     use base_execution_txpool::BasePooledTransaction;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
@@ -464,8 +518,9 @@ mod tests {
         let progress = Arc::new(LookaheadProgress::new());
         let cancel = CancelOnDrop::default();
 
-        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
-        feed.send_accepted(accepted(1, 42_000)).expect("send 1");
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
+        feed.send_accepted_with_stop(accepted(1, 42_000), &stop_token).expect("send 1");
         progress.mark_finished();
         drop(feed);
 
@@ -559,8 +614,9 @@ mod tests {
             let (feed, rx) = LookaheadChannel::bounded(2);
             let progress = Arc::new(LookaheadProgress::new());
             let cancel = CancelOnDrop::default();
-            feed.send_accepted(accepted(0, 21_000)).expect("send 0");
-            feed.send_accepted(accepted(1, 42_000)).expect("send 1");
+            let (_stop, stop_token) = LookaheadStopHandle::new();
+            feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
+            feed.send_accepted_with_stop(accepted(1, 42_000), &stop_token).expect("send 1");
 
             let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
             let tx = follower.next(()).expect("first tx");
@@ -615,7 +671,8 @@ mod tests {
         let (feed, rx) = LookaheadChannel::bounded(2);
         let progress = Arc::new(LookaheadProgress::new());
         let cancel = CancelOnDrop::default();
-        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
         progress.mark_finished();
         drop(feed);
 
@@ -633,11 +690,38 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_follower_mark_current_skipped_diverges_without_committing() {
+        let (feed, rx) = LookaheadChannel::bounded(2);
+        let progress = Arc::new(LookaheadProgress::new());
+        let cancel = CancelOnDrop::default();
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
+        feed.send_accepted_with_stop(accepted(1, 42_000), &stop_token).expect("send 1");
+        progress.mark_finished();
+        drop(feed);
+
+        let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
+        let mut borrowed = &mut follower;
+        let _tx = PayloadTransactions::next(&mut borrowed, ()).expect("first tx");
+        ParkablePayloadTransactions::mark_current_skipped(&mut borrowed);
+        assert!(PayloadTransactions::next(&mut borrowed, ()).is_none(), "must not take the suffix");
+
+        assert!(follower.is_stopped());
+        assert_eq!(follower.stats().committed, 0);
+        assert_eq!(follower.stats().last_committed_scout_gas, 0);
+        assert_eq!(
+            follower.stats().stop_reason,
+            Some(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::Skipped))
+        );
+    }
+
+    #[test]
     fn gas_mismatch_overrides_earlier_stop_reason() {
         let (feed, rx) = LookaheadChannel::bounded(2);
         let progress = Arc::new(LookaheadProgress::new());
         let cancel = CancelOnDrop::default();
-        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
         progress.mark_finished();
         drop(feed);
 
