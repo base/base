@@ -4,12 +4,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base_proof_primitives::{ProofResult, ProverBackend};
 use base_proof_tee_nitro_enclave::{EnclaveClient, Oracle};
+use tokio_util::sync::CancellationToken;
 
-use crate::NitroHostError;
+use crate::{AfterProveReport, EnclaveStatsTarget, NitroHostError};
 
 /// TEE proof backend that dispatches to a Nitro Enclave via [`EnclaveClient`].
 pub struct NitroBackend {
     enclave_client: Arc<EnclaveClient>,
+    stats: Arc<EnclaveStatsTarget>,
+    stats_cancel: CancellationToken,
 }
 
 impl fmt::Debug for NitroBackend {
@@ -20,8 +23,22 @@ impl fmt::Debug for NitroBackend {
 
 impl NitroBackend {
     /// Create a new backend dispatching proofs to the given enclave.
-    pub const fn new(enclave_client: Arc<EnclaveClient>) -> Self {
-        Self { enclave_client }
+    pub fn new(enclave_client: Arc<EnclaveClient>) -> Self {
+        let stats = Arc::new(EnclaveStatsTarget::new(0, Arc::clone(&enclave_client)));
+        Self { enclave_client, stats, stats_cancel: CancellationToken::new() }
+    }
+
+    /// Configure the shared telemetry target and shutdown token used for post-prove stats
+    /// reporting.
+    #[must_use]
+    pub fn with_stats_target(
+        mut self,
+        stats: Arc<EnclaveStatsTarget>,
+        stats_cancel: CancellationToken,
+    ) -> Self {
+        self.stats = stats;
+        self.stats_cancel = stats_cancel;
+        self
     }
 }
 
@@ -43,7 +60,10 @@ impl ProverBackend for NitroBackend {
         #[cfg(feature = "metrics")]
         base_proof_host::Metrics::witness_size_bytes(base_proof_host::Metrics::PROVER_NITRO)
             .record(preimages.iter().map(|(_, value)| value.len()).sum::<usize>() as f64);
-        Ok(self.enclave_client.prove(preimages).await?)
+        let mut report = AfterProveReport::new(Arc::clone(&self.stats), self.stats_cancel.clone());
+        let result = self.enclave_client.prove(preimages).await?;
+        report.mark_succeeded();
+        Ok(result)
     }
 }
 

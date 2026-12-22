@@ -16,6 +16,10 @@ request limits, timeouts, and error mapping. `EnclaveLinkError` distinguishes
 link failures from Enclave rejections (`EnclaveFailure`). See
 [`../GLOSSARY.md`](../GLOSSARY.md).
 
+`EnclaveRequest::Stats` queries point-in-time `/proc/meminfo` and `/proc/self/status`
+memory counters, active connection counts, and post-decode prove-job counters from the
+enclave (`EnclaveStats`).
+
 ## Precompile backends
 
 The Nitro host and the enclave both re-execute the blocks they prove, and each

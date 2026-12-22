@@ -5,6 +5,8 @@ use base_proof_primitives::ProofResult;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::EnclaveStats;
+
 /// Typed request sent from the host to the enclave.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum EnclaveRequest {
@@ -19,6 +21,8 @@ pub enum EnclaveRequest {
         /// Optional nonce to bind into the attestation for replay protection.
         nonce: Option<Vec<u8>>,
     },
+    /// Return enclave memory usage and prove-job counters.
+    Stats,
 }
 
 impl EnclaveRequest {
@@ -34,6 +38,7 @@ impl EnclaveRequest {
             Self::Prove(_) => "prove",
             Self::SignerPublicKey => "signer_public_key",
             Self::SignerAttestation { .. } => "signer_attestation",
+            Self::Stats => "stats",
         }
     }
 
@@ -72,6 +77,8 @@ pub enum EnclaveResponse {
     Error(String),
     /// The enclave refused or failed the request.
     Failure(EnclaveFailure),
+    /// Memory and prove-job statistics for [`EnclaveRequest::Stats`].
+    Stats(EnclaveStats),
 }
 
 /// An Enclave rejection: the enclave refused or failed a request.
