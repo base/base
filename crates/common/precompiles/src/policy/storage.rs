@@ -154,7 +154,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
         let children = self.children.at(&policy_id);
         let len_word = self.storage.sload(Self::ADDRESS, children.len_slot())?;
         if len_word.is_zero() {
-            return Ok(crate::ChildPolicyIds::Inline { ids: [0u64; 4], len: 0 });
+            return Ok(crate::ChildPolicyIds::default());
         }
         if len_word > U256::from(u32::MAX) {
             return Err(base_precompile_storage::BasePrecompileError::under_overflow());
@@ -163,7 +163,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
         let data_slot = children.data_slot();
         if len <= 4 {
             let packed = self.storage.sload(Self::ADDRESS, data_slot)?;
-            return Ok(crate::ChildPolicyIds::Inline { ids: *packed.as_limbs(), len });
+            return Ok(crate::ChildPolicyIds::from_slice(&packed.as_limbs()[..len]));
         }
         let mut out = Vec::new();
         for slot_idx in 0..len.div_ceil(4) {
@@ -174,7 +174,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
             let take = (len - out.len()).min(4);
             out.extend_from_slice(&limbs[..take]);
         }
-        Ok(crate::ChildPolicyIds::Heap(out))
+        Ok(crate::ChildPolicyIds::from_vec(out))
     }
 
     fn write_children(&mut self, policy_id: u64, child_policy_ids: &[u64]) -> Result<()> {
@@ -410,7 +410,6 @@ mod tests {
                 let policy_id = 100 + idx as u64;
                 storage.write_children(policy_id, expected).unwrap();
                 let inline = storage.read_children_inline(policy_id).unwrap();
-                assert!(matches!(inline, crate::ChildPolicyIds::Inline { .. }));
                 assert_eq!(inline.as_slice(), expected);
                 assert_eq!(storage.read_children(policy_id).unwrap().as_slice(), expected);
             }
@@ -418,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn read_children_inline_falls_back_to_heap_when_child_count_exceeds_four() {
+    fn read_children_inline_matches_read_children_above_four_entries() {
         let mut s = seeded_storage();
         StorageCtx::enter(&mut s, |ctx| {
             let mut storage = PolicyRegistryStorage::new(ctx);
@@ -429,7 +428,6 @@ mod tests {
                 let policy_id = 200 + idx as u64;
                 storage.write_children(policy_id, expected).unwrap();
                 let loaded = storage.read_children_inline(policy_id).unwrap();
-                assert!(matches!(loaded, crate::ChildPolicyIds::Heap(_)));
                 assert_eq!(loaded.as_slice(), expected);
                 assert_eq!(storage.read_children(policy_id).unwrap().as_slice(), expected);
             }
@@ -445,8 +443,8 @@ mod tests {
             ctx.sstore(PolicyRegistryStorage::ADDRESS, len_slot, U256::from(u32::MAX) + U256::ONE)
                 .unwrap();
             assert_eq!(
-                storage.read_children_inline(300),
-                Err(BasePrecompileError::under_overflow()),
+                storage.read_children_inline(300).unwrap_err(),
+                BasePrecompileError::under_overflow(),
             );
             assert_eq!(storage.read_children(300), Err(BasePrecompileError::under_overflow()));
         });
