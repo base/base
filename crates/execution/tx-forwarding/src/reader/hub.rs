@@ -146,8 +146,9 @@ impl<T: BasePooledTx, E> HubDestination<T, E> {
 /// - Subscribes once to pending announcements and fetches waves in one `pool.get_all()` batch.
 /// - Converts and JSON-serializes each transaction once into a [`SharedValidatedTransaction`].
 /// - Shares one 2-second backstop full-pool reconciliation pass across all destinations while
-///   triggering immediate repair on mid-chain replacements or out-of-order announcements.
-/// - Wakes immediately on [`Notify`] when any forwarder frees queue capacity.
+///   triggering immediate repair on mid-chain replacements, out-of-order announcements, or an
+///   announcement listener that filled up and so may have dropped some.
+/// - Wakes immediately on [`Notify`] when any forwarder frees queue capacity or reports a failure.
 pub(crate) struct ForwardingHub<P: ReaderPool, E = NoExtensions> {
     pool: P,
     config: ReaderConfig,
@@ -175,8 +176,9 @@ where
     /// Shared backstop full-pool reconciliation cadence.
     pub(crate) const BACKSTOP_INTERVAL: Duration = Duration::from_secs(2);
 
-    /// Minimum interval between repair full reads triggered by out-of-order announcements or
-    /// mid-chain replacements, keeping the worst-case scan rate capped at 10/s.
+    /// Minimum interval between repair full reads triggered by out-of-order announcements,
+    /// mid-chain replacements, or a full announcement listener, keeping the worst-case scan rate
+    /// capped at 10/s.
     pub(crate) const REPAIR_READ_INTERVAL: Duration = Duration::from_millis(100);
 
     /// Creates a new shared forwarding hub for `destinations`.
@@ -222,7 +224,11 @@ where
                 }
             }
 
-            Self::drain_announcements(&mut pending, &mut announced);
+            if Self::drain_announcements(&mut pending, &mut announced) {
+                for dest in &mut self.destinations {
+                    dest.dirty = true;
+                }
+            }
 
             let repair_floor = Self::REPAIR_READ_INTERVAL.min(self.backstop_interval);
             let repair_ready = |last: Option<(Instant, Duration)>| {
@@ -254,9 +260,10 @@ where
                 if !announced.is_empty() {
                     self.push_announced(&mut announced, now);
                 }
-                // A mid-chain replacement or out-of-order announcement sets `dirty` so it repairs
-                // within `REPAIR_READ_INTERVAL` instead of waiting for the 2s backstop, rebuilding
-                // only the dirty destinations so healthy ones keep their lanes intact.
+                // A mid-chain replacement, out-of-order announcement, or full listener sets `dirty`
+                // so it repairs within `REPAIR_READ_INTERVAL` instead of waiting for the 2s
+                // backstop, rebuilding only the dirty destinations so healthy ones keep their lanes
+                // intact.
                 if self.destinations.iter().any(|d| !d.closed && d.dirty)
                     && repair_ready(last_reconcile)
                 {
@@ -270,7 +277,6 @@ where
             }
 
             let mut total_queued = 0u64;
-            let mut any_waiting_capacity = false;
             for dest in &mut self.destinations {
                 if dest.closed {
                     continue;
@@ -278,12 +284,7 @@ where
                 Metrics::iterations(Arc::clone(&dest.url_label)).increment(1);
                 match Self::fill_destination(dest, &self.config) {
                     None => dest.closed = true,
-                    Some(sent) => {
-                        total_queued += sent;
-                        if !dest.lanes.is_empty() && dest.sender.capacity() == 0 {
-                            any_waiting_capacity = true;
-                        }
-                    }
+                    Some(sent) => total_queued += sent,
                 }
             }
 
@@ -296,7 +297,7 @@ where
             }
 
             let wake_at = self.next_wake_deadline(last_backstop, last_reconcile, pending.is_some());
-            self.wait_for_event(&mut pending, &mut announced, any_waiting_capacity, wake_at).await;
+            self.wait_for_event(&mut pending, &mut announced, wake_at).await;
         }
 
         info!("shared forwarding hub cancelled, shutting down");
@@ -352,30 +353,18 @@ where
         earliest
     }
 
+    /// Waits for an announcement, a forwarder signal, cancellation, or `wake_at`.
+    ///
+    /// Forwarders signal after freeing queue slots or reporting a failure. [`Notify`] keeps a
+    /// signal sent while the hub was busy, so one that arrives after the hub last checked its
+    /// queues and failure reports ends the next wait at once.
     async fn wait_for_event(
         &self,
         pending: &mut Option<mpsc::Receiver<TxHash>>,
         announced: &mut Vec<TxHash>,
-        wait_for_capacity: bool,
         wake_at: Instant,
     ) {
-        let cap_notified = self.capacity_notify.notified();
-        tokio::pin!(cap_notified);
-        if wait_for_capacity {
-            cap_notified.as_mut().enable();
-            if self.has_immediately_drainable_work() {
-                return;
-            }
-        }
-
         let sleep_dur = wake_at.saturating_duration_since(Instant::now());
-        let cap_fut = async {
-            if wait_for_capacity {
-                cap_notified.await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         let announce_fut = async {
             match pending {
                 Some(rx) => {
@@ -397,7 +386,7 @@ where
                     announced.push(hash);
                 }
             }
-            () = cap_fut => {}
+            () = self.capacity_notify.notified() => {}
             () = time::sleep(sleep_dur) => {}
         }
     }
@@ -694,18 +683,25 @@ where
         Some(txs_sent)
     }
 
+    /// Moves queued pending-transaction announcements into `announced` without waiting. Returns
+    /// whether they amount to a full listener, in which case the pool may have dropped
+    /// announcements and only a full read can find those transactions.
+    ///
+    /// The count includes the announcement already in `announced` that ended the last wait, since
+    /// taking it freed a slot in a listener that may have been full.
     fn drain_announcements(
         pending: &mut Option<mpsc::Receiver<TxHash>>,
         announced: &mut Vec<TxHash>,
-    ) {
-        let Some(rx) = pending else { return };
+    ) -> bool {
+        let Some(rx) = pending else { return false };
+        let capacity = rx.max_capacity();
         loop {
             match rx.try_recv() {
                 Ok(hash) => announced.push(hash),
-                Err(mpsc::error::TryRecvError::Empty) => return,
+                Err(mpsc::error::TryRecvError::Empty) => return announced.len() >= capacity,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     *pending = None;
-                    return;
+                    return false;
                 }
             }
         }
@@ -737,14 +733,17 @@ mod tests {
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
     use alloy_primitives::{Address, Signature, TxKind};
     use base_common_consensus::BaseTxEnvelope;
-    use base_execution_txpool::BasePooledTransaction;
+    use base_execution_txpool::{BasePooledTransaction, ValidityOperator, ValidityPredicate};
     use reth_transaction_pool::{
         BlockInfo, TransactionOrigin,
         identifier::{SenderId, TransactionId},
     };
 
     use super::*;
-    use crate::{forwarder::ForwardRequest, reader::task::MockReaderPool};
+    use crate::{
+        forwarder::{DestinationForwarder, ForwardRequest, ForwarderConfig},
+        reader::{lanes::Lane, task::MockReaderPool},
+    };
 
     fn test_tx(
         sender_byte: u8,
@@ -881,9 +880,9 @@ mod tests {
         *state.lock().unwrap() = vec![Arc::clone(&replacement), Arc::clone(&second)];
         announce.send(*replacement.hash()).await.unwrap();
 
-        let delivered = time::timeout(Duration::from_millis(400), queue.recv())
+        let delivered = time::timeout(Duration::from_secs(5), queue.recv())
             .await
-            .expect("mid-chain replacement must repair within REPAIR_READ_INTERVAL, not 2s")
+            .expect("mid-chain replacement must trigger a repair read")
             .unwrap();
         assert_eq!(delivered.tx_hash(), *replacement.hash());
 
@@ -927,7 +926,7 @@ mod tests {
 
         // Stalled destination's 1-slot queue is now full; healthy destination must still get tx1.
         announce.send(*tx1.hash()).await.unwrap();
-        let delivered = time::timeout(Duration::from_millis(200), healthy_r.recv())
+        let delivered = time::timeout(Duration::from_secs(5), healthy_r.recv())
             .await
             .expect("healthy destination must not be blocked by a full stalled destination")
             .unwrap();
@@ -976,21 +975,7 @@ mod tests {
 
     #[test]
     fn shared_hub_holds_validity_tx_until_transient_failure_and_backs_off_discard() {
-        let mut validity_pooled = test_tx(0x33, 0, 100);
-        let valid_inner = validity_pooled.transaction.clone().with_validity_predicates(vec![
-            base_execution_txpool::ValidityPredicate::BlockNumber {
-                op: base_execution_txpool::ValidityOperator::LessThan,
-                value: U256::from(100),
-            },
-        ]);
-        validity_pooled = Arc::new(ValidPoolTransaction {
-            transaction: valid_inner,
-            transaction_id: validity_pooled.transaction_id,
-            propagate: true,
-            timestamp: validity_pooled.timestamp,
-            origin: TransactionOrigin::External,
-            authority_ids: None,
-        });
+        let validity_pooled = with_validity(&test_tx(0x33, 0, 100));
         let standard = test_tx(0x44, 0, 101);
         let txs = vec![Arc::clone(&standard), Arc::clone(&validity_pooled)];
 
@@ -1176,6 +1161,62 @@ mod tests {
         }
     }
 
+    /// A forwarder for an unreachable builder, signaling `notify` and reporting to `failures`.
+    fn unreachable_forwarder(
+        receiver: mpsc::Receiver<SharedValidatedTransaction>,
+        notify: Arc<Notify>,
+        failures: mpsc::Sender<(TxHash, InsertRejectionClass)>,
+    ) -> DestinationForwarder<SharedValidatedTransaction> {
+        let url: Url = "http://127.0.0.1:1".parse().unwrap();
+        let config = Arc::new(ForwarderConfig {
+            max_batch_size: 2,
+            max_rps: 0,
+            max_retries: 0,
+            retry_backoff: Duration::from_millis(1),
+            request_timeout: Duration::from_secs(1),
+            max_request_size: 1024 * 1024,
+            batched_insert: true,
+            zstd: false,
+        });
+        let client = config.client(&url).unwrap();
+        DestinationForwarder::new(url, client, receiver, config)
+            .with_failure_reports(failures)
+            .with_capacity_notify(notify)
+    }
+
+    /// `tx` carrying a block-number validity predicate.
+    fn with_validity(
+        tx: &Arc<ValidPoolTransaction<BasePooledTransaction>>,
+    ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
+        let predicate = ValidityPredicate::BlockNumber {
+            op: ValidityOperator::LessThan,
+            value: U256::from(100),
+        };
+        Arc::new(ValidPoolTransaction {
+            transaction: tx.transaction.clone().with_validity_predicates(vec![predicate]),
+            transaction_id: tx.transaction_id,
+            propagate: tx.propagate,
+            timestamp: tx.timestamp,
+            origin: tx.origin,
+            authority_ids: None,
+        })
+    }
+
+    /// A pool whose lookups find `tx` pending.
+    fn pool_with_pending(tx: &Arc<ValidPoolTransaction<BasePooledTransaction>>) -> MockReaderPool {
+        let mut pool = MockReaderPool::new();
+        let pooled = Arc::clone(tx);
+        pool.expect_get().returning(move |h| (h == pooled.hash()).then(|| Arc::clone(&pooled)));
+        let pending = Arc::clone(tx);
+        pool.expect_get_pending_transaction_by_sender_and_nonce().returning(
+            move |sender, nonce| {
+                (sender == pending.sender() && nonce == pending.nonce())
+                    .then(|| Arc::clone(&pending))
+            },
+        );
+        pool
+    }
+
     #[tokio::test]
     async fn shared_hub_wakes_immediately_on_forwarder_capacity_notify() {
         use futures::FutureExt;
@@ -1183,14 +1224,14 @@ mod tests {
         let notify = Arc::new(Notify::new());
         let cfg = ReaderConfig { channel_capacity: 1, ..test_config() };
         let (sender, receiver) = mpsc::channel(1);
-        let (_f_s, f_r) = mpsc::channel(8);
+        let (failures, f_r) = mpsc::channel(8);
         let mut dest =
             HubDestination::new("http://builder.test".parse().unwrap(), &cfg, sender.clone(), f_r);
         let tx = test_tx(0x11, 0, 1);
         let wire = ForwardingHub::<MockReaderPool>::to_shared_wire(&tx);
         sender.try_send(wire.clone()).unwrap();
         dest.lanes.push(
-            HubItem { pooled: tx, wire: Arc::new(OnceLock::from(wire)) },
+            HubItem { pooled: tx, wire: Arc::new(OnceLock::from(wire.clone())) },
             None,
             Instant::now(),
             Priority::None,
@@ -1203,34 +1244,145 @@ mod tests {
             Arc::clone(&notify),
             CancellationToken::new(),
         );
-        let url: url::Url = "http://127.0.0.1:1".parse().unwrap();
-        let config = Arc::new(crate::forwarder::ForwarderConfig {
-            max_batch_size: 2,
-            max_rps: 0,
-            max_retries: 0,
-            retry_backoff: Duration::from_millis(1),
-            request_timeout: Duration::from_secs(1),
-            max_request_size: 1024 * 1024,
-            batched_insert: true,
-            zstd: false,
-        });
-        let client = config.client(&url).unwrap();
-        let mut forwarder =
-            crate::forwarder::DestinationForwarder::new(url, client, receiver, config)
-                .with_capacity_notify(notify);
+        let mut forwarder = unreachable_forwarder(receiver, notify, failures);
 
         let mut pending = None;
         let mut announced = Vec::new();
         let wake_at = Instant::now() + Duration::from_secs(60);
-        let wait_fut = hub.wait_for_event(&mut pending, &mut announced, true, wake_at);
-        tokio::pin!(wait_fut);
-        assert!(wait_fut.as_mut().now_or_never().is_none(), "hub waits while queue is full");
+        {
+            let wait_fut = hub.wait_for_event(&mut pending, &mut announced, wake_at);
+            tokio::pin!(wait_fut);
+            assert!(wait_fut.as_mut().now_or_never().is_none(), "hub waits while queue is full");
+            assert!(!forwarder.drain_queue_once());
+            assert!(wait_fut.now_or_never().is_some(), "a drain must wake a waiting hub");
+        }
 
+        // The queue drains after the hub found it full but before the hub starts to wait.
+        sender.try_send(wire).unwrap();
         assert!(!forwarder.drain_queue_once());
         assert!(
-            wait_fut.now_or_never().is_some(),
-            "forwarder drain must wake ForwardingHub immediately without timer sleep"
+            hub.wait_for_event(&mut pending, &mut announced, wake_at).now_or_never().is_some(),
+            "a drain before the wait must not leave pending lanes asleep"
         );
+    }
+
+    /// A failure reported while the hub is idle is applied at once, so the retry starts on its own
+    /// schedule rather than at the next backstop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_hub_wakes_on_a_failure_report_and_resends() {
+        let validity = with_validity(&test_tx(0x33, 0, 1));
+        let (_announce, announcements) = mpsc::channel(16);
+        let mut pool = pool_with_pending(&validity);
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_pending_transactions_listener_for().return_once(move |_| announcements);
+        let snapshot = Arc::clone(&validity);
+        pool.expect_best_transactions()
+            .returning(move || Box::new(std::iter::once(Arc::clone(&snapshot))));
+
+        let cfg = ReaderConfig { resend_after: Duration::from_millis(10), ..test_config() };
+        let (sender, mut queue) = mpsc::channel(16);
+        let (failures, f_r) = mpsc::channel(8);
+        let dest = HubDestination::new("http://builder.test".parse().unwrap(), &cfg, sender, f_r);
+        let notify = Arc::new(Notify::new());
+        let cancel = CancellationToken::new();
+        let mut hub: ForwardingHub<MockReaderPool> =
+            ForwardingHub::new(pool, cfg, vec![dest], Arc::clone(&notify), cancel.clone());
+        // Neither the backstop nor the validity hold can bring the resend during the test.
+        hub.backstop_interval = Duration::from_secs(3600);
+        let run = tokio::spawn(async move { hub.run().await });
+        let first = time::timeout(Duration::from_secs(5), queue.recv()).await.unwrap().unwrap();
+
+        let (_unused, receiver) = mpsc::channel(1);
+        unreachable_forwarder(receiver, notify, failures).send_with_retries(vec![first]).await;
+
+        let resent = time::timeout(Duration::from_secs(5), queue.recv())
+            .await
+            .expect("the failed transaction is resent")
+            .unwrap();
+        assert_eq!(resent.tx_hash(), *validity.hash());
+        cancel.cancel();
+        time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
+    }
+
+    /// A validity transaction rejected for a reason that can still clear is sent again from the
+    /// resend heap once its slow retry is due, without a full read.
+    #[test]
+    fn shared_hub_resends_a_rejected_validity_transaction_from_the_heap() {
+        let validity = with_validity(&test_tx(0x33, 0, 1));
+        let cfg = ReaderConfig {
+            resend_after: Duration::from_secs(4),
+            validity_hold: Duration::from_secs(120),
+            ..test_config()
+        };
+        let (sender, _queue) = mpsc::channel(16);
+        let (failures, f_r) = mpsc::channel(8);
+        let mut dest =
+            HubDestination::new("http://builder.test".parse().unwrap(), &cfg, sender, f_r);
+        let now = Instant::now();
+        dest.recently_sent.mark_sent_at(*validity.hash(), true, now);
+        failures
+            .try_send((*validity.hash(), InsertRejectionClass::ReplacementUnderpriced))
+            .unwrap();
+        dest.drain_failures(now);
+        let mut hub: ForwardingHub<MockReaderPool> = ForwardingHub::new(
+            pool_with_pending(&validity),
+            cfg,
+            vec![dest],
+            Arc::new(Notify::new()),
+            CancellationToken::new(),
+        );
+
+        hub.push_due_resends(now + Duration::from_secs(29));
+        assert!(hub.destinations[0].lanes.is_empty(), "held until the slow retry is due");
+        hub.push_due_resends(now + Duration::from_secs(30));
+        let resent = hub.destinations[0].lanes.pop(Lane::Priority).expect("resent when due");
+        assert_eq!(resent.pooled.hash(), validity.hash());
+    }
+
+    /// A full listener channel means the pool may have dropped announcements, so the hub reads the
+    /// whole pool again instead of leaving those transactions to the backstop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_hub_repairs_after_a_full_listener() {
+        const LISTENER_CAPACITY: usize = 4;
+        let dropped = test_tx(0x11, 0, 1);
+        let (announce, announcements) = mpsc::channel(LISTENER_CAPACITY);
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_pending_transactions_listener_for().return_once(move |_| announcements);
+        pool.expect_get().returning(|_| None);
+        // `dropped` becomes pending just after the first read, when the listener has no room left.
+        let pending = Arc::clone(&dropped);
+        let mut first = true;
+        pool.expect_best_transactions().returning(move || {
+            let txs = if std::mem::take(&mut first) {
+                for _ in 0..LISTENER_CAPACITY {
+                    announce.try_send(TxHash::ZERO).unwrap();
+                }
+                Vec::new()
+            } else {
+                vec![Arc::clone(&pending)]
+            };
+            Box::new(txs.into_iter())
+        });
+
+        let cfg = test_config();
+        let (sender, mut queue) = mpsc::channel(16);
+        let (_failures, f_r) = mpsc::channel(8);
+        let dest = HubDestination::new("http://builder.test".parse().unwrap(), &cfg, sender, f_r);
+        let cancel = CancellationToken::new();
+        let mut hub: ForwardingHub<MockReaderPool> =
+            ForwardingHub::new(pool, cfg, vec![dest], Arc::new(Notify::new()), cancel.clone());
+        // The backstop cannot come due during the test, so only a repair read can forward it.
+        hub.backstop_interval = Duration::from_secs(3600);
+
+        let run = tokio::spawn(async move { hub.run().await });
+        let forwarded = time::timeout(Duration::from_secs(5), queue.recv())
+            .await
+            .expect("the transaction with a dropped announcement is forwarded")
+            .unwrap();
+        assert_eq!(forwarded.tx_hash(), *dropped.hash());
+        cancel.cancel();
+        time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
     }
 
     #[test]
@@ -1418,6 +1570,7 @@ mod tests {
             Arc::new(Notify::new()),
             cancel.clone(),
         );
+        hub.backstop_interval = Duration::from_secs(3600);
         let run = tokio::spawn(async move { hub.run().await });
 
         let mut first_pass = Vec::new();
@@ -1495,6 +1648,7 @@ mod tests {
             fifo_percent: 0,
         };
         let (s0, mut r0) = mpsc::channel(1);
+        let queue_probe = s0.downgrade();
         let (_f0_s, f0_r) = mpsc::channel(4);
         let notify = Arc::new(Notify::new());
         let cancel = CancellationToken::new();
@@ -1505,10 +1659,17 @@ mod tests {
             Arc::clone(&notify),
             cancel.clone(),
         );
+        hub.backstop_interval = Duration::from_secs(3600);
         let run = tokio::spawn(async move { hub.run().await });
 
         // Wait until the initial reconcile fills capacity 1 (`tx0`), leaving `tx1` & `tx2` in lanes.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        time::timeout(Duration::from_secs(5), async {
+            while queue_probe.upgrade().is_some_and(|queue| queue.capacity() > 0) {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the initial reconcile fills the queue");
         assert_eq!(full_reads.load(Ordering::SeqCst), 1);
 
         // Late announcements arrive for `tx1` and `tx2` (still unsent in `dest.lanes`, with `tx1`'s

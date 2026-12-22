@@ -22,7 +22,8 @@ use crate::{
 
 /// Capacity of each destination's failure-report channel from forwarder to reader.
 ///
-/// A report that finds the channel full is dropped, and that transaction is then not resent;
+/// Each report wakes the hub, which drains the channel, so it fills only while the hub is busy with
+/// a pool read. A report that finds it full is dropped, and that transaction is then not resent;
 /// standard transactions are resent on their own schedule regardless.
 const FAILURE_REPORT_CAPACITY: usize = 4096;
 

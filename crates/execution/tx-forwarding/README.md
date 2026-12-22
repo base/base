@@ -40,8 +40,9 @@ before re-enqueueing), avoiding steady-state full-pool walks. Keyed 2D-nonce and
 batch onto the 2s backstop pass (so they can wait up to ~2s past `resend_after`). Announcements that
 cannot be placed in nonce order (a successor whose predecessor is pooled but unsent, a mid-chain
 replacement behind later nonces, or keyed 2D-nonce follow-ups whose predecessor cannot be looked up
-by nonce) trigger a repair full read capped at every 100ms (cost-paced by `2 * cost`). Dropped
-listener announcements without an in-pool successor are recovered by the 2s backstop.
+by nonce) trigger a repair full read capped at every 100ms (cost-paced by `2 * cost`). So does an
+announcement listener found full, because the pool drops announcements that do not fit. The 2s
+backstop catches anything else.
 
 A slow builder backpressures only its own bounded queue (`try_reserve`), never blocking other
 destinations on the shared hub. Transactions are marked as recently sent only after that builder's
