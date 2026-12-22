@@ -5,6 +5,32 @@ use alloc::vec::Vec;
 use alloy_primitives::{Address, LogData, U256};
 use base_precompile_storage::Result;
 
+/// Composite child-policy IDs stored either inline on the stack (for the common `<= 4` case) or
+/// on the heap if a policy ever has more than 4 children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildPolicyIds {
+    /// Up to 4 child IDs stored inline without heap allocation.
+    Inline {
+        /// Packed child policy IDs; elements `..len` are valid.
+        ids: [u64; 4],
+        /// Number of valid IDs in `ids` (`0..=4`).
+        len: usize,
+    },
+    /// Heap-allocated fallback for composite policies with more than 4 children.
+    Heap(Vec<u64>),
+}
+
+impl ChildPolicyIds {
+    /// Returns the child policy IDs as a slice.
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { ids, len } => &ids[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
 /// Raw storage port the policy-registry logic operates on.
 pub trait PolicyAccounting {
     /// Returns the current call's caller address.
@@ -48,6 +74,12 @@ pub trait PolicyAccounting {
 
     /// Reads the composite child-policy IDs stored for `policy_id` (empty if none).
     fn read_children(&self, policy_id: u64) -> Result<Vec<u64>>;
+
+    /// Reads composite child-policy IDs without heap allocation for the common `<= 4` case,
+    /// falling back to a heap `Vec` if a policy ever has more than 4 children.
+    fn read_children_inline(&self, policy_id: u64) -> Result<ChildPolicyIds> {
+        Ok(ChildPolicyIds::Heap(self.read_children(policy_id)?))
+    }
 
     /// Replaces the composite child-policy set for `policy_id` in full.
     fn write_children(&mut self, policy_id: u64, child_policy_ids: &[u64]) -> Result<()>;
