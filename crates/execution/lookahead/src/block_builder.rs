@@ -123,7 +123,9 @@ where
     P: LookaheadPolicy,
 {
     /// Creates a new adapter over `inner` using the given policy, consumers, optional feed, and
-    /// configuration.
+    /// configuration. Cumulative gas and DA totals start at `(0, 0)` (pool-only totals); call
+    /// [`Self::with_initial_totals`] when full-block totals including pre-pool transactions are
+    /// desired.
     pub fn new(
         inner: B,
         policy: P,
@@ -187,8 +189,10 @@ where
             limits.interruptible = false;
         }
 
-        // Progress tracks EVM execution only, never feed delivery or consumer callbacks.
+        // Progress tracks EVM execution only, never access-stat collection, policy evaluation,
+        // commit condition (which may take pool locks), feed delivery, or consumer callbacks.
         let progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
+        let progress = &self.progress;
         let interrupted_handle = {
             let inspector = self.inner.evm_mut().components_mut().1;
             inspector.arm(limits);
@@ -209,6 +213,10 @@ where
 
         let exec_result = self.inner.execute_transaction_with_commit_condition(tx, |res| {
             let evm_duration = tx_start.elapsed();
+            // Clear immediately when EVM execution returns so post-execution work cannot trigger
+            // false stuck-scout detection. `progress_guard` remains alive only to clear on panic
+            // or early error before this closure runs.
+            progress.clear();
             let result_and_state = res.result();
             let interrupted =
                 interrupted_handle.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
@@ -329,7 +337,7 @@ where
 
     /// Returns `true` when dropped candidates have reached the configured per-build cap.
     pub const fn drop_cap_reached(&self) -> bool {
-        self.drops.len() >= self.max_drops_per_build
+        self.max_drops_per_build > 0 && self.drops.len() >= self.max_drops_per_build
     }
 
     /// Returns the candidates dropped during this build.
@@ -844,12 +852,15 @@ mod tests {
         };
         let (feed, _rx) = LookaheadChannel::bounded::<u64>(1);
         let (stop, stop_token) = LookaheadStopHandle::new();
-        feed.send_accepted(AcceptedTx {
-            tx: 0,
-            position: 0,
-            cumulative_gas_used: 21_000,
-            cumulative_da_bytes: 100,
-        })
+        feed.send_accepted_with_stop(
+            AcceptedTx {
+                tx: 0,
+                position: 0,
+                cumulative_gas_used: 21_000,
+                cumulative_da_bytes: 100,
+            },
+            &stop_token,
+        )
         .expect("fill channel");
         stop.stop();
 
@@ -867,5 +878,52 @@ mod tests {
             .execute_candidate(tx, meta, Some(1), |_| CommitChanges::Yes)
             .expect_err("stop token aborts full-feed send");
         assert!(err.to_string().contains("closed or stopped"));
+    }
+
+    #[test]
+    fn clears_in_flight_progress_before_commit_condition() {
+        let mut inner = FakeInner::new(vec![Ok(100_000)]);
+        inner.exec_delay = Duration::from_millis(1);
+        let config = LookaheadConfig {
+            deadline: Duration::from_secs(5),
+            ..LookaheadConfig::default()
+        };
+        let progress = Arc::new(LookaheadProgress::new());
+        let mut adapter = LookaheadBlockBuilder::new(
+            inner,
+            AcceptAllPolicy,
+            Vec::new(),
+            None,
+            Arc::clone(&progress),
+            &config,
+        );
+        let (tx, meta) = make_tx(0, 100_000);
+        let mut saw_in_flight = true;
+        adapter
+            .execute_candidate(tx, meta, Some(1), |_| {
+                saw_in_flight = progress.stuck_tx(Duration::ZERO).is_some();
+                CommitChanges::Yes
+            })
+            .expect("commit succeeds");
+        assert!(!saw_in_flight, "progress must be cleared before commit condition runs");
+    }
+
+    #[test]
+    fn zero_drop_cap_never_reports_cap_reached() {
+        let inner = FakeInner::new(vec![Ok(100_000)]);
+        let config = LookaheadConfig {
+            max_drops_per_build: 0,
+            deadline: Duration::from_secs(5),
+            ..LookaheadConfig::default()
+        };
+        let adapter = LookaheadBlockBuilder::new(
+            inner,
+            AcceptAllPolicy,
+            Vec::new(),
+            None,
+            Arc::new(LookaheadProgress::new()),
+            &config,
+        );
+        assert!(!adapter.drop_cap_reached());
     }
 }
