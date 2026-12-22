@@ -15,9 +15,6 @@ pub use stats::{
 mod config;
 pub use config::{ConfigError, NitroWorkerConfig};
 
-mod backend;
-pub use backend::NitroBackend;
-
 mod registration;
 pub use registration::{RegistrationChecker, RegistrationError, ValidSigner};
 
