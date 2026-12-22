@@ -117,6 +117,18 @@ impl ProverServiceClientError {
         )
     }
 
+    /// Returns `true` when the service refused a call due to a failed precondition — for
+    /// example, a `deleteProofRequest` whose session is still queued or running or whose
+    /// observed status or generation changed concurrently.
+    #[must_use]
+    pub fn is_failed_precondition(&self) -> bool {
+        matches!(
+            self,
+            Self::RpcTransport(JsonRpcClientError::Call(call))
+                if call.code() == Self::ERROR_FAILED_PRECONDITION
+        )
+    }
+
     /// Returns `true` when prover-service rejected a replay because the same
     /// session id is already bound to a request with a different L1 head.
     #[must_use]
@@ -124,6 +136,16 @@ impl ProverServiceClientError {
         let Self::RpcTransport(JsonRpcClientError::Call(call)) = self else { return false };
         call.code() == Self::ERROR_FAILED_PRECONDITION
             && call.message() == ProofRequestIdCollisionMessage::for_field(session_id, "l1_head")
+    }
+
+    /// Returns `true` when the prover service does not implement the requested RPC method.
+    #[must_use]
+    pub fn is_method_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::RpcTransport(JsonRpcClientError::Call(call))
+                if call.code() == ErrorCode::MethodNotFound.code()
+        )
     }
 
     /// Returns `true` when the requester cancelled the proof job.
@@ -238,6 +260,18 @@ mod tests {
     }
 
     #[test]
+    fn method_not_found_classification() {
+        let method_not_found = rpc_call_error(ErrorCode::MethodNotFound.code(), "Method not found");
+        assert!(method_not_found.is_method_not_found());
+        assert!(!method_not_found.is_retryable());
+        assert!(
+            !rpc_call_error(ProverServiceClientError::ERROR_NOT_FOUND, "not found")
+                .is_method_not_found()
+        );
+        assert!(!ProverServiceClientError::Timeout("timed out".to_owned()).is_method_not_found());
+    }
+
+    #[test]
     fn is_retry_exhausted_matches_only_resource_exhausted_rpc_calls() {
         let exhausted = rpc_call_error(
             ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED,
@@ -254,6 +288,34 @@ mod tests {
             ProverServiceClientError::ProofFailure { message: "failed".into() },
         ] {
             assert!(!error.is_retry_exhausted());
+        }
+    }
+
+    #[test]
+    fn is_failed_precondition_matches_only_failed_precondition_rpc_calls() {
+        let stale = rpc_call_error(
+            ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+            "proof request no longer matches expected state",
+        );
+        assert!(stale.is_failed_precondition());
+        assert!(!stale.is_retryable());
+
+        let not_completed = rpc_call_error(
+            ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+            "proof request status is RUNNING, expected SUCCEEDED or FAILED",
+        );
+        assert!(not_completed.is_failed_precondition());
+        assert!(!not_completed.is_retryable());
+
+        for error in [
+            rpc_call_error(ProverServiceClientError::ERROR_RESOURCE_EXHAUSTED, "exhausted"),
+            rpc_call_error(ProverServiceClientError::ERROR_UNAVAILABLE, "down"),
+            rpc_call_error(ProverServiceClientError::ERROR_PROOF_CANCELLED, "cancelled"),
+            ProverServiceClientError::from(JsonRpcClientError::RequestTimeout),
+            ProverServiceClientError::ProofCancelled,
+            ProverServiceClientError::ProofFailure { message: "failed".into() },
+        ] {
+            assert!(!error.is_failed_precondition());
         }
     }
 

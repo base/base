@@ -190,6 +190,10 @@ impl ConnectionGate for ConnectionGater {
         self.protected_peers.iter().copied().collect()
     }
 
+    fn is_protected(&self, peer_id: &PeerId) -> bool {
+        self.protected_peers.contains(peer_id)
+    }
+
     fn dialing(&mut self, addr: &Multiaddr) {
         if let Some(peer_id) = Self::peer_id_from_addr(addr) {
             self.current_dials.insert(peer_id, Instant::now());

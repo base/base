@@ -26,7 +26,7 @@ use base_prover_service_db::{
     TeeKind, WorkerSessionUpsert, ZkVmKind,
 };
 use base_prover_service_protocol::{
-    PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequest as ProtocolProofRequest,
+    ClaimPriority, PROOF_REQUEST_CANCELLED_MESSAGE, ProofRequest as ProtocolProofRequest,
     ProofRequestKind as ProtocolProofRequestKind, ProofResult as ProtocolProofResult,
     SnarkPlonkProofRequest, SnarkPlonkProofResult, TeeKind as ProtocolTeeKind, TeeProofRequest,
     TeeProofResult, ZkBackend, ZkProofRequest, ZkProofResult, ZkVm,
@@ -152,10 +152,14 @@ fn snark_request() -> CreateProofRequest {
 }
 
 fn tee_request() -> CreateProofRequest {
+    tee_request_at(600)
+}
+
+fn tee_request_at(target: u64) -> CreateProofRequest {
     CreateProofRequest::new(ProtocolProofRequest {
         session_id: Uuid::new_v4().to_string(),
         request: ProtocolProofRequestKind::Tee(TeeProofRequest {
-            proof: PrimitiveProofRequest::for_tests(600, 30),
+            proof: PrimitiveProofRequest::for_tests(target, 30),
             tee_kind: ProtocolTeeKind::AwsNitro,
         }),
     })
@@ -521,6 +525,7 @@ async fn test_retry_or_fail_stuck_request_exhausted() {
     };
     assert_eq!(job.id, id);
     assert_eq!(job.job_status, ProofJobStatus::Failed);
+    assert_eq!(job.retry_count, 3, "the worker job reports every requeue");
     assert!(job.completed_at.is_some());
 
     let req = repo.get_by_session_id(&id.to_string()).await.unwrap().unwrap();
@@ -811,6 +816,88 @@ async fn test_create_for_worker_queue_does_not_requeue_failed_row_without_approv
     assert!(after.completed_at.is_some());
 }
 
+/// Read the stored worker claim priority of a request.
+async fn stored_claim_priority(pool: &PgPool, id: Uuid) -> ClaimPriority {
+    let rank: i16 = sqlx::query_scalar("SELECT claim_priority FROM proof_requests WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    ClaimPriority::from_rank(rank).expect("stored rank should be a known priority")
+}
+
+/// Create a worker-queue request at `stored`, then replay it at `replayed` and
+/// return the priority left in the database.
+async fn replay_with_priority(stored: ClaimPriority, replayed: ClaimPriority) -> ClaimPriority {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let explicit_id = Uuid::new_v4();
+    let mut req = compressed_request();
+    set_request_session_id(&mut req, explicit_id.to_string());
+
+    let first = repo
+        .create_for_worker_queue(
+            req.clone().with_claim_priority(stored),
+            TEST_MAX_PROOF_RETRIES,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
+
+    let second = repo
+        .create_for_worker_queue(req.with_claim_priority(replayed), TEST_MAX_PROOF_RETRIES, true)
+        .await
+        .expect("a different priority should not collide");
+    assert!(matches!(second, CreateProofRequestOutcome::Replayed(id) if id == explicit_id));
+
+    stored_claim_priority(&pool, explicit_id).await
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn worker_queue_replay_promotes_backfill_to_normal() {
+    assert_eq!(
+        replay_with_priority(ClaimPriority::Backfill, ClaimPriority::Normal).await,
+        ClaimPriority::Normal,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn worker_queue_replay_never_demotes_normal_to_backfill() {
+    assert_eq!(
+        replay_with_priority(ClaimPriority::Normal, ClaimPriority::Backfill).await,
+        ClaimPriority::Normal,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn worker_queue_requeue_adopts_the_new_claim_priority() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let explicit_id = Uuid::new_v4();
+    let mut req = compressed_request();
+    set_request_session_id(&mut req, explicit_id.to_string());
+
+    repo.create_for_worker_queue(req.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    drive_to_failed(&pool, explicit_id, "transient backend error").await;
+
+    let requeued = repo
+        .create_for_worker_queue(
+            req.with_claim_priority(ClaimPriority::Backfill),
+            TEST_MAX_PROOF_RETRIES,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(requeued, CreateProofRequestOutcome::Requeued(id) if id == explicit_id));
+    assert_eq!(stored_claim_priority(&pool, explicit_id).await, ClaimPriority::Backfill);
+}
+
 #[tokio::test]
 #[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
 async fn test_create_for_worker_queue_replays_succeeded_row() {
@@ -995,8 +1082,10 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
         .await
         .unwrap();
 
-        let outcome =
-            repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
+        let outcome = repo
+            .delete_proof_request_by_session_id(&explicit_id.to_string(), None, None)
+            .await
+            .unwrap();
         assert_eq!(outcome, DeleteProofRequestOutcome::Deleted);
         assert!(repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().is_none());
 
@@ -1009,6 +1098,12 @@ async fn test_delete_proof_request_by_session_id_deletes_terminal_rows() {
         .unwrap();
         assert_eq!(outbox_count, 0);
     }
+
+    let missing = repo
+        .delete_proof_request_by_session_id(&Uuid::new_v4().to_string(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(missing, DeleteProofRequestOutcome::NotFound);
 }
 
 #[tokio::test]
@@ -1023,9 +1118,147 @@ async fn test_delete_proof_request_by_session_id_rejects_non_terminal_row() {
     let first = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
     assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
 
-    let outcome = repo.delete_proof_request_by_session_id(&explicit_id.to_string()).await.unwrap();
+    let outcome = repo
+        .delete_proof_request_by_session_id(&explicit_id.to_string(), None, None)
+        .await
+        .unwrap();
     assert_eq!(outcome, DeleteProofRequestOutcome::NotCompleted(ProofStatus::Created));
     assert!(repo.get_by_session_id(&explicit_id.to_string()).await.unwrap().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_delete_proof_request_by_session_id_rejects_stale_status_and_generation() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    let explicit_id = Uuid::new_v4();
+    let session_id = explicit_id.to_string();
+    let mut req = compressed_request();
+    set_request_session_id(&mut req, session_id.clone());
+
+    let first =
+        repo.create_for_worker_queue(req.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    assert!(matches!(first, CreateProofRequestOutcome::Created(id) if id == explicit_id));
+    let gen_a =
+        u64::try_from(repo.get_by_session_id(&session_id).await.unwrap().unwrap().generation)
+            .unwrap();
+
+    // Fail generation A, then requeue in place via `create_for_worker_queue` and verify generation advances.
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'FAILED', job_status = 'FAILED', \
+         error_message = 'lease expired', completed_at = NOW() WHERE id = $1",
+    )
+    .bind(explicit_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let requeued =
+        repo.create_for_worker_queue(req.clone(), TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    assert!(matches!(requeued, CreateProofRequestOutcome::Requeued(id) if id == explicit_id));
+    let gen_requeued =
+        u64::try_from(repo.get_by_session_id(&session_id).await.unwrap().unwrap().generation)
+            .unwrap();
+    assert!(gen_requeued > gen_a, "in-place requeue must advance generation");
+
+    // Simulate a stuck PENDING request retried via `retry_or_fail_stuck_request` and verify generation advances again.
+    sqlx::query("UPDATE proof_requests SET status = 'PENDING' WHERE id = $1")
+        .bind(explicit_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stuck_retry = repo
+        .retry_or_fail_stuck_request(explicit_id, TEST_MAX_PROOF_RETRIES, "stuck in PENDING")
+        .await
+        .unwrap();
+    assert!(matches!(stuck_retry, RetryOutcome::Retried));
+    let gen_stuck_retried =
+        u64::try_from(repo.get_by_session_id(&session_id).await.unwrap().unwrap().generation)
+            .unwrap();
+    assert!(gen_stuck_retried > gen_requeued, "stuck-request retry must advance generation");
+
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'SUCCEEDED', job_status = 'SUCCEEDED', \
+         result_payload = '{}'::jsonb, completed_at = NOW() WHERE id = $1",
+    )
+    .bind(explicit_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Stale Failed cleanup must not delete the newly Succeeded row.
+    let stale_status = repo
+        .delete_proof_request_by_session_id(&session_id, Some(ProofStatus::Failed), Some(gen_a))
+        .await
+        .unwrap();
+    assert_eq!(stale_status, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get_by_session_id(&session_id).await.unwrap().is_some());
+
+    // Stale generation must not delete even if expected_status matches.
+    let stale_requeue = repo
+        .delete_proof_request_by_session_id(
+            &session_id,
+            Some(ProofStatus::Succeeded),
+            Some(gen_requeued),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_requeue, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get_by_session_id(&session_id).await.unwrap().is_some());
+
+    // Status-only rolling-upgrade guard must reject a Succeeded row and preserve it.
+    let stale_status_only = repo
+        .delete_proof_request_by_session_id(&session_id, Some(ProofStatus::Failed), None)
+        .await
+        .unwrap();
+    assert_eq!(stale_status_only, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get_by_session_id(&session_id).await.unwrap().is_some());
+
+    // Generation-only guard must reject a newer-generation terminal row and preserve it.
+    let stale_generation_only = repo
+        .delete_proof_request_by_session_id(&session_id, None, Some(gen_requeued))
+        .await
+        .unwrap();
+    assert_eq!(stale_generation_only, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get_by_session_id(&session_id).await.unwrap().is_some());
+
+    // Delete with the matching status and generation, then recreate the same UUID session_id.
+    let deleted = repo
+        .delete_proof_request_by_session_id(
+            &session_id,
+            Some(ProofStatus::Succeeded),
+            Some(gen_stuck_retried),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted, DeleteProofRequestOutcome::Deleted);
+
+    let recreated = repo.create_for_worker_queue(req, TEST_MAX_PROOF_RETRIES, true).await.unwrap();
+    assert!(matches!(recreated, CreateProofRequestOutcome::Created(id) if id == explicit_id));
+    let gen_b =
+        u64::try_from(repo.get_by_session_id(&session_id).await.unwrap().unwrap().generation)
+            .unwrap();
+    assert!(gen_b > gen_stuck_retried, "recreated row must receive a strictly greater generation");
+    sqlx::query(
+        "UPDATE proof_requests SET status = 'SUCCEEDED', job_status = 'SUCCEEDED', \
+         result_payload = '{}'::jsonb, completed_at = NOW() WHERE id = $1",
+    )
+    .bind(explicit_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Retried delete from gen A must not delete recreated gen B even though UUID id matches.
+    let stale_retry = repo
+        .delete_proof_request_by_session_id(
+            &session_id,
+            Some(ProofStatus::Succeeded),
+            Some(gen_stuck_retried),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_retry, DeleteProofRequestOutcome::Stale(ProofStatus::Succeeded));
+    assert!(repo.get_by_session_id(&session_id).await.unwrap().is_some());
 }
 
 // ============================================================
@@ -1288,6 +1521,67 @@ async fn test_claim_next_proof_job_orders_by_start_block_number() {
 
 #[tokio::test]
 #[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn nitro_claims_new_proposals_before_older_backfills() {
+    let repo = test_repo(test_pool().await);
+    drain_claimable_tee_jobs(&repo).await;
+
+    let backfill = tee_request_at(300).with_claim_priority(ClaimPriority::Backfill);
+    let CreateProofRequestOutcome::Created(backfill) =
+        repo.create_for_worker_queue(backfill, TEST_MAX_PROOF_RETRIES, true).await.unwrap()
+    else {
+        panic!("backfill request should be created");
+    };
+    let CreateProofRequestOutcome::Created(proposal) = repo
+        .create_for_worker_queue(tee_request_at(900), TEST_MAX_PROOF_RETRIES, true)
+        .await
+        .unwrap()
+    else {
+        panic!("proposal request should be created");
+    };
+
+    let first = repo.claim_next_proof_job(tee_claim("foreground", 3)).await.unwrap().unwrap();
+    assert_eq!(first.id, proposal);
+    let next = repo.claim_next_proof_job(tee_claim("backfill", 3)).await.unwrap().unwrap();
+    assert_eq!(next.id, backfill);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn backfill_claims_stay_in_start_block_order() {
+    let repo = test_repo(test_pool().await);
+    drain_claimable_tee_jobs(&repo).await;
+
+    let later =
+        enqueue(&repo, tee_request_at(900).with_claim_priority(ClaimPriority::Backfill)).await;
+    let earlier =
+        enqueue(&repo, tee_request_at(300).with_claim_priority(ClaimPriority::Backfill)).await;
+
+    let first = repo.claim_next_proof_job(tee_claim("backfill-a", 3)).await.unwrap().unwrap();
+    assert_eq!(first.id, earlier);
+    let next = repo.claim_next_proof_job(tee_claim("backfill-b", 3)).await.unwrap().unwrap();
+    assert_eq!(next.id, later);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn zk_claims_normal_jobs_before_older_backfills() {
+    let repo = test_repo(test_pool().await);
+    drain_claimable_compressed_jobs(&repo).await;
+
+    let backfill =
+        enqueue(&repo, compressed_request_at(100).with_claim_priority(ClaimPriority::Backfill))
+            .await;
+    let normal = enqueue(&repo, compressed_request_at(900)).await;
+
+    let first = repo.claim_next_proof_job(compressed_claim("zk-normal", 3)).await.unwrap().unwrap();
+    assert_eq!((first.id, first.claim_priority), (normal, ClaimPriority::Normal));
+    let next =
+        repo.claim_next_proof_job(compressed_claim("zk-backfill", 3)).await.unwrap().unwrap();
+    assert_eq!((next.id, next.claim_priority), (backfill, ClaimPriority::Backfill));
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
 async fn test_claim_next_proof_job_expired_lock_lifecycle() {
     let pool = test_pool().await;
     let repo = test_repo(pool.clone());
@@ -1314,6 +1608,8 @@ async fn test_claim_next_proof_job_expired_lock_lifecycle() {
     assert_eq!(second.attempt, 2);
     assert_eq!(second.worker_id.as_deref(), Some("worker-b"));
     assert_ne!(second.lock_id, first.lock_id, "a fresh fencing token is issued");
+    assert_eq!(second.retry_count, first.retry_count, "a reclaim is not a requeue");
+    assert_eq!(second.created_at, first.created_at);
 
     // Once attempts are exhausted (2 == max_attempts), an expired lock is not reclaimed.
     expire_lock(&pool, id).await;
@@ -1610,6 +1906,8 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     let mut request = compressed_request();
     set_request_session_id(&mut request, session_id.clone());
     let id = enqueue(&repo, request).await;
+    let initial_generation =
+        repo.get_by_session_id(&id.to_string()).await.unwrap().expect("created row").generation;
     let first = repo
         .claim_next_proof_job(compressed_claim("abandon-worker-a", 2))
         .await
@@ -1658,6 +1956,12 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     assert_eq!(requeued.job_status, ProofJobStatus::Pending);
     assert!(requeued.lock_id.is_none());
     assert!(requeued.error_message.is_none());
+    let requeued_generation =
+        repo.get_by_session_id(&id.to_string()).await.unwrap().expect("requeued row").generation;
+    assert!(
+        requeued_generation > initial_generation,
+        "non-exhausted abandon must advance generation"
+    );
     assert_eq!(
         repo.get_active_session(&session_id, SessionType::Stark)
             .await
@@ -1704,6 +2008,12 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
     assert_eq!(failed.job_status, ProofJobStatus::Failed);
     assert_eq!(failed.attempt, 2);
     assert_eq!(failed.error_message.as_deref(), Some("final generation failure"));
+    let failed_generation =
+        repo.get_by_session_id(&id.to_string()).await.unwrap().expect("failed row").generation;
+    assert_eq!(
+        failed_generation, requeued_generation,
+        "exhausted abandon must preserve generation"
+    );
     assert!(repo.get_active_session(&session_id, SessionType::Stark).await.unwrap().is_none());
     let sessions = repo.get_sessions_for_request(id).await.unwrap();
     assert_eq!(sessions.len(), 1);
@@ -1880,6 +2190,118 @@ async fn test_delete_proof_requests_by_tee_signer() {
     assert_eq!(result.tee_signer, other_signer.parse::<Address>().unwrap());
 
     assert_eq!(repo.delete_proof_requests_by_tee_signer(other_signer).await.unwrap(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_delete_stale_tee_proof_requests() {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+    let proposer: Address = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01".parse().unwrap();
+    let other_proposer: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
+    let tee_signer: Address = "0x3333333333333333333333333333333333333333".parse().unwrap();
+
+    drain_claimable_tee_jobs(&repo).await;
+    let make_tee = |target_block: u64, l1_head_number: u64, req_proposer: Address| {
+        let mut proof = PrimitiveProofRequest::for_tests(target_block, 30);
+        proof.l1_head_number = l1_head_number;
+        proof.proposer = req_proposer;
+        CreateProofRequest::new(ProtocolProofRequest {
+            session_id: Uuid::new_v4().to_string(),
+            request: ProtocolProofRequestKind::Tee(TeeProofRequest {
+                proof,
+                tee_kind: ProtocolTeeKind::AwsNitro,
+            }),
+        })
+        .expect("TEE request should validate")
+    };
+    let complete_tee = |repo: ProofRequestRepo, target_block: u64, l1_origin_number: u64| async move {
+        let claimed = repo
+            .claim_next_proof_job(tee_claim("stale-delete-worker", 3))
+            .await
+            .unwrap()
+            .expect("TEE job should be claimed");
+        let outcome = repo
+            .complete_claimed_proof_job(CompleteClaimedProofJob {
+                session_id: claimed.session_id,
+                lock_id: claimed.lock_id.expect("claimed job has lock"),
+                worker_id: "stale-delete-worker".to_owned(),
+                result: ProtocolProofResult::Tee(TeeProofResult {
+                    aggregate_proposal: Proposal {
+                        output_root: Default::default(),
+                        signature: Default::default(),
+                        l1_origin_hash: Default::default(),
+                        l1_origin_number,
+                        l2_block_number: target_block,
+                        prev_output_root: Default::default(),
+                        config_hash: Default::default(),
+                        schedule_id: Default::default(),
+                    },
+                    intermediate_roots: vec![],
+                    tee_kind: ProtocolTeeKind::AwsNitro,
+                    tee_signer,
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SubmitProofOutcome::Completed(_)));
+    };
+
+    // 1. Historical succeeded proof below min_l2_block_number -> must stay.
+    let historical_id = enqueue(&repo, make_tee(500, 19_000, proposer)).await;
+    complete_tee(repo.clone(), 500, 19_000).await;
+    // 2. Stale succeeded proof at min_l2_block_number -> must be deleted.
+    let stale_succeeded_id = enqueue(&repo, make_tee(600, 19_900, proposer)).await;
+    complete_tee(repo.clone(), 600, 19_900).await;
+    // 3. Fresh succeeded proof above max_l1_origin_number -> must stay.
+    let fresh_succeeded_id = enqueue(&repo, make_tee(700, 21_000, proposer)).await;
+    complete_tee(repo.clone(), 700, 21_000).await;
+    // 4. Another proposer's stale succeeded proof -> must stay.
+    let other_proposer_id = enqueue(&repo, make_tee(800, 19_900, other_proposer)).await;
+    complete_tee(repo.clone(), 800, 19_900).await;
+    // 4b. Succeeded proof whose signed proposal origin is stale even though the request had a
+    //     fresher l1_head_number -> result_payload takes precedence, so it must be deleted.
+    let stale_result_override_id = enqueue(&repo, make_tee(850, 25_000, proposer)).await;
+    complete_tee(repo.clone(), 850, 19_950).await;
+    // 4c. Succeeded proof whose signed proposal origin is fresh even though the request had a
+    //     stale l1_head_number -> result_payload takes precedence, so it must stay.
+    let fresh_result_override_id = enqueue(&repo, make_tee(875, 19_900, proposer)).await;
+    complete_tee(repo.clone(), 875, 21_500).await;
+    // 5. Claimed (in-flight) stale TEE job -> must stay.
+    let claimed_id = enqueue(&repo, make_tee(900, 19_900, proposer)).await;
+    let claimed = repo
+        .claim_next_proof_job(tee_claim("stale-delete-worker", 3))
+        .await
+        .unwrap()
+        .expect("in-flight job should be claimed");
+    assert_eq!(claimed.id, claimed_id);
+    // 5b. Expired-lock claimed stale TEE job -> reclaimable, so must be deleted.
+    let expired_claimed_id = enqueue(&repo, make_tee(950, 19_900, proposer)).await;
+    let expired_claimed = repo
+        .claim_next_proof_job(tee_claim("stale-delete-worker", 3))
+        .await
+        .unwrap()
+        .expect("expired-lock job should be claimed");
+    assert_eq!(expired_claimed.id, expired_claimed_id);
+    expire_lock(&pool, expired_claimed_id).await;
+    // 6. Unclaimed queued stale TEE job -> must be deleted.
+    let stale_queued_id = enqueue(&repo, make_tee(1_000, 20_000, proposer)).await;
+    // 7. Unrelated compressed ZK job -> must stay.
+    let zk_id = enqueue(&repo, compressed_request_at(1_100)).await;
+
+    let deleted =
+        repo.delete_stale_tee_proof_requests(&format!("{proposer}"), 600, 20_000).await.unwrap();
+    assert_eq!(deleted, 4);
+    assert!(repo.get_by_session_id(&stale_succeeded_id.to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&stale_queued_id.to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&stale_result_override_id.to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&expired_claimed_id.to_string()).await.unwrap().is_none());
+    assert!(repo.get_by_session_id(&historical_id.to_string()).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&fresh_succeeded_id.to_string()).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&fresh_result_override_id.to_string()).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&other_proposer_id.to_string()).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&claimed_id.to_string()).await.unwrap().is_some());
+    assert!(repo.get_by_session_id(&zk_id.to_string()).await.unwrap().is_some());
 }
 
 #[tokio::test]

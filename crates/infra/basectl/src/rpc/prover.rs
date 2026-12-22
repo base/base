@@ -8,9 +8,9 @@ use base_prover_service_client::{
     ProverServiceClientError,
 };
 use base_prover_service_protocol::{
-    GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequest,
-    ProofRequestKind, ProofSessionId, ProofStatus, ProveBlockRangeRequest, SnarkPlonkProofRequest,
-    ZkBackend, ZkProofRequest, ZkVm,
+    ClaimPriority, GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
+    ProofRequest, ProofRequestKind, ProofSessionId, ProofStatus, ProveBlockRangeRequest,
+    SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
 };
 use jsonrpsee::core::client::Error as JsonRpcClientError;
 use tokio::time::{Instant, sleep};
@@ -253,6 +253,7 @@ impl ProofProposeRequest {
                 }),
             },
             retry_failed,
+            priority: ClaimPriority::Normal,
         }
     }
 }
@@ -443,9 +444,10 @@ mod tests {
 
     use alloy_primitives::{Address, B256};
     use base_prover_service_protocol::{
-        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-        GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
-        ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer, ZkBackend, ZkVm,
+        CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+        DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
+        ListProofsResponse, ProofRequestKind, ProofStatus, ProveBlockRangeRequest,
+        ProveBlockRangeResponse, ProverRequesterApiServer, ZkBackend, ZkVm,
     };
     use jsonrpsee::{
         core::{RpcResult, async_trait, client::Error as JsonRpcClientError},
@@ -754,7 +756,7 @@ mod tests {
                 .expect("status lock should not be poisoned")
                 .pop_front()
                 .unwrap_or(self.last_status);
-            Ok(GetProofResponse { status, error_message: None, result: None })
+            Ok(GetProofResponse { status, error_message: None, result: None, generation: None })
         }
 
         async fn cancel_proof_request(&self, _request: CancelProofRequest) -> RpcResult<()> {
@@ -776,6 +778,17 @@ mod tests {
         async fn delete_proofs_by_tee_signer(
             &self,
             _request: DeleteProofsByTeeSignerRequest,
+        ) -> RpcResult<u64> {
+            Err(ErrorObjectOwned::owned(
+                ErrorCode::MethodNotFound.code(),
+                "not used by tests",
+                None::<()>,
+            ))
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            _request: DeleteStaleTeeProofsRequest,
         ) -> RpcResult<u64> {
             Err(ErrorObjectOwned::owned(
                 ErrorCode::MethodNotFound.code(),

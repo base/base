@@ -406,6 +406,7 @@ mod tests {
         },
     };
 
+    use alloy_provider::RootProvider;
     use base_proof_contracts::{CertManagerContractClient, MockTEEProverRegistryClient};
     use base_tx_manager::test_utils::MockTxManager;
     use tokio::sync::Notify;
@@ -417,9 +418,9 @@ mod tests {
         DEFAULT_MAX_TX_RETRIES, DEFAULT_TX_RETRY_DELAY_SECS, EnclaveEndpointClient,
         InstanceHealthStatus, RegistrarError, Result, SignerManagerConfig,
         test_utils::{
-            EP1, EP2, EP3, HARDHAT_KEY_0, HARDHAT_KEY_1, HARDHAT_KEY_2, TEST_REGISTRY_ADDRESS,
-            healthy_prover_instance, prover_instance, public_key_from_private,
-            signer_from_private_key,
+            EP1, EP2, EP3, HARDHAT_KEY_0, HARDHAT_KEY_1, HARDHAT_KEY_2, StaticCertManagerResolver,
+            TEST_REGISTRY_ADDRESS, healthy_prover_instance, prover_instance,
+            public_key_from_private, signer_from_private_key,
         },
     };
 
@@ -572,7 +573,7 @@ mod tests {
         let signer_manager = Arc::new(
             SignerManager::new(
                 (),
-                (),
+                StaticCertManagerResolver(()),
                 MockTxManager::default(),
                 SignerManagerConfig {
                     registry_address: TEST_REGISTRY_ADDRESS,
@@ -621,7 +622,10 @@ mod tests {
             let failed = Arc::new(Notify::new());
             let manager = SignerManager::new(
                 counting_registry(Arc::clone(&reads), cancel.clone()),
-                CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
+                StaticCertManagerResolver(CertManagerContractClient::new(
+                    Address::ZERO,
+                    RootProvider::new_http(endpoint_url(EP1)),
+                )),
                 MockTxManager::default(),
                 SignerManagerConfig {
                     registry_address: TEST_REGISTRY_ADDRESS,
@@ -769,7 +773,10 @@ mod tests {
         let fixture = cycle_driver(vec![], MockEnclaveEndpointClient::default(), cancel.clone());
         let manager = SignerManager::new(
             counting_registry(Arc::new(AtomicUsize::new(0)), cancel),
-            CertManagerContractClient::new(Address::ZERO, cert_manager_url),
+            StaticCertManagerResolver(CertManagerContractClient::new(
+                Address::ZERO,
+                RootProvider::new_http(cert_manager_url),
+            )),
             MockTxManager::default(),
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,
@@ -1149,7 +1156,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let manager = SignerManager::new(
             counting_registry(Arc::new(AtomicUsize::new(0)), cancel.clone()),
-            CertManagerContractClient::new(Address::ZERO, endpoint_url(EP1)),
+            StaticCertManagerResolver(CertManagerContractClient::new(
+                Address::ZERO,
+                RootProvider::new_http(endpoint_url(EP1)),
+            )),
             MockTxManager::default(),
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,

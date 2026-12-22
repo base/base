@@ -21,6 +21,8 @@ pub struct MockTxManager {
     pub responses: Arc<Mutex<VecDeque<SendResponse>>>,
     /// Transaction candidates submitted through [`send`](TxManager::send).
     pub calls: Arc<Mutex<Vec<TxCandidate>>>,
+    /// Address reported by [`sender_address`](TxManager::sender_address).
+    pub sender_address: Address,
 }
 
 impl MockTxManager {
@@ -78,6 +80,6 @@ impl TxManager for MockTxManager {
     }
 
     fn sender_address(&self) -> Address {
-        Address::ZERO
+        self.sender_address
     }
 }

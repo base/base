@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::{
@@ -54,11 +54,12 @@ use crate::{
     DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause,
     InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
     ParkableTransactionPool, ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis,
-    ValidityAuthorization, ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics,
-    ValidityReadmissionGuard, WokenLane,
+    ValidityAuthorization, ValidityClock, ValidityPoolFullReason, ValidityPoolLimits,
+    ValidityPoolMetrics, ValidityReadmissionGuard, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
+        WAKE_BATCH,
     },
 };
 
@@ -1279,7 +1280,7 @@ where
     /// isolated unverified-jump tier on a deep jump.
     fn snapshot_validity_jump(&self, jump_tip: BlockNumHash) {
         let validity = self.validity.pool.read();
-        if validity.len() == 0 && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.validity_readmission.write();
@@ -1303,7 +1304,7 @@ where
     fn snapshot_validity_feed_gap(&self) {
         let current_block = self.protocol_pool.block_info().last_seen_block_number;
         let validity = self.validity.pool.read();
-        if validity.len() == 0 && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
             return;
         }
         let live: Vec<_> = validity
@@ -2659,29 +2660,45 @@ where
     /// `state` may satisfy, each followed by the rest of its lane's pending
     /// run and the standard transactions bridged behind it as the pool holds
     /// them now. Only a commit that may wake something takes the validity
-    /// pool's write lock.
-    fn wake_dormant(&self, build: u64, state: &EvmState) -> Vec<WokenLane<T>> {
+    /// pool's write lock. The wake stops once `budget` has passed: what it
+    /// leaves dormant, and what it woke but had no time to offer, waits for
+    /// the build's seal and the next build.
+    fn wake_dormant(&self, build: u64, state: &EvmState, budget: Duration) -> Vec<WokenLane<T>> {
+        let start = Instant::now();
         let affected = self.validity.pool.read().dormant_affected_by(state);
         if affected.is_empty() {
             return Vec::new();
         }
-        let woken = self.validity.pool.write().wake_for_commit(build, &affected);
+        let woken = self.validity.pool.write().wake_for_commit(build, &affected, start, budget);
         let sidecar = self.sidecar.pool.read();
         let validity = self.validity.pool.read();
-        woken
-            .into_iter()
-            .filter_map(|root| {
-                let Some(lane_id) = Self::lane_id_of(&root.transaction) else {
-                    return Some((root, Vec::new()));
-                };
-                let validity_run = validity.pending_run_behind(&lane_id, &root)?;
-                let end = root.nonce().checked_add(1)?.checked_add(validity_run.len() as u64)?;
-                let standard_run =
-                    (end..).map_while(|nonce| self.standard_transaction(&sidecar, lane_id, nonce));
-                let run = validity_run.into_iter().chain(standard_run).collect();
-                Some((root, run))
-            })
-            .collect()
+        let mut lanes = Vec::with_capacity(woken.len());
+        for (offered, root) in woken.into_iter().enumerate() {
+            if offered > 0 && offered % WAKE_BATCH == 0 && start.elapsed() >= budget {
+                break;
+            }
+            lanes.extend(self.woken_lane(&sidecar, &validity, root));
+        }
+        lanes
+    }
+
+    /// A woken `root` with the rest of its lane, or `None` when it no longer
+    /// heads its lane's pending run.
+    fn woken_lane(
+        &self,
+        sidecar: &TwoDNoncePool<T>,
+        validity: &TwoDNoncePool<T>,
+        root: Arc<ValidPoolTransaction<T>>,
+    ) -> Option<WokenLane<T>> {
+        let Some(lane_id) = Self::lane_id_of(&root.transaction) else {
+            return Some((root, Vec::new()));
+        };
+        let validity_run = validity.pending_run_behind(&lane_id, &root)?;
+        let end = root.nonce().checked_add(1)?.checked_add(validity_run.len() as u64)?;
+        let standard_run =
+            (end..).map_while(|nonce| self.standard_transaction(sidecar, lane_id, nonce));
+        let run = validity_run.into_iter().chain(standard_run).collect();
+        Some((root, run))
     }
 
     /// The transaction the standard store owning `lane_id` holds at `nonce`,
@@ -2898,7 +2915,7 @@ where
 
     fn deep_feed_active(&self) -> bool {
         self.validity_readmission_non_empty.load(Ordering::Acquire)
-            || self.validity.pool.read().len() > 0
+            || !self.validity.pool.read().is_empty()
     }
 
     fn record_deep_commit_mined<'a>(
@@ -2908,7 +2925,7 @@ where
         tx_hashes: impl Iterator<Item = &'a TxHash>,
     ) {
         let validity = self.validity.pool.read();
-        if validity.len() == 0 && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self.validity_readmission.write();
@@ -3672,11 +3689,14 @@ where
         merged.no_updates();
         let wake = dormancy.map(|dormancy| {
             let (pool, build) = (self.clone(), dormancy.id());
-            Box::new(move |state: &EvmState| pool.wake_dormant(build, state)) as DormancyWake<T>
+            Box::new(move |state: &EvmState, budget: Duration| {
+                pool.wake_dormant(build, state, budget)
+            }) as DormancyWake<T>
         });
         Box::new(
             ParkedBestTransactions::new(merged, self.ordering.clone(), base_fee)
-                .with_dormancy_wake(wake),
+                .with_dormancy_wake(wake)
+                .with_source_validity_clock(MergeBestTransactions::set_validity_clock),
         )
     }
 
@@ -3685,11 +3705,16 @@ where
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
+        cutoff: Duration,
     ) -> Option<DormancyBuild> {
-        let build = self.validity.pool.write().begin_build(parent, block_number, pre_selection)?;
+        let clock = ValidityClock::new(cutoff);
+        let build =
+            self.validity.pool.write().begin_build(parent, block_number, pre_selection, &clock)?;
         let pool = Arc::clone(&self.validity.pool);
-        Some(DormancyBuild::new(build, move |sealed| match sealed {
-            Some((block_hash, parked)) => pool.write().seal_build(build, block_hash, parked),
+        Some(DormancyBuild::new(build, clock, move |sealed| match sealed {
+            Some((block_hash, written, parked)) => {
+                pool.write().seal_build(build, block_hash, written, parked);
+            }
             None => pool.write().abandon_build(build),
         }))
     }
@@ -3913,7 +3938,7 @@ where
             // concurrent admission cannot land between the snapshot and the
             // guard update.
             let validity_live = self.validity.pool.read();
-            let has_live_snapshot = non_contiguous_commit && validity_live.len() > 0;
+            let has_live_snapshot = non_contiguous_commit && !validity_live.is_empty();
             if self.validity_readmission_non_empty.load(Ordering::Acquire) || has_live_snapshot {
                 let mut validity_guard = self.validity_readmission.write();
                 if reorg {
@@ -12584,14 +12609,20 @@ mod tests {
     }
 
     mod dormancy {
+        use std::cell::RefCell;
+
         use revm::{
-            database::{AccountStatus, TransitionAccount, states::StorageSlot},
+            database::{
+                AccountStatus, BundleAccount, BundleState, TransitionAccount, states::StorageSlot,
+            },
             state::{Account, AccountInfo, EvmStorageSlot},
         };
         use rstest::rstest;
 
         use super::*;
 
+        /// A validity time budget no test reaches.
+        const NO_CUTOFF: Duration = Duration::MAX;
         const CONTRACT: Address = Address::repeat_byte(0xc0);
         const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
         const OTHER_SLOT: U256 = U256::from_limbs([2, 0, 0, 0]);
@@ -12646,7 +12677,7 @@ mod tests {
         /// Starts the owning build of block `number` on block `number - 1`.
         fn begin(pool: &IntegrationPool, number: u64) -> DormancyBuild {
             let no_writes = TransitionState::default();
-            pool.begin_dormancy_build(block_hash(number - 1), number, Some(&no_writes))
+            pool.begin_dormancy_build(block_hash(number - 1), number, Some(&no_writes), NO_CUTOFF)
                 .expect("no other build owns the index")
         }
 
@@ -12656,7 +12687,7 @@ mod tests {
             for (hash, predicate) in parked {
                 build.park(*hash, predicate.clone());
             }
-            build.seal(block_hash(number));
+            build.seal(block_hash(number), &BundleState::default());
         }
 
         /// The snapshot of the build `build` owns, as the native builder takes it.
@@ -12716,8 +12747,12 @@ mod tests {
             assert!(!offered(&pool, &build).contains(&parked));
             assert!(best_hashes(&pool).contains(&parked), "other snapshots offer it");
 
-            let concurrent =
-                pool.begin_dormancy_build(block_hash(1), 2, Some(&TransitionState::default()));
+            let concurrent = pool.begin_dormancy_build(
+                block_hash(1),
+                2,
+                Some(&TransitionState::default()),
+                NO_CUTOFF,
+            );
             assert!(concurrent.is_none());
             let mut best = pool.best_transactions_with_attributes_and_parking(
                 BestTransactionsAttributes::new(0, None),
@@ -12846,7 +12881,7 @@ mod tests {
             best.mark_invalid(&bridged, no_room);
             assert!(best.next().is_none());
             drop(best);
-            build.seal(block_hash(2));
+            build.seal(block_hash(2), &BundleState::default());
 
             let build = begin(&pool, 3);
             assert_eq!(commit_all(&mut snapshot(&pool, &build)), vec![stale, descendant]);
@@ -12896,7 +12931,7 @@ mod tests {
             assert_eq!(commit_all(&mut best), vec![woken]);
 
             build.park(woken, slot_is_one());
-            build.seal(block_hash(2));
+            build.seal(block_hash(2), &BundleState::default());
             let next = offered(&pool, &begin(&pool, 3));
             assert!(!next.contains(&woken), "the build's own park is dormant");
             assert!(next.contains(&carried), "what it carried is not");
@@ -12909,12 +12944,13 @@ mod tests {
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             let tip = canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
             let no_writes = TransitionState::default();
-            let mut build = pool.begin_dormancy_build(block_hash(0), 1, Some(&no_writes)).unwrap();
+            let mut build =
+                pool.begin_dormancy_build(block_hash(0), 1, Some(&no_writes), NO_CUTOFF).unwrap();
             build.park(parked, slot_is_one());
-            build.seal(tip);
+            build.seal(tip, &BundleState::default());
 
             canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);
-            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes)).unwrap();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
             assert!(!offered(&pool, &build).contains(&parked));
         }
 
@@ -12942,8 +12978,9 @@ mod tests {
                 Discard::BuildOnAnotherParent => {
                     let no_writes = TransitionState::default();
                     let other_parent = B256::repeat_byte(0xff);
-                    let build = pool.begin_dormancy_build(other_parent, 2, Some(&no_writes));
-                    build.unwrap().seal(block_hash(2));
+                    let build =
+                        pool.begin_dormancy_build(other_parent, 2, Some(&no_writes), NO_CUTOFF);
+                    build.unwrap().seal(block_hash(2), &BundleState::default());
                 }
                 Discard::AbandonedBuild => drop(begin(&pool, 2)),
                 Discard::CanonicalBlockOffTheTip => commit_block(&pool, 1, Vec::new(), Vec::new()),
@@ -12992,11 +13029,12 @@ mod tests {
             for unsatisfied in 2..number {
                 let build = begin(&pool, unsatisfied);
                 assert!(!offered(&pool, &build).contains(&parked), "block {unsatisfied}");
-                build.seal(block_hash(unsatisfied));
+                build.seal(block_hash(unsatisfied), &BundleState::default());
             }
 
             let parent = block_hash(number - 1);
-            let build = pool.begin_dormancy_build(parent, number, Some(&pre_selection)).unwrap();
+            let build =
+                pool.begin_dormancy_build(parent, number, Some(&pre_selection), NO_CUTOFF).unwrap();
             assert!(offered(&pool, &build).contains(&parked));
         }
 
@@ -13013,6 +13051,272 @@ mod tests {
 
             let build = begin(&pool, 2);
             assert!(offered(&pool, &build).contains(&parked));
+        }
+
+        /// The net writes of a block that moved `CONTRACT`'s `slot` to one.
+        fn block_wrote(slot: U256) -> BundleState {
+            let mut written = BundleState::default();
+            written.state.insert(
+                CONTRACT,
+                BundleAccount {
+                    info: Some(AccountInfo::default()),
+                    original_info: Some(AccountInfo::default()),
+                    storage: [(slot, StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
+                        .into_iter()
+                        .collect(),
+                    status: AccountStatus::Changed,
+                },
+            );
+            written
+        }
+
+        /// Adds `count` transactions from distinct senders and leaves each dormant on `blocker`
+        /// on top of block 1.
+        async fn dormant_on(
+            pool: &IntegrationPool,
+            client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>,
+            count: usize,
+            blocker: &ValidityPredicate,
+        ) -> Vec<TxHash> {
+            let mut parked = Vec::with_capacity(count);
+            for _ in 0..count {
+                let transaction = gated(signed_1559(&funded_signer(client), 0), blocker.clone());
+                parked.push(add(pool, transaction).await);
+            }
+            let parks = parked.iter().map(|hash| (*hash, blocker.clone())).collect::<Vec<_>>();
+            seal(pool, 1, &parks);
+            parked
+        }
+
+        fn sorted(mut hashes: Vec<TxHash>) -> Vec<TxHash> {
+            hashes.sort();
+            hashes
+        }
+
+        /// A validity clock that the first charge spends.
+        fn tight_clock() -> ValidityClock {
+            ValidityClock::new(Duration::ZERO)
+        }
+
+        thread_local! {
+            /// The times [`scripted_time`] has yet to return. The last one repeats.
+            static SCRIPTED_TIMES: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// The next scripted time.
+        fn scripted_time() -> Instant {
+            SCRIPTED_TIMES
+                .with_borrow_mut(|times| if times.len() > 1 { times.remove(0) } else { times[0] })
+        }
+
+        /// Scripts the time the validity store reads while it wakes dormant transactions at the
+        /// start of a build: each of `seconds` is the time of one read, counted from the first.
+        fn script_build_start_time(pool: &IntegrationPool, seconds: &[u64]) {
+            let first = Instant::now();
+            SCRIPTED_TIMES
+                .set(seconds.iter().map(|offset| first + Duration::from_secs(*offset)).collect());
+            pool.validity.pool.write().set_now(scripted_time);
+        }
+
+        /// Fails until block 2.
+        fn from_block_two() -> ValidityPredicate {
+            ValidityPredicate::BlockNumber {
+                op: ValidityOperator::GreaterThanOrEqual,
+                value: U256::from(2),
+            }
+        }
+
+        /// Once a build's validity clock is spent, its snapshot offers no validity transaction,
+        /// whether the pool still holds it or the snapshot had already buffered it behind a
+        /// yielded lane head, and it offers no standard transaction sequenced behind one.
+        /// Standard transactions in other lanes are still offered. Pulling the first validity
+        /// transaction is charged, so it is what spends the clock here.
+        #[rstest]
+        #[case::owning_build(true)]
+        #[case::other_build(false)]
+        #[tokio::test]
+        async fn a_snapshot_offers_no_validity_transaction_once_the_clock_is_spent(
+            #[case] owner: bool,
+        ) {
+            let (pool, client) = build_integration_pool();
+            let lane = funded_signer(&client);
+            let head = add(&pool, validity_1559(&lane, 0, 3_000)).await;
+            add(&pool, validity_1559(&lane, 1, 3_000)).await;
+            add(&pool, signed_1559(&lane, 2)).await;
+            for _ in 0..4 {
+                add(&pool, validity_1559(&funded_signer(&client), 0, 2_000)).await;
+            }
+            let standard = add(&pool, signed_1559(&funded_signer(&client), 0)).await;
+            let build = owner.then(|| begin(&pool, 1));
+            let mut best = pool.best_transactions_with_attributes_and_parking(
+                BestTransactionsAttributes::new(0, None),
+                build.as_ref(),
+            );
+
+            let clock = tight_clock();
+            best.set_validity_clock(clock.clone());
+
+            let first = best.next().expect("the highest-priority transaction is offered");
+            assert_eq!(*first.hash(), head);
+            assert!(clock.is_spent());
+            best.mark_committed(&first);
+
+            assert_eq!(commit_all(&mut best), vec![standard]);
+        }
+
+        /// A build whose validity clock is spent wakes no dormant transaction. Its seal settles
+        /// the wake instead: a transaction the block's writes may satisfy is offered to the next
+        /// build, and one they cannot satisfy stays dormant.
+        #[rstest]
+        #[case::watched_slot_written(SLOT, true)]
+        #[case::other_slot_written(OTHER_SLOT, false)]
+        #[tokio::test]
+        async fn a_seal_settles_the_wake_a_spent_clock_skipped(
+            #[case] slot: U256,
+            #[case] offered_next: bool,
+        ) {
+            let (pool, client) = build_integration_pool();
+            let parked = dormant_on(&pool, &client, 1, &slot_is_one()).await[0];
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            let clock = tight_clock();
+            best.set_validity_clock(clock.clone());
+
+            clock.charge(Duration::ZERO);
+            assert!(!best.wake_by_state(&slot_written(slot)));
+            assert!(commit_all(&mut best).is_empty());
+            drop(best);
+            build.seal(block_hash(2), &block_wrote(slot));
+
+            assert_eq!(offered(&pool, &begin(&pool, 3)).contains(&parked), offered_next);
+        }
+
+        /// A dormant transaction a wake offered before the build's validity clock was spent is
+        /// not offered afterwards. It is no longer dormant, so the next build offers it.
+        #[tokio::test]
+        async fn a_spent_clock_withholds_what_a_wake_already_offered() {
+            let (pool, client) = build_integration_pool();
+            let parked = dormant_on(&pool, &client, 2, &slot_is_one()).await;
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+
+            let clock = tight_clock();
+            best.set_validity_clock(clock.clone());
+
+            assert!(best.wake_by_state(&slot_written(SLOT)));
+            clock.charge(Duration::ZERO);
+            assert!(commit_all(&mut best).is_empty());
+            drop(best);
+            build.seal(block_hash(2), &BundleState::default());
+
+            assert_eq!(sorted(offered(&pool, &begin(&pool, 3))), sorted(parked));
+        }
+
+        /// A commit wake that runs out of time wakes one batch and leaves the rest dormant for
+        /// the rest of the build. The seal then wakes them, so the next build offers them all.
+        #[tokio::test]
+        async fn a_commit_wake_cut_short_is_settled_at_seal() {
+            let (pool, client) = build_integration_pool();
+            let parked = dormant_on(&pool, &client, WAKE_BATCH + 3, &slot_is_one()).await;
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+
+            // An open clock with nothing left: the wake runs one batch.
+            best.set_validity_clock(tight_clock());
+
+            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert_eq!(commit_all(&mut best).len(), WAKE_BATCH);
+            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
+            assert!(commit_all(&mut best).is_empty(), "the rest stay dormant in this build");
+            drop(best);
+            build.seal(block_hash(2), &block_wrote(SLOT));
+
+            assert_eq!(sorted(offered(&pool, &begin(&pool, 3))), sorted(parked));
+        }
+
+        /// The wakes that start a build are charged at most half of its validity budget. Here
+        /// they wake one batch, and by the time it is done more than the whole budget has passed.
+        /// They stop there and are charged their half and no more, so selection still offers
+        /// validity transactions, the woken batch among them. The transactions left dormant are
+        /// woken when the build seals, by the block's height or its writes, so the next build
+        /// offers them all. A build that wakes nothing charges nothing.
+        #[rstest]
+        #[case::block_number(from_block_two(), TransitionState::default(), BundleState::default())]
+        #[case::pre_selection_write(slot_is_one(), TransitionState::single(
+            CONTRACT,
+            TransitionAccount {
+                info: Some(AccountInfo::default()),
+                status: AccountStatus::Changed,
+                previous_info: Some(AccountInfo::default()),
+                previous_status: AccountStatus::Loaded,
+                storage: [(SLOT, StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
+                    .into_iter()
+                    .collect(),
+                storage_was_destroyed: false,
+            },
+        ), block_wrote(SLOT))]
+        #[tokio::test]
+        async fn a_build_start_wake_over_its_share_leaves_selection_the_rest(
+            #[case] blocker: ValidityPredicate,
+            #[case] pre_selection: TransitionState,
+            #[case] written: BundleState,
+        ) {
+            let (pool, client) = build_integration_pool();
+            let idle = begin(&pool, 1);
+            assert_eq!(idle.clock().charged(), None);
+            drop(idle);
+            let parked = dormant_on(&pool, &client, 2 * WAKE_BATCH + 3, &blocker).await;
+            let ready = add(&pool, validity_1559(&funded_signer(&client), 0, 2_000)).await;
+            script_build_start_time(&pool, &[0, 1, 30]);
+
+            let build = pool
+                .begin_dormancy_build(
+                    block_hash(1),
+                    2,
+                    Some(&pre_selection),
+                    Duration::from_secs(10),
+                )
+                .expect("no other build owns the index");
+            assert_eq!(build.clock().charged(), Some(Duration::from_secs(5)));
+            let mut best = snapshot(&pool, &build);
+            best.set_validity_clock(build.clock());
+            let selected = commit_all(&mut best);
+            assert_eq!(selected.len(), WAKE_BATCH + 1);
+            assert!(selected.contains(&ready));
+            drop(best);
+            build.seal(block_hash(2), &written);
+
+            let pooled = parked.into_iter().chain([ready]).collect();
+            assert_eq!(sorted(offered(&pool, &begin(&pool, 3))), sorted(pooled));
+        }
+
+        /// The wakes that start a build wake nothing when their share of the validity budget
+        /// has passed before the first batch, or when the build has no budget to share.
+        /// Selection still offers a validity transaction, and the seal wakes what stayed
+        /// dormant, so the next build offers it all.
+        #[rstest]
+        #[case::share_already_used(Duration::from_secs(10))]
+        #[case::no_budget(Duration::ZERO)]
+        #[tokio::test]
+        async fn a_build_start_wake_with_no_time_wakes_nothing(#[case] cutoff: Duration) {
+            let (pool, client) = build_integration_pool();
+            let parked = dormant_on(&pool, &client, WAKE_BATCH + 3, &from_block_two()).await;
+            let ready = add(&pool, validity_1559(&funded_signer(&client), 0, 2_000)).await;
+            script_build_start_time(&pool, &[0, 30]);
+
+            let no_writes = TransitionState::default();
+            let build = pool
+                .begin_dormancy_build(block_hash(1), 2, Some(&no_writes), cutoff)
+                .expect("no other build owns the index");
+            assert!(!build.clock().is_spent());
+            let mut best = snapshot(&pool, &build);
+            best.set_validity_clock(build.clock());
+            assert_eq!(commit_all(&mut best), vec![ready]);
+            drop(best);
+            build.seal(block_hash(2), &BundleState::default());
+
+            let pooled = parked.into_iter().chain([ready]).collect();
+            assert_eq!(sorted(offered(&pool, &begin(&pool, 3))), sorted(pooled));
         }
     }
 

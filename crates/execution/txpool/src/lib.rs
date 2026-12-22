@@ -60,6 +60,9 @@ pub use predicate_index::{
     StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
 };
 
+mod validity_clock;
+pub use validity_clock::ValidityClock;
+
 mod dormancy;
 pub use dormancy::{BuildParks, DormancyBuild};
 

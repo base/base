@@ -259,8 +259,9 @@ inclusion; dormancy only decides what the build sees.
 
 - **One tip-scoped index.** The validity pool keeps one predicate index of dormant transactions,
   keyed by the state location that blocks each, and a tip: the last block this node sealed.
-  Every dormant transaction fails its predicate on top of the tip. Only a nonce-free transaction
-  or the root of a lane anchored at canonical state can be dormant.
+  A transaction is dormant only if it failed its predicate on top of the tip, and only a seal
+  establishes that. Only a nonce-free transaction or the root of a lane anchored at canonical
+  state can be dormant.
 - **Only the owning build skips them.** `begin_dormancy_build` hands at most one build at a time a
   `DormancyBuild`. That build's snapshot leaves out dormant nonce-free transactions and every lane
   whose root is dormant, with the rest of the lane, without walking them. It still walks the
@@ -277,6 +278,34 @@ inclusion; dormancy only decides what the build sees.
   lane as the pool holds it then, including successors admitted or replaced after the build's
   snapshot. The writes made before selection (system calls, deposits) wake at build start.
 - **Wake by block number.** A block-number blocker wakes at the first block that satisfies it.
+- **One validity clock.** A build has one time budget for its work on validity transactions,
+  `predicate_eval_hard_cutoff`, kept by a `ValidityClock` that the builder, its snapshot and the
+  dormancy index share. Whatever does the work charges it: the snapshot charges the validity
+  transactions it pulls from the pool, including the ones it sets aside for a predecessor in
+  another store, the builder charges evaluating and parking them, and every wake is charged,
+  starting with the wakes at build start. Work is charged once it is done and loops read the
+  clock between batches, so a build overruns the budget by at most the piece of work or the
+  batch that spends it, and by what the wakes at build start take beyond their share, described
+  below. Once the clock is spent the snapshot pulls no more validity
+  transactions, offers none and wakes no dormant one, so what is left in the pool costs the
+  build nothing. Standard transactions are still offered, except one sequenced behind a validity
+  transaction in its own lane, which waits with it for the next build. That includes a standard
+  transaction behind a validity transaction that is already mined but still pooled; this is a
+  known gap.
+- **Wakes during a build are best-effort.** A wake stops when the clock allows no more, and a
+  build with a spent clock skips it. The wakes at build start are charged at most half of the
+  budget. They run in batches of 64 and start no batch once that half has passed, so selection
+  keeps the other half however many transactions are released at once. The time they take
+  beyond their half, collecting the released transactions and finishing the batch in progress,
+  is not charged: a build can spend that much more than the budget on validity transactions.
+  Nothing records a skipped or shortened wake.
+- **Settle at seal.** A seal first wakes every dormant transaction the sealed block's height or
+  its net state writes may satisfy, whether or not the build woke it at the time, and only then
+  makes the build's parks dormant. Each entry left in the index read no location the block
+  changed, so it still fails on the new tip. A transaction satisfied after the clock was spent
+  is therefore offered to the next build, one block late, and never stays dormant. The
+  settlement is not charged to the clock; it wakes at most the entries in the index, and its
+  duration and the number of entries it woke are recorded.
 - **Discard.** Every dormant transaction becomes ready again when a build starts on a parent other
   than the tip, when the owning build ends without sealing, and on a reorg or a canonical block at
   or past the tip's height that is not the tip. A reorg onto the tip keeps the index. A discard
@@ -285,8 +314,10 @@ inclusion; dormancy only decides what the build sees.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
 
-`txpool.validity.dormant_transactions` gauges the index after each seal or discard, and
-`txpool.validity.dormancy_discards` counts discards of a non-empty index.
+`txpool.validity.dormant_transactions` gauges the index after each seal or discard,
+`txpool.validity.dormancy_discards` counts discards of a non-empty index, and for each seal that
+found the index non-empty `txpool.validity.dormancy_settle_seconds` records how long it spent
+settling it and `txpool.validity.dormancy_settle_wakes` how many dormant transactions it woke.
 
 ## Usage
 

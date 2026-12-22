@@ -1,10 +1,12 @@
 //! Shared test fixtures for the registrar crate.
 
 use alloy_primitives::Address;
+use async_trait::async_trait;
+use base_proof_contracts::TEEProverRegistryClient;
 use hex_literal::hex;
 use k256::ecdsa::SigningKey;
 
-use crate::{InstanceHealthStatus, ProverClient, ProverInstance};
+use crate::{CertManagerResolver, InstanceHealthStatus, ProverClient, ProverInstance, Result};
 
 mod crl_server;
 pub use crl_server::CrlTestServer;
@@ -35,6 +37,21 @@ pub const EP3: &str = "10.0.0.3:8000";
 
 /// Placeholder registry contract address used in registrar test configs.
 pub const TEST_REGISTRY_ADDRESS: Address = Address::repeat_byte(0x01);
+
+/// Certificate-manager resolver that returns the same binding for every attempt, for tests that do
+/// not model a registry upgrade.
+#[derive(Debug, Clone)]
+pub struct StaticCertManagerResolver<C>(pub C);
+
+#[async_trait]
+impl<C> CertManagerResolver<C> for StaticCertManagerResolver<C>
+where
+    C: Clone + Send + Sync + std::fmt::Debug,
+{
+    async fn resolve(&self, _registry: &dyn TEEProverRegistryClient) -> Result<C> {
+        Ok(self.0.clone())
+    }
+}
 
 /// Derives the uncompressed 65-byte public key from a private key.
 pub fn public_key_from_private(private_key: &[u8; 32]) -> Vec<u8> {

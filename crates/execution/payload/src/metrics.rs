@@ -12,7 +12,7 @@ base_metrics::define_metrics! {
     #[describe("Duration of rescanning parked transaction validity predicates in seconds")]
     validity_predicate_rescan_duration: histogram,
     #[describe(
-        "Total validity predicate work per build, inclusive of state loads and commit wakes, in seconds"
+        "Total validity transaction work per build, inclusive of candidate pulls, state loads, parks and wakes, in seconds"
     )]
     validity_predicate_eval_duration_per_block: histogram,
     #[describe(
@@ -20,15 +20,15 @@ base_metrics::define_metrics! {
     )]
     validity_predicate_candidates_evaluated_per_build: histogram,
     #[describe(
-        "Validity transaction candidates deferred without evaluation after the predicate budget was exhausted per build"
+        "Validity transaction candidates the builder received and deferred without evaluation after the validity work budget was spent per build; candidates left in the pool are not counted"
     )]
     validity_predicate_candidates_deferred_per_build: histogram,
     #[describe(
-        "Fraction of supported primary-scan validity transaction candidates evaluated per build"
+        "Fraction of the supported primary-scan validity transaction candidates the builder received that it evaluated per build"
     )]
     validity_predicate_evaluation_coverage_per_build: histogram,
     #[describe(
-        "Builds that deferred at least one primary or rescan validity transaction after exhausting the predicate evaluation budget"
+        "Builds that spent their validity work budget and stopped considering validity transactions"
     )]
     validity_predicate_eval_cutoff_builds_total: counter,
     #[describe(
@@ -167,7 +167,9 @@ pub enum ValidityEvaluationOutcome {
     NotSatisfied,
     /// Primary scan: reading predicate state failed.
     ReadError,
-    /// Primary scan: deferred unevaluated because the evaluation budget was exhausted.
+    /// Primary scan: received after the validity work budget was spent and deferred unevaluated.
+    /// The pool stops offering validity candidates once the budget is spent, so the candidates it
+    /// keeps are not counted.
     BudgetExhausted,
     /// Primary scan: a predicate can no longer be satisfied (native builder).
     Expired,

@@ -6,6 +6,14 @@ different networking layers fit together, why there are two of them, and where t
 code.
 
 
+## Peer scoring in production
+
+Use `--p2p.scoring Light` in production, or omit the flag to use the default. This setting can
+also be set through `BASE_NODE_P2P_SCORING`. `Off` is accepted for local debugging only and is
+unsupported in production. A node configured with `Off` logs a warning at startup but still
+runs with scoring disabled.
+
+
 ## What is P2P networking and why does it matter?
 
 At the heart of any blockchain is a network of computers that need to talk to each other without

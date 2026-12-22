@@ -7,7 +7,6 @@ use super::*;
 
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_proof_window<S: BaseProofsStore + BaseProofsInitialStateStore>(

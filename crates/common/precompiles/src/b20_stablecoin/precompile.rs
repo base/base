@@ -11,7 +11,7 @@ use crate::{
     PrecompileCallObserver,
 };
 #[cfg(feature = "revm")]
-use crate::{UpgradeGatedStorageFeatures, macros::base_precompile};
+use crate::{PrecompileCallRecorder, UpgradeGatedStorageFeatures, macros::base_precompile};
 
 /// Entry point for the stablecoin B-20 variant.
 #[derive(Debug)]
@@ -56,9 +56,11 @@ impl B20StablecoinPrecompile {
         O: PrecompileCallObserver,
     {
         let storage_features = UpgradeGatedStorageFeatures::from_upgrade(upgrade);
+        let min_gas = PrecompileCallRecorder::<O>::call_base_gas(upgrade);
         base_precompile!(
-            alloc::format!("{}@{token_address}", Self::ID),
+            Self::ID,
             storage_features: storage_features,
+            min_gas: min_gas,
             |ctx, calldata| Self::run(ctx, calldata, token_address, upgrade, observer.clone())
         )
     }

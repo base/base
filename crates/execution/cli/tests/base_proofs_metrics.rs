@@ -15,7 +15,7 @@ fn proofs_init_preserves_the_recorder_and_skips_per_item_histograms() -> eyre::R
         .unwrap_err()
         .run_with_default_runner()?;
 
-    let init = |backend: &str, name: &str| {
+    let init = |name: &str| {
         let path = dir.path().join(name);
         Cli::try_parse_args_from([
             "base-reth",
@@ -26,7 +26,7 @@ fn proofs_init_preserves_the_recorder_and_skips_per_item_histograms() -> eyre::R
             "--datadir",
             datadir,
             "--proofs.db",
-            backend,
+            "rocksdb",
             "--proofs.storage-path",
             path.to_str().unwrap(),
             "--log.file.max-files",
@@ -34,22 +34,16 @@ fn proofs_init_preserves_the_recorder_and_skips_per_item_histograms() -> eyre::R
         ])
     };
 
-    init("mdbx", "standalone")?.run(|_, _| async { unreachable!() })?;
+    init("standalone")?.run(|_, _| async { unreachable!() })?;
     // Installation only succeeds if CliApp::run left the global recorder unset.
     let recorder = PrometheusRecorder::install()?;
 
     // `base --metrics.enabled proofs init` runs maintenance with a recorder already installed.
-    for backend in ["mdbx", "rocksdb"] {
-        init(backend, &format!("proofs-{backend}"))?
-            .command
-            .split_node()
-            .unwrap_err()
-            .run_with_default_runner()?;
-        assert!(
-            !recorder.handle().render().contains("_count{operation=\"store_"),
-            "{backend} init recorded per-item storage samples"
-        );
-    }
+    init("with-recorder")?.command.split_node().unwrap_err().run_with_default_runner()?;
+    assert!(
+        !recorder.handle().render().contains("_count{operation=\"store_"),
+        "init recorded per-item storage samples"
+    );
 
     // The same recorder must still see per-item samples from the node's wrapped store.
     let store = BaseProofsStorage::new(InMemoryProofsStorage::new());

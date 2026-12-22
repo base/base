@@ -248,7 +248,12 @@ mod tests {
     const TEST_KEY: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
 
     fn succeeded_response(result: Option<ProofResult>) -> GetProofResponse {
-        GetProofResponse { status: ProofStatus::Succeeded, error_message: None, result }
+        GetProofResponse {
+            status: ProofStatus::Succeeded,
+            error_message: None,
+            result,
+            generation: None,
+        }
     }
 
     fn plonk_result(proof: Bytes) -> ProofResult {
@@ -331,7 +336,8 @@ mod tests {
     fn from_response_rejects_incomplete_sessions() {
         for (status, label) in [(ProofStatus::Queued, "queued"), (ProofStatus::Running, "running")]
         {
-            let response = GetProofResponse { status, error_message: None, result: None };
+            let response =
+                GetProofResponse { status, error_message: None, result: None, generation: None };
             let error = SnarkPlonkProofBytes::from_response("session", &response)
                 .expect_err("incomplete session must fail");
             match error {
@@ -347,6 +353,7 @@ mod tests {
             status: ProofStatus::Failed,
             error_message: Some("witness generation failed".to_string()),
             result: None,
+            generation: None,
         };
         let error = SnarkPlonkProofBytes::from_response("session", &response)
             .expect_err("failed session must fail");

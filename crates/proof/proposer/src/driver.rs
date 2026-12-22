@@ -35,6 +35,8 @@ pub struct DriverConfig {
     pub poll_interval: Duration,
     /// Maximum number of concurrent RPC calls during the recovery scan.
     pub recovery_scan_concurrency: NonZeroUsize,
+    /// Maximum number of proof ranges dispatched ahead of the confirmed tip.
+    pub max_in_flight_proofs: NonZeroUsize,
     /// Game type ID for `AggregateVerifier` dispute games.
     ///
     /// The proposal intervals are deliberately absent: they change at the Denim
@@ -52,6 +54,12 @@ pub struct DriverConfig {
 impl DriverConfig {
     /// Default maximum number of concurrent RPC calls during the recovery scan.
     pub const DEFAULT_RECOVERY_SCAN_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+    /// Default maximum number of proof ranges dispatched ahead of the confirmed tip.
+    ///
+    /// Keeps enough work queued to saturate prover workers during normal operation and
+    /// brief catchup without flooding `prover-service` or pinning stale `l1_head` values
+    /// far ahead of submission during an L1 stall or deep backlog.
+    pub const DEFAULT_MAX_IN_FLIGHT_PROOFS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 }
 
 impl Default for DriverConfig {
@@ -59,6 +67,7 @@ impl Default for DriverConfig {
         Self {
             poll_interval: Duration::from_secs(12),
             recovery_scan_concurrency: Self::DEFAULT_RECOVERY_SCAN_CONCURRENCY,
+            max_in_flight_proofs: Self::DEFAULT_MAX_IN_FLIGHT_PROOFS,
             game_type: 0,
             proposer_address: Address::ZERO,
             anchor_state_registry_address: Address::ZERO,
@@ -346,7 +355,7 @@ mod tests {
             l2,
             Arc::clone(&rollup) as Arc<dyn RollupProvider>,
             Arc::clone(&intervals),
-            config.proposer_address,
+            &config,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
