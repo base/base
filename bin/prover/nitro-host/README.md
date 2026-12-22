@@ -34,16 +34,27 @@ The `just tee nitro-local-worker` recipe wraps the same command.
 
 ## Diagnosing Enclave link failures
 
-Pass `--log-enclave-transport` (or set `LOG_ENCLAVE_TRANSPORT=true`) to `server`
-to enable the host's existing debug logs for Enclave link frames. You can also
-use the `base_proof_tee_nitro_enclave::transport=debug` directive in `RUST_LOG`.
+Pass `--log-enclave-transport` (or set `LOG_ENCLAVE_TRANSPORT=true`; `1`/`yes`/`on`
+and `0`/`false`/`no`/`off`/empty are also accepted) to `server` to enable the
+host's existing debug logs for Enclave link frames without changing other log
+levels. Explicit `base_proof_tee_nitro_enclave::transport=...` directives in
+`RUST_LOG` and broader `trace` settings (`RUST_LOG=trace`,
+`base_proof_tee_nitro_enclave=trace`, or `-vvvvv`) take precedence. You can also
+enable the same logs directly via `RUST_LOG` with a base level, for example
+`RUST_LOG=info,base_proof_tee_nitro_enclave::transport=debug` (setting only the
+transport directive without a base level silences all other targets).
 
-For a prove request, `frame write start` follows host-side serialization and
-`frame write complete` marks a successful host-side flush. Compare those events
-in the `nitro.prove` span to separate serialization from frame writes. A flush
-confirms only the host-side send, not that the enclave decoded the request or
-began proving. `frame read complete` means a response frame was decoded; it can
-carry an Enclave rejection rather than a proof.
+For a prove request, look for frame events inside the nested `proof_request`
+span after `sending prove request to enclave` (when
+`TEE_PROVER_REGISTRY_ADDRESS` is set, the outer `nitro.prove` span first
+exchanges `SignerPublicKey` frames to select a valid enclave, and claim
+readiness polls emit the same handshake frames outside `nitro.prove`).
+`sending prove request to enclave` is logged before vsock connect, validation,
+and serialization, so the gap before `frame write start` covers all three.
+`frame write complete` marks a successful host-side flush; it confirms only the
+host-side send, not that the enclave decoded the request or began proving.
+`frame read complete` means a response frame was decoded and can carry an
+Enclave rejection rather than a proof.
 
 ## Health checks
 
