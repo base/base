@@ -527,6 +527,12 @@ impl AncestorResolver {
         candidates.iter().copied().cycle().skip(start).take(admitted)
     }
 
+    /// Rewinds the fallback rotation cursor for speculative fallbacks queued in the previous scan
+    /// that were not reached before a refresh.
+    pub(crate) const fn rewind_fallback_cursor(&mut self, unattempted: usize) {
+        self.fallback_cursor = self.fallback_cursor.saturating_sub(unattempted);
+    }
+
     /// Queues the resolves of `game_address` and its unresolved ancestors, oldest first, as far
     /// as this scan can, and returns the state of its chain. A chain stopped by
     /// [`Self::MAX_RESOLVES_PER_SCAN`] is deferred, not stalled. Records the state of every walked

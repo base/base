@@ -101,6 +101,15 @@ impl BondAction {
             | Self::WithdrawIfReady { game_address, .. } => game_address,
         }
     }
+
+    /// Returns a `(kind, game_address)` key for matching surviving actions across queue refreshes.
+    const fn queue_key(self) -> (u8, Address) {
+        match self {
+            Self::Resolve { game_address, .. } => (0, game_address),
+            Self::Unlock(game_address) => (1, game_address),
+            Self::WithdrawIfReady { game_address, .. } => (2, game_address),
+        }
+    }
 }
 
 /// Scans recent dispute games and claims any bonds that are ready onchain.
@@ -201,11 +210,19 @@ impl<C: Clock> BondManager<C> {
             let (actions, owned_unresolved) =
                 self.bond_actions(start_index..game_count, verifier_client).await;
             let claimable_count = actions.len();
+            let unattempted_fallbacks = self
+                .pending_actions
+                .iter()
+                .filter(|action| matches!(action, BondAction::Resolve { speculative: true, .. }))
+                .count();
+            self.ancestors.rewind_fallback_cursor(unattempted_fallbacks);
             let (actions, dependencies) = self
                 .ancestors
                 .with_ancestor_resolves(actions, owned_unresolved, now, verifier_client)
                 .await;
             let action_count = actions.len();
+            let actions =
+                Self::prioritize_surviving_actions(&self.pending_actions, actions, &dependencies);
             self.awaited = dependencies.values().copied().collect();
             self.dependencies = dependencies;
             self.unresolved.clear();
@@ -250,6 +267,43 @@ impl<C: Clock> BondManager<C> {
     fn scan_due(&self, now: Duration) -> bool {
         self.last_scan
             .is_none_or(|last_scan| now.saturating_sub(last_scan) >= self.discovery_interval)
+    }
+
+    /// Preserves unreached actions from the previous scan ahead of newly queued or previously
+    /// attempted actions while keeping only actions still valid in the fresh scan and maintaining
+    /// parent-before-child resolve ordering.
+    fn prioritize_surviving_actions(
+        previous_pending: &VecDeque<BondAction>,
+        fresh_actions: Vec<BondAction>,
+        dependencies: &HashMap<Address, Address>,
+    ) -> Vec<BondAction> {
+        if previous_pending.is_empty() {
+            return fresh_actions;
+        }
+        let unreached: HashSet<(u8, Address)> =
+            previous_pending.iter().map(|action| action.queue_key()).collect();
+        let mut surviving = Vec::with_capacity(fresh_actions.len());
+        let mut remaining = Vec::new();
+        let mut surviving_resolves = HashSet::new();
+        for action in fresh_actions {
+            let is_unreached = unreached.contains(&action.queue_key());
+            let parent_ready = match action {
+                BondAction::Resolve { game_address, .. } => dependencies
+                    .get(&game_address)
+                    .is_none_or(|parent| surviving_resolves.contains(parent)),
+                BondAction::Unlock(_) | BondAction::WithdrawIfReady { .. } => true,
+            };
+            if is_unreached && parent_ready {
+                if let BondAction::Resolve { game_address, .. } = action {
+                    surviving_resolves.insert(game_address);
+                }
+                surviving.push(action);
+            } else {
+                remaining.push(action);
+            }
+        }
+        surviving.extend(remaining);
+        surviving
     }
 
     /// Returns the first factory index whose game was created at or after
@@ -4050,5 +4104,209 @@ mod tests {
             "read {} factory entries",
             factory.game_at_index_read_count()
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_prioritizes_surviving_tail_and_preserves_resolve_dependencies() {
+        struct StepClock(Arc<AtomicU64>);
+        impl Clock for StepClock {
+            fn now(&self) -> Duration {
+                Duration::from_secs(self.0.load(Ordering::Relaxed))
+            }
+            fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(std::future::pending())
+            }
+            fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
+                Box::pin(futures::stream::pending())
+            }
+            fn wall_clock_unix_secs(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let claim_addr = claim_addr();
+        // Chain: addr(0) -> addr(1). Independent: addr(2) resolve (becomes stale before refresh),
+        // addr(3) unlock at the tail of the queue.
+        let parent_state = child_game(
+            registry_addr(),
+            game_state(Address::repeat_byte(0xDD), claim_addr, 0, false),
+        );
+        let child_state =
+            child_game(addr(0), game_state(Address::repeat_byte(0xDD), claim_addr, 0, false));
+        let stale_state = child_game(
+            registry_addr(),
+            game_state(Address::repeat_byte(0xDD), claim_addr, 0, false),
+        );
+        let unlock_state = game_state(claim_addr, Address::repeat_byte(0xDD), 100, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), parent_state),
+            (addr(1), child_state),
+            (addr(2), stale_state),
+            (addr(3), unlock_state),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            game_created_at(0, 1_000),
+            game_created_at(1, 1_000),
+            game_created_at(2, 1_000),
+            game_created_at(3, 1_000),
+        ]));
+        let clock_secs = Arc::new(AtomicU64::new(1_000));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            // Tick 1: addr(0) resolve fails, leaving [addr(1), addr(2), addr(3)] unreached.
+            Err(base_tx_manager::TxManagerError::SendTimeout),
+            // Tick 2 (after refresh): surviving Unlock(addr(3)) must run before re-queued addr(0).
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            // Tick 3: parent addr(0) must still run before dependent child addr(1).
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            // Tick 4: child addr(1).
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback_duration: LOOKBACK_DURATION,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+                anchor_state_registry: registry_addr(),
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            StepClock(Arc::clone(&clock_secs)),
+        );
+
+        // Tick 1: scans and attempts addr(0), which fails.
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 1);
+        assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
+
+        // Externally finish addr(2) so the refresh must drop it, then advance past discovery_interval.
+        {
+            let mut games = verifier.games.lock().unwrap();
+            let stale = games.get_mut(&addr(2)).unwrap();
+            stale.resolved_at = 1_001;
+            stale.bond_unlocked = true;
+            stale.bond_claimed = true;
+        }
+        clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
+
+        // Tick 2: refresh drops stale addr(2), keeps surviving Unlock(addr(3)) first, and keeps
+        // dependent child addr(1) behind parent addr(0).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 2);
+        assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(3)));
+
+        // Mark addr(0) resolved after its tick-3 tx confirms so addr(1) is not deferred.
+        {
+            let mut games = verifier.games.lock().unwrap();
+            games.get_mut(&addr(0)).unwrap().resolved_at = 1_002;
+        }
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 3);
+        assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(0)));
+
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        assert_eq!(tx_manager.recorded_calls().len(), 4);
+        assert_eq!(tx_manager.recorded_calls()[3].to, Some(addr(1)));
+    }
+
+    #[tokio::test]
+    async fn refresh_rewinds_fallback_cursor_for_unattempted_fallbacks() {
+        struct StepClock(Arc<AtomicU64>);
+        impl Clock for StepClock {
+            fn now(&self) -> Duration {
+                Duration::from_secs(self.0.load(Ordering::Relaxed))
+            }
+            fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(std::future::pending())
+            }
+            fn interval(&self, _period: Duration) -> BoxStream<'static, ()> {
+                Box::pin(futures::stream::pending())
+            }
+            fn wall_clock_unix_secs(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        let claim_addr = claim_addr();
+        let mut games = HashMap::new();
+        let mut factory_games = Vec::new();
+        // Two stalled parents (100, 101) with two game-over children (102, 103) as fallbacks.
+        for stall_idx in [100u64, 101] {
+            let mut stalled = child_game(
+                registry_addr(),
+                game_state(Address::repeat_byte(0xAA), Address::repeat_byte(0xBB), 0, false),
+            );
+            stalled.game_over = false;
+            games.insert(addr(stall_idx), stalled);
+        }
+        for (idx, parent_idx) in [(102u64, 100u64), (103, 101)] {
+            games.insert(
+                addr(idx),
+                child_game(
+                    addr(parent_idx),
+                    game_state(Address::repeat_byte(0xDD), claim_addr, 0, false),
+                ),
+            );
+            factory_games.push(game_created_at(idx, 1_000));
+        }
+        // Sixteen ready resolves fill MAX_RESOLVES_PER_SCAN (16), leaving one fallback slot.
+        for idx in 0..16u64 {
+            games.insert(
+                addr(idx),
+                child_game(
+                    registry_addr(),
+                    game_state(Address::repeat_byte(0xDD), claim_addr, 0, false),
+                ),
+            );
+            factory_games.push(game_created_at(idx, 1_000));
+        }
+
+        let verifier = Arc::new(MockAggregateVerifier::new(games));
+        let factory = Arc::new(MockDisputeGameFactory::new(factory_games));
+        let clock_secs = Arc::new(AtomicU64::new(1_000));
+        let (submitter, _tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
+                lookback_duration: LOOKBACK_DURATION,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+                anchor_state_registry: registry_addr(),
+            },
+            factory,
+            Arc::new(MockL2Provider::default()),
+            StepClock(Arc::clone(&clock_secs)),
+        );
+
+        // Tick 1: queues 15 ready resolves + first fallback (addr(102)), runs addr(0).
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        let first_fallback = mgr
+            .pending_actions
+            .iter()
+            .find_map(|action| match *action {
+                BondAction::Resolve { game_address, speculative: true, .. } => Some(game_address),
+                _ => None,
+            })
+            .expect("first fallback should be queued");
+        assert_eq!(first_fallback, addr(102));
+
+        // Advance past discovery_interval before addr(102) is popped; refresh must rewind the
+        // fallback cursor and keep addr(102) queued instead of skipping to addr(103).
+        clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
+        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        let refreshed_fallback = mgr
+            .pending_actions
+            .iter()
+            .find_map(|action| match *action {
+                BondAction::Resolve { game_address, speculative: true, .. } => Some(game_address),
+                _ => None,
+            })
+            .expect("unattempted fallback must remain queued after refresh");
+        assert_eq!(refreshed_fallback, addr(102));
     }
 }
