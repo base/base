@@ -4157,13 +4157,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4249,13 +4249,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4315,13 +4315,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4377,13 +4377,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
