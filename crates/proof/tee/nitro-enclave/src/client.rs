@@ -63,8 +63,8 @@ pub enum EnclaveConnector {
         /// Enclave vsock port.
         port: u32,
     },
-    /// An enclave [`Server`] in this process, reached over an in-memory stream.
-    InProcess(Arc<Server>),
+    /// An enclave [`EnclaveHandler`] in this process, reached over an in-memory stream.
+    InProcess(EnclaveHandler),
 }
 
 /// Client for one enclave over the Enclave link.
@@ -94,13 +94,14 @@ impl EnclaveClient {
     }
 
     /// Create a client for an enclave server running in this process.
-    pub const fn in_process(server: Arc<Server>) -> Self {
-        Self { connector: EnclaveConnector::InProcess(server) }
+    pub fn in_process(server: Arc<Server>) -> Self {
+        Self { connector: EnclaveConnector::InProcess(EnclaveHandler::new(server)) }
     }
 
     /// Send witness preimages to the enclave and return the signed proof.
     ///
-    /// Dropping the future stops the in-process handler at its next await point.
+    /// Dropping the future cancels the in-process handler and signals any in-flight blocking proof
+    /// to stop.
     pub async fn prove(
         &self,
         preimages: Vec<(PreimageKey, Vec<u8>)>,
@@ -208,9 +209,8 @@ impl EnclaveClient {
                 .map_err(EnclaveLinkError::ConnectFailed)?;
                 Self::exchange(stream, request, response_timeout).await
             }
-            EnclaveConnector::InProcess(server) => {
+            EnclaveConnector::InProcess(handler) => {
                 let (stream, enclave_end) = duplex(Self::IN_PROCESS_BUFFER_BYTES);
-                let handler = EnclaveHandler::new(Arc::clone(server));
                 let exchange = Self::exchange(stream, request, response_timeout);
                 tokio::pin!(exchange);
                 tokio::select! {
@@ -236,6 +236,7 @@ mod tests {
         task::Poll,
     };
 
+    use alloy_primitives::keccak256;
     use base_proof_preimage::PreimageKeyType;
     use tokio::io::{AsyncReadExt, duplex};
 
@@ -386,5 +387,44 @@ mod tests {
         assert!(
             matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Proof(ref m)) if m == "boom")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn in_process_client_rejects_concurrent_prove_as_busy() {
+        let client = client();
+        let preimages: Vec<(PreimageKey, Vec<u8>)> = (0..256u64)
+            .map(|i| {
+                let mut value = vec![0u8; 32 * 1024];
+                value[..8].copy_from_slice(&i.to_le_bytes());
+                (PreimageKey::new(keccak256(&value).0, PreimageKeyType::Keccak256), value)
+            })
+            .collect();
+
+        let first_client = client.clone();
+        let first = tokio::spawn(async move { first_client.prove(preimages).await });
+
+        #[cfg(target_os = "linux")]
+        let handler = match &client.connector {
+            EnclaveConnector::InProcess(handler) => handler,
+            EnclaveConnector::Vsock { .. } => panic!("expected in-process connector"),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let EnclaveConnector::InProcess(handler) = &client.connector;
+        let start = tokio::time::Instant::now();
+        while !handler.is_proving() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for in-process prove to start"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let err = client.prove(Vec::new()).await.unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)),
+            "expected busy rejection, got {err:?}"
+        );
+
+        let _ = first.await.unwrap();
     }
 }

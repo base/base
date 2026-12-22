@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     fmt,
     future::Future,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use alloy_primitives::keccak256;
@@ -91,6 +94,7 @@ impl WitnessOracle for Oracle {
 pub struct ProofOracle {
     preimages: Arc<HashMap<PreimageKey, Vec<u8>>>,
     missing: Arc<OnceLock<PreimageKey>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl ProofOracle {
@@ -110,14 +114,32 @@ impl ProofOracle {
         F: FnOnce(Self) -> Fut,
         Fut: Future<Output = crate::Result<T>>,
     {
+        Self::run_cancellable(preimages, Arc::new(AtomicBool::new(false)), program).await
+    }
+
+    /// Like [`Self::run`], but cooperatively aborts preimage validation and reads once
+    /// `cancelled` becomes `true`.
+    pub async fn run_cancellable<T, F, Fut>(
+        preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
+        cancelled: Arc<AtomicBool>,
+        program: F,
+    ) -> crate::Result<T>
+    where
+        F: FnOnce(Self) -> Fut,
+        Fut: Future<Output = crate::Result<T>>,
+    {
         let preimages: HashMap<PreimageKey, Vec<u8>> = preimages.into_iter().collect();
-        Self::check_preimages(&preimages)?;
-        let oracle = Self { preimages: Arc::new(preimages), missing: Arc::new(OnceLock::new()) };
+        Self::check_preimages(&preimages, &cancelled)?;
+        let oracle =
+            Self { preimages: Arc::new(preimages), missing: Arc::new(OnceLock::new()), cancelled };
 
         let output = program(oracle.clone()).await;
         let missing = Arc::try_unwrap(oracle.missing).map_err(|_| {
             NitroError::Internal("proof oracle still has outstanding references".into())
         })?;
+        if oracle.cancelled.load(Ordering::Relaxed) {
+            return Err(NitroError::Cancelled);
+        }
         if let Some(key) = missing.into_inner() {
             return Err(NitroError::MissingPreimage(key));
         }
@@ -156,14 +178,23 @@ impl ProofOracle {
         Ok(())
     }
 
-    fn check_preimages(preimages: &HashMap<PreimageKey, Vec<u8>>) -> crate::Result<()> {
+    fn check_preimages(
+        preimages: &HashMap<PreimageKey, Vec<u8>>,
+        cancelled: &AtomicBool,
+    ) -> crate::Result<()> {
         for (key, value) in preimages {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(NitroError::Cancelled);
+            }
             Self::check_preimage(key, value)?;
         }
         Ok(())
     }
 
     fn preimage(&self, key: PreimageKey) -> PreimageOracleResult<&[u8]> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(PreimageOracleError::Other("proof cancelled".into()));
+        }
         if let Some(value) = self.preimages.get(&key) {
             return Ok(value);
         }
@@ -464,5 +495,34 @@ mod tests {
             result,
             Err(NitroError::MissingPreimage(key)) if key == parent_header_key
         ));
+    }
+
+    #[test]
+    fn run_cancellable_stops_during_preimage_validation_when_cancelled() {
+        let key = PreimageKey::new([1u8; 32], PreimageKeyType::Keccak256);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let result = block_on(ProofOracle::run_cancellable(
+            vec![(key, b"not matching hash".to_vec())],
+            cancelled,
+            |_| async { Ok(()) },
+        ));
+        assert!(matches!(result, Err(NitroError::Cancelled)));
+    }
+
+    #[test]
+    fn run_cancellable_aborts_on_preimage_read_when_cancelled() {
+        let key = PreimageKey::new([2u8; 32], PreimageKeyType::Local);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancelled);
+        let result = block_on(ProofOracle::run_cancellable(
+            vec![(key, vec![0xAB; 8])],
+            cancelled,
+            |oracle| async move {
+                trigger.store(true, Ordering::Relaxed);
+                let _ = oracle.get(key).await;
+                Ok(())
+            },
+        ));
+        assert!(matches!(result, Err(NitroError::Cancelled)));
     }
 }

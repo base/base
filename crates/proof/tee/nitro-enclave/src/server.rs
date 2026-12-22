@@ -1,5 +1,5 @@
 /// Enclave server — manages keys, attestation, signing, and proof execution.
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, atomic::AtomicBool};
 
 use alloy_primitives::{Address, B256, Bytes, keccak256, map::HashMap};
 use alloy_signer_local::PrivateKeySigner;
@@ -146,8 +146,19 @@ impl Server {
         &self,
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
     ) -> Result<ProofResult> {
+        self.prove_cancellable(preimages, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// Like [`Self::prove`], but cooperatively aborts preimage verification and oracle lookups
+    /// once `cancelled` becomes `true`.
+    pub async fn prove_cancellable(
+        &self,
+        preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<ProofResult> {
         let (journal, l1_origin_number) =
-            ProofOracle::run(preimages, |oracle| self.execute(oracle)).await?;
+            ProofOracle::run_cancellable(preimages, cancelled, |oracle| self.execute(oracle))
+                .await?;
 
         let signature = Signing::sign(&self.signer_key, &journal.encode())?;
 
@@ -341,5 +352,17 @@ mod tests {
             config_hash_for_chain(763360).unwrap(),
             b256!("d14ddabfc0ad1dd737d6e5917cf271fd479bd539c9b3d85a602589c679a9983a"),
         );
+    }
+
+    #[tokio::test]
+    async fn prove_cancellable_returns_cancelled_when_flag_is_set() {
+        let server = Server::new_local().unwrap();
+        let key = PreimageKey::new([0x11; 32], base_proof_preimage::PreimageKeyType::Keccak256);
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let err = server
+            .prove_cancellable(vec![(key, b"invalid hash".to_vec())], cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NitroError::Cancelled), "expected Cancelled, got {err:?}");
     }
 }

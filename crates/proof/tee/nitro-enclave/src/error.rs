@@ -114,6 +114,9 @@ pub enum NitroError {
     /// The proof program read a non-local preimage the witness does not contain.
     #[error("witness is missing preimage for key {0}")]
     MissingPreimage(PreimageKey),
+    /// The in-flight proof was cancelled before completion.
+    #[error("proof cancelled")]
+    Cancelled,
 }
 
 /// A specialized Result type for nitro enclave operations.
