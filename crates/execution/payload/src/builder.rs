@@ -6034,10 +6034,7 @@ mod tests {
             .into_signed(Signature::test_signature()),
         );
         let encoded_len = envelope.encode_2718_len();
-        BasePooledTransaction::new(
-            Recovered::new_unchecked(envelope.into_inner(), sender),
-            encoded_len,
-        )
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
     }
 
     fn payload_tx_hashes(
