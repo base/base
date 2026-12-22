@@ -1,8 +1,9 @@
 //! Test utilities: mock stubs for contract clients, ZK proof provider, and scanner tests.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -22,10 +23,20 @@ use base_proof_contracts::{
 use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RpcError, RpcResult};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, GetProofRequest, GetProofResponse, ProofResult as ApiProofResult,
-    ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult,
-    ZkProofResult, ZkVm,
+    DeleteProofRequest, GetProofRequest, GetProofResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
+    ProofRequestIdCollisionMessage, ProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
+use base_tx_manager::{
+    SendHandle, SendResponse, TxCandidate, TxManager, test_utils::MockTxManager,
+};
+use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+use tracing::{
+    Event as TracingEvent, Level,
+    field::Field,
+    span::{Attributes, Id},
+};
+use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
 
 /// Discovery interval used in tests (5 minutes).
 pub const TEST_DISCOVERY_INTERVAL: Duration = Duration::from_secs(300);
@@ -67,6 +78,14 @@ pub struct MockGameState {
     pub is_finalized: bool,
     /// Current anchor root returned by the `AnchorStateRegistry`.
     pub anchor_root: AnchorRoot,
+    /// Selector of the custom error a simulated `resolve()` reverts with (`None` succeeds).
+    pub resolve_revert: Option<[u8; 4]>,
+    /// Status a simulated `resolve()` returns when it does not revert.
+    pub resolve_status: GameStatus,
+    /// Whether reading `status` fails with an RPC error.
+    pub status_read_fails: bool,
+    /// Whether reading `status` fails with a transient transport error (HTTP 502).
+    pub status_transient_error: bool,
 }
 
 impl Default for MockGameState {
@@ -93,6 +112,10 @@ impl Default for MockGameState {
             anchor_state_registry: Address::ZERO,
             is_finalized: true,
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
+            resolve_revert: None,
+            resolve_status: GameStatus::ChallengerWins,
+            status_read_fails: false,
+            status_transient_error: false,
         }
     }
 }
@@ -108,12 +131,43 @@ pub struct MockDisputeGameFactory {
     pub games: Mutex<Vec<GameAtIndex>>,
     /// Games keyed by `(game_type, root_claim, extra_data)` for UUID lookups.
     pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// Number of times `game_at_index` yields to the runtime before answering, per index, so
+    /// tests can make concurrent lookups complete out of index order.
+    pub index_yields: Mutex<HashMap<u64, usize>>,
+    /// Number of `game_at_index` calls, used by tests that bound factory reads.
+    pub game_at_index_reads: Mutex<usize>,
+    /// Number of `games` UUID lookups, used by tests that assert factory lookups.
+    pub games_reads: Mutex<usize>,
+    /// Whether `games` should return a transient transport error (HTTP 502).
+    pub fail_games_transient: Mutex<bool>,
 }
 
 impl MockDisputeGameFactory {
     /// Creates a new mock from an initial set of games.
     pub fn new(games: Vec<GameAtIndex>) -> Self {
-        Self { games: Mutex::new(games), uuid_games: Mutex::new(HashMap::new()) }
+        Self {
+            games: Mutex::new(games),
+            uuid_games: Mutex::new(HashMap::new()),
+            index_yields: Mutex::new(HashMap::new()),
+            game_at_index_reads: Mutex::new(0),
+            games_reads: Mutex::new(0),
+            fail_games_transient: Mutex::new(false),
+        }
+    }
+
+    /// Returns how many times `game_at_index` was called.
+    pub fn game_at_index_read_count(&self) -> usize {
+        *self.game_at_index_reads.lock().unwrap()
+    }
+
+    /// Returns how many times `games` was called.
+    pub fn games_read_count(&self) -> usize {
+        *self.games_reads.lock().unwrap()
+    }
+
+    /// Sets whether `games` should return a transient transport error.
+    pub fn set_fail_games_transient(&self, fail: bool) {
+        *self.fail_games_transient.lock().unwrap() = fail;
     }
 
     /// Appends a single game to the factory.
@@ -140,6 +194,11 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
     }
 
     async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError> {
+        let yields = self.index_yields.lock().unwrap().get(&index).copied().unwrap_or_default();
+        for _ in 0..yields {
+            tokio::task::yield_now().await;
+        }
+        *self.game_at_index_reads.lock().unwrap() += 1;
         self.games
             .lock()
             .unwrap()
@@ -162,6 +221,15 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         root_claim: B256,
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
+        *self.games_reads.lock().unwrap() += 1;
+        if *self.fail_games_transient.lock().unwrap() {
+            return Err(ContractError::call(
+                "games lookup failed",
+                alloy_contract::Error::TransportError(
+                    alloy_transport::TransportErrorKind::http_error(502, "Bad Gateway".into()),
+                ),
+            ));
+        }
         Ok(self
             .uuid_games
             .lock()
@@ -231,10 +299,16 @@ pub struct MockAggregateVerifier {
     pub games: Mutex<HashMap<Address, MockGameState>>,
     /// Addresses passed to `game_info`, used by tests that assert cached reads.
     pub game_info_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `parent_address`, used by tests that assert read counts.
+    pub parent_address_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `resolved_at` and `game_over`, used by tests that assert reads.
+    pub resolution_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `status`, used by tests that assert cached reads.
     pub status_reads: Mutex<Vec<Address>>,
     /// Addresses passed to `delayed_weth`, used by tests that assert cached reads.
     pub delayed_weth_reads: Mutex<Vec<Address>>,
+    /// Addresses passed to `simulate_resolve`, used by tests that assert simulations.
+    pub resolve_simulations: Mutex<Vec<Address>>,
     /// Addresses passed to the interval reads, used by tests that assert read counts.
     pub intermediate_block_interval_reads: Mutex<Vec<Address>>,
     /// `(block_interval, intermediate_block_interval)` returned for starting blocks
@@ -253,8 +327,11 @@ impl MockAggregateVerifier {
         Self {
             games: Mutex::new(games),
             game_info_reads: Mutex::new(Vec::new()),
+            parent_address_reads: Mutex::new(Vec::new()),
+            resolution_reads: Mutex::new(Vec::new()),
             status_reads: Mutex::new(Vec::new()),
             delayed_weth_reads: Mutex::new(Vec::new()),
+            resolve_simulations: Mutex::new(Vec::new()),
             intermediate_block_interval_reads: Mutex::new(Vec::new()),
             intervals: (10, 5),
             fast_activation_block: u64::MAX,
@@ -316,6 +393,11 @@ impl MockAggregateVerifier {
             .count()
     }
 
+    /// Returns how many times interval resolution was read on the verifier.
+    pub fn interval_read_count(&self) -> usize {
+        self.intermediate_block_interval_reads.lock().unwrap().len()
+    }
+
     fn get<T>(
         &self,
         game_address: Address,
@@ -337,12 +419,30 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         self.get(game_address, |s| s.game_info)
     }
 
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError> {
+        self.parent_address_reads.lock().unwrap().push(game_address);
+        self.get(game_address, |s| s.game_info.parent_address)
+    }
+
     async fn game_type(&self, _game_address: Address) -> Result<u32, ContractError> {
         Ok(1)
     }
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.status_reads.lock().unwrap().push(game_address);
+        if self.get(game_address, |s| s.status_transient_error)? {
+            return Err(ContractError::call(
+                "status read failed",
+                alloy_contract::Error::TransportError(
+                    alloy_transport::TransportErrorKind::http_error(502, "Bad Gateway".into()),
+                ),
+            ));
+        }
+        if self.get(game_address, |s| s.status_read_fails)? {
+            return Err(ContractError::Validation(format!(
+                "status read failed for {game_address}"
+            )));
+        }
         self.get(game_address, |s| s.status)
     }
 
@@ -413,11 +513,31 @@ impl AggregateVerifierClient for MockAggregateVerifier {
     }
 
     async fn game_over(&self, game_address: Address) -> Result<bool, ContractError> {
+        self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.game_over)
     }
 
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError> {
+        self.resolution_reads.lock().unwrap().push(game_address);
         self.get(game_address, |s| s.resolved_at)
+    }
+
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError> {
+        self.resolve_simulations.lock().unwrap().push(game_address);
+        let (revert, status) = self.get(game_address, |s| (s.resolve_revert, s.resolve_status))?;
+        let Some(selector) = revert else {
+            return Ok(status);
+        };
+        let data = format!(
+            r#"{{"code":3,"message":"execution reverted","data":"{}"}}"#,
+            Bytes::from(selector)
+        );
+        Err(ContractError::call(
+            "resolve simulation failed",
+            alloy_contract::Error::TransportError(alloy_transport::TransportError::ErrorResp(
+                serde_json::from_str(&data).expect("revert payload must parse"),
+            )),
+        ))
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {
@@ -556,17 +676,19 @@ pub fn mock_state_with_tee(
 #[derive(Debug, Default)]
 pub struct MockL2Provider {
     /// Headers keyed by block number.
-    pub headers: HashMap<u64, RpcHeader>,
+    pub headers: Mutex<HashMap<u64, RpcHeader>>,
     /// Account proofs keyed by block hash.
-    pub proofs: HashMap<B256, EIP1186AccountProofResponse>,
+    pub proofs: Mutex<HashMap<B256, EIP1186AccountProofResponse>>,
     /// Block numbers that should return an error (simulating missing blocks).
     pub error_blocks: Vec<u64>,
     /// Delay applied before returning a header.
     pub header_delay: Option<Duration>,
     /// Block number served for [`BlockNumberOrTag::Finalized`] header requests.
-    pub finalized_block_number: Option<u64>,
+    pub finalized_block_number: Mutex<Option<u64>>,
     /// Blocks passed to `header_by_number`, in call order.
     pub header_requests: Mutex<Vec<BlockNumberOrTag>>,
+    /// Block hashes passed to `get_proof`, in call order.
+    pub proof_requests: Mutex<Vec<B256>>,
 }
 
 impl MockL2Provider {
@@ -575,7 +697,7 @@ impl MockL2Provider {
     /// The consensus header is wrapped in an RPC header with the hash computed
     /// from [`ConsensusHeader::hash_slow`].
     pub fn insert_block(
-        &mut self,
+        &self,
         block_number: u64,
         consensus_header: ConsensusHeader,
         account_result: EIP1186AccountProofResponse,
@@ -583,8 +705,23 @@ impl MockL2Provider {
         let block_hash = consensus_header.hash_slow();
         let rpc_header =
             RpcHeader { hash: block_hash, inner: consensus_header, ..Default::default() };
-        self.headers.insert(block_number, rpc_header);
-        self.proofs.insert(block_hash, account_result);
+        self.headers.lock().unwrap().insert(block_number, rpc_header);
+        self.proofs.lock().unwrap().insert(block_hash, account_result);
+    }
+
+    /// Updates the block number served for [`BlockNumberOrTag::Finalized`] requests.
+    pub fn set_finalized_block(&self, block_number: Option<u64>) {
+        *self.finalized_block_number.lock().unwrap() = block_number;
+    }
+
+    /// Returns how many times `header_by_number` was called.
+    pub fn header_request_count(&self) -> usize {
+        self.header_requests.lock().unwrap().len()
+    }
+
+    /// Returns how many times `get_proof` was called.
+    pub fn proof_request_count(&self) -> usize {
+        self.proof_requests.lock().unwrap().len()
     }
 }
 
@@ -595,7 +732,10 @@ impl L2Provider for MockL2Provider {
         _address: Address,
         block_hash: B256,
     ) -> RpcResult<EIP1186AccountProofResponse> {
+        self.proof_requests.lock().unwrap().push(block_hash);
         self.proofs
+            .lock()
+            .unwrap()
             .get(&block_hash)
             .cloned()
             .ok_or_else(|| RpcError::ProofNotFound(format!("no proof for hash {block_hash}")))
@@ -605,9 +745,11 @@ impl L2Provider for MockL2Provider {
         self.header_requests.lock().unwrap().push(block);
         let block_number = match block {
             BlockNumberOrTag::Number(number) => number,
-            BlockNumberOrTag::Finalized => self
-                .finalized_block_number
-                .ok_or_else(|| RpcError::HeaderNotFound("no finalized block configured".into()))?,
+            BlockNumberOrTag::Finalized => {
+                self.finalized_block_number.lock().unwrap().ok_or_else(|| {
+                    RpcError::HeaderNotFound("no finalized block configured".into())
+                })?
+            }
             other => panic!("MockL2Provider::header_by_number does not support tag {other:?}"),
         };
         if let Some(delay) = self.header_delay {
@@ -617,6 +759,8 @@ impl L2Provider for MockL2Provider {
             return Err(RpcError::BlockNotFound(format!("block {block_number} not available")));
         }
         self.headers
+            .lock()
+            .unwrap()
             .get(&block_number)
             .cloned()
             .map(Into::into)
@@ -646,8 +790,77 @@ pub struct MockZkProofState {
     pub omit_result_on_success: bool,
     /// Error message returned when status is `Failed`.
     pub error_message: Option<String>,
+    /// Generation returned by `get_proof`.
+    pub generation: Option<u64>,
     /// Every [`ProveBlockRangeRequest`] received by `prove_block_range`, in call order.
     pub prove_block_range_log: Vec<ProveBlockRangeRequest>,
+    /// JSON-RPC error codes returned by successive `prove_block_range` calls, in order.
+    /// Calls succeed once the queue is empty.
+    pub prove_error_codes: VecDeque<i32>,
+    /// Session id of every `delete_proof_request` call, in call order.
+    pub delete_log: Vec<String>,
+    /// Full [`DeleteProofRequest`] received by each `delete_proof_request` call, in call order.
+    pub delete_requests: Vec<DeleteProofRequest>,
+    /// JSON-RPC error codes returned by successive `delete_proof_request` calls, in order.
+    /// Calls succeed once the queue is empty.
+    pub delete_error_codes: VecDeque<i32>,
+    /// Scripted `get_proof` outcomes per session id, consumed in order. `Ok` overrides
+    /// [`proof_status`](Self::proof_status) for one call, and `Err` returns that JSON-RPC
+    /// error code. Calls fall back to `proof_status` once a session's queue is empty.
+    pub get_proof_results: HashMap<String, VecDeque<Result<ProofStatus, i32>>>,
+    /// Requester identity stored with each session id by its first accepted
+    /// `prove_block_range` call: the SNARK `prover_address` or the TEE `proposer`.
+    ///
+    /// Like the prover service, a later request that reuses a session id with a
+    /// different identity is refused with
+    /// [`ProverServiceClientError::ERROR_FAILED_PRECONDITION`].
+    pub session_requesters: HashMap<String, Address>,
+}
+
+impl MockZkProofState {
+    /// Builds the JSON-RPC call error the prover-service client reports for `code`.
+    ///
+    /// [`ProverServiceClientError::ERROR_NOT_FOUND`] carries the prover service's
+    /// missing-session message, so the client classifies it as not found.
+    pub fn rpc_error(code: i32) -> ProverServiceClientError {
+        let message = if code == ProverServiceClientError::ERROR_NOT_FOUND {
+            PROOF_REQUEST_NOT_FOUND_MESSAGE
+        } else {
+            "mock prover error"
+        };
+        JsonRpcClientError::Call(ErrorObjectOwned::owned(code, message, None::<()>)).into()
+    }
+
+    /// Records the requester identity of `request` under its session id, or returns the
+    /// prover service's id-collision error if the session id is stored with another one.
+    ///
+    /// Compressed requests carry no requester identity and are not checked.
+    pub fn check_session_requester(
+        &mut self,
+        request: &ProveBlockRangeRequest,
+    ) -> Result<(), ProverServiceClientError> {
+        let (requester, field) = match &request.proof.request {
+            ProofRequestKind::SnarkPlonk(request) => (request.prover_address, "prover_address"),
+            ProofRequestKind::Tee(request) => (request.proof.proposer, "request_payload"),
+            ProofRequestKind::Compressed(_) => return Ok(()),
+        };
+        let session_id = &request.proof.session_id;
+        match self.session_requesters.get(session_id) {
+            Some(stored) if *stored != requester => {
+                Err(JsonRpcClientError::Call(ErrorObjectOwned::owned(
+                    ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                    ProofRequestIdCollisionMessage::for_field(session_id, field),
+                    None::<()>,
+                ))
+                .into())
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.session_requesters.insert(session_id.clone(), requester);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Default for MockZkProofState {
@@ -658,7 +871,14 @@ impl Default for MockZkProofState {
             result: None,
             omit_result_on_success: false,
             error_message: None,
+            generation: None,
             prove_block_range_log: Vec::new(),
+            prove_error_codes: VecDeque::new(),
+            delete_log: Vec::new(),
+            delete_requests: Vec::new(),
+            delete_error_codes: VecDeque::new(),
+            get_proof_results: HashMap::new(),
+            session_requesters: HashMap::new(),
         }
     }
 }
@@ -670,15 +890,29 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: ProveBlockRangeRequest,
     ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
         let session_id = request.proof.session_id.clone();
-        self.state.lock().unwrap().prove_block_range_log.push(request);
+        let mut state = self.state.lock().unwrap();
+        let requester_check = state.check_session_requester(&request);
+        state.prove_block_range_log.push(request);
+        requester_check?;
+        if let Some(code) = state.prove_error_codes.pop_front() {
+            return Err(MockZkProofState::rpc_error(code));
+        }
         Ok(ProveBlockRangeResponse { session_id })
     }
 
     async fn get_proof(
         &self,
-        _request: GetProofRequest,
+        request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
-        let state = self.state.lock().unwrap().clone();
+        let mut state = self.state.lock().unwrap();
+        let scripted =
+            state.get_proof_results.get_mut(&request.session_id).and_then(VecDeque::pop_front);
+        let mut state = state.clone();
+        match scripted {
+            Some(Ok(status)) => state.proof_status = status,
+            Some(Err(code)) => return Err(MockZkProofState::rpc_error(code)),
+            None => {}
+        }
         let result = if state.proof_status == ProofStatus::Succeeded {
             if state.omit_result_on_success {
                 None
@@ -700,6 +934,7 @@ impl ProofRequesterProvider for MockZkProofProvider {
             status: state.proof_status,
             error_message: state.error_message,
             result,
+            generation: state.generation,
         })
     }
 
@@ -708,7 +943,11 @@ impl ProofRequesterProvider for MockZkProofProvider {
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
         let mut state = self.state.lock().unwrap();
-        state.prove_block_range_log.retain(|entry| entry.proof.session_id != request.session_id);
+        state.delete_log.push(request.session_id.clone());
+        state.delete_requests.push(request);
+        if let Some(code) = state.delete_error_codes.pop_front() {
+            return Err(MockZkProofState::rpc_error(code));
+        }
         Ok(())
     }
 
@@ -717,6 +956,13 @@ impl ProofRequesterProvider for MockZkProofProvider {
         _request: base_prover_service_protocol::DeleteProofsByTeeSignerRequest,
     ) -> Result<u64, ProverServiceClientError> {
         unimplemented!("tests do not delete proofs by tee signer")
+    }
+
+    async fn delete_stale_tee_proofs(
+        &self,
+        _request: base_prover_service_protocol::DeleteStaleTeeProofsRequest,
+    ) -> Result<u64, ProverServiceClientError> {
+        unimplemented!("tests do not delete stale tee proofs")
     }
 
     async fn list_proofs(
@@ -787,6 +1033,41 @@ impl L1Provider for MockL1 {
     }
 }
 
+/// Transaction manager whose successful sends resolve the game they target, as a `resolve()`
+/// transaction does onchain.
+///
+/// Wraps the shared [`MockTxManager`], which scripts the send results and records the
+/// candidates, because resolving a game needs this crate's [`MockAggregateVerifier`].
+#[derive(Debug, Clone)]
+pub struct ResolvingTxManager {
+    /// Scripted transaction manager that answers every send.
+    pub inner: MockTxManager,
+    /// Verifier whose games resolve when a successful transaction is sent to them.
+    pub verifier: Arc<MockAggregateVerifier>,
+}
+
+impl TxManager for ResolvingTxManager {
+    async fn send(&self, candidate: TxCandidate) -> SendResponse {
+        let target = candidate.to;
+        let response = self.inner.send(candidate).await;
+        if let (Some(target), Ok(receipt)) = (target, &response)
+            && receipt.inner.status()
+            && let Some(game) = self.verifier.games.lock().unwrap().get_mut(&target)
+        {
+            game.resolved_at = 1;
+        }
+        response
+    }
+
+    async fn send_async(&self, candidate: TxCandidate) -> SendHandle {
+        self.inner.send_async(candidate).await
+    }
+
+    fn sender_address(&self) -> Address {
+        self.inner.sender_address()
+    }
+}
+
 /// Builds a consensus header and account proof response pair with a valid
 /// Merkle proof. The returned header's `state_root` is the trie root that
 /// the account proof verifies against.
@@ -837,6 +1118,108 @@ pub fn build_test_header_and_account_for_address(
         storage_proof: vec![],
     };
     (header, account_result)
+}
+
+/// One tracing event recorded by [`CaptureEvents`].
+#[derive(Debug)]
+pub struct CapturedEvent {
+    /// Level the event was emitted at.
+    pub level: Level,
+    /// Fields of the event and its enclosing spans keyed by name, formatted with `Debug`.
+    /// Event fields win over span fields of the same name. The message is under `message`.
+    pub fields: HashMap<String, String>,
+}
+
+thread_local! {
+    /// Events sink of the capture installed on this thread, if any.
+    static CAPTURE_SINK: RefCell<Option<Arc<Mutex<Vec<CapturedEvent>>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Tracing layer that records events into the capture installed on the emitting
+/// thread, for log assertions in tests.
+///
+/// It runs inside the process-wide default subscriber rather than a thread-local
+/// one. Tracing caches each callsite's interest globally on first use, and while a
+/// single thread-local subscriber is live it computes that interest from the
+/// registering thread's own default. A test thread without a capture could then
+/// hit a callsite first and disable it for every thread, so a concurrently
+/// capturing test would lose its events or span fields. A global subscriber
+/// enables every callsite on every thread.
+#[derive(Debug)]
+pub struct CaptureEvents;
+
+impl CaptureEvents {
+    /// Starts capturing the events emitted on the current thread until the guard
+    /// drops, and returns the events it records.
+    ///
+    /// Events emitted on other threads are not captured, so async tests must run on
+    /// a current-thread runtime, the `#[tokio::test]` default.
+    ///
+    /// Tries to install the global subscriber on first use. Captures work only when
+    /// that subscriber is the process-wide default, so this panics if another
+    /// global subscriber was set first, rather than returning a capture that would
+    /// stay empty. Processes that set their own global subscriber and never call
+    /// `install` are unaffected.
+    pub fn install() -> (Arc<Mutex<Vec<CapturedEvent>>>, CaptureGuard) {
+        static OWNS_GLOBAL_SUBSCRIBER: OnceLock<bool> = OnceLock::new();
+        let owns_global_subscriber = *OWNS_GLOBAL_SUBSCRIBER.get_or_init(|| {
+            tracing::subscriber::set_global_default(Registry::default().with(Self)).is_ok()
+        });
+        assert!(
+            owns_global_subscriber,
+            "CaptureEvents cannot capture events: another global tracing subscriber \
+             was set before its own"
+        );
+        // A callsite registered by another thread while the global subscriber was
+        // being set may have stored its interest after that rebuild; recompute it.
+        tracing::callsite::rebuild_interest_cache();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let previous = CAPTURE_SINK.with(|sink| sink.replace(Some(Arc::clone(&events))));
+        (events, CaptureGuard { previous })
+    }
+}
+
+/// Stops the capture started by [`CaptureEvents::install`] when dropped, restoring
+/// any capture it replaced on the same thread.
+#[derive(Debug)]
+pub struct CaptureGuard {
+    previous: Option<Arc<Mutex<Vec<CapturedEvent>>>>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CAPTURE_SINK.with(|sink| *sink.borrow_mut() = previous);
+    }
+}
+
+impl Layer<Registry> for CaptureEvents {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, context: Context<'_, Registry>) {
+        let mut fields = HashMap::<String, String>::new();
+        attrs.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        if let Some(span) = context.span(id) {
+            span.extensions_mut().insert(fields);
+        }
+    }
+
+    fn on_event(&self, event: &TracingEvent<'_>, context: Context<'_, Registry>) {
+        let Some(events) = CAPTURE_SINK.with(|sink| sink.borrow().clone()) else {
+            return;
+        };
+        let mut fields = HashMap::new();
+        for span in context.event_scope(event).into_iter().flat_map(|scope| scope.from_root()) {
+            if let Some(span_fields) = span.extensions().get::<HashMap<String, String>>() {
+                fields.extend(span_fields.clone());
+            }
+        }
+        event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
+            fields.insert(field.name().to_owned(), format!("{value:?}"));
+        });
+        events.lock().unwrap().push(CapturedEvent { level: *event.metadata().level(), fields });
+    }
 }
 
 #[cfg(test)]

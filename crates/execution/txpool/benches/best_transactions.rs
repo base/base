@@ -35,8 +35,7 @@ mod support;
 use std::hint::black_box;
 
 use base_execution_txpool::{
-    BasePooledTransaction, DEFAULT_VALIDITY_BUDGET_CUTOFF, ParkableBestTransactions,
-    ParkableTransactionPool, ValidityBudget,
+    BasePooledTransaction, ParkableBestTransactions, ParkableTransactionPool,
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
@@ -118,7 +117,6 @@ fn builder_snapshot(pool: &BenchPool) -> Box<dyn ParkableBestTransactions<BasePo
     pool.best_transactions_with_attributes_and_parking(
         BestTransactionsAttributes::new(0, None),
         None,
-        ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
     )
 }
 
@@ -200,7 +198,6 @@ fn best_transactions_benches(c: &mut Criterion) {
                 pool.best_transactions_with_attributes_and_parking(
                     BestTransactionsAttributes::new(0, None),
                     None,
-                    ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
                 )
             },
             |mut best| {

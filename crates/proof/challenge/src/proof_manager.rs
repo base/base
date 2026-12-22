@@ -15,9 +15,11 @@ use alloy_primitives::{Address, B256};
 use base_proof_contracts::AggregateVerifierClient;
 use base_proof_primitives::ProofRequest as TeeProofRequest;
 use base_proof_rpc::{L1Provider, L2Provider};
-use base_prover_service_client::ProofRequesterProvider;
+use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    GetProofRequest, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+    DeleteProofRequest, GetProofRequest, PROOF_REQUEST_CANCELLED_MESSAGE, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofRequest, ZkBackend,
+    ZkProofRequest, ZkVm,
 };
 use base_tx_manager::TxManager;
 use tracing::{info, warn};
@@ -25,7 +27,7 @@ use tracing::{info, warn};
 use crate::{
     Action, AttemptLimits, AttemptReporter, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
     ChallengerProofAdapter, DisputeAttempt, DisputeIntent, DisputeTarget, Event, Need,
-    OutputValidator, ZkFallback,
+    OutputValidator, SessionReset, ZkFallback,
 };
 
 /// Manages dispute attempts for invalid games.
@@ -176,7 +178,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                         invalid_index,
                         tee_request,
                     );
-                    match self.proof_requester.prove_block_range(request).await {
+                    let mut tee_reset = SessionReset::Available;
+                    match Self::prove_block_range(
+                        self.proof_requester.as_ref(),
+                        request,
+                        &mut tee_reset,
+                    )
+                    .await
+                    {
                         Ok(response) => {
                             info!(
                                 game = %game_address,
@@ -239,7 +248,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             proof_request.clone(),
         );
 
-        let prove_response = self.proof_requester.prove_block_range(request).await?;
+        let mut zk_reset = SessionReset::Available;
+        let prove_response =
+            Self::prove_block_range(self.proof_requester.as_ref(), request, &mut zk_reset).await?;
 
         info!(
             game = %game_address,
@@ -247,19 +258,108 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             "proof job initiated"
         );
 
-        self.attempts.insert(
-            game_address,
-            DisputeAttempt::awaiting_zk(
-                prove_response.session_id,
-                DisputeTarget { invalid_index, expected_root },
-                proof_request,
-                intent,
-                self.attempt_limits(),
-                Instant::now(),
-            ),
+        let now = Instant::now();
+        let mut attempt = DisputeAttempt::awaiting_zk(
+            prove_response.session_id,
+            DisputeTarget { invalid_index, expected_root },
+            proof_request,
+            intent,
+            self.attempt_limits(),
+            now,
         );
+        if zk_reset == SessionReset::Spent {
+            attempt.apply(Event::ZkSessionReset, now);
+        }
+        self.attempts.insert(game_address, attempt);
 
         Ok(())
+    }
+
+    /// Submits a prove request, resetting its session once if it is retry-exhausted.
+    ///
+    /// The prover service refuses to requeue a failed session whose retry budget
+    /// is spent, and challenger session ids are deterministic, so every later
+    /// request would be refused even after the provers recover. When `reset` is
+    /// still available, this spends it, inspects the session with `get_proof`, and
+    /// resubmits the request once:
+    ///
+    /// - A failed session is deleted first with `expected_status: Failed` and the observed
+    ///   `expected_generation`. A delete refused with `FAILED_PRECONDITION` means another
+    ///   replica already requeued, recreated, or completed the session, so the resubmission
+    ///   replays that session.
+    /// - A failed session whose error is the cancellation message was cancelled by
+    ///   a requester. It is neither deleted nor resubmitted, which preserves the
+    ///   cancellation and returns the original refusal.
+    /// - A queued, running, or succeeded session was already recovered by another
+    ///   replica; the resubmission replays it without deleting it.
+    /// - A missing session was already deleted; the resubmission creates it again.
+    ///
+    /// An inspection or delete failure also returns the original refusal.
+    async fn prove_block_range(
+        proof_requester: &P,
+        request: ProveBlockRangeRequest,
+        reset: &mut SessionReset,
+    ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
+        let error = match proof_requester.prove_block_range(request.clone()).await {
+            Err(error) if error.is_retry_exhausted() && *reset == SessionReset::Available => error,
+            result => return result,
+        };
+        *reset = SessionReset::Spent;
+        let session_id = request.proof.session_id.clone();
+        match proof_requester.get_proof(GetProofRequest { session_id: session_id.clone() }).await {
+            Ok(response) if response.status == ProofStatus::Failed => {
+                if response.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) {
+                    info!(
+                        session_id = %session_id,
+                        "Retry-exhausted proof request was cancelled, not resetting it"
+                    );
+                    return Err(error);
+                }
+                match proof_requester
+                    .delete_proof_request(DeleteProofRequest {
+                        session_id: session_id.clone(),
+                        expected_status: Some(ProofStatus::Failed),
+                        expected_generation: response.generation,
+                    })
+                    .await
+                {
+                    Ok(()) => info!(
+                        session_id = %session_id,
+                        "Deleted retry-exhausted proof request for resubmission"
+                    ),
+                    Err(delete_error) if delete_error.is_failed_precondition() => info!(
+                        session_id = %session_id,
+                        "Retry-exhausted proof request was requeued before deletion, replaying it"
+                    ),
+                    Err(delete_error) => {
+                        warn!(
+                            session_id = %session_id,
+                            error = %delete_error,
+                            "Failed to delete retry-exhausted proof request"
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(response) => info!(
+                session_id = %session_id,
+                status = ?response.status,
+                "Retry-exhausted proof request was already recovered, replaying it"
+            ),
+            Err(get_error) if get_error.is_not_found() => info!(
+                session_id = %session_id,
+                "Retry-exhausted proof request was already deleted, resubmitting it"
+            ),
+            Err(get_error) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %get_error,
+                    "Failed to inspect retry-exhausted proof request"
+                );
+                return Err(error);
+            }
+        }
+        proof_requester.prove_block_range(request).await
     }
 
     async fn build_tee_request(
@@ -331,6 +431,11 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         }
     }
 
+    #[tracing::instrument(
+        name = "challenger.poll_or_submit",
+        skip_all,
+        fields(game = %game_address)
+    )]
     async fn poll_or_submit<T: TxManager>(
         &mut self,
         game_address: Address,
@@ -379,12 +484,18 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             reprove.invalid_index,
                             reprove.request,
                         );
+                        let mut reset = reprove.session_reset;
+                        let result = Self::prove_block_range(
+                            self.proof_requester.as_ref(),
+                            request,
+                            &mut reset,
+                        )
+                        .await;
+                        if reset != reprove.session_reset {
+                            attempt.apply(Event::ZkSessionReset, now);
+                        }
                         Event::ReproveStarted(
-                            self.proof_requester
-                                .prove_block_range(request)
-                                .await
-                                .map(|response| response.session_id)
-                                .map_err(Into::into),
+                            result.map(|response| response.session_id).map_err(Into::into),
                         )
                     }
                     Action::Drop(_) => {
@@ -460,39 +571,15 @@ mod tests {
             MetricKind,
             debugging::{DebugValue, DebuggingRecorder},
         };
-        use tracing::{Event as TracingEvent, Level, field::Field};
-        use tracing_subscriber::{Layer, Registry, layer::Context, prelude::*};
+        use tracing::Level;
 
         use super::*;
-        use crate::test_utils::{MockGameState, MockZkProofState};
-
-        #[derive(Debug)]
-        struct CapturedEvent {
-            level: Level,
-            fields: HashMap<String, String>,
-        }
-
-        struct CaptureEvents(Arc<Mutex<Vec<CapturedEvent>>>);
-
-        impl Layer<Registry> for CaptureEvents {
-            fn on_event(&self, event: &TracingEvent<'_>, _context: Context<'_, Registry>) {
-                let mut fields = HashMap::new();
-                event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
-                    fields.insert(field.name().to_owned(), format!("{value:?}"));
-                });
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(CapturedEvent { level: *event.metadata().level(), fields });
-            }
-        }
+        use crate::test_utils::{CaptureEvents, MockGameState, MockZkProofState};
 
         #[test]
         fn poll_zk_invalid_proof_logs_error_counts_and_ignores_game() {
             let game = addr(42);
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let subscriber = Registry::default().with(CaptureEvents(Arc::clone(&events)));
-            let _subscriber = tracing::subscriber::set_default(subscriber);
+            let (events, _subscriber) = CaptureEvents::install();
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             metrics::with_local_recorder(&recorder, || {

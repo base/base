@@ -1,6 +1,6 @@
 //! Gossipsub Config
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{cell::RefCell, num::NonZeroUsize, time::Duration};
 
 use libp2p::{
     connection_limits::ConnectionLimits,
@@ -21,8 +21,13 @@ pub const MAX_GOSSIP_SIZE: usize = 10 * (1 << 20);
 /// Used to make sure that there is at least some data to validate the signature against.
 pub const MIN_GOSSIP_SIZE: usize = 66;
 
-/// The maximum outbound queue.
-pub const MAX_OUTBOUND_QUEUE: usize = 2560;
+/// The maximum non-priority outbound queue length per peer.
+///
+/// `libp2p-gossipsub` 0.50+ places control messages (`GRAFT`, `PRUNE`, `IDONTWANT`) in a separate
+/// bounded queue and subscriptions in an unbounded priority queue, so this cap applies only to
+/// non-priority entries (published/forwarded blocks, `IHAVE`, `IWANT`). Keeping it small bounds
+/// per-peer memory held by stalled readers while still buffering >25 seconds of 200 ms blocks.
+pub const MAX_OUTBOUND_QUEUE: usize = 128;
 
 /// The maximum validate queue.
 pub const MAX_VALIDATE_QUEUE: usize = 256;
@@ -59,6 +64,13 @@ const DOMAIN_INVALID_SNAPPY: [u8; 4] = [0x0, 0x0, 0x0, 0x0];
 
 /// Domain tag for valid snappy messages in gossip message IDs.
 const DOMAIN_VALID_SNAPPY: [u8; 4] = [0x1, 0x0, 0x0, 0x0];
+
+// Larger messages use a temporary buffer so they cannot raise the retained memory per thread.
+const MAX_RETAINED_SNAPPY_BYTES: usize = 1 << 20;
+
+thread_local! {
+    static MESSAGE_ID_SNAPPY_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The default maximum number of peers to retain identify metadata for.
 pub const DEFAULT_MAX_IDENTIFY_PEERSTORE_PEERS: NonZeroUsize =
@@ -171,11 +183,10 @@ pub fn default_config_builder() -> ConfigBuilder {
         .history_length(12)
         .history_gossip(3)
         .flood_publish(false)
-        .support_floodsub()
         .max_transmit_size(MAX_GOSSIP_SIZE)
         .duplicate_cache_time(Duration::from_secs(120))
         .connection_handler_queue_len(MAX_OUTBOUND_QUEUE)
-        .validation_mode(libp2p::gossipsub::ValidationMode::None)
+        .validation_mode(libp2p::gossipsub::ValidationMode::Anonymous)
         .validate_messages()
         .message_id_fn(compute_message_id);
 
@@ -205,15 +216,28 @@ fn compute_message_id(msg: &Message) -> MessageId {
             warn!(target: "cfg", declared, max = MAX_GOSSIP_SIZE, "Rejecting oversized snappy message");
             invalid_snappy_id(msg)
         }
-        Ok(_) => {
-            let mut decoder = Decoder::new();
-            decoder.decompress_vec(&msg.data).map_or_else(
-                |_| {
-                    warn!(target: "cfg", "Failed to decompress message, using invalid snappy");
-                    invalid_snappy_id(msg)
-                },
-                |data| message_id_hash(msg, &DOMAIN_VALID_SNAPPY, &data),
-            )
+        Ok(declared) => {
+            let decode_and_hash = |output: &mut [u8]| {
+                Decoder::new()
+                    .decompress(&msg.data, output)
+                    .map(|written| message_id_hash(msg, &DOMAIN_VALID_SNAPPY, &output[..written]))
+            };
+            let result = if declared <= MAX_RETAINED_SNAPPY_BYTES {
+                MESSAGE_ID_SNAPPY_BUFFER.with(|buffer| {
+                    let mut buffer = buffer.borrow_mut();
+                    if buffer.len() < declared {
+                        // Grow geometrically without exceeding the power-of-two retention limit.
+                        buffer.resize(declared.next_power_of_two(), 0);
+                    }
+                    decode_and_hash(&mut buffer)
+                })
+            } else {
+                decode_and_hash(&mut vec![0; declared])
+            };
+            result.unwrap_or_else(|_| {
+                warn!(target: "cfg", "Failed to decompress message, using invalid snappy");
+                invalid_snappy_id(msg)
+            })
         }
         Err(_) => {
             warn!(target: "cfg", "Failed to read snappy preamble, using invalid snappy");
@@ -314,6 +338,25 @@ mod tests {
     }
 
     #[test]
+    fn message_ids_match_decoded_bytes_across_buffer_sizes() {
+        let cfg = default_config();
+        let mut encoder = snap::raw::Encoder::new();
+        for size in [1 << 20, 5, 0, (1 << 20) + 1, 17] {
+            let payload = vec![42; size];
+            let msg = Message {
+                source: None,
+                data: encoder.compress_vec(&payload).unwrap(),
+                sequence_number: None,
+                topic: libp2p::gossipsub::TopicHash::from_raw("test"),
+            };
+            assert_eq!(
+                cfg.message_id(&msg).0,
+                message_id_hash(&msg, &DOMAIN_VALID_SNAPPY, &payload)
+            );
+        }
+    }
+
+    #[test]
     fn test_compute_message_id_includes_topic() {
         let compressed = snap::raw::Encoder::new().compress_vec(&[1, 2, 3, 4, 5]).unwrap();
         let msg_v3 = Message {
@@ -349,5 +392,19 @@ mod tests {
         let id = compute_message_id(&msg);
         let expected = message_id_hash(&msg, &DOMAIN_INVALID_SNAPPY, &bomb);
         assert_eq!(id.0, expected, "oversized bomb must hash under the invalid-snappy domain");
+    }
+
+    #[test]
+    fn default_config_uses_anonymous_validation_mode() {
+        let config = default_config();
+        assert!(matches!(config.validation_mode(), libp2p::gossipsub::ValidationMode::Anonymous));
+    }
+
+    #[test]
+    fn default_config_disables_floodsub_and_bounds_outbound_queue() {
+        let config = default_config();
+        assert!(!config.support_floodsub());
+        assert_eq!(config.connection_handler_queue_len(), MAX_OUTBOUND_QUEUE);
+        assert_eq!(MAX_OUTBOUND_QUEUE, 128);
     }
 }

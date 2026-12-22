@@ -5,7 +5,7 @@ use std::{
     net::{Shutdown, TcpListener},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -17,6 +17,7 @@ pub struct CrlTestServer {
     /// Client resolving the CRL hostname to this fixture.
     pub client: reqwest::Client,
     port: u16,
+    request_count: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
 }
@@ -29,6 +30,8 @@ impl CrlTestServer {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let task_stop = Arc::clone(&stop);
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let task_requests = Arc::clone(&request_count);
         let task = thread::spawn(move || {
             while !task_stop.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
@@ -47,18 +50,23 @@ impl CrlTestServer {
                     }
                 }
                 let request = String::from_utf8_lossy(&request);
-                let Some(index) = request.split_whitespace().nth(1).and_then(|path| {
-                    if path.starts_with("/crl/ab4960cc-") {
-                        Some(0)
-                    } else if path.starts_with("/crl/06d48f8e-") {
-                        Some(1)
-                    } else {
-                        path.get(1..2).and_then(|index| index.parse::<usize>().ok())
-                    }
+                let Some(path) = request.split_whitespace().nth(1) else {
+                    continue;
+                };
+                task_requests.fetch_add(1, Ordering::SeqCst);
+                let Some(index) = (if path.starts_with("/crl/ab4960cc-") {
+                    Some(0)
+                } else if path.starts_with("/crl/06d48f8e-") {
+                    Some(1)
+                } else {
+                    path.get(1..2).and_then(|index| index.parse::<usize>().ok())
                 }) else {
                     continue;
                 };
-                let _ = stream.write_all(&responses[index]);
+                let Some(response) = responses.get(index) else {
+                    continue;
+                };
+                let _ = stream.write_all(response);
                 let _ = stream.shutdown(Shutdown::Write);
                 while stream.read(&mut buffer).is_ok_and(|n| n != 0) {}
             }
@@ -72,12 +80,17 @@ impl CrlTestServer {
             .resolve("crl-us-east-1-aws-nitro-enclaves.s3.us-east-1.amazonaws.com", addr)
             .build()
             .unwrap();
-        Self { client, port: addr.port(), stop, task: Some(task) }
+        Self { client, port: addr.port(), request_count, stop, task: Some(task) }
     }
 
     /// URL selecting one response.
     pub fn url(&self, index: usize) -> String {
         format!("http://nitro-enclave.amazonaws.com:{}/{index}", self.port)
+    }
+
+    /// Total number of HTTP requests received by this server.
+    pub fn request_count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
     }
 
     /// Successful HTTP response with a fixed body length.

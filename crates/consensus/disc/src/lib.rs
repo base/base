@@ -18,7 +18,10 @@ mod error;
 pub use error::{AdvertiseTcpPortError, Discv5BuilderError};
 
 mod driver;
-pub use driver::Discv5Driver;
+pub use driver::{
+    Discv5Driver, MAX_IN_FLIGHT_VERIFICATION_PINGS, MAX_IN_FLIGHT_VERIFICATION_PINGS_PER_IP,
+    VerificationPingLimiter,
+};
 
 mod handler;
 pub use handler::{Discv5Handler, HandlerRequest};

@@ -9,7 +9,8 @@ use std::{
 use alloy_eips::BlockNumberOrTag;
 use alloy_genesis::ChainConfig as GenesisChainConfig;
 use alloy_primitives::Address;
-use alloy_provider::RootProvider;
+use alloy_provider::{Provider, RootProvider};
+use backon::{ExponentialBuilder, Retryable};
 use base_common_chains::ChainConfig;
 use base_common_genesis::RollupConfig;
 use base_common_network::Base;
@@ -22,7 +23,7 @@ use base_consensus_providers::{
 };
 use base_consensus_rpc::{AdminNetworkAccess, BaseRpc, RpcBuilder};
 use base_consensus_safedb::{DisabledSafeDB, SafeDB, SafeDBReader, SafeHeadListener};
-use base_protocol::L2BlockInfo;
+use base_protocol::{BlockInfo, L2BlockInfo};
 use base_upgrade_signal::{UpgradeSignalMetricLayer, UpgradeSignalMetrics};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -318,6 +319,40 @@ impl RollupNode {
         self.start_inner(engine_client, pipeline, l1_head_number, cancellation).await
     }
 
+    /// Fetches L1 block zero when `SafeDB` is enabled, matching `op-node` and `kona`.
+    ///
+    /// Genesis is safe from L1 block zero even when `config.genesis.l1` is later than block 0.
+    async fn l1_block_zero(&self) -> Result<Option<BlockInfo>, String> {
+        if self.safedb_path.is_none() {
+            return Ok(None);
+        }
+        let provider = &self.l1_config.engine_provider;
+        debug!(target: "rollup_node", "Fetching L1 block zero for the safe head database");
+        let block = (|| async {
+            provider
+                .get_block_by_number(BlockNumberOrTag::Number(0))
+                .await
+                .map_err(|e| (true, e.to_string()))?
+                .ok_or_else(|| (false, "L1 block zero not found".to_string()))
+        })
+        .retry(ExponentialBuilder::default())
+        .when(|(retryable, _)| *retryable)
+        .notify(|(_, error), delay| {
+            warn!(target: "rollup_node", %error, ?delay, "Failed to fetch L1 block zero; retrying");
+        })
+        .await
+        .map_err(|(_, e)| {
+            format!("failed to fetch L1 block zero for the safe head database: {e}")
+        })?;
+        let l1_block_zero: BlockInfo = block.into_consensus().into();
+        info!(
+            target: "rollup_node",
+            l1_hash = %l1_block_zero.hash,
+            "Anchoring safe head database genesis at L1 block zero"
+        );
+        Ok(Some(l1_block_zero))
+    }
+
     async fn start_inner<E, P>(
         &self,
         engine_client: Arc<E>,
@@ -348,6 +383,7 @@ impl RollupNode {
             let db = Arc::new(DisabledSafeDB);
             (Arc::clone(&db) as Arc<dyn SafeHeadListener>, db as Arc<dyn SafeDBReader>)
         };
+        let l1_block_zero = self.l1_block_zero().await?;
 
         let (derivation_actor_request_tx, derivation_actor_request_rx) = mpsc::channel(1024);
 
@@ -404,6 +440,7 @@ impl RollupNode {
             derivation_actor_request_rx,
             pipeline,
             safe_head_listener,
+            l1_block_zero,
             derivation_origin_tx,
         );
 
@@ -489,6 +526,7 @@ impl RollupNode {
         let (sequencer_actor, sequencer_admin_client) = if node_mode.is_sequencer() {
             let delayed_l1_provider = DelayedL1OriginSelectorProvider::new(
                 self.sequencer_l1_provider.clone(),
+                self.l1_config.engine_provider.clone(),
                 l1_head_updates_rx,
                 self.sequencer_config.l1_conf_delay,
             );
@@ -534,7 +572,7 @@ impl RollupNode {
                     rollup_config: Arc::clone(&self.config),
                     seal_offset: self.sequencer_config.seal_offset,
                     schedule_delay: Duration::ZERO,
-                    unsafe_payload_gossip_client: queued_gossip_client,
+                    unsafe_payload_gossip_client: Arc::new(queued_gossip_client),
                     sealer: None,
                     pending_stop: None,
                     payload_ready: self

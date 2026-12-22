@@ -8,8 +8,10 @@ use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
 use alloy_primitives::{B256, Bytes, U256, map::B256Map};
 use base_execution_trie::{
     BaseProofsHashedAccountCursorFactory, BaseProofsInitialStateStore, BaseProofsStorage,
-    BaseProofsStore, BaseProofsTrieCursorFactory, BlockStateDiff, MdbxProofsStorage,
-    RocksdbProofsStorage, proof::DatabaseTrieWitness, provider::BaseProofsStateProviderRef,
+    BaseProofsStore, BaseProofsTrieCursorFactory, BlockStateDiff, CachedHashedCursorFactory,
+    CachedTrieCursorFactory, CursorResultCache, RocksdbProofsStorage,
+    proof::{DatabaseTrieWitness, WitnessPrewarm},
+    provider::BaseProofsStateProviderRef,
 };
 use rand_08::{Rng, SeedableRng, rngs::StdRng};
 use reth_primitives_traits::Account;
@@ -165,10 +167,44 @@ where
     .map_err(|error| error.to_string())
 }
 
+/// The cached path exposes how many cursor reads the final witness serves from the cache.
+fn prewarmed_witness<S: BaseProofsStore>(
+    storage: &BaseProofsStorage<Arc<S>>,
+    block_number: u64,
+    input: TrieInput,
+    target: HashedPostState,
+    mode: ExecutionWitnessMode,
+) -> (Result<B256Map<Bytes>, String>, u64) {
+    let tx = storage.ro_tx().expect("read tx");
+    let cache = CursorResultCache::default();
+    let trie = CachedTrieCursorFactory::new(
+        BaseProofsTrieCursorFactory::new(storage, &tx, block_number),
+        &cache,
+    );
+    let hashed = CachedHashedCursorFactory::new(
+        BaseProofsHashedAccountCursorFactory::new(storage, &tx, block_number),
+        &cache,
+    );
+    let nodes = input.nodes.into_sorted();
+    let state = input.state.into_sorted();
+    let trie = InMemoryTrieCursorFactory::new(trie, &nodes);
+    let hashed = HashedPostStateCursorFactory::new(hashed, &state);
+    WitnessPrewarm::new(&trie, &hashed).run(&input.prefix_sets, &target);
+    let prewarm_hits = cache.hits();
+    let witness = TrieWitness::new(trie, hashed)
+        .with_prefix_sets_mut(input.prefix_sets)
+        .always_include_root_node()
+        .with_execution_witness_mode(mode)
+        .compute(target);
+    (witness.map_err(|error| error.to_string()), cache.hits() - prewarm_hits)
+}
+
 fn check_backend<S>(open: impl Fn(&Path) -> S)
 where
     S: BaseProofsStore + BaseProofsInitialStateStore + 'static,
 {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("pool");
+    let mut serial_hits = 0;
     for seed in 0..SEEDS {
         let dir = TempDir::new().expect("temp dir");
         let store = Arc::new(open(dir.path()));
@@ -192,13 +228,15 @@ where
             let expected =
                 reference_witness(&storage, block_number, input.clone(), target.clone(), mode)
                     .map(BTreeMap::from_iter);
-            let actual = TrieWitness::overlay_witness(&storage, block_number, input, target, mode)
-                .map(BTreeMap::from_iter)
-                .map_err(|error| error.to_string());
+            let (actual, hits) =
+                pool.install(|| prewarmed_witness(&storage, block_number, input, target, mode));
+            let actual = actual.map(BTreeMap::from_iter);
+            serial_hits += hits;
             assert!(expected.as_ref().is_ok_and(|nodes| !nodes.is_empty()), "seed {seed}");
             assert_eq!(actual, expected, "seed {seed} request {request} block {block_number}");
         }
     }
+    assert!(serial_hits > 0, "the serial witness should reuse cached reads");
 }
 
 #[test]
@@ -207,6 +245,87 @@ fn cached_witness_matches_uncached_rocksdb() {
 }
 
 #[test]
-fn cached_witness_matches_uncached_mdbx() {
-    check_backend(|path| MdbxProofsStorage::new(path).expect("mdbx"));
+fn witness_account_boundaries_match_serial_at_each_thread_count() {
+    let dir = TempDir::new().expect("temp dir");
+    let store = Arc::new(RocksdbProofsStorage::new(dir.path()).expect("rocksdb"));
+    let storage: BaseProofsStorage<Arc<RocksdbProofsStorage>> =
+        BaseProofsStorage::from(Arc::clone(&store));
+    let slot = B256::repeat_byte(1);
+    let keys = (0..34).map(|n| B256::repeat_byte(n * 7)).collect::<Vec<_>>();
+    store.set_initial_state_anchor(BlockNumHash::new(0, block_hash(0))).expect("anchor");
+    store
+        .store_hashed_accounts(
+            keys.iter()
+                .map(|&key| (key, Some(Account { nonce: 1, ..Default::default() })))
+                .collect(),
+        )
+        .expect("store accounts");
+    for &key in &keys {
+        store
+            .store_hashed_storages(key, [(slot, U256::from(7))].into_iter().collect())
+            .expect("store storage");
+    }
+    store.commit_initial_state().expect("commit initial state");
+
+    let pools = [1, 2, 4, 8].map(|threads| {
+        (threads, rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool"))
+    });
+    for mode in [ExecutionWitnessMode::Legacy, ExecutionWitnessMode::Canonical] {
+        for count in [0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33] {
+            let mut target = HashedPostState::default();
+            for (index, &key) in keys.iter().take(count).enumerate() {
+                match index % 3 {
+                    0 => {
+                        target.accounts.insert(key, None);
+                    }
+                    1 => {
+                        target
+                            .accounts
+                            .insert(key, Some(Account { nonce: 1, ..Default::default() }));
+                        target.storages.insert(key, HashedStorage::from_iter([(slot, U256::ZERO)]));
+                    }
+                    _ => {
+                        target
+                            .accounts
+                            .insert(key, Some(Account { nonce: 2, ..Default::default() }));
+                    }
+                }
+            }
+            let expected =
+                reference_witness(&storage, 0, TrieInput::default(), target.clone(), mode)
+                    .map(BTreeMap::from_iter)
+                    .expect("serial witness");
+            for (threads, pool) in &pools {
+                let actual = pool.install(|| {
+                    TrieWitness::overlay_witness(
+                        &storage,
+                        0,
+                        TrieInput::default(),
+                        target.clone(),
+                        mode,
+                    )
+                    .map(BTreeMap::from_iter)
+                    .expect("prewarmed witness")
+                });
+                assert_eq!(actual, expected, "{mode:?}, {count} targets, {threads} threads");
+            }
+        }
+        let key = keys[1];
+        let mut target = HashedPostState::default();
+        target.storages.insert(key, HashedStorage::from_iter([(slot, U256::ZERO)]));
+        for (_, pool) in &pools {
+            let actual = pool.install(|| {
+                TrieWitness::overlay_witness(
+                    &storage,
+                    0,
+                    TrieInput::default(),
+                    target.clone(),
+                    mode,
+                )
+            });
+            assert!(
+                matches!(actual, Err(reth_execution_errors::TrieWitnessError::MissingAccount(address)) if address == key)
+            );
+        }
+    }
 }

@@ -401,6 +401,29 @@ async fn returned_nonces_survive_reset() {
 }
 
 #[tokio::test]
+async fn returned_nonce_equal_to_refetched_chain_nonce_is_issued_once() {
+    let (manager, _anvil) = setup();
+
+    // Two sends lease 0 and 1. The first fails before publishing, so dropping its
+    // lease returns 0 to the reuse pool; the second then fails too.
+    let n0 = manager.next_nonce().await.unwrap();
+    let n1 = manager.next_nonce().await.unwrap();
+    assert_eq!((n0.nonce(), n1.nonce()), (0, 1));
+    drop(n0);
+    drop(n1);
+
+    // A later send resets the cache.
+    manager.reset();
+
+    // The chain still reports 0, so 0 is issued once, then 1.
+    let lease = manager.next_nonce().await.unwrap();
+    assert_eq!(lease.nonce(), 0);
+    lease.commit();
+    let lease = manager.next_nonce().await.unwrap();
+    assert_eq!(lease.nonce(), 1, "nonce 0 must not be issued twice");
+}
+
+#[tokio::test]
 async fn rollback_recycled_nonce_re_inserts() {
     let (manager, _anvil) = setup();
 

@@ -113,9 +113,10 @@ base_metrics::define_metrics! {
     dormant_transactions: gauge,
     #[describe("Times the validity pool discarded a non-empty dormancy index, making every dormant transaction ready")]
     dormancy_discards: counter,
-    #[describe("Validity pool lock waits that hit their lock cap without acquiring the lock, labeled by the path that waited")]
-    #[label(name = "site", default = ["snapshot", "build_start", "build_finish", "wake_read", "wake_write"])]
-    lock_timeouts: counter,
+    #[describe("Wall time a seal spent waking the dormant transactions its block may have satisfied, in seconds; not recorded for a seal that found the dormancy index empty")]
+    dormancy_settle_seconds: histogram,
+    #[describe("Dormant transactions a seal woke because its block may have satisfied them; not recorded for a seal that found the dormancy index empty")]
+    dormancy_settle_wakes: histogram,
 }
 
 impl ValidityPoolMetrics {
@@ -174,6 +175,32 @@ base_metrics::define_metrics! {
     validate_seconds: histogram,
     #[describe("Base transaction authorization wall time")]
     auth_seconds: histogram,
+}
+
+base_metrics::define_metrics! {
+    txpool.validity_guard,
+    struct = ValidityGuardMetrics,
+    #[describe("Validity readmission guard entries evicted or demoted after a tier cap overflow")]
+    #[label(
+        name = "tier",
+        default = [
+            "mined",
+            "unverified_jump",
+            "abandoned",
+            "pending_mined_race",
+            "tier2_unmined"
+        ]
+    )]
+    overflow: counter,
+}
+
+impl ValidityGuardMetrics {
+    /// Records `count` entries evicted or demoted from an overflowing tier.
+    pub fn record_overflow(tier: &'static str, count: u64) {
+        if count > 0 {
+            Self::overflow(tier).increment(count);
+        }
+    }
 }
 
 #[cfg(test)]

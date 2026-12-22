@@ -3,7 +3,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -16,7 +19,7 @@ use alloy_primitives::{Address, B64, B256, Bytes, keccak256};
 use alloy_provider::Provider;
 use alloy_rlp::Decodable;
 use alloy_rpc_types::{Block, debug::ExecutionWitness};
-use alloy_transport::TransportError;
+use alloy_transport::{TransportError, TransportErrorKind};
 use ark_ff::{BigInteger, PrimeField};
 use base_common_consensus::{HoloceneExtraData, JovianExtraData, Predeploys};
 use base_common_genesis::BaseFeature;
@@ -43,6 +46,12 @@ const PAYLOAD_WITNESS_PREFETCH_MAX_SCHEDULED_LOOKAHEADS: usize = 128;
 const PAYLOAD_WITNESS_PREFETCH_PREIMAGE_WRITE_BATCH_SIZE: usize = 1024;
 /// Deadline for a single `debug_executePayload` call.
 pub const PAYLOAD_WITNESS_RPC_TIMEOUT: Duration = Duration::from_secs(300);
+/// JSON-RPC error code jsonrpsee returns when a response exceeds the server's size limit.
+pub(crate) const OVERSIZED_RESPONSE_CODE: i64 = -32008;
+/// JSON-RPC error code for an unsupported method.
+pub(crate) const METHOD_NOT_FOUND_CODE: i64 = -32601;
+/// JSON-RPC error code for invalid method parameters.
+pub(crate) const INVALID_PARAMS_CODE: i64 = -32602;
 const L1_HEADER_PREFETCH_LOOKBEHIND_BLOCKS: u64 = 512;
 // Keep several lookbehind windows ready without retaining every header seen by a long proof. Raw
 // L1 headers are hundreds of bytes each, so this bounds cached header bytes to a few MiB.
@@ -73,6 +82,7 @@ struct PayloadWitnessPrefetchInner {
     providers: Arc<HostProviders>,
     state: Mutex<PayloadWitnessPrefetchState>,
     semaphore: Semaphore,
+    without_bytecode_unsupported: AtomicBool,
 }
 
 /// Best-effort host-only prefetch cache for `debug_executePayload` witnesses.
@@ -93,8 +103,17 @@ impl PayloadWitnessPrefetcher {
                 providers,
                 state: Mutex::new(PayloadWitnessPrefetchState::default()),
                 semaphore: Semaphore::new(PAYLOAD_WITNESS_PREFETCH_MAX_IN_FLIGHT),
+                without_bytecode_unsupported: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub(crate) fn without_bytecode_unsupported(&self) -> &AtomicBool {
+        &self.inner.without_bytecode_unsupported
+    }
+
+    pub(crate) fn is_without_bytecode_unsupported(&self) -> bool {
+        self.inner.without_bytecode_unsupported.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -453,12 +472,17 @@ impl PayloadWitnessPrefetcher {
             return false;
         };
 
+        let mut skip_full_witness = false;
         let execute_payload_response =
             match base_metrics::time!(Metrics::l2_proof_node_rpc_latency_seconds(), {
                 fetch_payload_witness(
                     &self.inner.providers.l2,
                     parent_block_hash,
                     payload_attributes,
+                    tokio::time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT,
+                    PAYLOAD_WITNESS_RPC_TIMEOUT,
+                    Some(self.without_bytecode_unsupported()),
+                    &mut skip_full_witness,
                 )
                 .await
             }) {
@@ -471,7 +495,9 @@ impl PayloadWitnessPrefetcher {
                         error = %err,
                         "payload witness prefetch failed: debug_executePayload failed"
                     );
-                    return false;
+                    // Keep doomed blocks marked scheduled on terminal RPC errors so subsequent
+                    // lookaheads do not repeatedly re-schedule the same failing block.
+                    return is_terminal_proactive_rpc_error(&err);
                 }
             };
 
@@ -885,19 +911,160 @@ fn payload_attributes_digest(payload_attributes: &BasePayloadAttributes) -> Resu
     Ok(keccak256(serde_json::to_vec(payload_attributes)?))
 }
 
+/// Fetches the execution witness for a payload, retrying without bytecode if the full witness is
+/// too large for the proof node to return.
+///
+/// A block that loads thousands of large contracts produces a full witness larger than the proof
+/// node's RPC response limit. Without bytecode the witness stays small, and the guest fetches each
+/// bytecode on demand through its `L2Code` hint. If the retry also fails, timeouts and transient
+/// retry errors are returned directly, while a terminal retry failure preserves an oversized-response
+/// error from the full request (or returns the terminal retry error if the full request dropped).
 async fn fetch_payload_witness(
     provider: &alloy_provider::RootProvider<Base>,
     parent_block_hash: B256,
     payload_attributes: BasePayloadAttributes,
+    deadline: tokio::time::Instant,
+    timeout_budget: Duration,
+    without_bytecode_unsupported: Option<&AtomicBool>,
+    skip_full_witness: &mut bool,
 ) -> Result<ExecutionWitness> {
+    let mut full_oversized_error = None;
+    if !*skip_full_witness {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(HostError::PayloadWitnessTimeout(timeout_budget));
+        }
+        let full_witness = payload_witness_request(
+            provider.client().request::<(B256, BasePayloadAttributes), ExecutionWitness>(
+                "debug_executePayload",
+                (parent_block_hash, payload_attributes.clone()),
+            ),
+            remaining,
+        )
+        .await
+        .map_err(|error| {
+            if matches!(error, HostError::PayloadWitnessTimeout(_)) {
+                HostError::PayloadWitnessTimeout(timeout_budget)
+            } else {
+                error
+            }
+        });
+        let error = match full_witness {
+            Err(error) if is_oversized_response_error(&error) => error,
+            result => return result,
+        };
+
+        if is_oversized_rpc_error(&error) {
+            *skip_full_witness = true;
+        }
+        if without_bytecode_unsupported
+            .is_some_and(|unsupported| unsupported.load(Ordering::Relaxed))
+        {
+            return Err(error);
+        }
+
+        warn!(
+            target: HOST_SERVER_TARGET,
+            ?parent_block_hash,
+            error = %error,
+            "full payload witness request failed, retrying without bytecode"
+        );
+        full_oversized_error = Some(error);
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(HostError::PayloadWitnessTimeout(timeout_budget));
+    }
+
     payload_witness_request(
         provider.client().request::<(B256, BasePayloadAttributes), ExecutionWitness>(
-            "debug_executePayload",
+            "debug_executePayloadWithoutCodes",
             (parent_block_hash, payload_attributes),
         ),
-        PAYLOAD_WITNESS_RPC_TIMEOUT,
+        remaining,
     )
     .await
+    .map_err(|retry_error| {
+        warn!(
+            target: HOST_SERVER_TARGET,
+            ?parent_block_hash,
+            error = %retry_error,
+            "payload witness fetch without bytecode failed"
+        );
+        if is_method_not_found_rpc_error(&retry_error)
+            && let Some(unsupported) = without_bytecode_unsupported
+        {
+            unsupported.store(true, Ordering::Relaxed);
+        }
+        if matches!(retry_error, HostError::PayloadWitnessTimeout(_)) {
+            HostError::PayloadWitnessTimeout(timeout_budget)
+        } else if let Some(full_error) = full_oversized_error {
+            if is_method_not_found_rpc_error(&retry_error) {
+                // Preserve `-32008` as terminal, and preserve a transient full-request drop so the
+                // caller can still retry `debug_executePayload` while skipping this unsupported
+                // fallback on subsequent attempts.
+                full_error
+            } else if is_terminal_proactive_rpc_error(&retry_error) {
+                if is_oversized_rpc_error(&full_error) { full_error } else { retry_error }
+            } else {
+                retry_error
+            }
+        } else {
+            retry_error
+        }
+    })
+}
+
+/// Returns whether a proactive RPC error is deterministic and cannot succeed on retry.
+pub(crate) fn is_terminal_proactive_rpc_error(error: &HostError) -> bool {
+    let HostError::Transport(transport_error) = error else {
+        return false;
+    };
+    transport_error.error_code().is_some_and(|code| {
+        matches!(code, OVERSIZED_RESPONSE_CODE | METHOD_NOT_FOUND_CODE | INVALID_PARAMS_CODE)
+    })
+}
+
+fn is_oversized_rpc_error(error: &HostError) -> bool {
+    let HostError::Transport(transport_error) = error else {
+        return false;
+    };
+    transport_error.error_code() == Some(OVERSIZED_RESPONSE_CODE)
+}
+
+fn is_method_not_found_rpc_error(error: &HostError) -> bool {
+    let HostError::Transport(transport_error) = error else {
+        return false;
+    };
+    transport_error.error_code() == Some(METHOD_NOT_FOUND_CODE)
+}
+
+/// Returns whether a witness request failed in a way an oversized response causes.
+///
+/// jsonrpsee answers an oversized response with [`OVERSIZED_RESPONSE_CODE`], but a node can also
+/// drop the connection while serializing one. Excludes HTTP error statuses (429/5xx/etc.) and
+/// connect/timeout failures so transient transport errors retry normally without firing a second
+/// full execution.
+fn is_oversized_response_error(error: &HostError) -> bool {
+    if is_oversized_rpc_error(error) {
+        return true;
+    }
+    let HostError::Transport(transport_error) = error else {
+        return false;
+    };
+    let Some(TransportErrorKind::Custom(custom)) = transport_error.as_transport_err() else {
+        return false;
+    };
+    let Some(reqwest_err) = custom.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    !reqwest_err.is_connect()
+        && !reqwest_err.is_timeout()
+        && !reqwest_err.is_builder()
+        && !reqwest_err.is_redirect()
+        && !reqwest_err.is_status()
+        && (reqwest_err.is_body() || reqwest_err.is_request())
 }
 
 async fn payload_witness_request<F>(request: F, timeout: Duration) -> Result<ExecutionWitness>
@@ -1013,7 +1180,26 @@ pub async fn handle_hint(
     providers: &HostProviders,
     kv: SharedKeyValueStore,
 ) -> Result<()> {
-    handle_hint_with_prefetchers(hint, cfg, providers, kv, None, None).await
+    let mut payload_witness =
+        PayloadWitnessFetchState::new(tokio::time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT);
+    handle_hint_with_prefetchers(hint, cfg, providers, kv, None, None, &mut payload_witness).await
+}
+
+/// Shared per-hint state for payload witness fetching across proactive retry attempts.
+#[derive(Debug)]
+pub(crate) struct PayloadWitnessFetchState {
+    deadline: tokio::time::Instant,
+    skip_full_witness: bool,
+}
+
+impl PayloadWitnessFetchState {
+    pub(crate) const fn new(deadline: tokio::time::Instant) -> Self {
+        Self { deadline, skip_full_witness: false }
+    }
+
+    pub(crate) const fn skip_full_witness(&self) -> bool {
+        self.skip_full_witness
+    }
 }
 
 pub(crate) async fn handle_hint_with_prefetchers(
@@ -1023,6 +1209,7 @@ pub(crate) async fn handle_hint_with_prefetchers(
     kv: SharedKeyValueStore,
     payload_witness_prefetcher: Option<PayloadWitnessPrefetcher>,
     l1_header_prefetcher: Option<L1HeaderPrefetcher>,
+    payload_witness: &mut PayloadWitnessFetchState,
 ) -> Result<()> {
     let hint_type_label: &str = hint.ty.into();
 
@@ -1036,6 +1223,7 @@ pub(crate) async fn handle_hint_with_prefetchers(
         kv,
         payload_witness_prefetcher,
         l1_header_prefetcher,
+        payload_witness,
     ))
     .await;
 
@@ -1053,6 +1241,7 @@ async fn handle_hint_inner(
     kv: SharedKeyValueStore,
     payload_witness_prefetcher: Option<PayloadWitnessPrefetcher>,
     l1_header_prefetcher: Option<L1HeaderPrefetcher>,
+    payload_witness: &mut PayloadWitnessFetchState,
 ) -> Result<()> {
     match hint.ty {
         HintType::L1BlockHeader => {
@@ -1384,11 +1573,16 @@ async fn handle_hint_inner(
 
             let mut _claim = None;
             if let Some(prefetcher) = payload_witness_prefetcher.as_ref() {
-                match prefetcher
-                    .take_ready_or_claim(parent_block_hash, keccak256(encoded_payload_attributes))
-                    .await
+                match tokio::time::timeout_at(
+                    payload_witness.deadline,
+                    prefetcher.take_ready_or_claim(
+                        parent_block_hash,
+                        keccak256(encoded_payload_attributes),
+                    ),
+                )
+                .await
                 {
-                    Ok(()) => {
+                    Ok(Ok(())) => {
                         // Prefetched preimages are written into the same proof-session KV store,
                         // which is append-only for the lifetime of a proof request. The guest emits
                         // this hint with serde_json::to_vec(BasePayloadAttributes), matching the
@@ -1404,7 +1598,10 @@ async fn handle_hint_inner(
                     }
                     // Held until this handler's own fetch finishes, so a prefetch of the same
                     // payload skips instead of issuing a duplicate RPC.
-                    Err(claim) => _claim = claim,
+                    Ok(Err(claim)) => _claim = claim,
+                    Err(_) => {
+                        return Err(HostError::PayloadWitnessTimeout(PAYLOAD_WITNESS_RPC_TIMEOUT));
+                    }
                 }
             }
 
@@ -1413,8 +1610,18 @@ async fn handle_hint_inner(
 
             let execute_payload_response =
                 base_metrics::time!(Metrics::l2_proof_node_rpc_latency_seconds(), {
-                    fetch_payload_witness(&providers.l2, parent_block_hash, payload_attributes)
-                        .await
+                    fetch_payload_witness(
+                        &providers.l2,
+                        parent_block_hash,
+                        payload_attributes,
+                        payload_witness.deadline,
+                        PAYLOAD_WITNESS_RPC_TIMEOUT,
+                        payload_witness_prefetcher
+                            .as_ref()
+                            .map(PayloadWitnessPrefetcher::without_bytecode_unsupported),
+                        &mut payload_witness.skip_full_witness,
+                    )
+                    .await
                 })?;
 
             insert_execution_witness_preimages(Arc::clone(&kv), execute_payload_response).await?;
@@ -1430,7 +1637,13 @@ async fn handle_hint_inner(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use alloy_genesis::ChainConfig;
     use alloy_provider::{RootProvider, builder as provider_builder, mock::Asserter};
@@ -1439,12 +1652,16 @@ mod tests {
     use base_common_network::Base;
     use base_consensus_providers::{OnlineBeaconClient, OnlineBlobProvider};
     use base_proof_primitives::ProofRequest;
+    use httpmock::{Method::POST, MockServer};
     use tokio::sync::RwLock;
 
     use super::*;
     use crate::{MemoryKeyValueStore, ProverConfig};
 
     const TEST_HASH: B256 = B256::new([0x42u8; 32]);
+    /// The method a request body names when it asks for a witness without bytecode.
+    const WITHOUT_BYTECODE_METHOD: &str = "debug_executePayloadWithoutCodes";
+    const METHOD_NOT_FOUND_CODE: i64 = -32601;
     const TEST_TIMESTAMP: u64 = 1234567890;
 
     const LEGACY_HINT: [u8; 48] = [
@@ -1835,22 +2052,182 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_payload_witness_foreground_rpc_failure_is_propagated() {
-        let asserter = Asserter::new();
-        asserter.push_failure_msg("proof node unavailable");
-        let l2 = provider_builder::<Base>().connect_mocked_client(asserter);
+    async fn handle_payload_witness_hint(
+        server: &MockServer,
+        kv: SharedKeyValueStore,
+    ) -> Result<()> {
+        let l2 = RootProvider::new_http(server.url("/").parse().unwrap());
         let providers = test_providers(l2);
-        let kv: SharedKeyValueStore = Arc::new(RwLock::new(MemoryKeyValueStore::new()));
         let mut cfg = test_cfg();
         cfg.prover.enable_experimental_witness_endpoint = true;
         let encoded_attributes = serde_json::to_vec(&BasePayloadAttributes::default()).unwrap();
         let hint = HintType::L2PayloadWitness
             .with_data(&[TEST_HASH.as_slice(), encoded_attributes.as_slice()]);
 
-        let error = handle_hint(hint, &cfg, &providers, kv).await.unwrap_err();
+        handle_hint(hint, &cfg, &providers, kv).await
+    }
 
-        assert!(matches!(error, HostError::Transport(_)));
+    fn rpc_error(id: u64, code: i64, message: &str) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+    }
+
+    fn rpc_error_code(error: &HostError) -> Option<i64> {
+        let HostError::Transport(error) = error else {
+            return None;
+        };
+        error.as_error_resp().map(|payload| payload.code)
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_retries_without_bytecode_when_too_large() {
+        let server = MockServer::start_async().await;
+        let state_node = Bytes::from_static(&[0xC2, 0x80, 0x80]);
+        let witness = ExecutionWitness { state: vec![state_node.clone()], ..Default::default() };
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes(WITHOUT_BYTECODE_METHOD);
+                then.json_body(rpc_error(0, OVERSIZED_RESPONSE_CODE, "Response is too big"));
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes(WITHOUT_BYTECODE_METHOD);
+                then.json_body(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": witness }));
+            })
+            .await;
+        let kv: SharedKeyValueStore = Arc::new(RwLock::new(MemoryKeyValueStore::new()));
+
+        handle_payload_witness_hint(&server, Arc::clone(&kv)).await.unwrap();
+
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(1).await;
+        let key = PreimageKey::new_keccak256(*keccak256(&state_node));
+        assert_eq!(kv.read().await.get(key.into()), Some(state_node.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_unrelated_rpc_failure_is_propagated_without_retry() {
+        const HEADER_NOT_FOUND_CODE: i64 = -32000;
+        let server = MockServer::start_async().await;
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes(WITHOUT_BYTECODE_METHOD);
+                then.json_body(rpc_error(0, HEADER_NOT_FOUND_CODE, "header not found"));
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes(WITHOUT_BYTECODE_METHOD);
+                then.json_body(rpc_error(1, METHOD_NOT_FOUND_CODE, "method not found"));
+            })
+            .await;
+        let kv: SharedKeyValueStore = Arc::new(RwLock::new(MemoryKeyValueStore::new()));
+
+        let error = handle_payload_witness_hint(&server, kv).await.unwrap_err();
+
+        assert_eq!(rpc_error_code(&error), Some(HEADER_NOT_FOUND_CODE));
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(0).await;
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_keeps_oversized_error_when_retry_fails() {
+        let server = MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes(WITHOUT_BYTECODE_METHOD);
+                then.json_body(rpc_error(0, OVERSIZED_RESPONSE_CODE, "Response is too big"));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes(WITHOUT_BYTECODE_METHOD);
+                then.json_body(rpc_error(1, METHOD_NOT_FOUND_CODE, "method not found"));
+            })
+            .await;
+        let kv: SharedKeyValueStore = Arc::new(RwLock::new(MemoryKeyValueStore::new()));
+
+        let error = handle_payload_witness_hint(&server, kv).await.unwrap_err();
+
+        assert_eq!(rpc_error_code(&error), Some(OVERSIZED_RESPONSE_CODE));
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_fallback_shares_single_deadline() {
+        let timeout = Duration::from_millis(250);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                let count = accepted.fetch_add(1, Ordering::SeqCst);
+                if count == 0 {
+                    // Drop `debug_executePayload` after consuming most of the budget.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        drop(socket);
+                    });
+                } else {
+                    // Keep `debug_executePayloadWithoutCodes` open until the remaining budget expires.
+                    held.push(socket);
+                }
+            }
+        });
+        let l2 = RootProvider::<Base>::new_http(url.parse().unwrap());
+
+        let start = tokio::time::Instant::now();
+        let mut skip_full_witness = false;
+        let error = fetch_payload_witness(
+            &l2,
+            TEST_HASH,
+            BasePayloadAttributes::default(),
+            start + timeout,
+            timeout,
+            None,
+            &mut skip_full_witness,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(matches!(error, HostError::PayloadWitnessTimeout(d) if d == timeout));
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= timeout && elapsed < Duration::from_millis(360),
+            "expected single shared deadline across fallback, took {elapsed:?}",
+        );
+    }
+    #[tokio::test]
+    async fn test_payload_witness_retries_without_bytecode_after_dropped_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let l2 = RootProvider::<Base>::new_http(url.parse().unwrap());
+
+        let mut skip_full_witness = false;
+        let error = fetch_payload_witness(
+            &l2,
+            TEST_HASH,
+            BasePayloadAttributes::default(),
+            tokio::time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT,
+            PAYLOAD_WITNESS_RPC_TIMEOUT,
+            None,
+            &mut skip_full_witness,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(is_oversized_response_error(&error));
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -1871,8 +2248,19 @@ mod tests {
         let foreground = tokio::spawn({
             let prefetcher = prefetcher.clone();
             async move {
-                handle_hint_with_prefetchers(hint, &cfg, &providers, kv, Some(prefetcher), None)
-                    .await
+                let mut payload_witness = PayloadWitnessFetchState::new(
+                    tokio::time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT,
+                );
+                handle_hint_with_prefetchers(
+                    hint,
+                    &cfg,
+                    &providers,
+                    kv,
+                    Some(prefetcher),
+                    None,
+                    &mut payload_witness,
+                )
+                .await
             }
         });
         for _ in 0..10 {
@@ -1885,6 +2273,61 @@ mod tests {
 
         foreground.await.unwrap().unwrap();
         assert!(prefetcher.lock_state().in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_foreground_wait_consumes_shared_deadline() {
+        let budget = Duration::from_millis(250);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        let l2 = RootProvider::<Base>::new_http(url.parse().unwrap());
+        let providers = test_providers(l2);
+        let prefetcher = test_prefetcher();
+        let kv: SharedKeyValueStore = Arc::new(RwLock::new(MemoryKeyValueStore::new()));
+        let mut cfg = test_cfg();
+        cfg.prover.enable_experimental_witness_endpoint = true;
+        let encoded_attributes = serde_json::to_vec(&BasePayloadAttributes::default()).unwrap();
+        let digest = keccak256(&encoded_attributes);
+        let hint = HintType::L2PayloadWitness
+            .with_data(&[TEST_HASH.as_slice(), encoded_attributes.as_slice()]);
+
+        let in_flight_guard = prefetcher.mark_in_flight(TEST_HASH, digest).unwrap();
+        tokio::spawn(async move {
+            // Simulate a prefetch that fails after consuming most of the shared deadline.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(in_flight_guard);
+        });
+
+        let start = tokio::time::Instant::now();
+        let mut payload_witness = PayloadWitnessFetchState::new(start + budget);
+        let error = handle_hint_with_prefetchers(
+            hint,
+            &cfg,
+            &providers,
+            kv,
+            Some(prefetcher),
+            None,
+            &mut payload_witness,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(matches!(error, HostError::PayloadWitnessTimeout(_)));
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed >= budget && elapsed < Duration::from_millis(360),
+            "expected in-flight wait and foreground fetch to share one deadline, took {elapsed:?}",
+        );
     }
 
     #[tokio::test]
@@ -1918,5 +2361,70 @@ mod tests {
         let error = payload_witness_request(request, timeout).await.unwrap_err();
 
         assert!(matches!(error, HostError::PayloadWitnessTimeout(actual) if actual == timeout));
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_http_500_does_not_trigger_fallback() {
+        use httpmock::{Method::POST, MockServer};
+
+        let server = MockServer::start_async().await;
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes("debug_executePayloadWithoutCodes");
+                then.status(500).body("internal server error");
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes("debug_executePayloadWithoutCodes");
+                then.status(500).body("unexpected fallback");
+            })
+            .await;
+        let l2 = RootProvider::<Base>::new_http(server.url("/").parse().unwrap());
+        let mut skip_full_witness = false;
+
+        let error = fetch_payload_witness(
+            &l2,
+            TEST_HASH,
+            BasePayloadAttributes::default(),
+            tokio::time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT,
+            PAYLOAD_WITNESS_RPC_TIMEOUT,
+            None,
+            &mut skip_full_witness,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, HostError::Transport(_)));
+        assert!(!is_terminal_proactive_rpc_error(&error));
+        assert!(!skip_full_witness);
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(0).await;
+    }
+
+    #[tokio::test]
+    async fn test_payload_witness_connect_refused_does_not_trigger_fallback() {
+        // Bind and drop immediately so the port actively refuses connections.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let l2 = RootProvider::<Base>::new_http(url.parse().unwrap());
+        let mut skip_full_witness = false;
+
+        let error = fetch_payload_witness(
+            &l2,
+            TEST_HASH,
+            BasePayloadAttributes::default(),
+            tokio::time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT,
+            PAYLOAD_WITNESS_RPC_TIMEOUT,
+            None,
+            &mut skip_full_witness,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(error, HostError::Transport(_)));
+        assert!(!is_oversized_response_error(&error));
+        assert!(!skip_full_witness);
     }
 }

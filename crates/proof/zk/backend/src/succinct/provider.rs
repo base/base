@@ -2,7 +2,7 @@
 
 use std::{error::Error as StdError, fmt, num::NonZeroU64, sync::Arc};
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, keccak256};
 use base_l1_head::{L1HeadCalculator, L1HeadError};
 use base_proof_host::Metrics;
 use base_proof_zk_utils::boot::BootInfoStruct;
@@ -45,6 +45,17 @@ impl L1HeadSource {
             Self::SequenceWindow { .. } => "SequenceWindow",
         }
     }
+}
+
+/// Errors raised while hashing the rollup config bound into cluster proof ids.
+#[derive(Debug, Error)]
+pub enum RollupConfigHashError {
+    /// The witness fetcher has no rollup config.
+    #[error("rollup config is not loaded")]
+    Missing,
+    /// The rollup config could not be serialized.
+    #[error("failed to serialize rollup config")]
+    Serialize(#[from] serde_json::Error),
 }
 
 /// Errors raised while generating Succinct witness stdin.
@@ -155,6 +166,23 @@ impl OpSuccinctWitnessProvider {
         info!("initializing Succinct witness provider with Ethereum DA");
         let host = Arc::new(SuccinctHost::new(fetcher));
         Self { host, default_sequence_window, l1_node_url, base_consensus_url }
+    }
+
+    /// Sequence window used for requests that leave `sequence_window` unset.
+    pub const fn default_sequence_window(&self) -> u64 {
+        self.default_sequence_window
+    }
+
+    /// Keccak256 of the JSON rollup config this provider serves to the range program.
+    ///
+    /// The fetcher loads the config once at startup, so the hash is fixed for this provider. It
+    /// covers the upgrade activation timestamps the program pins into `scheduleId`.
+    /// Fails when the fetcher has no rollup config, which would otherwise hash to a constant and
+    /// drop the config out of the cluster proof ids.
+    pub fn rollup_config_hash(&self) -> Result<B256, RollupConfigHashError> {
+        let config =
+            self.host.fetcher.rollup_config.as_ref().ok_or(RollupConfigHashError::Missing)?;
+        Ok(keccak256(serde_json::to_vec(config)?))
     }
 
     /// Generate a range witness, using a pinned L1 head or calculating it from the sequence window.
@@ -393,6 +421,11 @@ mod tests {
             l1_config_path: None,
         };
         OpSuccinctWitnessProvider::new(Arc::new(fetcher), 50, url.to_string(), url.to_string())
+    }
+
+    #[test]
+    fn rollup_config_hash_fails_without_a_rollup_config() {
+        assert!(matches!(provider().rollup_config_hash(), Err(RollupConfigHashError::Missing)));
     }
 
     #[tokio::test]

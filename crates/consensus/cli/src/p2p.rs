@@ -145,8 +145,8 @@ pub struct P2PNetworkArgs {
         env = "BASE_NODE_P2P_GOSSIP_FLOOD_PUBLISH"
     )]
     pub gossip_flood_publish: bool,
-    /// Sets the peer scoring strategy for the P2P stack.
-    /// Can be one of: none or light.
+    /// Sets P2P peer scoring. Use Light (the default) in production. Off is unsupported in
+    /// production and intended only for debugging.
     #[arg(long = "p2p.scoring", default_value = "light", env = "BASE_NODE_P2P_SCORING")]
     pub scoring: PeerScoreLevel,
 
@@ -385,21 +385,19 @@ impl P2PArgs {
         self.static_ip().unwrap_or(self.listen_ip)
     }
 
-    /// Checks if the listen ports are available on the system.
+    /// Checks if the configured listen ports are available on the system.
     ///
-    /// If either of the ports are `0`, this check is skipped.
+    /// A port set to `0` is skipped. When `--p2p.no-discovery` is set, the discovery UDP port is
+    /// not checked.
     ///
     /// ## Errors
     ///
     /// - If the TCP port is already in use.
-    /// - If the UDP port is already in use.
+    /// - If discovery is enabled and the UDP port is already in use.
     pub fn check_ports(&self) -> Result<()> {
-        if self.listen_tcp_port == 0 || self.listen_udp_port == 0 {
-            return Ok(());
-        }
-        let tcp_socket = std::net::TcpListener::bind((self.listen_ip, self.listen_tcp_port));
-        let udp_socket = std::net::UdpSocket::bind((self.listen_ip, self.listen_udp_port));
-        if let Err(e) = tcp_socket {
+        if self.listen_tcp_port != 0
+            && let Err(e) = std::net::TcpListener::bind((self.listen_ip, self.listen_tcp_port))
+        {
             error!(
                 target: "p2p::flags",
                 tcp_port = self.listen_tcp_port,
@@ -408,7 +406,10 @@ impl P2PArgs {
             );
             eyre::bail!("Error binding TCP socket on port {}: {e}", self.listen_tcp_port);
         }
-        if let Err(e) = udp_socket {
+        if !self.no_discovery
+            && self.listen_udp_port != 0
+            && let Err(e) = std::net::UdpSocket::bind((self.listen_ip, self.listen_udp_port))
+        {
             error!(
                 target: "p2p::flags",
                 udp_port = self.listen_udp_port,
@@ -662,7 +663,8 @@ impl P2PArgs {
             self.static_ip().is_some(),
         );
         // Discovery uses the rollup chain, which a config file can override independently of --chain.
-        if discovery_address.ip.is_unspecified()
+        if !self.no_discovery
+            && discovery_address.ip.is_unspecified()
             && BootNodes::from_chain_id(config.l2_chain_id.id()).is_empty()
         {
             warn!(
@@ -680,18 +682,21 @@ impl P2PArgs {
             .unsafe_block_signer(l2_chain_id, config, l1_rpc, l1_rpc_timeout, genesis_signer)
             .await?;
 
-        let bootnodes = self
-            .bootnode_strings()?
-            .into_iter()
-            .map(|bootnode| {
-                BootNode::parse_bootnode(&bootnode)
-                    .map_err(|e| eyre::eyre!("Failed to parse bootnode '{bootnode}': {e}"))
-            })
-            .collect::<Result<Vec<BootNode>>>()?
-            .into();
+        let bootnodes = if self.no_discovery {
+            Default::default()
+        } else {
+            self.bootnode_strings()?
+                .into_iter()
+                .map(|bootnode| {
+                    BootNode::parse_bootnode(&bootnode)
+                        .map_err(|e| eyre::eyre!("Failed to parse bootnode '{bootnode}': {e}"))
+                })
+                .collect::<Result<Vec<BootNode>>>()?
+                .into()
+        };
 
         let bootstore =
-            if self.disable_bootstore {
+            if self.disable_bootstore || self.no_discovery {
                 None
             } else {
                 Some(self.bootstore.clone().map_or(
@@ -702,6 +707,7 @@ impl P2PArgs {
 
         Ok(NetworkConfig {
             discovery_config,
+            no_discovery: self.no_discovery,
             discovery_interval: Duration::from_secs(self.discovery_interval),
             discovery_address,
             discovery_randomize: self.discovery_randomize.map(Duration::from_secs),
@@ -877,6 +883,16 @@ mod tests {
     }
 
     #[test]
+    fn scoring_help_recommends_light_in_production() {
+        let error = MockCommand::try_parse_from(["test", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("Use Light (the default) in production"));
+        assert!(help.contains("Off is unsupported in production and intended only for debugging"));
+        assert_eq!(MockCommand::parse_from(["test"]).p2p.scoring, PeerScoreLevel::Light);
+    }
+
+    #[test]
     fn test_p2p_args_randomized() {
         let args = MockCommand::parse_from(["test", "--p2p.discovery.randomize", "10"]);
         assert_eq!(args.p2p.discovery_randomize, Some(10));
@@ -888,6 +904,80 @@ mod tests {
     fn test_p2p_args_no_discovery() {
         let args = MockCommand::parse_from(["test", "--p2p.no-discovery"]);
         assert!(args.p2p.no_discovery);
+    }
+
+    #[tokio::test]
+    async fn test_p2p_args_config_propagates_no_discovery() {
+        let genesis_signer = alloy_primitives::Address::random();
+        let rollup_config = RollupConfig::default();
+
+        let default_cfg = MockCommand::parse_from(["test"])
+            .p2p
+            .config(&rollup_config, 8453, None, L1_RPC_TIMEOUT, Some(genesis_signer))
+            .await
+            .unwrap();
+        assert!(!default_cfg.no_discovery);
+
+        let disabled_cfg = MockCommand::parse_from([
+            "test",
+            "--p2p.no-discovery",
+            "--p2p.bootnodes-file",
+            "/nonexistent/bootnodes.txt",
+        ])
+        .p2p
+        .config(&rollup_config, 8453, None, L1_RPC_TIMEOUT, Some(genesis_signer))
+        .await
+        .unwrap();
+        assert!(disabled_cfg.no_discovery);
+        assert!(disabled_cfg.bootnodes.0.is_empty());
+        assert!(disabled_cfg.bootstore.is_none());
+    }
+
+    #[test]
+    fn test_check_ports_skips_udp_when_no_discovery() {
+        let occupied_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_port = occupied_udp.local_addr().unwrap().port().to_string();
+        let free_tcp_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port().to_string()
+        };
+
+        let with_discovery = MockCommand::parse_from([
+            "test",
+            "--p2p.listen.ip",
+            "127.0.0.1",
+            "--p2p.listen.tcp",
+            &free_tcp_port,
+            "--p2p.listen.udp",
+            &udp_port,
+        ]);
+        assert!(with_discovery.p2p.check_ports().is_err());
+
+        let without_discovery = MockCommand::parse_from([
+            "test",
+            "--p2p.no-discovery",
+            "--p2p.listen.ip",
+            "127.0.0.1",
+            "--p2p.listen.tcp",
+            &free_tcp_port,
+            "--p2p.listen.udp",
+            &udp_port,
+        ]);
+        assert!(without_discovery.p2p.check_ports().is_ok());
+
+        let occupied_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = occupied_tcp.local_addr().unwrap().port().to_string();
+        let busy_tcp = MockCommand::parse_from([
+            "test",
+            "--p2p.no-discovery",
+            "--p2p.listen.ip",
+            "127.0.0.1",
+            "--p2p.listen.tcp",
+            &tcp_port,
+            "--p2p.listen.udp",
+            "0",
+        ]);
+        assert!(busy_tcp.p2p.check_ports().is_err());
     }
 
     #[test]
@@ -1356,7 +1446,8 @@ mod tests {
             panic!("expected a TCP listener");
         };
         assert_ne!(bound, 0);
-        let enr = tokio::time::timeout(Duration::from_secs(5), handler.discovery.local_enr())
+        let discovery = handler.discovery.as_ref().expect("discovery should be enabled");
+        let enr = tokio::time::timeout(Duration::from_secs(5), discovery.handler.local_enr())
             .await
             .unwrap()
             .unwrap();
