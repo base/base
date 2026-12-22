@@ -699,18 +699,18 @@ mod tests {
         ] {
             assert!(CommandParser::try_parse_from(["builder", flag, "0"]).is_err());
         }
+    }
 
-        #[test]
-        fn lookahead_enforce_mode_is_rejected_before_enforce_support_lands() {
-            let parsed =
-                CommandParser::try_parse_from(["builder", "--builder.lookahead-mode", "enforce"])
-                    .unwrap();
-            let err = parsed
-                .into_builder_config(Arc::new(NoopMeteringProvider))
-                .try_to_builder_config(Arc::new(NoopMeteringProvider))
-                .expect_err("enforce mode must be rejected before enforce wiring PR");
-            assert!(err.to_string().contains("not supported yet"));
-        }
+    #[test]
+    fn lookahead_enforce_mode_is_rejected_before_enforce_support_lands() {
+        let parsed =
+            CommandParser::try_parse_from(["builder", "--builder.lookahead-mode", "enforce"])
+                .unwrap();
+        let err = parsed
+            .args
+            .into_builder_config(Arc::new(NoopMeteringProvider))
+            .expect_err("enforce mode must be rejected before enforce wiring PR");
+        assert!(err.to_string().contains("not supported yet"));
     }
 
     #[test]
