@@ -6,7 +6,10 @@ pub use block_builder::{
 };
 
 mod breaker;
-pub use breaker::{LookaheadBreaker, LookaheadBreakerDecision, LookaheadFailureKind};
+pub use breaker::{
+    BreakerState, DEFAULT_BREAKER_WINDOW_BUILDS, LookaheadBreaker, LookaheadBreakerDecision,
+    LookaheadBreakerPermit, LookaheadFailureKind,
+};
 
 mod config;
 pub use config::{
@@ -25,7 +28,8 @@ pub use deadline::DeadlinePolicy;
 
 mod executor;
 pub use executor::{
-    LookaheadBuildPath, LookaheadExecutor, LookaheadWorkerFailure, LookaheadWorkerHandle,
+    LookaheadBuildPath, LookaheadExecutor, LookaheadPoolInner, LookaheadSlotGuard,
+    LookaheadWorkerFailure, LookaheadWorkerHandle,
 };
 
 mod feed;
