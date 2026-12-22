@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use alloy_consensus::{Block, BlockHeader, Sealable, Transaction};
 use alloy_eips::{Encodable2718, eip4895::Withdrawal, eip7685::Requests};
-use alloy_primitives::{B256, Bytes, Signature, keccak256};
+use alloy_primitives::{B256, Signature, keccak256};
 use alloy_rpc_types_engine::{
     CancunPayloadFields, ExecutionPayloadInputV2, ExecutionPayloadV3, PraguePayloadFields,
 };
@@ -119,26 +119,23 @@ impl From<NetworkPayloadEnvelope> for BaseExecutionPayloadEnvelope {
 
 /// Struct aggregating [`BaseExecutionPayload`] and [`BaseExecutionPayloadSidecar`] and encapsulating
 /// complete payload supplied for execution.
+///
+/// Base does not use block access lists, so this type cannot carry one, and its serialized form
+/// rejects unknown fields such as `block_access_list`.
 #[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct ExecutionData {
     /// Execution payload.
     pub payload: BaseExecutionPayload,
     /// Additional fork-specific fields.
     pub sidecar: BaseExecutionPayloadSidecar,
-    /// Optional Amsterdam block access list RLP bytes.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
-    pub block_access_list: Option<Bytes>,
 }
 
 impl ExecutionData {
     /// Creates new instance of [`ExecutionData`].
-    pub const fn new(
-        payload: BaseExecutionPayload,
-        sidecar: BaseExecutionPayloadSidecar,
-        block_access_list: Option<Bytes>,
-    ) -> Self {
-        Self { payload, sidecar, block_access_list }
+    pub const fn new(payload: BaseExecutionPayload, sidecar: BaseExecutionPayloadSidecar) -> Self {
+        Self { payload, sidecar }
     }
 
     /// Conversion from [`alloy_consensus::Block`]. Also returns the [`BaseExecutionPayloadSidecar`]
@@ -154,7 +151,7 @@ impl ExecutionData {
     {
         let (payload, sidecar) = BaseExecutionPayload::from_block_slow(block);
 
-        Self::new(payload, sidecar, None)
+        Self::new(payload, sidecar)
     }
 
     /// Conversion from [`alloy_consensus::Block`]. Also returns the [`BaseExecutionPayloadSidecar`]
@@ -166,30 +163,16 @@ impl ExecutionData {
         T: Encodable2718 + Transaction,
         H: BlockHeader,
     {
-        Self::from_block_unchecked_with_extras(block_hash, block, None)
-    }
-
-    /// Conversion from [`alloy_consensus::Block`] with optional Amsterdam block access list RLP
-    /// bytes.
-    pub fn from_block_unchecked_with_extras<T, H>(
-        block_hash: B256,
-        block: &Block<T, H>,
-        block_access_list: Option<Bytes>,
-    ) -> Self
-    where
-        T: Encodable2718 + Transaction,
-        H: BlockHeader,
-    {
         let (payload, sidecar) = BaseExecutionPayload::from_block_unchecked(block_hash, block);
 
-        Self::new(payload, sidecar, block_access_list)
+        Self::new(payload, sidecar)
     }
 
     /// Creates a new instance from args to engine API method `newPayloadV2`.
     ///
     /// Spec: <https://specs.base.org/protocol/execution#engine_newpayloadv2>
     pub fn v2(payload: ExecutionPayloadInputV2) -> Self {
-        Self::new(BaseExecutionPayload::v2(payload), BaseExecutionPayloadSidecar::default(), None)
+        Self::new(BaseExecutionPayload::v2(payload), BaseExecutionPayloadSidecar::default())
     }
 
     /// Creates a new instance from args to engine API method `newPayloadV3`.
@@ -206,7 +189,6 @@ impl ExecutionData {
                 parent_beacon_block_root,
                 versioned_hashes,
             )),
-            None,
         )
     }
 
@@ -225,7 +207,6 @@ impl ExecutionData {
                 CancunPayloadFields::new(parent_beacon_block_root, versioned_hashes),
                 PraguePayloadFields::new(execution_requests),
             ),
-            None,
         )
     }
 
@@ -748,5 +729,20 @@ mod tests {
                     if given == declared && max == MAX_DECOMPRESSED_ENVELOPE_BYTES
             ));
         }
+    }
+
+    #[test]
+    #[cfg(feature = "serde")]
+    fn test_execution_data_serde_rejects_block_access_list() {
+        let mut block = Block::<base_common_consensus::BaseTxEnvelope>::default();
+        block.header.withdrawals_root = Some(alloy_consensus::EMPTY_ROOT_HASH);
+        block.body.withdrawals = Some(Default::default());
+        let data = ExecutionData::from_block_slow(&block);
+        let mut json = serde_json::to_value(&data).unwrap();
+        serde_json::from_value::<ExecutionData>(json.clone()).unwrap();
+
+        json["block_access_list"] = serde_json::json!("0xc0");
+        let err = serde_json::from_value::<ExecutionData>(json).unwrap_err();
+        assert!(err.to_string().contains("unknown field `block_access_list`"), "{err}");
     }
 }

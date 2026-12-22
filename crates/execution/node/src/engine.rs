@@ -52,13 +52,10 @@ where
         block: SealedBlock<
             <<Self::BuiltPayload as BuiltPayload>::Primitives as NodePrimitives>::Block,
         >,
-        bal: Option<Bytes>,
+        _bal: Option<Bytes>,
     ) -> <T as PayloadTypes>::ExecutionData {
-        ExecutionData::from_block_unchecked_with_extras(
-            block.hash(),
-            &block.into_block().into_ethereum_block(),
-            bal,
-        )
+        // Base does not use block access lists: a caller-supplied one is dropped, never executed.
+        ExecutionData::from_block_unchecked(block.hash(), &block.into_block().into_ethereum_block())
     }
 }
 
@@ -438,6 +435,21 @@ mod tests {
         BaseEngineValidator::<BaseTxEnvelope, BaseChainSpec>::new::<KeccakKeyHasher>(Arc::new(
             chain_spec,
         ))
+    }
+
+    #[test]
+    fn block_to_payload_drops_block_access_list() {
+        use reth_payload_primitives::ExecutionPayload;
+
+        let block = SealedBlock::seal_slow(BaseBlock::default());
+        let bal = Some(Bytes::from_static(&[0xc0]));
+        for data in [
+            BaseEngineTypes::<BasePayloadTypes>::block_to_payload(block.clone(), bal.clone()),
+            BasePayloadTypes::<BasePrimitives>::block_to_payload(block.clone(), bal),
+        ] {
+            assert_eq!(data.block_hash(), block.hash());
+            assert!(data.block_access_list().is_none());
+        }
     }
 
     fn validator() -> BaseEngineValidator<BaseTxEnvelope, BaseChainSpec> {

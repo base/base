@@ -80,8 +80,12 @@ where
         block: &RecoveredBlock<N::Block>,
         result: &BlockExecutionResult<N::Receipt>,
         receipt_root_bloom: Option<ReceiptRootBloom>,
-        _block_access_list_hash: Option<B256>,
+        block_access_list_hash: Option<B256>,
     ) -> Result<(), ConsensusError> {
+        // Base does not use block access lists, so execution must never build one.
+        if block_access_list_hash.is_some() {
+            return Err(ConsensusError::BlockAccessListHashUnexpected);
+        }
         // Staged execution calls this hook without calling `validate_block_pre_execution`.
         validate_base_time_metadata(
             &self.chain_spec,
@@ -423,6 +427,28 @@ mod tests {
                 "staged execution accepted an off-schedule block: {number}, {timestamp}.{millis:03}"
             );
         }
+    }
+
+    #[test]
+    fn post_execution_rejects_built_block_access_list() {
+        let consensus = timestamp_schedule_consensus();
+        let block = timestamp_schedule_block(9, 104, 0);
+        let result = BlockExecutionResult::default();
+        FullConsensus::<BasePrimitives>::validate_block_post_execution(
+            &consensus, &block, &result, None, None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            FullConsensus::<BasePrimitives>::validate_block_post_execution(
+                &consensus,
+                &block,
+                &result,
+                None,
+                Some(B256::ZERO),
+            ),
+            Err(ConsensusError::BlockAccessListHashUnexpected)
+        ));
     }
 
     #[test]
