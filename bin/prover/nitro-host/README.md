@@ -32,6 +32,19 @@ cargo run --package base-prover-nitro-host --features local -- local \
 
 The `just tee nitro-local-worker` recipe wraps the same command.
 
+## Diagnosing Enclave link failures
+
+Pass `--log-enclave-transport` (or set `LOG_ENCLAVE_TRANSPORT=true`) to `server`
+to enable the host's existing debug logs for Enclave link frames. You can also
+use the `base_proof_tee_nitro_enclave::transport=debug` directive in `RUST_LOG`.
+
+For a prove request, `frame write start` follows host-side serialization and
+`frame write complete` marks a successful host-side flush. Compare those events
+in the `nitro.prove` span to separate serialization from frame writes. A flush
+confirms only the host-side send, not that the enclave decoded the request or
+began proving. `frame read complete` means a response frame was decoded; it can
+carry an Enclave rejection rather than a proof.
+
 ## Health checks
 
 The registrar-facing RPC server exposes:

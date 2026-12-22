@@ -47,6 +47,10 @@ use uuid::Uuid;
 base_cli_utils::define_log_args!("BASE_PROVER_NITRO_HOST");
 base_cli_utils::define_metrics_args!("BASE_PROVER_NITRO_HOST", 7300);
 
+/// Tracing filter directive that enables Enclave link frame debug logs.
+#[cfg(any(target_os = "linux", test))]
+const ENCLAVE_TRANSPORT_LOG_DIRECTIVE: &str = "base_proof_tee_nitro_enclave::transport=debug";
+
 /// Nitro TEE prover host binary.
 #[derive(Parser)]
 #[command(author, version)]
@@ -77,6 +81,17 @@ enum Command {
     /// Claim Nitro TEE jobs from prover-service using in-process local enclave instances.
     #[cfg(feature = "local")]
     Local(LocalArgs),
+}
+
+impl Command {
+    /// Returns additional tracing filter directives enabled by the selected subcommand.
+    const fn log_directives(&self) -> &'static [&'static str] {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Server(args) if args.log_enclave_transport => &[ENCLAVE_TRANSPORT_LOG_DIRECTIVE],
+            _ => &[],
+        }
+    }
 }
 
 /// Shared arguments for Nitro proving workers.
@@ -182,6 +197,10 @@ struct ServerArgs {
     /// Vsock CID(s) of the enclave(s), comma-separated for multi-enclave mode.
     #[arg(long, env = "VSOCK_CID", value_delimiter = ',')]
     vsock_cid: Vec<u32>,
+
+    /// Enable debug logging for Enclave link frames on the host.
+    #[arg(long, env = "LOG_ENCLAVE_TRANSPORT")]
+    log_enclave_transport: bool,
 }
 
 /// Arguments for claiming and generating Nitro proof jobs.
@@ -247,7 +266,8 @@ impl Cli {
 
         RuntimeManager::new().with_thread_stack_size(8 * 1024 * 1024).run_until_shutdown(
             |cancel| async move {
-                LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
+                let directives = command.log_directives();
+                LogConfig::from(logging).init_with_trace_args(&traces, directives)?;
                 #[cfg(not(any(target_os = "linux", feature = "local")))]
                 let _ = cancel;
 
@@ -450,7 +470,48 @@ enum WorkerTransportMode {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+    };
+
+    use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
+
     use super::*;
+
+    #[derive(Debug, Clone, Default)]
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_with_directives(directives: &[&str]) -> String {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(Arc::clone(&output));
+        let mut filter = EnvFilter::new("info");
+        for directive in directives {
+            filter = filter.add_directive(directive.parse().expect("valid directive"));
+        }
+        let subscriber = tracing_subscriber::registry().with(filter).with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            tracing::debug!(target: "base_proof_tee_nitro_enclave::transport", "frame write start");
+            tracing::debug!(target: "base_proof_tee_nitro_host", "unrelated host debug");
+        });
+        String::from_utf8(output.lock().unwrap().clone()).unwrap()
+    }
 
     fn runtime_args(extra: &[&str]) -> Vec<String> {
         [
@@ -470,6 +531,45 @@ mod tests {
         .chain(extra.iter().copied())
         .map(str::to_owned)
         .collect()
+    }
+
+    #[test]
+    fn enclave_transport_directive_enables_transport_debug_logs() {
+        let default_logs = capture_with_directives(&[]);
+        assert!(!default_logs.contains("frame write start"), "{default_logs}");
+        assert!(!default_logs.contains("unrelated host debug"), "{default_logs}");
+
+        let enabled_logs = capture_with_directives(&[ENCLAVE_TRANSPORT_LOG_DIRECTIVE]);
+        assert!(enabled_logs.contains("frame write start"), "{enabled_logs}");
+        assert!(!enabled_logs.contains("unrelated host debug"), "{enabled_logs}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enclave_transport_logging_is_opt_in() {
+        use clap::CommandFactory;
+
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["nitro-host", "server", "--prover-service-endpoint", "http://localhost:8080"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(runtime_args(extra).into_iter().skip(1)),
+            )
+            .unwrap()
+        };
+        let default = parse(&[]);
+        let enabled = parse(&["--log-enclave-transport"]);
+        assert!(default.command.log_directives().is_empty());
+        assert_eq!(enabled.command.log_directives(), &[ENCLAVE_TRANSPORT_LOG_DIRECTIVE]);
+
+        let server_cmd = Cli::command();
+        let server_sub = server_cmd.find_subcommand("server").expect("server subcommand");
+        let flag = server_sub
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("log-enclave-transport"))
+            .expect("log-enclave-transport arg");
+        assert_eq!(flag.get_env(), Some(std::ffi::OsStr::new("LOG_ENCLAVE_TRANSPORT")));
     }
 
     #[test]
