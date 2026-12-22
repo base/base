@@ -6276,7 +6276,7 @@ mod tests {
             reason: base_execution_lookahead::LookaheadDropReason::Interrupted,
             evm_duration: Duration::from_millis(20),
         };
-        let output_drop = drop_entry.clone();
+        let output_drop = drop_entry;
         let shared_drops = Arc::new(Mutex::new(vec![drop_entry]));
         let epoch = runtime.decide_path().epoch;
         let worker = runtime
