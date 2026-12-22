@@ -24,7 +24,7 @@ use base_execution_lookahead::{
     LookaheadPolicy, LookaheadProgress, LookaheadStopHandle, LookaheadStopToken,
     LookaheadTruncationCause, LookaheadTxMeta, LookaheadWorkerFailure, LookaheadWorkerHandle,
 };
-use base_execution_txpool::{BasePooledTx, DormancyBuild};
+use base_execution_txpool::{BasePooledTx, DormancyBuild, ValidityClock};
 use crossbeam_channel::TryRecvError;
 use reth_evm::execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx};
 use reth_payload_util::PayloadTransactions;
@@ -37,7 +37,7 @@ use tracing::{debug, warn};
 
 use crate::{
     LookaheadCandidates, LookaheadFollowerDivergence, LookaheadFollowerStats,
-    LookaheadFollowerStop, ParkablePayloadTransactions, ValidityClock,
+    LookaheadFollowerStop, ParkablePayloadTransactions,
 };
 
 /// Upper bound used when waiting for a scout summary in observe mode with a zero deadline.
