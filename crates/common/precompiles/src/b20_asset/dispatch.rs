@@ -17,7 +17,7 @@ use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx}
 
 use crate::{
     AssetAccounting, AssetCall, AssetVersion, AssetVersions, B20AssetStorage, B20AssetToken,
-    B20PolicyType, B20TokenRole,
+    B20PolicyType, B20TokenRole, CalldataGas,
     IB20::{self, IB20Calls as C},
     IB20Asset::{self, IB20AssetCalls as SC},
     NoopPrecompileCallObserver, PermitArgs, PolicyAccounting, PrecompileAuxiliaryMetrics,
@@ -50,11 +50,16 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
             observer.clone(),
             PrecompileMetricLabels::b20_asset_call(calldata),
         );
+        // Charge the per-call base cost before any other work, so from Everest every call that
+        // reaches the recorder pays it, including calls that revert on attached value.
+        if let Err(error) = recorder.deduct_call_base_gas(ctx, upgrade) {
+            return recorder.record_base_error_result(ctx, error);
+        }
         if !ctx.call_value().is_zero() {
             return recorder
                 .record_base_error_result(ctx, BasePrecompileError::revert(IB20::NonPayable {}));
         }
-        if let Err(error) = recorder.deduct_calldata_gas(ctx, calldata) {
+        if let Err(error) = CalldataGas::deduct(ctx, calldata) {
             return recorder.record_base_error_result(ctx, error);
         }
         // Gate by hardfork: resolve the active version once. `None` is unreachable in practice —
@@ -474,6 +479,8 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
     where
         O: PrecompileCallObserver,
     {
+        CalldataGas::deduct_internal_calls(ctx, &announce.internal_calls)?;
+
         let count = announce.internal_calls.len();
         let bytes: usize = announce.internal_calls.iter().map(|call| call.len()).sum();
         observer.record_internal_calls(
@@ -487,13 +494,10 @@ impl<S: AssetAccounting, A: PolicyAccounting> B20AssetToken<S, A> {
         let DecodedAnnounce { id, description, uri, internal_calls } = announce;
         logic.begin_announce(self, caller, id.clone(), description, uri, privileged)?;
 
-        // Each internal call is dispatched via `route`, a direct Rust function call. Unlike the
-        // base-std Solidity reference which routes each `internalCalls` entry through a DELEGATECALL
-        // (~100 gas opcode overhead + memory expansion), the native precompile replaces the entire
-        // EVM execution path so per-opcode call overhead does not apply. The cheaper batched cost is
-        // intentional: the native precompile pays for the storage work of each sub-call (the same
-        // SLOAD/SSTORE operations as the Solidity reference) but not for EVM call-frame overhead
-        // that exists only in the interpreter.
+        // Each internal call is dispatched via `route`, a direct Rust function call, so it pays no
+        // EVM call-frame overhead: the base-std Solidity reference routes each entry through a
+        // DELEGATECALL, which the native precompile does not execute. It does decode the entry like
+        // a top-level call, which is why `CalldataGas::deduct_internal_calls` charges every entry above.
         for call_bytes in internal_calls {
             if call_bytes.len() < 4 {
                 return Err(BasePrecompileError::revert(IB20Asset::InternalCallMalformed {
@@ -548,9 +552,9 @@ impl<'a> DecodedAnnounce<'a> {
     ///   then get discarded.
     /// - `Some(Err(_))`: `valid_token` rejects the payload. V1 (Beryl) returns `None` here
     ///   instead: a cheap rejection would change consensus-frozen revert bytes, so it falls
-    ///   through to the same expensive owned diagnostic it always has. V2 (Cobalt, not live on
-    ///   any network) returns the bounded rejection directly, skipping that diagnostic's
-    ///   O(aliases · `tail_bytes`) cost (Cantina #16 follow-up).
+    ///   through to the same expensive owned diagnostic it always has. V2 and V3 return the
+    ///   bounded rejection directly, skipping that diagnostic's O(aliases · `tail_bytes`) cost
+    ///   (Cantina #16 follow-up).
     ///
     /// `valid_selector` future-proofs a fork that drops `announce`.
     fn decode_if_announce(
@@ -572,8 +576,7 @@ impl<'a> DecodedAnnounce<'a> {
                 // V1/Beryl: revert bytes are already consensus-frozen — keep falling through to
                 // the owned decoder's diagnostic, however expensive, unchanged.
                 AssetVersion::V1 => None,
-                // V2/Cobalt and V3/Denim: not scheduled on any network yet, so this can
-                // short-circuit cheaply without touching any live consensus bytes.
+                // V2 and V3 use the bounded diagnostic established for those versions.
                 AssetVersion::V2 | AssetVersion::V3 => {
                     Some(Err(BasePrecompileError::AbiDecodeFailed {
                         selector,
@@ -625,10 +628,11 @@ mod tests {
 
     use crate::{
         ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, AssetAccounting,
-        AssetV1, AssetVersion, B20AssetStorage, B20AssetToken, B20TokenRole, FakePolicyAccounting,
-        IB20, IB20Asset, InMemoryTokenAccounting, NoopPrecompileCallObserver, PolicyVersion,
-        PrecompileCallMetric, PrecompileCallObserver, PrecompileCallOutcome, PrecompileCallStatus,
-        PrecompileErrorKind, Token, TokenAccounting,
+        AssetV1, AssetVersion, B20AssetStorage, B20AssetToken, B20TokenRole, CALLDATA_WORD_GAS,
+        FakePolicyAccounting, IB20, IB20Asset, InMemoryTokenAccounting, NoopPrecompileCallObserver,
+        PRECOMPILE_CALL_BASE_GAS, PolicyVersion, PrecompileCallMetric, PrecompileCallObserver,
+        PrecompileCallOutcome, PrecompileCallStatus, PrecompileErrorKind, Token, TokenAccounting,
+        UpgradeGatedStorageFeatures,
     };
 
     type TestAssetToken = B20AssetToken<InMemoryTokenAccounting, FakePolicyAccounting>;
@@ -1297,5 +1301,136 @@ mod tests {
             uri: String::new(),
         });
         assert_eq!("precompile-b20-asset-announce", call.as_label());
+    }
+
+    /// Calldata gas the dispatcher charges for `bytes`.
+    fn calldata_gas(bytes: &[u8]) -> u64 {
+        (bytes.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS
+    }
+
+    /// An `extraMetadata` read whose key is `key_len` bytes long.
+    fn extra_metadata_calldata(key_len: usize) -> Vec<u8> {
+        IB20Asset::extraMetadataCall { key: "k".repeat(key_len) }.abi_encode()
+    }
+
+    /// Dispatches `calldata` as an operator at `upgrade` and returns the gas it was charged.
+    fn announce_gas(upgrade: BaseUpgrade, calldata: &[u8]) -> u64 {
+        let mut token = make_token();
+        token.accounting_mut().roles.insert((AssetV1::OPERATOR_ROLE, ALICE), true);
+        let mut storage = HashMapStorageProvider::new_with_storage_features(
+            1,
+            UpgradeGatedStorageFeatures::from_upgrade(upgrade),
+        );
+        activate_b20_asset(&mut storage);
+        storage.set_caller(ALICE);
+        let before = storage.gas_deducted();
+        let output = StorageCtx::enter(&mut storage, |ctx| token.dispatch(ctx, calldata, upgrade))
+            .expect("dispatch should not fatally error");
+        assert!(output.is_success(), "announce must succeed at {upgrade:?}");
+        storage.gas_deducted() - before
+    }
+
+    /// Before Everest a shared payload is paid for once, however many entries reference it.
+    #[test]
+    fn announce_internal_call_gas_is_unchanged_before_everest() {
+        let references = 8;
+        let small = aliased_announce_calldata(references, &extra_metadata_calldata(1));
+        let large = aliased_announce_calldata(references, &extra_metadata_calldata(1_000));
+
+        for upgrade in [BaseUpgrade::Beryl, BaseUpgrade::Cobalt, BaseUpgrade::Denim] {
+            assert_eq!(
+                announce_gas(upgrade, &large) - announce_gas(upgrade, &small),
+                calldata_gas(&large) - calldata_gas(&small),
+                "{upgrade:?}"
+            );
+        }
+    }
+
+    /// From Everest every internal call pays calldata gas, so each reference to a shared payload
+    /// pays for that payload again. Only the outer call pays the per-call base cost.
+    #[test]
+    fn everest_announce_charges_calldata_gas_for_each_internal_call() {
+        let references = 8;
+        let internal_call = extra_metadata_calldata(1_000);
+        let calldata = aliased_announce_calldata(references, &internal_call);
+
+        assert_eq!(
+            announce_gas(BaseUpgrade::Everest, &calldata)
+                - announce_gas(BaseUpgrade::Denim, &calldata),
+            PRECOMPILE_CALL_BASE_GAS + references as u64 * calldata_gas(&internal_call),
+        );
+    }
+
+    /// Aliasing saves only the outer calldata it leaves out: both encodings pay for every call.
+    #[test]
+    fn everest_announce_aliasing_earns_no_discount() {
+        let references = 8;
+        let internal_call = extra_metadata_calldata(1_000);
+        let aliased = aliased_announce_calldata(references, &internal_call);
+        let separate = IB20Asset::announceCall {
+            internalCalls: alloc::vec![Bytes::from(internal_call); references],
+            id: String::from("aliased-id"),
+            description: String::from("desc"),
+            uri: String::new(),
+        }
+        .abi_encode();
+
+        assert_eq!(
+            announce_gas(BaseUpgrade::Everest, &separate)
+                - announce_gas(BaseUpgrade::Everest, &aliased),
+            calldata_gas(&separate) - calldata_gas(&aliased),
+        );
+    }
+
+    /// Everest adds the fixed per-call base cost on top of calldata gas; earlier forks do not.
+    #[test]
+    fn dispatch_charges_call_base_gas_from_everest() {
+        let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
+        let gas_charged_at = |upgrade| {
+            let mut storage = storage_with_caller(ALICE);
+            let before = storage.gas_deducted();
+            let output = StorageCtx::enter(&mut storage, |ctx| {
+                make_token().dispatch_with_observer(
+                    ctx,
+                    &calldata,
+                    upgrade,
+                    NoopPrecompileCallObserver,
+                )
+            })
+            .expect("dispatch should not fatally error");
+            assert!(output.is_success());
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(
+            gas_charged_at(BaseUpgrade::Everest) - gas_charged_at(BaseUpgrade::Denim),
+            PRECOMPILE_CALL_BASE_GAS
+        );
+    }
+
+    /// From Everest the per-call base cost is charged before the value check, so a call that
+    /// reverts `NonPayable` still pays it; earlier forks charge nothing.
+    #[test]
+    fn nonpayable_revert_charges_call_base_gas_from_everest() {
+        let calldata = IB20::balanceOfCall { account: ALICE }.abi_encode();
+        let gas_charged_at = |upgrade| {
+            let mut storage = storage_with_caller(ALICE);
+            storage.set_call_value(U256::from(1u64));
+            let before = storage.gas_deducted();
+            let out = StorageCtx::enter(&mut storage, |ctx| {
+                make_token().dispatch_with_observer(
+                    ctx,
+                    &calldata,
+                    upgrade,
+                    NoopPrecompileCallObserver,
+                )
+            })
+            .expect("dispatch must not fatally error");
+            assert_eq!(out.bytes, Bytes::from(IB20::NonPayable {}.abi_encode()));
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
     }
 }

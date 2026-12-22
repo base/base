@@ -36,6 +36,9 @@ impl CliMetrics {
     /// The interval to send FINDNODE requests through discv5.
     pub const P2P_DISCOVERY_INTERVAL: &'static str = "base_node_discovery_interval";
 
+    /// Whether Discv5 node discovery is disabled.
+    pub const P2P_NO_DISCOVERY: &'static str = "base_node_no_discovery";
+
     /// The IP to advertise via P2P.
     pub const P2P_ADVERTISE_IP: &'static str = "base_node_advertise_ip";
 
@@ -96,6 +99,7 @@ impl CliMetrics {
                 (Self::P2P_PEER_REDIALING, p2p.peer_redial.unwrap_or(0).to_string()),
                 (Self::P2P_FLOOD_PUBLISH, p2p.gossip_flood_publish.to_string()),
                 (Self::P2P_DISCOVERY_INTERVAL, p2p.discovery_interval.to_string()),
+                (Self::P2P_NO_DISCOVERY, p2p.no_discovery.to_string()),
                 (Self::P2P_ADVERTISE_IP, p2p.advertised_ip().to_string()),
                 (
                     Self::P2P_ADVERTISE_TCP_PORT,

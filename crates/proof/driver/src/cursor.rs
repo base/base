@@ -49,15 +49,16 @@ impl PipelineCursor {
 
     /// Returns the current L2 tip cursor containing safe head information.
     ///
+    /// This is the tip recorded for the current origin. A pipeline reset can move the origin
+    /// back below origins that are still cached, so the highest cached origin is not the tip.
+    ///
     /// # Panics
     /// This method panics if called before the cursor is properly initialized with at
     /// least one L1/L2 mapping.
     pub fn tip(&self) -> &TipCursor {
-        if let Some((_, l2_tip)) = self.tips.last_key_value() {
-            l2_tip
-        } else {
+        self.tips.get(&self.origin.number).unwrap_or_else(|| {
             unreachable!("cursor must be initialized with one block before advancing")
-        }
+        })
     }
 
     /// Advances the cursor to a new L1 origin and corresponding L2 tip.
@@ -119,5 +120,21 @@ mod tests {
             cursor.tips.keys().copied().collect::<Vec<_>>(),
             (last_l1 + 1 - capacity as u64..=last_l1).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn tip_follows_origin_after_reset_to_lower_origin() {
+        let mut cursor = PipelineCursor::new(50, l1_block(100));
+        cursor.advance(l1_block(100), tip(0));
+        cursor.advance(l1_block(120), tip(10));
+
+        cursor.advance(l1_block(110), tip(11));
+        assert_eq!(cursor.l2_safe_head().block_info.number, 11);
+
+        cursor.advance(l1_block(110), tip(12));
+        assert_eq!(cursor.l2_safe_head().block_info.number, 12);
+
+        cursor.advance(l1_block(120), tip(13));
+        assert_eq!(cursor.l2_safe_head().block_info.number, 13);
     }
 }

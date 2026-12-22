@@ -1,11 +1,12 @@
 //! Low-cardinality metadata for observing native precompile calls.
 
-use alloc::{borrow::Cow, string::ToString};
+use alloc::borrow::Cow;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 
 use alloy_primitives::Bytes;
 use alloy_sol_types::{SolCall, SolError};
+use base_common_genesis::{BaseFeature, BaseUpgrade};
 use base_precompile_storage::{
     BasePrecompileError, PrecompileError, PrecompileOutput, PrecompileResult, Result, StorageCtx,
 };
@@ -509,10 +510,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Asset::IB20AssetCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }
@@ -532,10 +533,10 @@ impl PrecompileMetricLabels {
             return Self::unknown();
         };
         if let Some(method) = IB20Stablecoin::IB20StablecoinCalls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         if let Some(method) = IB20::IB20Calls::name_by_selector(selector) {
-            return Cow::Owned(method.to_string());
+            return Cow::Borrowed(method);
         }
         Self::unknown()
     }
@@ -576,12 +577,15 @@ impl PrecompileCallTimer {
     }
 }
 
-/// Per-word calldata ingestion cost charged by native precompile dispatchers.
+/// Fixed cost charged at the start of every call into a Base native precompile that dispatches
+/// through [`PrecompileCallRecorder`] once [`BaseFeature::PrecompileCallBaseGas`] is active.
 ///
-/// Emulates the cost a Solidity predeploy would incur reading its calldata:
-/// `G_copy` (3 gas/word) + `G_memory` (3 gas/word) = 6 gas/word.
+/// Covers the per-call host work (precompile lookup, storage-provider setup, call recording)
+/// that the selector-specific charges do not, so native precompile calls, including empty or
+/// unknown-selector calls, cost the node about as much CPU per unit of gas as equivalent EVM
+/// contracts.
 /// Part of the receipts/gas-used commitment: must be identical across all Base execution clients.
-pub const CALLDATA_WORD_GAS: u64 = 6;
+pub const PRECOMPILE_CALL_BASE_GAS: u64 = 400;
 
 /// Per-call recorder for native precompile observations.
 #[derive(Debug)]
@@ -613,14 +617,19 @@ where
         &self.call
     }
 
-    /// Computes the calldata gas cost for the given calldata slice.
-    pub const fn calldata_gas_cost(calldata: &[u8]) -> u64 {
-        (calldata.len() as u64).div_ceil(32).saturating_mul(CALLDATA_WORD_GAS)
+    /// Returns the fixed per-call base cost charged at `upgrade`: zero before
+    /// [`BaseFeature::PrecompileCallBaseGas`] activates.
+    pub const fn call_base_gas(upgrade: BaseUpgrade) -> u64 {
+        if upgrade.is_feature_enabled(BaseFeature::PrecompileCallBaseGas) {
+            PRECOMPILE_CALL_BASE_GAS
+        } else {
+            0
+        }
     }
 
-    /// Deducts the common calldata gas charged by native precompile dispatch.
-    pub fn deduct_calldata_gas(&self, ctx: StorageCtx<'_>, calldata: &[u8]) -> Result<()> {
-        ctx.deduct_gas(Self::calldata_gas_cost(calldata))
+    /// Deducts the fixed per-call base cost active at `upgrade`.
+    pub fn deduct_call_base_gas(&self, ctx: StorageCtx<'_>, upgrade: BaseUpgrade) -> Result<()> {
+        ctx.deduct_gas(Self::call_base_gas(upgrade))
     }
 
     /// Records a Base precompile error before it is converted to a [`PrecompileResult`].
@@ -688,8 +697,7 @@ mod tests {
     #[cfg(not(feature = "metrics"))]
     use crate::PrecompileCallTimer;
     use crate::{
-        CALLDATA_WORD_GAS, IActivationRegistry, IB20, IB20Asset, IB20Factory, IPolicyRegistry,
-        NoopPrecompileCallObserver, PrecompileCallRecorder, PrecompileCallStatus,
+        IActivationRegistry, IB20, IB20Asset, IB20Factory, IPolicyRegistry, PrecompileCallStatus,
         PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
     };
 
@@ -782,17 +790,6 @@ mod tests {
         assert_eq!(PrecompileCallStatus::from_result(&success), PrecompileCallStatus::Success);
         assert_eq!(PrecompileCallStatus::from_result(&revert), PrecompileCallStatus::Revert);
         assert_eq!(PrecompileCallStatus::from_result(&fatal), PrecompileCallStatus::Fatal);
-    }
-
-    #[test]
-    fn deduct_calldata_cost_gas_formula() {
-        type Recorder = PrecompileCallRecorder<NoopPrecompileCallObserver>;
-
-        // 32 bytes = 1 word => CALLDATA_WORD_GAS
-        assert_eq!(Recorder::calldata_gas_cost(&[0u8; 32]), CALLDATA_WORD_GAS);
-
-        // 36 bytes (4-byte selector + 32-byte arg) = ceil(36/32) = 2 words => 2 * CALLDATA_WORD_GAS
-        assert_eq!(Recorder::calldata_gas_cost(&[0u8; 36]), 2 * CALLDATA_WORD_GAS);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Sender authorization for off-chain validity predicates.
 
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, B256, Signature, U256};
 use alloy_sol_types::{SolStruct, eip712_domain};
 use reth_transaction_pool::PoolTransaction;
 
@@ -55,19 +55,43 @@ impl ValidityAuthorization {
         if mode != ValiditySignatureMode::Off
             && let Some(signature) = &sidecar.validity_signature
         {
-            let chain_id = tx.chain_id().ok_or(ValidityAuthorizationError::MissingChainId)?;
-            if signature.normalize_s().is_some() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
-            let digest = Self::signing_hash(chain_id, *tx.hash(), &sidecar.validity);
-            let signer = signature
-                .recover_address_from_prehash(&digest)
-                .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
-            if signer != tx.sender() {
-                return Err(ValidityAuthorizationError::InvalidSignature);
-            }
+            Self::verify_signature(
+                tx.sender(),
+                tx.chain_id(),
+                *tx.hash(),
+                &sidecar.validity,
+                signature,
+            )?;
         }
         Ok(sidecar)
+    }
+
+    /// Verifies a sender signature over a validity sidecar's predicates.
+    ///
+    /// Rejects empty predicate sets, missing signing domains, non-canonical
+    /// signatures, and signatures recovered from any other sender.
+    pub fn verify_signature(
+        sender: Address,
+        chain_id: Option<u64>,
+        transaction_hash: B256,
+        predicates: &[ValidityPredicate],
+        signature: &Signature,
+    ) -> Result<(), ValidityAuthorizationError> {
+        if predicates.is_empty() {
+            return Err(ValidityAuthorizationError::UnexpectedSignature);
+        }
+        let chain_id = chain_id.ok_or(ValidityAuthorizationError::MissingChainId)?;
+        if signature.normalize_s().is_some() {
+            return Err(ValidityAuthorizationError::InvalidSignature);
+        }
+        let digest = Self::signing_hash(chain_id, transaction_hash, predicates);
+        let signer = signature
+            .recover_address_from_prehash(&digest)
+            .map_err(|_| ValidityAuthorizationError::InvalidSignature)?;
+        if signer != sender {
+            return Err(ValidityAuthorizationError::InvalidSignature);
+        }
+        Ok(())
     }
 
     /// Returns the EIP-712 digest a sender must sign to authorize these predicates.
@@ -540,6 +564,21 @@ mod tests {
             )
             .map(|_| ()),
             Err(ValidityAuthorizationError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn verify_signature_rejects_signature_without_predicates() {
+        let signature = Signature::new(U256::from(1), U256::from(1), false);
+        assert_eq!(
+            ValidityAuthorization::verify_signature(
+                Address::ZERO,
+                Some(8453),
+                B256::ZERO,
+                &[],
+                &signature,
+            ),
+            Err(ValidityAuthorizationError::UnexpectedSignature)
         );
     }
 

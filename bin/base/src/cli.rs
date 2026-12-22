@@ -68,7 +68,7 @@ impl BaseCli {
         {
             let _guard = tracing_runtime.as_ref().map(tokio::runtime::Runtime::enter);
             LogConfig::from(self.logging)
-                .init_with_trace_args(&self.traces, &[])
+                .init_with_trace_args(&self.traces, &["libp2p_gossipsub=error"])
                 .wrap_err("failed to initialize tracing")?;
         }
 

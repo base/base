@@ -9,8 +9,12 @@ One game's effort to get a proof accepted onchain, from the first prover request
 _Avoid_: Proof session, pending proof
 
 **Prover session**:
-One proving job on the prover service, identified by its `session_id`. A dispute attempt starts a new prover session each time it reproves or falls back.
+One proving job on the prover service, identified by its `session_id`. The challenger derives the `session_id` from the game, the disputed checkpoint index, the proof source, and the requester address the request carries (the SNARK `prover_address` or the TEE `proposer`), because the prover service refuses a reused `session_id` whose request names a different requester. A key rotation therefore starts new prover sessions. A dispute attempt starts a new prover session each time it reproves or falls back.
 _Avoid_: Proof session, job
+
+**Session reset**:
+Recovering a prover session that the prover service refuses to retry: checking its status, deleting it if it is still failed and was not cancelled, and resubmitting the same request once, so its deterministic `session_id` can be proved again after a prover outage. A session another challenger already requeued or finished is replayed instead of deleted, and a cancelled session is left cancelled and not resubmitted. A dispute attempt resets each prover session at most once.
+_Avoid_: Retry
 
 **Proof source**:
 The kind of proof a dispute attempt is currently getting: a TEE attestation or a ZK proof.

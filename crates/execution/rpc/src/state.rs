@@ -213,7 +213,7 @@ mod tests {
     }
 
     mod state_provider {
-        //! `state_provider` end to end, over reth's `MockEthProvider` and an MDBX proofs store.
+        //! `state_provider` end to end, over reth's `MockEthProvider` and a `RocksDB` proofs store.
 
         use std::sync::Arc;
 
@@ -224,7 +224,7 @@ mod tests {
         use base_common_rpc_types::BaseRpcTypes;
         use base_execution_chainspec::BaseChainSpec;
         use base_execution_evm::BaseEvmConfig;
-        use base_execution_trie::{BlockStateDiff, MdbxProofsStorage};
+        use base_execution_trie::{BlockStateDiff, RocksdbProofsStorage};
         use base_execution_txpool::BasePooledTransaction;
         use reth_network_api::noop::NoopNetwork;
         use reth_primitives_traits::Account;
@@ -289,8 +289,8 @@ mod tests {
         fn proofs_store(
             dir: &TempDir,
             hashes: [B256; 4],
-        ) -> BaseProofsStorage<Arc<MdbxProofsStorage>> {
-            let store = MdbxProofsStorage::new(dir.path()).unwrap();
+        ) -> BaseProofsStorage<Arc<RocksdbProofsStorage>> {
+            let store = RocksdbProofsStorage::new(dir.path()).unwrap();
             store.set_earliest_block_number(0, hashes[0]).unwrap();
             let mut parent = hashes[0];
             for (number, hash) in hashes.into_iter().enumerate().skip(1) {

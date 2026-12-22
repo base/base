@@ -230,15 +230,128 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::B256;
+    use std::time::Duration;
+
+    use alloy_primitives::{B256, Bloom, U256};
     use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV3};
     use alloy_signer::SignerSync;
     use alloy_signer_local::PrivateKeySigner;
     use arbitrary::Arbitrary;
+    use base_common_genesis::RollupConfig;
     use base_common_rpc_types_engine::BaseExecutionPayload;
+    use base_consensus_disc::{Discv5Handler, HandlerRequest};
+    use base_consensus_gossip::GossipDriverBuilder;
+    use base_consensus_sources::BlockSignerHandler;
+    use discv5::Enr;
+    use enr::CombinedKey;
+    use futures::poll;
+    use libp2p::identity::Keypair;
     use rand::Rng;
+    use tokio::{sync::oneshot, time};
 
     use super::*;
+    use crate::{NetworkDiscovery, QueuedNetworkEngineClient};
+
+    fn network_fixture(
+        first_tick: time::Instant,
+    ) -> (NetworkHandler, mpsc::Sender<Enr>, mpsc::Receiver<HandlerRequest>) {
+        // Build the swarm without starting it; discovery is an in-process channel.
+        let signer = PrivateKeySigner::random();
+        let (gossip, unsafe_block_signer_sender) = GossipDriverBuilder::new(
+            RollupConfig::default(),
+            signer.address(),
+            "/ip4/127.0.0.1/tcp/0".parse().unwrap(),
+            Keypair::generate_secp256k1(),
+        )
+        .build()
+        .unwrap();
+        let (discovery_tx, discovery_rx) = mpsc::channel(1);
+        let (enr_tx, enr_receiver) = mpsc::channel(1);
+        let maintenance_timer = || time::interval_at(first_tick, Duration::from_secs(60));
+        let transport = NetworkHandler {
+            gossip,
+            discovery: Some(NetworkDiscovery {
+                handler: Discv5Handler::new(8453, discovery_tx),
+                enr_receiver,
+            }),
+            unsafe_block_signer_sender,
+            peer_score_inspector: maintenance_timer(),
+            gater_pruner: maintenance_timer(),
+            pending_dial_pruner: maintenance_timer(),
+            trusted_peer_redialer: maintenance_timer(),
+            signer: Some(BlockSignerHandler::Local(signer)),
+        };
+        (transport, enr_tx, discovery_rx)
+    }
+
+    #[tokio::test]
+    async fn yields_between_a_discovery_record_and_discovery_shutdown() {
+        let (mut transport, enr_tx, _discovery_rx) =
+            network_fixture(time::Instant::now() + Duration::from_secs(60));
+        // This record has no TCP address, so handling it cannot start a dial.
+        let enr = Enr::builder().build(&CombinedKey::generate_secp256k1()).unwrap();
+        enr_tx.try_send(enr).unwrap();
+        drop(enr_tx);
+
+        let mut receive = transport.next_unsafe_block();
+        assert!(poll!(receive.as_mut()).is_pending(), "one discovery record should yield");
+        assert!(receive.await.is_none(), "a closed discovery channel should end the receive");
+    }
+
+    #[tokio::test]
+    async fn serves_publish_and_peer_stats_alongside_network_maintenance() {
+        let (transport, _enr_tx, mut discovery_rx) = network_fixture(time::Instant::now());
+        let (engine_actor_request_tx, _engine_rx) = mpsc::channel(1);
+        let cancellation = CancellationToken::new();
+        let (inbound, actor) = NetworkActor::with_transport(
+            QueuedNetworkEngineClient { engine_actor_request_tx },
+            cancellation.clone(),
+            transport,
+        );
+        inbound
+            .gossip_payload_tx
+            .try_send(BaseExecutionPayloadEnvelope {
+                execution_payload: BaseExecutionPayload::V1(ExecutionPayloadV1 {
+                    parent_hash: B256::ZERO,
+                    fee_recipient: Address::ZERO,
+                    state_root: B256::ZERO,
+                    receipts_root: B256::ZERO,
+                    logs_bloom: Bloom::ZERO,
+                    prev_randao: B256::ZERO,
+                    block_number: 1,
+                    gas_limit: 30_000_000,
+                    gas_used: 0,
+                    timestamp: 1,
+                    extra_data: Default::default(),
+                    base_fee_per_gas: U256::ZERO,
+                    block_hash: B256::ZERO,
+                    transactions: vec![],
+                }),
+                parent_beacon_block_root: None,
+            })
+            .unwrap();
+        let (reply, stats) = oneshot::channel();
+        inbound.p2p_rpc.try_send(P2pRpcRequest::PeerStats(reply)).unwrap();
+
+        let task = tokio::spawn(actor.start(()));
+        let result = time::timeout(Duration::from_secs(2), async {
+            let Some(HandlerRequest::TableSize(reply)) = discovery_rx.recv().await else {
+                panic!("expected a discovery table size request");
+            };
+            reply.send(0).unwrap();
+            assert_eq!(stats.await.unwrap().connected, 0);
+            // Reserving the entire queue requires the actor to have dequeued the payload.
+            let _permits = inbound
+                .gossip_payload_tx
+                .reserve_many(inbound.gossip_payload_tx.max_capacity())
+                .await
+                .unwrap();
+        })
+        .await;
+        cancellation.cancel();
+        time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        result.expect("the actor should service publishing and peer stats");
+    }
 
     #[test]
     fn test_payload_signature_roundtrip_v1() {

@@ -9,6 +9,7 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use alloy_eips::eip1898::BlockWithParent;
+use reth_provider::{BlockHashReader, ProviderResult};
 use reth_trie::LazyTrieData;
 use tokio::sync::Notify;
 use tracing::debug;
@@ -28,6 +29,21 @@ pub struct CachedBlockTrieData {
     pub block_with_parent: BlockWithParent,
     /// The lazy trie data (hashed state + trie updates).
     pub trie_data: LazyTrieData,
+}
+
+/// Select cached trie data only if it matches the provider's canonical block at lookup time.
+pub(super) fn canonical_cached_data(
+    cached: Option<CachedBlockTrieData>,
+    block_number: u64,
+    should_verify: bool,
+    provider: &impl BlockHashReader,
+) -> ProviderResult<Option<CachedBlockTrieData>> {
+    let Some(cached) = cached else { return Ok(None) };
+    let block = cached.block_with_parent.block;
+    if should_verify || block.number != block_number {
+        return Ok(None);
+    }
+    Ok((provider.block_hash(block_number)? == Some(block.hash)).then_some(cached))
 }
 
 /// The state of the sync target, describing what the sync loop should do next.
@@ -279,6 +295,51 @@ mod tests {
                 Arc::new(TrieUpdatesSorted::default()),
             )),
         }
+    }
+
+    struct CanonicalHash(ProviderResult<Option<B256>>);
+
+    impl BlockHashReader for CanonicalHash {
+        fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+            assert_eq!(number, 42);
+            self.0.clone()
+        }
+
+        fn canonical_hashes_range(&self, _: u64, _: u64) -> ProviderResult<Vec<B256>> {
+            unreachable!("expected a single-block lookup")
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(Some(b256(42)), true)]
+    #[case(Some(b256(43)), false)]
+    #[case(None, false)]
+    fn cached_data_requires_canonical_identity(
+        #[case] canonical_hash: Option<B256>,
+        #[case] reuse: bool,
+    ) {
+        let provider = CanonicalHash(Ok(canonical_hash));
+        let cached = canonical_cached_data(Some(dummy_cached_data(42)), 42, false, &provider)
+            .expect("canonical lookup succeeded");
+        assert_eq!(cached.is_some(), reuse);
+    }
+
+    #[test]
+    fn canonical_lookup_error_prevents_cache_reuse() {
+        let provider = CanonicalHash(Err(reth_provider::ProviderError::BestBlockNotFound));
+        assert!(canonical_cached_data(Some(dummy_cached_data(42)), 42, false, &provider).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(None, false)]
+    #[case(Some(dummy_cached_data(42)), true)]
+    #[case(Some(dummy_cached_data(41)), false)]
+    fn execution_only_paths_skip_canonical_lookup(
+        #[case] cached: Option<CachedBlockTrieData>,
+        #[case] should_verify: bool,
+    ) {
+        let provider = CanonicalHash(Err(reth_provider::ProviderError::BestBlockNotFound));
+        assert!(canonical_cached_data(cached, 42, should_verify, &provider).unwrap().is_none());
     }
 
     // ---- SyncTargetState::apply_next tests ----

@@ -396,7 +396,7 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
         rollup_config: Arc::clone(&rollup_config),
         seal_offset: DEFAULT_SEAL_OFFSET,
         schedule_delay: Duration::ZERO,
-        unsafe_payload_gossip_client: QueuedUnsafePayloadGossipClient::new(gossip_tx),
+        unsafe_payload_gossip_client: Arc::new(QueuedUnsafePayloadGossipClient::new(gossip_tx)),
         sealer: None,
         pending_stop: None,
         // Without hints the sequencer seals on its deadline, as it did before early broadcast.

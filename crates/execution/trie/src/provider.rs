@@ -46,12 +46,9 @@ pub struct BaseProofsStateProviderRef<'a, Storage: BaseProofsStore> {
     /// Max block number that can be used for state lookups.
     block_number: BlockNumber,
 
-    /// Lazily-acquired read-only transaction shared across all EVM state reads.
+    /// Lazily acquired read-only transaction shared by execution and witness generation.
     ///
-    /// Acquired once on the first [`basic_account`](AccountReader::basic_account) or
-    /// [`storage`](StateProvider::storage) call and reused for the lifetime of this provider,
-    /// so that all EVM state reads within a single execution context share one database snapshot
-    /// and avoid per-call transaction-acquisition contention.
+    /// The first read that needs it pins the proof storage snapshot for this provider's lifetime.
     lazy_tx: Mutex<Option<Storage::Tx<'a>>>,
 }
 
@@ -225,9 +222,17 @@ impl<'a, Storage: BaseProofsStore + Clone> StateProofProvider
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>> {
-        TrieWitness::overlay_witness(self.storage, self.block_number, input, target, mode)
-            .map_err(ProviderError::from)
-            .map(|hm| hm.into_values().collect())
+        let tx = self.ensure_tx()?;
+        TrieWitness::overlay_witness_with_tx(
+            self.storage,
+            &tx,
+            self.block_number,
+            input,
+            target,
+            mode,
+        )
+        .map_err(ProviderError::from)
+        .map(|hm| hm.into_values().collect())
     }
 
     fn multiproof_v2(
