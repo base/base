@@ -289,6 +289,7 @@ impl HarnessBuilder {
             derivation_actor_request_rx,
             pipeline,
             Arc::new(fake_safedb),
+            None,
             // The actor only needs the Sender half of this unsafe-head watch;
             // the harness never observes the channel, so the Receiver is
             // intentionally dropped here.

@@ -1,5 +1,5 @@
 use base_prover_service_protocol::{
-    PROOF_REQUEST_CANCELLED_MESSAGE, ProofResult as ProtocolProofResult, ZkBackend,
+    ClaimPriority, PROOF_REQUEST_CANCELLED_MESSAGE, ProofResult as ProtocolProofResult, ZkBackend,
 };
 use chrono::{TimeDelta, Utc};
 use sqlx::{FromRow, PgPool, Result, Row};
@@ -14,6 +14,14 @@ use crate::{
     ProofStatus, ProofType, RecordSessionOutcome, RetryOutcome, SessionStatus, SessionType,
     SubmitProofOutcome, TeeKind, WorkerSessionUpsert, ZkVmKind, canonical_session_id,
 };
+
+/// JSONB path to the proposer address inside a TEE `request_payload`.
+const TEE_REQUEST_PROPOSER_PATH: &[&str] = &["request", "payload", "proof", "proposer"];
+/// JSONB path to the L1 head block number inside a TEE `request_payload`.
+const TEE_REQUEST_L1_HEAD_NUMBER_PATH: &[&str] = &["request", "payload", "proof", "l1_head_number"];
+/// JSONB path to the signed L1 origin block number inside a TEE `result_payload`.
+const TEE_RESULT_L1_ORIGIN_NUMBER_PATH: &[&str] =
+    &["payload", "aggregate_proposal", "l1_origin_number"];
 
 /// Repository for proof request database operations
 #[derive(Clone, Debug)]
@@ -43,9 +51,9 @@ impl ProofRequestRepo {
             INSERT INTO proof_requests (
                 id, session_id, request_payload, api_proof_type, zk_vm, tee_kind, zk_backend,
                 start_block_number, number_of_blocks_to_prove, sequence_window, proof_type, status,
-                prover_address, l1_head
+                prover_address, l1_head, claim_priority
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             ON CONFLICT ((COALESCE(session_id, id::text))) DO NOTHING
             "#,
         )
@@ -63,6 +71,7 @@ impl ProofRequestRepo {
         .bind(ProofStatus::Created)
         .bind(&prepared.prover_address)
         .bind(&prepared.l1_head)
+        .bind(prepared.claim_priority)
         .execute(&mut *tx)
         .await?;
 
@@ -125,10 +134,25 @@ impl ProofRequestRepo {
         }
 
         match status {
-            ProofStatus::Created
-            | ProofStatus::Pending
-            | ProofStatus::Running
-            | ProofStatus::Succeeded => {
+            ProofStatus::Created | ProofStatus::Pending | ProofStatus::Running => {
+                // Promote, never demote: a replay that ranks ahead of the stored
+                // priority moves the request up the claim order, and one that
+                // ranks behind leaves it where it is.
+                sqlx::query(
+                    r#"
+                    UPDATE proof_requests
+                    SET claim_priority = $1
+                    WHERE id = $2 AND claim_priority > $1
+                    "#,
+                )
+                .bind(prepared.claim_priority)
+                .bind(existing_id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(CreateProofRequestOutcome::Replayed(existing_id))
+            }
+            ProofStatus::Succeeded => {
                 tx.rollback().await?;
                 Ok(CreateProofRequestOutcome::Replayed(existing_id))
             }
@@ -176,6 +200,7 @@ impl ProofRequestRepo {
                         zk_backend = $4,
                         job_status = 'PENDING',
                         retry_count = retry_count + 1,
+                        generation = nextval('proof_requests_generation_seq'),
                         error_message = NULL,
                         stark_receipt = NULL,
                         snark_receipt = NULL,
@@ -189,14 +214,16 @@ impl ProofRequestRepo {
                         lock_expires_at = NULL,
                         claimed_at = NULL,
                         last_heartbeat_at = NULL,
-                        attempt = 0
-                    WHERE id = $5
+                        attempt = 0,
+                        claim_priority = $5
+                    WHERE id = $6
                     "#,
                 )
                 .bind(ProofStatus::Created)
                 .bind(&prepared.request_payload)
                 .bind(&prepared.l1_head)
                 .bind(prepared.zk_backend.map(|backend| backend.as_str()))
+                .bind(prepared.claim_priority)
                 .bind(existing_id)
                 .execute(&mut *tx)
                 .await?;
@@ -286,10 +313,13 @@ impl ProofRequestRepo {
         Ok(CancelProofRequestOutcome::Cancelled(Box::new(job)))
     }
 
-    /// Delete a terminal proof request by public session id.
+    /// Delete a terminal proof request by public session id, optionally guarded by expected status
+    /// and row generation.
     pub async fn delete_proof_request_by_session_id(
         &self,
         session_id: &str,
+        expected_status: Option<ProofStatus>,
+        expected_generation: Option<u64>,
     ) -> Result<DeleteProofRequestOutcome> {
         let session_id = canonical_session_id(session_id)
             .map_err(|e| sqlx::Error::InvalidArgument(e.to_string()))?;
@@ -297,7 +327,7 @@ impl ProofRequestRepo {
 
         let row = sqlx::query(
             r#"
-            SELECT id, status
+            SELECT id, status, generation
             FROM proof_requests
             WHERE COALESCE(session_id, id::text) = $1
             FOR UPDATE
@@ -316,6 +346,17 @@ impl ProofRequestRepo {
         if !matches!(status, ProofStatus::Succeeded | ProofStatus::Failed) {
             tx.rollback().await?;
             return Ok(DeleteProofRequestOutcome::NotCompleted(status));
+        }
+        if expected_status.is_some_and(|expected| status != expected) {
+            tx.rollback().await?;
+            return Ok(DeleteProofRequestOutcome::Stale(status));
+        }
+        if let Some(expected) = expected_generation {
+            let actual_generation: i64 = row.get("generation");
+            if u64::try_from(actual_generation).ok() != Some(expected) {
+                tx.rollback().await?;
+                return Ok(DeleteProofRequestOutcome::Stale(status));
+            }
         }
 
         let id: Uuid = row.get("id");
@@ -339,13 +380,81 @@ impl ProofRequestRepo {
         let mut tx = self.pool.begin().await?;
         let ids = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM proof_requests \
-             WHERE tee_signer = $1 AND status = 'SUCCEEDED' FOR UPDATE",
+             WHERE tee_signer = $1 AND status = 'SUCCEEDED' ORDER BY id FOR UPDATE",
         )
         .bind(&tee_signer)
         .fetch_all(&mut *tx)
         .await?;
 
         if ids.is_empty() {
+            return Ok(0);
+        }
+
+        sqlx::query("DELETE FROM proof_request_outbox WHERE proof_request_id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        let deleted = sqlx::query("DELETE FROM proof_requests WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Delete completed, unclaimed queued, and expired-lock TEE proof requests for one proposer at
+    /// or above `min_l2_block_number` whose `l1_origin_number` is at or below `max_l1_origin_number`.
+    ///
+    /// Actively claimed jobs (`job_status = 'CLAIMED'` with an unexpired lock) are left untouched
+    /// so active workers never lose their backing row. Historical submitted proofs below
+    /// `min_l2_block_number` and proofs belonging to other proposers are preserved.
+    pub async fn delete_stale_tee_proof_requests(
+        &self,
+        proposer: &str,
+        min_l2_block_number: u64,
+        max_l1_origin_number: u64,
+    ) -> Result<u64> {
+        let min_l2_block_number = i64::try_from(min_l2_block_number).map_err(|_| {
+            sqlx::Error::InvalidArgument("min_l2_block_number exceeds i64::MAX".into())
+        })?;
+        let max_l1_origin_number = i64::try_from(max_l1_origin_number).map_err(|_| {
+            sqlx::Error::InvalidArgument("max_l1_origin_number exceeds i64::MAX".into())
+        })?;
+        let proposer = proposer.to_lowercase();
+        let mut tx = self.pool.begin().await?;
+        let ids = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id FROM proof_requests
+            WHERE job_status IN ('SUCCEEDED', 'PENDING', 'CLAIMED')
+              AND api_proof_type = 'tee'
+              AND start_block_number >= $1
+              AND (
+                  (job_status = 'SUCCEEDED' AND status = 'SUCCEEDED')
+                  OR (job_status = 'PENDING' AND status IN ('CREATED', 'PENDING'))
+                  OR (job_status = 'CLAIMED' AND lock_expires_at < NOW())
+              )
+              AND LOWER(request_payload #>> $4) = $3
+              AND COALESCE(
+                  (result_payload #>> $5)::NUMERIC,
+                  (request_payload #>> $6)::NUMERIC
+              ) <= ($2::BIGINT)
+            ORDER BY id
+            FOR UPDATE
+            "#,
+        )
+        .bind(min_l2_block_number)
+        .bind(max_l1_origin_number)
+        .bind(&proposer)
+        .bind(TEE_REQUEST_PROPOSER_PATH)
+        .bind(TEE_RESULT_L1_ORIGIN_NUMBER_PATH)
+        .bind(TEE_REQUEST_L1_HEAD_NUMBER_PATH)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if ids.is_empty() {
+            tx.rollback().await?;
             return Ok(0);
         }
 
@@ -377,7 +486,7 @@ impl ProofRequestRepo {
                 submitted_by_worker_id, submitted_lock_id,
                 status, error_message,
                 prover_address, l1_head,
-                created_at, updated_at, completed_at, retry_count
+                created_at, updated_at, completed_at, retry_count, generation
             FROM proof_requests
             WHERE COALESCE(session_id, id::text) = $1
             "#,
@@ -632,6 +741,7 @@ impl ProofRequestRepo {
                 status = $3,
                 error_message = $4,
                 completed_at = CASE WHEN $2 = 'FAILED' THEN NOW() ELSE NULL END,
+                generation = CASE WHEN $2 = 'FAILED' THEN generation ELSE nextval('proof_requests_generation_seq') END,
                 worker_id = NULL,
                 lock_id = NULL,
                 lock_expires_at = NULL,
@@ -937,6 +1047,7 @@ impl ProofRequestRepo {
             SET status = $1,
                 job_status = 'PENDING',
                 retry_count = retry_count + 1,
+                generation = nextval('proof_requests_generation_seq'),
                 error_message = NULL,
                 stark_receipt = NULL,
                 snark_receipt = NULL,
@@ -1194,7 +1305,7 @@ impl ProofRequestRepo {
                 pr.sequence_window, pr.proof_type, pr.stark_receipt, pr.snark_receipt,
                 pr.result_payload, pr.submitted_by_worker_id, pr.submitted_lock_id,
                 pr.status, pr.error_message, pr.prover_address, pr.l1_head,
-                pr.created_at, pr.updated_at, pr.completed_at, pr.retry_count
+                pr.created_at, pr.updated_at, pr.completed_at, pr.retry_count, pr.generation
             FROM proof_requests pr
             WHERE pr.updated_at < NOW() - INTERVAL '1 minute' * $1
               AND (
@@ -1338,6 +1449,8 @@ struct PreparedProofRequest {
     proof_type: Option<ProofType>,
     prover_address: Option<String>,
     l1_head: Option<String>,
+    /// `proof_requests.claim_priority` rank; workers claim lower ranks first.
+    claim_priority: i16,
 }
 
 impl TryFrom<CreateProofRequest> for PreparedProofRequest {
@@ -1384,6 +1497,7 @@ impl TryFrom<CreateProofRequest> for PreparedProofRequest {
             proof_type: req.proof_type,
             prover_address: req.prover_address,
             l1_head: req.l1_head,
+            claim_priority: req.claim_priority.rank(),
         })
     }
 }
@@ -1503,6 +1617,7 @@ fn row_to_proof_request(row: &sqlx::postgres::PgRow) -> Result<ProofRequest> {
         updated_at: row.get("updated_at"),
         completed_at: row.get("completed_at"),
         retry_count: row.get("retry_count"),
+        generation: row.get("generation"),
     })
 }
 
@@ -1512,8 +1627,8 @@ const PROOF_JOB_RETURNING_COLUMNS: &str = "id, COALESCE(session_id, id::text) AS
      start_block_number, number_of_blocks_to_prove, sequence_window, proof_type, \
      stark_receipt, snark_receipt, result_payload, \
      submitted_by_worker_id, submitted_lock_id, status, error_message, \
-     prover_address, l1_head, \
-     created_at, updated_at, completed_at, retry_count, \
+     prover_address, l1_head, claim_priority, \
+     created_at, updated_at, completed_at, retry_count, generation, \
      job_status, worker_id, lock_id, lock_expires_at, claimed_at, attempt, last_heartbeat_at";
 
 /// Exponent cap for the abandon cooldown doubling in [`claim_query`].
@@ -1534,6 +1649,10 @@ const ABANDON_COOLDOWN_MAX_DOUBLINGS: i32 = 30;
 /// hardcoded as literals in each variant rather than interpolated from a value,
 /// so no caller-derived string can ever reach the SQL as a column name. The only
 /// interpolated token is the fixed [`PROOF_JOB_RETURNING_COLUMNS`] constant.
+///
+/// The `ORDER BY` matches `idx_proof_requests_job_claim_priority` after its
+/// `api_proof_type` prefix, so normal jobs are claimed before backfill jobs
+/// without sorting every claimable row.
 fn claim_query(api_proof_type: ApiProofType) -> String {
     let columns = PROOF_JOB_RETURNING_COLUMNS;
     match api_proof_type {
@@ -1565,7 +1684,7 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                               * power(2::double precision, LEAST(GREATEST(attempt - 1, 0), $9))
                       ) * INTERVAL '1 second'
                   )
-                ORDER BY start_block_number ASC, created_at ASC, id ASC
+                ORDER BY claim_priority ASC, start_block_number ASC, created_at ASC, id ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -1601,7 +1720,7 @@ fn claim_query(api_proof_type: ApiProofType) -> String {
                               * power(2::double precision, LEAST(GREATEST(attempt - 1, 0), $10))
                       ) * INTERVAL '1 second'
                   )
-                ORDER BY start_block_number ASC, created_at ASC, id ASC
+                ORDER BY claim_priority ASC, start_block_number ASC, created_at ASC, id ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -1617,6 +1736,12 @@ fn row_to_proof_job(row: &sqlx::postgres::PgRow) -> Result<ProofJob> {
     let base = row_to_proof_request(row)?;
 
     let job_status: ProofJobStatus = row.try_get("job_status")?;
+    let claim_priority_rank: i16 = row.try_get("claim_priority")?;
+    let claim_priority =
+        ClaimPriority::from_rank(claim_priority_rank).ok_or_else(|| sqlx::Error::ColumnDecode {
+            index: "claim_priority".to_owned(),
+            source: format!("unknown claim priority rank {claim_priority_rank}").into(),
+        })?;
 
     Ok(ProofJob {
         id: base.id,
@@ -1627,6 +1752,7 @@ fn row_to_proof_job(row: &sqlx::postgres::PgRow) -> Result<ProofJob> {
         tee_kind: base.tee_kind,
         job_status,
         attempt: row.get("attempt"),
+        retry_count: base.retry_count,
         worker_id: row.get("worker_id"),
         lock_id: row.get("lock_id"),
         lock_expires_at: row.get("lock_expires_at"),
@@ -1634,6 +1760,7 @@ fn row_to_proof_job(row: &sqlx::postgres::PgRow) -> Result<ProofJob> {
         last_heartbeat_at: row.get("last_heartbeat_at"),
         error_message: base.error_message,
         result_payload: base.result_payload,
+        claim_priority,
         created_at: base.created_at,
         updated_at: base.updated_at,
         completed_at: base.completed_at,
@@ -1780,10 +1907,10 @@ fn remove_l1_head_fields(value: &mut serde_json::Value) {
 mod tests {
     use std::num::NonZeroU64;
 
-    use base_proof_primitives::ProofRequest as PrimitiveProofRequest;
+    use base_proof_primitives::{ProofRequest as PrimitiveProofRequest, Proposal};
     use base_prover_service_protocol::{
         ProofRequest as ProtocolProofRequest, ProofRequestKind, TeeKind as ProtocolTeeKind,
-        TeeProofRequest, ZkBackend, ZkProofRequest, ZkVm,
+        TeeProofRequest, TeeProofResult, ZkBackend, ZkProofRequest, ZkVm,
     };
 
     use super::*;
@@ -1932,6 +2059,70 @@ mod tests {
             &new_unrelated_l1_head,
             RequestMismatchMode::AllowL1HeadReplacement,
         ));
+    }
+
+    #[test]
+    fn stale_tee_delete_jsonb_paths_match_serialized_protocol_payloads() {
+        let proposer: alloy_primitives::Address =
+            "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01".parse().unwrap();
+        let mut request = tee_protocol_request("tee-stale-path-check");
+        let ProofRequestKind::Tee(tee) = &mut request.request else {
+            panic!("expected TEE request");
+        };
+        tee.proof.proposer = proposer;
+        tee.proof.l1_head_number = 19_936;
+
+        let create = CreateProofRequest::new(request).expect("TEE request should validate");
+        let prepared = PreparedProofRequest::try_from(create).expect("TEE request should prepare");
+        assert_eq!(prepared.api_proof_type, ApiProofType::Tee);
+        assert_eq!(prepared.start_block_number, 600);
+
+        fn json_at_path<'a>(
+            root: &'a serde_json::Value,
+            path: &[&str],
+        ) -> Option<&'a serde_json::Value> {
+            path.iter().try_fold(root, |cur, key| cur.get(*key))
+        }
+        let serialized_proposer =
+            json_at_path(&prepared.request_payload, TEE_REQUEST_PROPOSER_PATH)
+                .and_then(serde_json::Value::as_str)
+                .expect("TEE request_payload must contain proposer at TEE_REQUEST_PROPOSER_PATH");
+        assert_eq!(serialized_proposer.to_lowercase(), format!("{proposer:#x}"));
+        let serialized_l1_head_number = json_at_path(
+            &prepared.request_payload,
+            TEE_REQUEST_L1_HEAD_NUMBER_PATH,
+        )
+        .and_then(serde_json::Value::as_u64)
+        .expect(
+            "TEE request_payload must contain l1_head_number at TEE_REQUEST_L1_HEAD_NUMBER_PATH",
+        );
+        assert_eq!(serialized_l1_head_number, 19_936);
+
+        let result_payload = serde_json::to_value(ProtocolProofResult::Tee(TeeProofResult {
+            aggregate_proposal: Proposal {
+                output_root: Default::default(),
+                signature: Default::default(),
+                l1_origin_hash: Default::default(),
+                l1_origin_number: 19_900,
+                l2_block_number: 600,
+                prev_output_root: Default::default(),
+                config_hash: Default::default(),
+                schedule_id: Default::default(),
+            },
+            intermediate_roots: vec![],
+            tee_kind: ProtocolTeeKind::AwsNitro,
+            tee_signer: Default::default(),
+        }))
+        .expect("TEE result should serialize");
+        let serialized_l1_origin_number = json_at_path(
+            &result_payload,
+            TEE_RESULT_L1_ORIGIN_NUMBER_PATH,
+        )
+        .and_then(serde_json::Value::as_u64)
+        .expect(
+            "TEE result_payload must contain l1_origin_number at TEE_RESULT_L1_ORIGIN_NUMBER_PATH",
+        );
+        assert_eq!(serialized_l1_origin_number, 19_900);
     }
 
     #[test]

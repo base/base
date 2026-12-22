@@ -16,6 +16,8 @@ use tokio::time::Duration;
 pub struct NetworkConfig {
     /// Discovery Config.
     pub discovery_config: discv5::Config,
+    /// Whether to disable Discv5 node discovery.
+    pub no_discovery: bool,
     /// The local node's advertised address to external peers.
     /// Note: This may be different from the node's discovery listen address.
     pub discovery_address: LocalNode,
@@ -88,6 +90,7 @@ impl NetworkConfig {
         Self {
             rollup_config,
             discovery_config: discv5::ConfigBuilder::new((&discovery_listen).into()).build(),
+            no_discovery: false,
             discovery_address: discovery_listen,
             discovery_interval: Self::DEFAULT_DISCOVERY_INTERVAL,
             discovery_randomize: Self::DEFAULT_DISCOVERY_RANDOMIZE,

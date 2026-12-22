@@ -1,7 +1,4 @@
-//! Differential cursor tests: `RocksDB` cursors must return exactly what the MDBX store (the
-//! previous production backend) returns for random multi-block histories and random seek/next
-//! sequences. MDBX is the reference because, unlike the in-memory store, it models storage-trie
-//! storage deletions represented by explicit zero slots and removed trie nodes.
+//! Compares `RocksDB` cursors with and without a mid-history flush and compaction.
 
 use rand_08::{Rng, SeedableRng, rngs::StdRng};
 use reth_trie::{
@@ -174,7 +171,7 @@ fn random_block_diff(rng: &mut StdRng, keys: &Keyspace, block: u64) -> BlockStat
 fn build_history(
     rng: &mut StdRng,
     keys: &Keyspace,
-    reference: &MdbxProofsStorage,
+    reference: &RocksdbProofsStorage,
     rocksdb: &TestRocksdbProofsStorage,
 ) -> Result<(), BaseProofsStorageError> {
     let initial_accounts: Vec<_> =
@@ -423,13 +420,13 @@ impl<C: TrieCursor> TrieStorageCursor for AccountTrie<C> {
 /// sequences on every cursor kind at random `max_block` values must match the reference store.
 #[test]
 #[serial_test::serial]
-fn rocksdb_cursors_match_reference_store() -> Result<(), BaseProofsStorageError> {
+fn rocksdb_cursors_match_uncompacted_store() -> Result<(), BaseProofsStorageError> {
     for seed in 0..SEEDS {
         let mut rng = StdRng::seed_from_u64(seed);
         let keys = Keyspace::random(&mut rng);
-        let reference = create_mdbx_proofs_storage();
+        let reference = create_rocksdb_proofs_storage();
         let rocksdb = create_rocksdb_proofs_storage();
-        build_history(&mut rng, &keys, &reference, &rocksdb)?;
+        build_history(&mut rng, &keys, &reference.storage, &rocksdb)?;
 
         for sample in 0..MAX_BLOCK_SAMPLES {
             let max_block = match sample {

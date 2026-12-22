@@ -4,7 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_eips::BlockNumberOrTag;
+use alloy_eips::{BlockNumHash, BlockNumberOrTag};
+use base_consensus_engine::EngineTaskErrorSeverity;
 use base_protocol::{BlockInfo, L2BlockInfo};
 use tokio::{
     sync::mpsc,
@@ -19,12 +20,68 @@ use crate::{
         error::FollowError,
         local::FollowLocalClient,
         prefetcher::{PREFETCH_WINDOW, PayloadPrefetcher, PrefetchedPayload},
-        proof_gate::ProofGate,
+        proof_gate::{ProofGate, ProofReconciliation},
         source::RemoteClient,
     },
 };
 
+const RECONCILE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const RECONCILE_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum number of blocks `reconcile_once` walks back from the local tip looking for a common
+/// ancestor with the source. The effective floor is
+/// `max(local_tip - MAX_RECONCILE_DEPTH, local safe, local finalized)`, so reconciliation never
+/// reorgs below safe or finalized. The fixed cap is still needed because those labels can lag far
+/// behind or be unset (e.g. `0` after a source reorg); without it the search would walk toward
+/// genesis. Each probed height costs two RPCs (source and local) and attempts repeat every
+/// [`RECONCILE_POLL_INTERVAL`], so the cap bounds per-attempt work to roughly 512 RPCs.
+///
+/// 256 blocks is far deeper than a realistic L1-reorg-induced L2 replacement (a few blocks): it is
+/// a sanity bound, not a protocol constant. Exceeding it returns
+/// [`FollowError::ReconciliationFloor`], which stops follow mode rather than risk an unbounded or
+/// unsafe reorg; recovering from a fork that deep requires operator intervention.
+const MAX_RECONCILE_DEPTH: u64 = 256;
 const SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Outcome of the engine mutation during one reconciliation epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplacementStatus {
+    NotSubmitted,
+    Unconfirmed,
+    Confirmed { local_head_before: BlockNumHash },
+}
+
+#[derive(Debug)]
+pub(super) enum ReconcileOutcome {
+    Complete(BlockInfo),
+    Pending { local_head: BlockNumHash, reason: ReconcileWait },
+    Cancelled,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReconcileWait {
+    ProofTipNotConfirmed { proof_tip: Option<BlockNumHash> },
+    SourceHeadChanged,
+    LocalHeadChanged,
+    AwaitingCanonicalReplacement,
+    SourceBelowFloor { source_height: u64, floor: u64 },
+    NoReplacement { ancestor_height: u64 },
+    InconsistentReplacement { expected_height: u64 },
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ReconcileWaitLog {
+    next: Option<time::Instant>,
+}
+
+impl ReconcileWaitLog {
+    fn should_log(&mut self, now: time::Instant) -> bool {
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.next = Some(now + RECONCILE_WAIT_LOG_INTERVAL);
+        true
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct FollowRuntime<Local, Remote, Gate> {
@@ -55,75 +112,95 @@ where
         Self { local, source, engine, cancellation, follow_from_block, proof_gate, insert_delay }
     }
 
-    async fn run_ordered_insert_loop<GateInner: ProofGate>(
-        engine: Arc<dyn FollowEngine>,
-        cancellation: CancellationToken,
+    // Returning a head abandons this prefetch epoch and requests reconciliation.
+    async fn run_ordered_insert_loop(
+        &mut self,
         mut blocks_to_insert_rx: mpsc::Receiver<PrefetchedPayload>,
-        start_block: u64,
-        proof_gate: &mut GateInner,
-        insert_delay: Duration,
-    ) -> Result<(), FollowError> {
-        let mut current_block = start_block;
-
+        mut head: BlockNumHash,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<BlockNumHash>, FollowError> {
+        let mut ticker = time::interval(RECONCILE_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            if cancellation.is_cancelled() {
-                return Ok(());
-            }
-
-            proof_gate.wait_til_ready(current_block).await?;
-
-            let Some(payload) = blocks_to_insert_rx.recv().await else {
-                return Err(FollowError::BlocksToInsertChannelClosed);
+            let current_block = head.number.saturating_add(1);
+            let next_payload = async {
+                self.proof_gate.wait_til_ready(current_block).await?;
+                blocks_to_insert_rx.recv().await.ok_or(FollowError::BlocksToInsertChannelClosed)
             };
-            let block_number = payload.execution_payload.block_number();
-            if block_number != current_block {
-                return Err(FollowError::OutOfOrderPayload {
-                    actual: block_number,
-                    expected: current_block,
-                });
+            tokio::pin!(next_payload);
+            let payload = loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(None),
+                    _ = ticker.tick() => {
+                        match Self::source_contains(self.source.as_ref(), head).await {
+                            Ok(false) => return Ok(Some(head)),
+                            Ok(true) => {},
+                            Err(error) => debug!(target: "follow", %error, "Could not check source head"),
+                        }
+                    }
+                    result = &mut next_payload => break result?,
+                }
+            };
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let actual = payload.execution_payload.block_number();
+            if actual != current_block {
+                return Err(FollowError::OutOfOrderPayload { actual, expected: current_block });
+            }
+            if payload.execution_payload.parent_hash() != head.hash {
+                return Ok(Some(head));
             }
 
-            info!(target: "follow", block = current_block, "Inserting source payload");
+            let hash = payload.execution_payload.block_hash();
             let validation_started_at = Instant::now();
-            engine.insert_payload(payload).await?;
-            info!(
-                target: "follow",
-                block = current_block,
-                elapsed = ?validation_started_at.elapsed(),
-                "Source payload validated"
-            );
-            if !insert_delay.is_zero() {
-                debug!(
-                    target: "follow",
-                    block = current_block,
-                    delay = ?insert_delay,
-                    "Sleeping after source payload insert"
-                );
-                time::sleep(insert_delay).await;
+            // Only the waits between payloads are cancellable. Once submitted, let the engine
+            // finish so shutdown cannot drop a pending forkchoice call.
+            match self.engine.insert_payload(payload).await {
+                Ok(()) => head = BlockNumHash { number: current_block, hash },
+                Err(FollowError::InsertNotConfirmed(_)) => return Ok(Some(head)),
+                Err(error) => return Err(error),
             }
-            current_block = current_block.saturating_add(1);
+            info!(target: "follow", block = current_block, elapsed = ?validation_started_at.elapsed(), "Source payload validated");
+            if !self.insert_delay.is_zero() {
+                tokio::select! {
+                    _ = cancellation.cancelled() => return Ok(None),
+                    _ = time::sleep(self.insert_delay) => {}
+                }
+            }
         }
+    }
+
+    async fn source_contains(source: &Remote, head: BlockNumHash) -> Result<bool, FollowError> {
+        let latest = source.get_block_info(BlockNumberOrTag::Latest).await?;
+        if latest.number <= head.number {
+            return Ok(latest.number == head.number && latest.hash == head.hash);
+        }
+        let at_height = source.get_block_info(head.number.into()).await?;
+        Ok(at_height.number == head.number && at_height.hash == head.hash)
     }
 
     async fn run_update_safe_finalized_heads_loop(
         local: Arc<Local>,
         source: Arc<Remote>,
         engine: Arc<dyn FollowEngine>,
-        cancellation: CancellationToken,
-    ) -> Result<(), FollowError> {
+        cancellation: &CancellationToken,
+    ) {
         let mut ticker = time::interval(SAFETY_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
-            if cancellation.is_cancelled() {
-                return Ok(());
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return,
+                _ = ticker.tick() => {}
             }
-
-            ticker.tick().await;
             if let Err(e) = Self::update_safe_and_finalized(
                 Arc::clone(&local),
                 Arc::clone(&source),
                 Arc::clone(&engine),
+                cancellation,
             )
             .await
             {
@@ -136,15 +213,14 @@ where
         local: Arc<Local>,
         source: Arc<Remote>,
         engine: Arc<dyn FollowEngine>,
+        cancellation: &CancellationToken,
     ) -> Result<(), FollowError> {
         let latest = local
             .block_info(BlockNumberOrTag::Latest)
             .await?
             .ok_or(FollowError::LocalBlockUnavailable(BlockNumberOrTag::Latest))?;
-        let Some(local_safe) = local.block_info(BlockNumberOrTag::Safe).await? else {
-            debug!(target: "follow", "Skipping safe/finalized update because local safe label is unavailable");
-            return Ok(());
-        };
+        let local_safe = local.block_info(BlockNumberOrTag::Safe).await?;
+        let local_safe_number = local_safe.map(|block| block.block_info.number).unwrap_or_default();
         let local_finalized = local.block_info(BlockNumberOrTag::Finalized).await?;
 
         // Read number and hash from the same response, matching op-node's `L2BlockRefByLabel`.
@@ -152,7 +228,7 @@ where
         let safe = Self::verified_local_block(
             &local,
             &source_safe,
-            local_safe.block_info.number,
+            local_safe_number,
             latest.block_info.number,
         )
         .await?;
@@ -160,7 +236,15 @@ where
             Self::log_l2_origin_validation(local.as_ref(), safe_block).await;
         }
 
-        let safe_limit = safe.as_ref().unwrap_or(&local_safe).block_info.number;
+        let Some(safe_limit) =
+            safe.as_ref().or(local_safe.as_ref()).map(|block| block.block_info.number)
+        else {
+            debug!(
+                target: "follow",
+                "Skipping finalized update because no local or verified safe label is available"
+            );
+            return Ok(());
+        };
 
         // Finalized floor at the local finalized head (never unwind), ceiling at the safe head.
         let source_finalized = source.get_block_info(BlockNumberOrTag::Finalized).await?;
@@ -177,6 +261,9 @@ where
             Self::log_l2_origin_validation(local.as_ref(), finalized_block).await;
         }
 
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
         engine.update_safe_finalized_blocks(safe, finalized).await
     }
 
@@ -278,34 +365,203 @@ where
     Gate: ProofGate + 'static,
 {
     pub(super) async fn start(mut self) -> Result<(), FollowError> {
-        let next_insert = self.follow_from_block.block_info.number.saturating_add(1);
-        let (blocks_to_insert_tx, blocks_to_insert_rx) = mpsc::channel(PREFETCH_WINDOW);
-        let prefetcher = PayloadPrefetcher::new(
-            Arc::clone(&self.source),
-            self.cancellation.clone(),
-            blocks_to_insert_tx,
-        );
-        let fetch_loop = prefetcher.run(self.follow_from_block.block_info.number);
-        let insert_loop = Self::run_ordered_insert_loop(
-            Arc::clone(&self.engine),
-            self.cancellation.clone(),
-            blocks_to_insert_rx,
-            next_insert,
-            &mut self.proof_gate,
-            self.insert_delay,
-        );
-        let safety_loop = Self::run_update_safe_finalized_heads_loop(
-            Arc::clone(&self.local),
-            Arc::clone(&self.source),
-            Arc::clone(&self.engine),
-            self.cancellation.clone(),
-        );
+        let mut head = self.follow_from_block.block_info;
+        let cancellation = self.cancellation.clone();
+        loop {
+            let epoch = cancellation.child_token();
+            let expected = head.id();
+            let (blocks_to_insert_tx, blocks_to_insert_rx) = mpsc::channel(PREFETCH_WINDOW);
+            let fetch_loop = PayloadPrefetcher::new(
+                Arc::clone(&self.source),
+                epoch.clone(),
+                blocks_to_insert_tx,
+            )
+            .run(head.number);
+            let safety_loop = Self::run_update_safe_finalized_heads_loop(
+                Arc::clone(&self.local),
+                Arc::clone(&self.source),
+                Arc::clone(&self.engine),
+                &epoch,
+            );
+            // Finish any started write before leaving the epoch. Prefetch only reads, so its
+            // pending RPC, backoff, or channel send can be dropped as soon as the epoch ends.
+            let (inserted, fetched, ()) = tokio::join!(
+                async {
+                    let result =
+                        self.run_ordered_insert_loop(blocks_to_insert_rx, expected, &epoch).await;
+                    epoch.cancel();
+                    result
+                },
+                async {
+                    let result = tokio::select! {
+                        biased;
+                        _ = epoch.cancelled() => Ok(()),
+                        result = fetch_loop => result,
+                    };
+                    epoch.cancel();
+                    result
+                },
+                safety_loop,
+            );
+            fetched?;
+            let Some(previous) = inserted? else {
+                return Ok(());
+            };
 
-        tokio::select! {
-            result = fetch_loop => result,
-            result = insert_loop => result,
-            result = safety_loop => result,
+            warn!(target: "follow", ?previous, "Pausing insertion for reconciliation");
+            // Recovery owns the engine until it can verify both canonical execution and proofs.
+            let Some(reconciled) = self.reconcile(previous).await? else {
+                return Ok(());
+            };
+            if reconciled.id() == previous {
+                // An unconfirmed insert can reconcile to the same head. Pace the replay even
+                // when the first reconciliation poll completed without waiting.
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(()),
+                    _ = time::sleep(RECONCILE_POLL_INTERVAL) => {}
+                }
+            }
+            head = reconciled;
         }
+    }
+
+    async fn reconcile(
+        &mut self,
+        previous: BlockNumHash,
+    ) -> Result<Option<BlockInfo>, FollowError> {
+        let mut replacement = ReplacementStatus::NotSubmitted;
+        let mut wait_log = ReconcileWaitLog::default();
+        while !self.cancellation.is_cancelled() {
+            match self.reconcile_once(previous, &mut replacement).await {
+                Ok(ReconcileOutcome::Complete(head)) => {
+                    info!(target: "follow", head = %head, "Follow reconciliation complete");
+                    return Ok(Some(head));
+                }
+                Ok(ReconcileOutcome::Pending { local_head, reason }) => {
+                    if wait_log.should_log(time::Instant::now()) {
+                        warn!(target: "follow", ?reason, ?local_head, ?previous, "Follow reconciliation is still waiting");
+                    }
+                }
+                Ok(ReconcileOutcome::Cancelled) => break,
+                Err(
+                    error @ (FollowError::Remote(_)
+                    | FollowError::LocalBlockFetch { .. }
+                    | FollowError::LocalBlockUnavailable(_)
+                    | FollowError::ProofsStatus(_)
+                    | FollowError::EngineTask {
+                        severity:
+                            EngineTaskErrorSeverity::Temporary | EngineTaskErrorSeverity::Deferred,
+                        ..
+                    }),
+                ) => warn!(target: "follow", %error, "Waiting to reconcile follow head"),
+                Err(error) => return Err(error),
+            }
+            tokio::select! {
+                _ = self.cancellation.cancelled() => break,
+                _ = time::sleep(RECONCILE_POLL_INTERVAL) => {}
+            }
+        }
+        Ok(None)
+    }
+
+    async fn reconcile_once(
+        &mut self,
+        previous: BlockNumHash,
+        replacement_status: &mut ReplacementStatus,
+    ) -> Result<ReconcileOutcome, FollowError> {
+        let local_head = self
+            .local
+            .block_info(BlockNumberOrTag::Latest)
+            .await?
+            .ok_or(FollowError::LocalBlockUnavailable(BlockNumberOrTag::Latest))?;
+        let head = local_head.block_info;
+        let id = head.id();
+        let pending = |reason| Ok(ReconcileOutcome::Pending { local_head: id, reason });
+        if *replacement_status == (ReplacementStatus::Confirmed { local_head_before: id }) {
+            // While the local head is unchanged, the acknowledged write may still be taking
+            // effect. Once it moves off the old head, a newer source reorg can require another
+            // ancestor search. Keep the submission marker for the proof check when we resume.
+            return pending(ReconcileWait::AwaitingCanonicalReplacement);
+        }
+        if Self::source_contains(self.source.as_ref(), id).await? {
+            // No mutation may have occurred, for example when a stale prefetched payload was
+            // discarded. Otherwise require the proof store to confirm the exact new head.
+            if *replacement_status != ReplacementStatus::NotSubmitted || id != previous {
+                if let ProofReconciliation::Pending(proof_tip) =
+                    self.proof_gate.reconciled(self.local.as_ref(), id).await?
+                {
+                    return pending(ReconcileWait::ProofTipNotConfirmed { proof_tip });
+                }
+                if !Self::source_contains(self.source.as_ref(), id).await? {
+                    return pending(ReconcileWait::SourceHeadChanged);
+                }
+                if self.local.block_info(BlockNumberOrTag::Latest).await? != Some(local_head) {
+                    return pending(ReconcileWait::LocalHeadChanged);
+                }
+            }
+            self.engine.adopt_reconciled_head(local_head).await;
+            return Ok(ReconcileOutcome::Complete(head));
+        }
+
+        let source_head = self.source.get_block_info(BlockNumberOrTag::Latest).await?;
+        let floor = head.number.saturating_sub(MAX_RECONCILE_DEPTH);
+        let safe = self.local.block_info(BlockNumberOrTag::Safe).await?;
+        let finalized = self.local.block_info(BlockNumberOrTag::Finalized).await?;
+        let floor = safe
+            .into_iter()
+            .chain(finalized)
+            .fold(floor, |floor, block| floor.max(block.block_info.number));
+        if source_head.number < floor {
+            return pending(ReconcileWait::SourceBelowFloor {
+                source_height: source_head.number,
+                floor,
+            });
+        }
+        for number in (floor..=source_head.number.min(head.number)).rev() {
+            if self.cancellation.is_cancelled() {
+                return Ok(ReconcileOutcome::Cancelled);
+            }
+            let remote = self.source.get_block_info(number.into()).await?;
+            let local = self
+                .local
+                .block_info(number.into())
+                .await?
+                .ok_or(FollowError::LocalBlockUnavailable(number.into()))?;
+            if remote.number != number
+                || local.block_info.number != number
+                || remote.hash != local.block_info.hash
+            {
+                continue;
+            }
+            // An ancestor-only forkchoice can return VALID without changing Reth's canonical tip.
+            // Leave ingestion paused if there is no replacement to submit yet.
+            if number == source_head.number {
+                return pending(ReconcileWait::NoReplacement { ancestor_height: number });
+            }
+            let next = number + 1;
+            let replacement = self.source.get_payload_by_number(next).await?;
+            let block = &replacement.execution_payload;
+            let expected = self.source.get_block_info(next.into()).await?;
+            if expected.number != next
+                || block.block_number() != next
+                || block.block_hash() != expected.hash
+                || block.parent_hash() != remote.hash
+                || expected.parent_hash != remote.hash
+            {
+                return pending(ReconcileWait::InconsistentReplacement { expected_height: next });
+            }
+            if self.cancellation.is_cancelled() {
+                return Ok(ReconcileOutcome::Cancelled);
+            }
+            // Submit only the first block of the replacement branch, bypassing the proof lead cap so
+            // ExEx can unwind. If an RPC fails, recheck canonical execution before any retry.
+            *replacement_status = ReplacementStatus::Unconfirmed;
+            self.engine.replace_unsafe_payload(replacement).await?;
+            *replacement_status = ReplacementStatus::Confirmed { local_head_before: id };
+            return pending(ReconcileWait::AwaitingCanonicalReplacement);
+        }
+        Err(FollowError::ReconciliationFloor(floor))
     }
 }
 
@@ -314,7 +570,7 @@ mod tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -325,14 +581,18 @@ mod tests {
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
     use base_protocol::{BlockInfo, L2BlockInfo};
     use mockall::predicate::eq;
-    use tokio::{sync::Mutex, time};
+    use rstest::rstest;
+    use tokio::{
+        sync::{Mutex, Notify},
+        time,
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
         MockRemoteClient,
         follow::{
-            engine::FollowEngine,
+            engine::{FollowEngine, MockFollowEngine},
             local::MockFollowLocalClient,
             proof_gate::{ActiveProofGate, NoopProofGate},
         },
@@ -397,6 +657,15 @@ mod tests {
             Ok(())
         }
 
+        async fn replace_unsafe_payload(
+            &self,
+            envelope: BaseExecutionPayloadEnvelope,
+        ) -> Result<(), FollowError> {
+            self.insert_payload(envelope).await
+        }
+
+        async fn adopt_reconciled_head(&self, _head: L2BlockInfo) {}
+
         async fn update_safe_finalized_blocks(
             &self,
             safe: Option<L2BlockInfo>,
@@ -410,6 +679,49 @@ mod tests {
                 .lock()
                 .await
                 .push((safe.map(|v| v.block_info.number), finalized.map(|v| v.block_info.number)));
+            Ok(())
+        }
+    }
+
+    /// Holds a label write across an epoch exit; the generated mock cannot await a release signal.
+    #[derive(Debug, Default)]
+    struct BlockingSafetyEngine {
+        started: Notify,
+        release: Notify,
+        finished: AtomicBool,
+        adopted: Notify,
+    }
+
+    #[async_trait]
+    impl FollowEngine for BlockingSafetyEngine {
+        async fn insert_payload(&self, _: BaseExecutionPayloadEnvelope) -> Result<(), FollowError> {
+            panic!("epoch should stop before inserting")
+        }
+
+        async fn replace_unsafe_payload(
+            &self,
+            _: BaseExecutionPayloadEnvelope,
+        ) -> Result<(), FollowError> {
+            panic!("unchanged canonical head should not need a replacement")
+        }
+
+        async fn adopt_reconciled_head(&self, _: L2BlockInfo) {
+            assert!(
+                self.finished.load(Ordering::SeqCst),
+                "reconciled before the label write finished"
+            );
+            self.adopted.notify_one();
+        }
+
+        async fn update_safe_finalized_blocks(
+            &self,
+            safe: Option<L2BlockInfo>,
+            _: Option<L2BlockInfo>,
+        ) -> Result<(), FollowError> {
+            assert_eq!(safe.map(|b| b.block_info.number), Some(1));
+            self.started.notify_one();
+            self.release.notified().await;
+            self.finished.store(true, Ordering::SeqCst);
             Ok(())
         }
     }
@@ -433,7 +745,7 @@ mod tests {
         BaseExecutionPayloadEnvelope {
             parent_beacon_block_root: None,
             execution_payload: BaseExecutionPayload::V1(ExecutionPayloadV1 {
-                parent_hash: B256::ZERO,
+                parent_hash: source_block_info(number.saturating_sub(1)).hash,
                 fee_recipient: alloy_primitives::Address::ZERO,
                 state_root: B256::ZERO,
                 receipts_root: B256::ZERO,
@@ -472,14 +784,450 @@ mod tests {
         local
     }
 
-    #[tokio::test]
+    fn ordered_runtime(
+        engine: Arc<dyn FollowEngine>,
+        insert_delay: Duration,
+    ) -> FollowRuntime<MockFollowLocalClient, DelayedSource, NoopProofGate> {
+        FollowRuntime::new(
+            Arc::new(MockFollowLocalClient::new()),
+            Arc::new(DelayedSource { latest: 20, fetch_delay: Duration::ZERO }),
+            engine,
+            CancellationToken::new(),
+            block_info(0),
+            NoopProofGate,
+            insert_delay,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_wait_reports_immediately_then_at_most_every_thirty_seconds() {
+        let mut log = ReconcileWaitLog::default();
+        assert!(log.should_log(time::Instant::now()));
+        time::advance(Duration::from_secs(29)).await;
+        assert!(!log.should_log(time::Instant::now()));
+        time::advance(Duration::from_secs(1)).await;
+        assert!(log.should_log(time::Instant::now()));
+        assert!(!log.should_log(time::Instant::now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_waits_for_execution_and_proofs_across_source_changes() {
+        let previous = BlockNumHash { number: 11, hash: block_info(11).block_info.hash };
+        let first_hash = B256::repeat_byte(42);
+        let second_hash = B256::repeat_byte(43);
+        let source_hash = move |branch| match branch {
+            0 => previous.hash,
+            1 => first_hash,
+            _ => second_hash,
+        };
+        let source_branch = Arc::new(AtomicU64::new(1));
+        let source_height = Arc::new(AtomicU64::new(10));
+        let execution_switched = Arc::new(AtomicU64::new(0));
+        let safe_height = Arc::new(AtomicU64::new(11));
+        let proof_state = Arc::new(AtomicU64::new(0));
+
+        let mut source = MockRemoteClient::new();
+        let height = Arc::clone(&source_height);
+        let branch = Arc::clone(&source_branch);
+        source.expect_get_block_info().returning(move |tag| {
+            let number = match tag {
+                BlockNumberOrTag::Latest => height.load(Ordering::SeqCst),
+                BlockNumberOrTag::Number(number) => number,
+                _ => unreachable!(),
+            };
+            let mut block = source_block_info(number);
+            block.parent_hash = source_block_info(number - 1).hash;
+            if number == 11 {
+                block.hash = source_hash(branch.load(Ordering::SeqCst));
+            }
+            Ok(block)
+        });
+        let branch = Arc::clone(&source_branch);
+        source.expect_get_payload_by_number().with(eq(11)).returning(move |_| {
+            let mut replacement = payload(11);
+            if let BaseExecutionPayload::V1(block) = &mut replacement.execution_payload {
+                block.block_hash = source_hash(branch.load(Ordering::SeqCst));
+            }
+            Ok(replacement)
+        });
+        let mut local = MockFollowLocalClient::new();
+        let switched = Arc::clone(&execution_switched);
+        let safe = Arc::clone(&safe_height);
+        local.expect_block_info().returning(move |tag| {
+            Ok(Some(match tag {
+                BlockNumberOrTag::Latest | BlockNumberOrTag::Number(11) => {
+                    let mut tip = block_info(11);
+                    match switched.load(Ordering::SeqCst) {
+                        1 => tip.block_info.hash = first_hash,
+                        2 => tip.block_info.hash = second_hash,
+                        _ => {}
+                    }
+                    tip
+                }
+                BlockNumberOrTag::Number(number) => block_info(number),
+                BlockNumberOrTag::Safe => block_info(safe.load(Ordering::SeqCst)),
+                BlockNumberOrTag::Finalized => block_info(10),
+                _ => unreachable!(),
+            }))
+        });
+        local.expect_proofs_latest().returning(|| Ok(Some(11)));
+        let proofs = Arc::clone(&proof_state);
+        local.expect_proofs_tip().returning(move || {
+            Ok(match proofs.load(Ordering::SeqCst) {
+                0 => None,
+                1 => Some(BlockNumHash { number: 11, hash: first_hash }),
+                _ => Some(BlockNumHash { number: 11, hash: second_hash }),
+            })
+        });
+        let engine = Arc::new(RecordingEngine {
+            inserted: Mutex::new(Vec::new()),
+            labels: Mutex::new(Vec::new()),
+            delay: Duration::from_secs(6),
+        });
+        let local = Arc::new(local);
+        let proof_gate = ActiveProofGate::new(Arc::clone(&local), 1).await.expect("proof gate");
+        let mut runtime = FollowRuntime::new(
+            local,
+            Arc::new(source),
+            Arc::<RecordingEngine>::clone(&engine),
+            CancellationToken::new(),
+            block_info(11),
+            proof_gate,
+            Duration::ZERO,
+        );
+        let mut attempted = ReplacementStatus::NotSubmitted;
+        assert!(matches!(
+            runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+            ReconcileOutcome::Pending {
+                reason: ReconcileWait::SourceBelowFloor { source_height: 10, floor: 11 },
+                ..
+            }
+        ));
+        safe_height.store(10, Ordering::SeqCst);
+        assert!(matches!(
+            runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+            ReconcileOutcome::Pending {
+                reason: ReconcileWait::NoReplacement { ancestor_height: 10 },
+                ..
+            }
+        ));
+        safe_height.store(11, Ordering::SeqCst);
+        assert!(engine.inserted.lock().await.is_empty());
+
+        source_height.store(11, Ordering::SeqCst);
+        assert!(matches!(
+            runtime.reconcile_once(previous, &mut attempted).await,
+            Err(FollowError::ReconciliationFloor(11))
+        ));
+        assert!(engine.inserted.lock().await.is_empty());
+
+        safe_height.store(10, Ordering::SeqCst);
+        assert!(matches!(
+            runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+            ReconcileOutcome::Pending { reason: ReconcileWait::AwaitingCanonicalReplacement, .. }
+        ));
+        assert_eq!(*engine.inserted.lock().await, [11]);
+
+        // Neither a return to the old source head nor a new source branch makes a pending
+        // canonical write safe to replay while local execution still reports the old head.
+        for branch in [0, 2] {
+            source_branch.store(branch, Ordering::SeqCst);
+            assert!(matches!(
+                runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+                ReconcileOutcome::Pending {
+                    reason: ReconcileWait::AwaitingCanonicalReplacement,
+                    ..
+                }
+            ));
+            assert_eq!(*engine.inserted.lock().await, [11], "local head has not moved yet");
+        }
+
+        execution_switched.store(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert!(matches!(
+                runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+                ReconcileOutcome::Pending {
+                    reason: ReconcileWait::AwaitingCanonicalReplacement,
+                    ..
+                }
+            ));
+            assert_eq!(*engine.inserted.lock().await, [11, 11]);
+        }
+
+        execution_switched.store(2, Ordering::SeqCst);
+        let first_tip = BlockNumHash { number: 11, hash: first_hash };
+        for (state, expected_tip) in [(0, None), (1, Some(first_tip))] {
+            proof_state.store(state, Ordering::SeqCst);
+            assert!(matches!(
+                runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+                ReconcileOutcome::Pending {
+                    local_head,
+                    reason: ReconcileWait::ProofTipNotConfirmed { proof_tip },
+                } if local_head.hash == second_hash && proof_tip == expected_tip
+            ));
+        }
+        proof_state.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            runtime.reconcile_once(previous, &mut attempted).await.unwrap(),
+            ReconcileOutcome::Complete(head) if head.hash == second_hash
+        ));
+        assert_eq!(*engine.inserted.lock().await, [11, 11]);
+        assert!(engine.labels.lock().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_insert_reconciles_from_last_confirmed_cursor() {
+        let mut engine = MockFollowEngine::new();
+        engine.expect_insert_payload().once().returning(|payload| {
+            Err(FollowError::InsertNotConfirmed(payload.execution_payload.block_hash()))
+        });
+        let (tx, rx) = mpsc::channel(PREFETCH_WINDOW);
+        tx.send(payload(1)).await.unwrap();
+        tx.send(payload(2)).await.unwrap();
+
+        let original = BlockNumHash::default();
+        assert_eq!(
+            ordered_runtime(Arc::new(engine), Duration::ZERO)
+                .run_ordered_insert_loop(rx, original, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Some(original)
+        );
+    }
+
+    #[rstest]
+    #[case(EngineTaskErrorSeverity::Critical, false)]
+    #[case(EngineTaskErrorSeverity::Reset, false)]
+    #[case(EngineTaskErrorSeverity::Temporary, true)]
+    #[tokio::test(start_paused = true)]
+    async fn reconciliation_retries_only_transient_engine_errors(
+        #[case] severity: EngineTaskErrorSeverity,
+        #[case] recover: bool,
+    ) {
+        let previous = source_block_info(11).id();
+        let replacement = BlockInfo {
+            parent_hash: source_block_info(10).hash,
+            hash: B256::repeat_byte(42),
+            ..source_block_info(11)
+        };
+        let mut source = MockRemoteClient::new();
+        source.expect_get_block_info().returning(move |tag| match tag {
+            BlockNumberOrTag::Latest | BlockNumberOrTag::Number(11) => Ok(replacement),
+            BlockNumberOrTag::Number(10) => Ok(source_block_info(10)),
+            _ => unreachable!(),
+        });
+        // A missing payload before the first submission must not latch recovery in a wait state.
+        let mut payload_sequence = mockall::Sequence::new();
+        source
+            .expect_get_payload_by_number()
+            .with(eq(11))
+            .once()
+            .in_sequence(&mut payload_sequence)
+            .returning(|_| Err(crate::RemoteL2ClientError::BlockNotFound("11".into())));
+        source
+            .expect_get_payload_by_number()
+            .with(eq(11))
+            .times(if recover { 2 } else { 1 })
+            .in_sequence(&mut payload_sequence)
+            .returning(move |_| {
+                let mut envelope = payload(11);
+                if let BaseExecutionPayload::V1(payload) = &mut envelope.execution_payload {
+                    payload.block_hash = replacement.hash;
+                }
+                Ok(envelope)
+            });
+
+        let mut engine = MockFollowEngine::new();
+        let mut engine_sequence = mockall::Sequence::new();
+        engine
+            .expect_replace_unsafe_payload()
+            .once()
+            .in_sequence(&mut engine_sequence)
+            .returning(move |_| Err(FollowError::EngineTask { severity, error: "fixture".into() }));
+        let switched = Arc::new(AtomicU64::new(0));
+        if recover {
+            let switched = Arc::clone(&switched);
+            engine
+                .expect_replace_unsafe_payload()
+                .once()
+                .in_sequence(&mut engine_sequence)
+                .returning(move |_| {
+                    switched.store(1, Ordering::SeqCst);
+                    Ok(())
+                });
+            engine.expect_adopt_reconciled_head().once().return_const(());
+        }
+        let mut local = MockFollowLocalClient::new();
+        local.expect_block_info().returning(move |tag| {
+            Ok(Some(match tag {
+                BlockNumberOrTag::Latest if switched.load(Ordering::SeqCst) != 0 => {
+                    L2BlockInfo { block_info: replacement, ..Default::default() }
+                }
+                BlockNumberOrTag::Latest | BlockNumberOrTag::Number(11) => block_info(11),
+                _ => block_info(10),
+            }))
+        });
+        local.expect_proofs_tip().returning(move || Ok(Some(replacement.id())));
+        let mut runtime = FollowRuntime::new(
+            Arc::new(local),
+            Arc::new(source),
+            Arc::new(engine),
+            CancellationToken::new(),
+            block_info(11),
+            NoopProofGate,
+            Duration::ZERO,
+        );
+        let result = time::timeout(Duration::from_secs(10), runtime.reconcile(previous))
+            .await
+            .expect("reconciliation must finish");
+        if recover {
+            assert_eq!(result.unwrap(), Some(replacement));
+        } else {
+            assert!(
+                matches!(result, Err(FollowError::EngineTask { severity: actual, .. }) if actual == severity)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unchanged_head_replays_are_paced_and_cancellable() {
+        let (attempt, mut attempts) = mpsc::unbounded_channel();
+        let (adopt, mut adopted) = mpsc::unbounded_channel();
+        let mut engine = MockFollowEngine::new();
+        engine.expect_insert_payload().times(3).returning(move |payload| {
+            attempt.send(time::Instant::now()).unwrap();
+            Err(FollowError::InsertNotConfirmed(payload.execution_payload.block_hash()))
+        });
+        engine.expect_adopt_reconciled_head().times(3).returning(move |head| {
+            assert_eq!(head, block_info(0));
+            adopt.send(()).unwrap();
+        });
+        engine.expect_update_safe_finalized_blocks().returning(|_, _| Ok(()));
+        let cancellation = CancellationToken::new();
+        let runtime = FollowRuntime::new(
+            Arc::new(local_client(0, 0, 0, 100)),
+            Arc::new(DelayedSource { latest: 1, fetch_delay: Duration::ZERO }),
+            Arc::new(engine),
+            cancellation.clone(),
+            block_info(0),
+            NoopProofGate,
+            Duration::ZERO,
+        );
+        let task = tokio::spawn(runtime.start());
+        let mut previous = None;
+        for _ in 0..3 {
+            let now =
+                time::timeout(Duration::from_secs(3), attempts.recv()).await.unwrap().unwrap();
+            if let Some(then) = previous {
+                assert!(now - then >= Duration::from_secs(1));
+            }
+            previous = Some(now);
+            time::timeout(Duration::from_secs(3), adopted.recv()).await.unwrap().unwrap();
+        }
+        cancellation.cancel();
+        time::timeout(Duration::from_millis(10), task).await.unwrap().unwrap().unwrap();
+    }
+
+    #[rstest]
+    #[case("reconcile")]
+    #[case("invalid")]
+    #[case("cancel")]
+    #[tokio::test(start_paused = true)]
+    async fn epoch_drains_label_update_before_reconcile_or_exit(#[case] exit: &str) {
+        let engine = Arc::new(BlockingSafetyEngine::default());
+        let deliver = Arc::new(AtomicBool::new(false));
+        let payload_ready = Arc::clone(&deliver);
+        let invalid = exit == "invalid";
+        let mut source = MockRemoteClient::new();
+        source.expect_get_block_number().returning(|_| Ok(2));
+        source.expect_get_block_info().returning(|tag| {
+            Ok(source_block_info(match tag {
+                BlockNumberOrTag::Latest => 2,
+                BlockNumberOrTag::Number(number) => number,
+                BlockNumberOrTag::Safe => 1,
+                BlockNumberOrTag::Finalized => 0,
+                _ => unreachable!(),
+            }))
+        });
+        source.expect_get_payload_by_number().with(eq(2)).returning(move |_| {
+            if !payload_ready.load(Ordering::SeqCst) {
+                return Err(crate::RemoteL2ClientError::BlockNotFound("2".into()));
+            }
+            let mut envelope = payload(if invalid { 3 } else { 2 });
+            if let BaseExecutionPayload::V1(block) = &mut envelope.execution_payload {
+                block.parent_hash = B256::ZERO;
+            }
+            Ok(envelope)
+        });
+        let cancellation = CancellationToken::new();
+        let runtime = FollowRuntime::new(
+            Arc::new(local_client(1, 0, 0, 100)),
+            Arc::new(source),
+            Arc::<BlockingSafetyEngine>::clone(&engine),
+            cancellation.clone(),
+            block_info(1),
+            NoopProofGate,
+            Duration::ZERO,
+        );
+        let task = tokio::spawn(runtime.start());
+        time::timeout(Duration::from_secs(3), engine.started.notified()).await.unwrap();
+        if exit == "cancel" {
+            cancellation.cancel();
+        } else {
+            deliver.store(true, Ordering::SeqCst);
+        }
+        time::sleep(Duration::from_secs(2)).await;
+        assert!(!task.is_finished(), "runtime exited while a safety write was pending");
+        engine.release.notify_one();
+        if exit == "reconcile" {
+            time::timeout(Duration::from_secs(3), engine.adopted.notified()).await.unwrap();
+            cancellation.cancel();
+        }
+        let result = time::timeout(Duration::from_millis(10), task).await.unwrap().unwrap();
+        assert!(engine.finished.load(Ordering::SeqCst));
+        if invalid {
+            assert!(matches!(
+                result,
+                Err(FollowError::OutOfOrderPayload { actual: 3, expected: 2 })
+            ));
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drains_a_pending_insert() {
+        let engine = Arc::new(RecordingEngine {
+            inserted: Mutex::new(Vec::new()),
+            labels: Mutex::new(Vec::new()),
+            delay: Duration::from_secs(6),
+        });
+        let cancellation = CancellationToken::new();
+        let runtime = FollowRuntime::new(
+            Arc::new(local_client(0, 0, 0, 100)),
+            Arc::new(DelayedSource { latest: 2, fetch_delay: Duration::ZERO }),
+            Arc::<RecordingEngine>::clone(&engine),
+            cancellation.clone(),
+            block_info(0),
+            NoopProofGate,
+            Duration::ZERO,
+        );
+
+        let (result, ()) = tokio::join!(runtime.start(), async {
+            time::sleep(Duration::from_secs(1)).await;
+            cancellation.cancel();
+        });
+        result.unwrap();
+        assert_eq!(*engine.inserted.lock().await, [1]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn ordered_insertion_consumes_channel_order() {
         let engine = Arc::new(RecordingEngine {
             inserted: Mutex::new(Vec::new()),
             labels: Mutex::new(Vec::new()),
-            delay: Duration::ZERO,
+            delay: Duration::from_secs(6),
         });
-        let mut proof_gate = NoopProofGate;
         let (blocks_to_insert_tx, blocks_to_insert_rx) = mpsc::channel(PREFETCH_WINDOW);
         blocks_to_insert_tx.send(payload(1)).await.expect("send 1");
         blocks_to_insert_tx.send(payload(2)).await.expect("send 2");
@@ -487,16 +1235,14 @@ mod tests {
         drop(blocks_to_insert_tx);
 
         let engine_for_loop: Arc<dyn FollowEngine> = Arc::<RecordingEngine>::clone(&engine);
-        let error = FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::run_ordered_insert_loop(
-            engine_for_loop,
-            CancellationToken::new(),
-            blocks_to_insert_rx,
-            1,
-            &mut proof_gate,
-            Duration::ZERO,
-        )
-        .await
-        .expect_err("closed channel");
+        let error = ordered_runtime(engine_for_loop, Duration::ZERO)
+            .run_ordered_insert_loop(
+                blocks_to_insert_rx,
+                BlockNumHash::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("closed channel");
 
         assert_eq!(*engine.inserted.lock().await, vec![1, 2, 3]);
         assert!(matches!(error, FollowError::BlocksToInsertChannelClosed));
@@ -509,21 +1255,18 @@ mod tests {
             labels: Mutex::new(Vec::new()),
             delay: Duration::ZERO,
         });
-        let mut proof_gate = NoopProofGate;
         let (blocks_to_insert_tx, blocks_to_insert_rx) = mpsc::channel(PREFETCH_WINDOW);
         blocks_to_insert_tx.send(payload(2)).await.expect("send 2");
         drop(blocks_to_insert_tx);
 
-        let error = FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::run_ordered_insert_loop(
-            engine,
-            CancellationToken::new(),
-            blocks_to_insert_rx,
-            1,
-            &mut proof_gate,
-            Duration::ZERO,
-        )
-        .await
-        .expect_err("error");
+        let error = ordered_runtime(engine, Duration::ZERO)
+            .run_ordered_insert_loop(
+                blocks_to_insert_rx,
+                BlockNumHash::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("error");
 
         assert!(matches!(error, FollowError::OutOfOrderPayload { actual: 2, expected: 1 }));
     }
@@ -535,7 +1278,6 @@ mod tests {
             labels: Mutex::new(Vec::new()),
             delay: Duration::ZERO,
         });
-        let mut proof_gate = NoopProofGate;
         let (blocks_to_insert_tx, blocks_to_insert_rx) = mpsc::channel(PREFETCH_WINDOW);
         blocks_to_insert_tx.send(payload(1)).await.expect("send 1");
         blocks_to_insert_tx.send(payload(2)).await.expect("send 2");
@@ -543,16 +1285,14 @@ mod tests {
 
         let engine_for_loop: Arc<dyn FollowEngine> = Arc::<RecordingEngine>::clone(&engine);
         let started = Instant::now();
-        let error = FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::run_ordered_insert_loop(
-            engine_for_loop,
-            CancellationToken::new(),
-            blocks_to_insert_rx,
-            1,
-            &mut proof_gate,
-            Duration::from_millis(20),
-        )
-        .await
-        .expect_err("closed channel");
+        let error = ordered_runtime(engine_for_loop, Duration::from_millis(20))
+            .run_ordered_insert_loop(
+                blocks_to_insert_rx,
+                BlockNumHash::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("closed channel");
 
         assert!(matches!(error, FollowError::BlocksToInsertChannelClosed));
         assert_eq!(*engine.inserted.lock().await, vec![1, 2]);
@@ -609,6 +1349,7 @@ mod tests {
         source.expect_get_block_number().with(eq(BlockNumberOrTag::Latest)).returning(|_| Ok(20));
         source.expect_get_block_info().returning(|tag| {
             Ok(match tag {
+                BlockNumberOrTag::Latest => source_block_info(20),
                 BlockNumberOrTag::Number(number) => source_block_info(number),
                 _ => source_block_info(0),
             })
@@ -670,6 +1411,7 @@ mod tests {
             local,
             Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("labels");
@@ -701,6 +1443,7 @@ mod tests {
             local,
             Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("labels");
@@ -741,6 +1484,7 @@ mod tests {
             Arc::new(local),
             Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("labels");
@@ -749,15 +1493,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn safe_and_finalized_update_skips_without_local_safe_label() {
+    async fn safe_and_finalized_update_bootstraps_without_local_safe_label() {
         let mut local = MockFollowLocalClient::new();
         local.expect_block_info().returning(|tag| {
             Ok(match tag {
                 BlockNumberOrTag::Latest => Some(block_info(10)),
-                BlockNumberOrTag::Safe => None,
+                BlockNumberOrTag::Safe | BlockNumberOrTag::Finalized => None,
+                BlockNumberOrTag::Number(number) => Some(block_info(number)),
                 _ => panic!("unexpected local block lookup: {tag:?}"),
             })
         });
+        local.expect_l1_block_hash().returning(|_| Ok(Some(B256::ZERO)));
+        let mut source = MockRemoteClient::new();
+        source
+            .expect_get_block_info()
+            .with(eq(BlockNumberOrTag::Safe))
+            .returning(|_| Ok(source_block_info(8)));
+        source
+            .expect_get_block_info()
+            .with(eq(BlockNumberOrTag::Finalized))
+            .returning(|_| Ok(source_block_info(5)));
         let engine = Arc::new(RecordingEngine {
             inserted: Mutex::new(Vec::new()),
             labels: Mutex::new(Vec::new()),
@@ -766,8 +1521,42 @@ mod tests {
         let engine_for_update: Arc<dyn FollowEngine> = Arc::<RecordingEngine>::clone(&engine);
         FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::update_safe_and_finalized(
             Arc::new(local),
-            Arc::new(MockRemoteClient::new()),
+            Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("bootstrap labels");
+
+        assert_eq!(*engine.labels.lock().await, vec![(Some(8), Some(5))]);
+    }
+
+    #[tokio::test]
+    async fn safe_and_finalized_update_skips_finalized_when_safe_unverified() {
+        let mut local = MockFollowLocalClient::new();
+        local.expect_block_info().returning(|tag| {
+            Ok(match tag {
+                BlockNumberOrTag::Latest => Some(block_info(10)),
+                BlockNumberOrTag::Safe | BlockNumberOrTag::Finalized => None,
+                _ => panic!("unexpected local block lookup: {tag:?}"),
+            })
+        });
+        let mut source = MockRemoteClient::new();
+        source
+            .expect_get_block_info()
+            .with(eq(BlockNumberOrTag::Safe))
+            .returning(|_| Ok(source_block_info(12)));
+        let engine = Arc::new(RecordingEngine {
+            inserted: Mutex::new(Vec::new()),
+            labels: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+        });
+        let engine_for_update: Arc<dyn FollowEngine> = Arc::<RecordingEngine>::clone(&engine);
+        FollowRuntime::<MockFollowLocalClient, MockRemoteClient, NoopProofGate>::update_safe_and_finalized(
+            Arc::new(local),
+            Arc::new(source),
+            engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("skip update");
@@ -796,6 +1585,7 @@ mod tests {
                 local,
                 Arc::new(source),
                 engine_for_update,
+                &CancellationToken::new(),
             )
             .await
             .expect_err("mismatched source hash");
@@ -843,6 +1633,7 @@ mod tests {
             Arc::new(local),
             Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("label update");
@@ -883,6 +1674,7 @@ mod tests {
             Arc::new(local),
             Arc::new(source),
             engine_for_update,
+            &CancellationToken::new(),
         )
         .await
         .expect("label update");
@@ -915,6 +1707,7 @@ mod tests {
                 local,
                 Arc::new(source),
                 engine_for_update,
+                &CancellationToken::new(),
             )
             .await
             .expect_err("mismatched finalized hash");

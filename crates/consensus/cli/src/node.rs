@@ -13,6 +13,7 @@ use base_consensus_node::{
     EngineConfig, L1ConfigBuilder, NodeMode, NodeOperatingMode, RollupNode, RollupNodeBuilder,
     UpgradeSignalBuilderConfig,
 };
+use base_consensus_peers::PeerScoreLevel;
 use base_upgrade_signal::{
     UpgradeSignalArgs, UpgradeSignalConfig, UpgradeSignalDefaults, UpgradeSignalMetricLayer,
     UpgradeSignalRuntimeApplier, UpgradeSignalSchedule, UpgradeSignalStartupMode,
@@ -664,6 +665,16 @@ impl ConsensusNodeArgs {
 
     /// Starts a rollup node with caller-supplied options.
     pub async fn start_with_options(&self, options: ConsensusNodeStartOptions) -> eyre::Result<()> {
+        let scoring = self.config.p2p_flags.scoring;
+        if scoring == PeerScoreLevel::Off {
+            warn!(
+                target: "p2p_scoring",
+                %scoring,
+                recommended_scoring = %PeerScoreLevel::Light,
+                "P2P scoring Off is for debugging only and is unsupported in production"
+            );
+        }
+
         let ConsensusNodeStartOptions {
             rollup_config,
             overrides,
@@ -696,7 +707,14 @@ impl ConsensusNodeArgs {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, process::Command};
+    use std::{
+        future::Future,
+        path::PathBuf,
+        pin::pin,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Context, Poll, Waker},
+    };
 
     use alloy_chains::Chain;
     use alloy_primitives::{B256, U256, address};
@@ -706,6 +724,57 @@ mod tests {
 
     use super::*;
     use crate::SignerArgs;
+
+    // Capture just startup warnings without adding a test dependency or a global subscriber.
+    struct ScoringWarnings(Arc<AtomicUsize>);
+
+    impl tracing::Subscriber for ScoringWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "p2p_scoring" && *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            unreachable!("the scoring warning does not create spans")
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if self.enabled(event.metadata()) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("Off", 1)]
+    #[case("Light", 0)]
+    fn startup_warns_once_only_when_scoring_is_off(#[case] scoring: &str, #[case] expected: usize) {
+        let mut config = default_node_config_args();
+        config.p2p_flags = P2PArgs::parse_from(["base-consensus", "--p2p.scoring", scoring]);
+        // Stop at local startup validation, before connecting to any node.
+        config.sequencer_flags.shadow_funding_amount = Some(U256::from(1));
+        let args = ConsensusNodeArgs::new(ConsensusChainArgs::default(), config);
+        let count = Arc::new(AtomicUsize::new(0));
+        tracing::subscriber::with_default(ScoringWarnings(Arc::clone(&count)), || {
+            let mut startup = pin!(
+                args.start_with_options(ConsensusNodeStartOptions::new(RollupConfig::default(),))
+            );
+            let Poll::Ready(Err(error)) =
+                startup.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("expected startup to stop at local validation");
+            };
+            assert_eq!(
+                error.to_string(),
+                "shadow funding amount requires a shadow funding address"
+            );
+        });
+        assert_eq!(count.load(Ordering::Relaxed), expected);
+    }
 
     const SIGNER_ENV_KEYS: &[&str] = &[
         "BASE_NODE_P2P_SEQUENCER_KEY",
