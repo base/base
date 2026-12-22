@@ -19,7 +19,6 @@ pub struct NitroHost<Client> {
     pool: Arc<NitroEnclavePool>,
     discovery: JobDiscoveryConfig,
     heartbeat: ProofGeneratorHeartbeatConfig,
-    stats_interval: Duration,
 }
 
 impl<Client> NitroHost<Client> {
@@ -35,7 +34,6 @@ impl<Client> NitroHost<Client> {
             pool,
             discovery: JobDiscoveryConfig::tee(worker_id, vec![TeeKind::AwsNitro]),
             heartbeat,
-            stats_interval: DEFAULT_ENCLAVE_STATS_INTERVAL,
         }
     }
 
@@ -59,13 +57,6 @@ impl<Client> NitroHost<Client> {
         self.discovery = self.discovery.with_max_concurrent_jobs(max_concurrent_jobs);
         self
     }
-
-    /// Sets the interval between periodic enclave memory and prove-job stats polls.
-    #[must_use]
-    pub const fn with_stats_interval(mut self, stats_interval: Duration) -> Self {
-        self.stats_interval = stats_interval;
-        self
-    }
 }
 
 impl<Client> NitroHost<Client>
@@ -87,7 +78,7 @@ where
             discovery.run_until_cancelled(cancel.clone()),
             EnclaveStatsReporter::run_until_cancelled(
                 enclave_clients,
-                self.stats_interval,
+                DEFAULT_ENCLAVE_STATS_INTERVAL,
                 cancel.clone(),
             ),
             async move {

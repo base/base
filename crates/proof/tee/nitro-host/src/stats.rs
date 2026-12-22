@@ -46,7 +46,7 @@ pub struct EnclaveStatsReporter;
 
 impl EnclaveStatsReporter {
     /// Poll all `enclave_clients` concurrently on startup and every `poll_interval` until `cancel`
-    /// fires.
+    /// fires. A zero `poll_interval` falls back to [`DEFAULT_ENCLAVE_STATS_INTERVAL`].
     pub async fn run_until_cancelled(
         enclave_clients: Vec<Arc<EnclaveClient>>,
         poll_interval: Duration,
@@ -68,6 +68,8 @@ impl EnclaveStatsReporter {
             return;
         }
 
+        let poll_interval =
+            if poll_interval.is_zero() { DEFAULT_ENCLAVE_STATS_INTERVAL } else { poll_interval };
         let mut ticker = interval(poll_interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         // Consume the immediate first tick because we just ran the Startup poll.
