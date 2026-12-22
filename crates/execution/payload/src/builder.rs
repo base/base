@@ -739,9 +739,6 @@ where
         let diverged = gas_divergence.is_some()
             || matches!(follower_stats.stop_reason, Some(LookaheadFollowerStop::Diverged(_)));
         let stitched = handle.finish_and_stitch(follower_stats, gas_divergence, &ctx.cancel);
-        info.unpayable_validity_txs = stitched.unpayable_validity_txs;
-        info.permanently_rejected_txs = stitched.permanently_rejected_txs;
-        info.nonce_too_low_txs = stitched.nonce_too_low_txs;
         // Keep enforce-mode policy drop / stuck evictions separate from scout-side lists so a
         // strict prefix or diverged state never evicts unrelated transactions.
         if lookahead_config.mode.is_enforce() {
@@ -751,6 +748,9 @@ where
                 let _ = self.pool.remove_transactions(enforce_hashes);
             }
         }
+        info.unpayable_validity_txs = stitched.unpayable_validity_txs;
+        info.permanently_rejected_txs = stitched.permanently_rejected_txs;
+        info.nonce_too_low_txs = stitched.nonce_too_low_txs;
         let dormancy = stitched.dormancy;
         let pool = self.pool.clone();
         let stale_nonce_pool = self.pool.clone();
