@@ -288,7 +288,7 @@ inclusion; dormancy only decides what the build sees.
   for classification; no admission queues without a tip, and a transaction leaving the pool or
   becoming dormant leaves the queue. Classification runs continuously while the tip is current: each
   validity admission and canonical block, while the tip has anything queued, wakes the pool's one
-  classifier thread (started on first such wake, so a node that never seals never starts it). It
+  classifier thread (started by the first such wake or the first build to own the index). It
   evaluates queued transactions that could still be dormant, dropping any that no longer could,
   `DORMANCY_CLASSIFICATION_CHUNK` at a time, for the block after the tip against the tip's state,
   outside the pool's locks. Each chunk installs before the next is taken, so admissions during a
@@ -345,13 +345,25 @@ inclusion; dormancy only decides what the build sees.
   while a build owns the index only forgets the tip: that build still wakes what it left out, and
   its seal discards what it carried from before the discard. A discard takes constant time
   wherever it happens, including on the build path: it sets the index aside. Until canonical
-  maintenance has put the set-aside transactions back into snapshots, in one lock hold, the owning
-  build's snapshot offers every transaction, as other snapshots do, and nothing becomes dormant:
-  sealed parks join the classification queue, and classification waits. So at most one index is
-  ever set aside. Maintenance also queues the set-aside transactions for classification, so they
-  are classified against the tip rather than evaluated by every build.
+  maintenance has put the set-aside transactions back into snapshots, at most
+  `DORMANCY_MERGE_CHUNK` per lock hold, the owning build's snapshot offers every transaction, as
+  other snapshots do, and nothing becomes dormant: sealed parks join the classification queue, and
+  classification waits. So at most one index is ever set aside. Maintenance also queues the
+  set-aside transactions for classification, so they are classified against the tip rather than
+  evaluated by every build.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
+- **Canary.** A sampled health check, not a wake path. After the parks merge, the first
+  classification pass at the tip re-evaluates up to `DORMANCY_CANARY_BUDGET` (64) dormant
+  transactions blocked on state against the tip's state. Further admissions cannot restart the
+  sample at that tip. The merge and canonical maintenance signal the classifier even with nothing
+  queued so the canary runs in quiet periods. A stable set takes `ceil(len / 64)` tips to check;
+  wakes and new entries can shift positions, but the rotation carries over to the next tip.
+  One whose predicates all hold missed a wake: it is
+  counted, and woken unless the tip moved since. While the owning build runs on a snapshot that left
+  it out, it stays dormant until that build seals, so the build's commits still wake it into the
+  build. Transactions blocked on a block number stay out of the rotation, since the build at their
+  height releases them.
 
 `txpool.validity.dormant_transactions` gauges the index after each seal or discard,
 `txpool.validity.dormancy_discards` counts discards of a non-empty index, for each seal that
@@ -360,7 +372,8 @@ settling it and `txpool.validity.dormancy_settle_wakes` how many dormant transac
 `txpool.validity.dormancy_classified{snapshot="before"|"after"}` counts classification installs
 made before or after the owning build took its snapshot; only `before` saves that build any work.
 `txpool.validity.dormancy_merge_wait` records how long a build starting waited for the previous
-build's parks to merge.
+build's parks to merge, and `txpool.validity.false_dormancy` counts the canary's matches; any
+non-zero rate means the index missed a wake.
 The end-to-end check is the native builder's in-build
 `base_builder.validity_predicate_evaluations_total{outcome="not_satisfied"}` rate.
 

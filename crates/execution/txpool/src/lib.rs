@@ -65,8 +65,8 @@ pub use validity_clock::ValidityClock;
 
 mod dormancy;
 pub use dormancy::{
-    BuildParks, DORMANCY_CLASSIFICATION_CHUNK, DORMANCY_FENCE_CAPACITY, DORMANCY_MERGE_CHUNK,
-    DORMANCY_MERGE_WAIT_LIMIT, DormancyBuild,
+    BuildParks, DORMANCY_CANARY_BUDGET, DORMANCY_CLASSIFICATION_CHUNK, DORMANCY_FENCE_CAPACITY,
+    DORMANCY_MERGE_CHUNK, DORMANCY_MERGE_WAIT_LIMIT, DormancyBuild,
 };
 
 mod block_expiry;
