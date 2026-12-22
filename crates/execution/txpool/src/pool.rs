@@ -2848,12 +2848,7 @@ where
         if outcome.applied && !outcome.pending {
             return;
         }
-        if lookups.is_empty() {
-            if safe_finalized.is_none_or(|safe| finalized.number > safe) {
-                let mut guard = self.validity_readmission.write();
-                guard.apply_fallback_lookups(finalized.number, &[]);
-                self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
-            }
+        if lookups.is_empty() && safe_finalized.is_some_and(|safe| finalized.number <= safe) {
             return;
         }
         let Some(tip) = tip else {
@@ -15768,10 +15763,13 @@ mod tests {
     #[tokio::test]
     async fn settlement_clears_non_empty_flag_when_guard_empties() {
         let (pool, client) = build_finalized_integration_pool();
-        client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
+        let block_10 = finalized_block(&pool, 10);
+        client.inner().add_block(block_10.hash(), block_10.clone().unseal());
+        client.set_finalized(BlockNumHash::new(10, block_10.hash()));
         {
             let mut guard = pool.validity_readmission.write();
             guard.insert_demoted(B256::repeat_byte(0x05), 1);
+            guard.reset_headers_to_tip(Some(BlockNumHash::new(10, block_10.hash())));
         }
         pool.validity_readmission_non_empty.store(true, Ordering::Release);
         pool.settle_validity_finality();
@@ -15782,15 +15780,45 @@ mod tests {
     #[tokio::test]
     async fn settlement_without_candidates_skips_provider_block_hash_lookups() {
         let (pool, client) = build_finalized_integration_pool();
-        client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
+        let block_10 = finalized_block(&pool, 10);
+        let block_100 = finalized_block(&pool, 100);
+        client.inner().add_block(block_10.hash(), block_10.clone().unseal());
+        client.inner().add_block(block_100.hash(), block_100.clone().unseal());
+        client.set_finalized(BlockNumHash::new(10, block_10.hash()));
         {
             let mut guard = pool.validity_readmission.write();
             guard.insert_demoted(B256::repeat_byte(0x05), 1_000);
-            guard.reset_headers_to_tip(Some(BlockNumHash::new(100, B256::repeat_byte(0x64))));
+            guard.reset_headers_to_tip(Some(BlockNumHash::new(100, block_100.hash())));
         }
         pool.validity_readmission_non_empty.store(true, Ordering::Release);
         pool.settle_validity_finality();
-        assert_eq!(client.block_hash_lookups(), 0);
         assert_eq!(pool.validity_readmission.read().safe_finalized(), Some(10));
+        let lookups_after_advance = client.block_hash_lookups();
+        assert_eq!(lookups_after_advance, 2);
+
+        // Subsequent blocks at the same finality height make no provider lookups.
+        pool.settle_validity_finality();
+        assert_eq!(client.block_hash_lookups(), lookups_after_advance);
+    }
+
+    #[tokio::test]
+    async fn empty_fallback_settlement_requires_canonical_finalized_hash() {
+        let (pool, client) = build_finalized_integration_pool();
+        let block_11 = finalized_block(&pool, 11);
+        client.inner().add_block(block_11.hash(), block_11.clone().unseal());
+        let entry = B256::repeat_byte(0x05);
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_demoted(entry, 10);
+            guard.reset_headers_to_tip(Some(BlockNumHash::new(11, block_11.hash())));
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        // The finality tracker reports a block 11 the canonical chain does not hold.
+        client.set_finalized(BlockNumHash::new(11, B256::repeat_byte(0xee)));
+
+        pool.settle_validity_finality();
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.safe_finalized(), None);
+        assert!(guard.contains(&entry));
     }
 }
