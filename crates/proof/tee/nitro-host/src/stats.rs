@@ -2,15 +2,15 @@
 
 use std::{sync::Arc, time::Duration};
 
-use base_proof_tee_nitro_enclave::{EnclaveClient, EnclaveLinkError, EnclaveStats};
+use base_proof_tee_nitro_enclave::{EnclaveClient, EnclaveLinkError, EnclaveStats, TransportError};
 use tokio::{
     runtime::Handle,
-    sync::Semaphore,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{MissedTickBehavior, interval},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{Instrument, debug, info, warn};
 
 use crate::NitroHostMetrics;
 
@@ -40,19 +40,94 @@ impl StatsTrigger {
     }
 }
 
+/// Per-enclave telemetry target shared between periodic [`EnclaveStatsReporter`] polls and
+/// post-prove [`AfterProveReport`] guards.
+///
+/// Serializes stats RPCs and gauge updates per enclave so concurrent periodic and `after_prove`
+/// polls cannot overwrite newer snapshots with stale ones, bounds post-prove tasks to one in
+/// flight, and tracks whether this enclave has ever answered `Stats` so mixed-version EOF/codec
+/// errors stay at `DEBUG` only until the enclave is known to support `Stats`.
+#[derive(Debug)]
+pub struct EnclaveStatsTarget {
+    enclave_index: usize,
+    enclave_client: Arc<EnclaveClient>,
+    poll_state: Mutex<bool>,
+    after_prove_inflight: Arc<Semaphore>,
+}
+
+impl EnclaveStatsTarget {
+    /// Create a new telemetry target for the enclave at `enclave_index`.
+    #[must_use]
+    pub fn new(enclave_index: usize, enclave_client: Arc<EnclaveClient>) -> Self {
+        Self {
+            enclave_index,
+            enclave_client,
+            poll_state: Mutex::new(false),
+            after_prove_inflight: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Returns the zero-based enclave index used in logs and Prometheus labels.
+    #[must_use]
+    pub const fn enclave_index(&self) -> usize {
+        self.enclave_index
+    }
+
+    /// Poll this enclave while holding its per-enclave serialization lock and record the result.
+    ///
+    /// When `warn_on_error` is `true`, all errors log at `WARN`. Otherwise, mixed-version EOF and
+    /// frame decode errors log at `DEBUG` only before this enclave's first successful `Stats`
+    /// response; connection failures, timeouts, and any post-success error always log at `WARN`.
+    pub async fn poll(&self, trigger: StatsTrigger, warn_on_error: bool) {
+        let mut seen_success = self.poll_state.lock().await;
+        let result = self.enclave_client.stats().await;
+        let previously_succeeded = *seen_success;
+        if result.is_ok() {
+            *seen_success = true;
+        }
+        EnclaveStatsReporter::report_result(
+            self.enclave_index,
+            self.enclave_client.vsock_cid(),
+            trigger,
+            warn_on_error,
+            previously_succeeded,
+            result,
+        );
+    }
+
+    fn try_acquire_after_prove_permit(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.after_prove_inflight).try_acquire_owned().ok()
+    }
+
+    #[cfg(test)]
+    fn after_prove_available_permits(&self) -> usize {
+        self.after_prove_inflight.available_permits()
+    }
+
+    #[cfg(test)]
+    async fn seen_success(&self) -> bool {
+        *self.poll_state.lock().await
+    }
+
+    #[cfg(test)]
+    async fn lock_poll(&self) -> tokio::sync::MutexGuard<'_, bool> {
+        self.poll_state.lock().await
+    }
+}
+
 /// Polls configured enclaves for [`EnclaveStats`] and emits structured logs and Prometheus metrics.
 #[derive(Debug)]
 pub struct EnclaveStatsReporter;
 
 impl EnclaveStatsReporter {
-    /// Poll all `enclave_clients` concurrently on startup and every `poll_interval` until `cancel`
-    /// fires. A zero `poll_interval` falls back to [`DEFAULT_ENCLAVE_STATS_INTERVAL`].
+    /// Poll all `targets` concurrently on startup and every `poll_interval` until `cancel` fires.
+    /// A zero `poll_interval` falls back to [`DEFAULT_ENCLAVE_STATS_INTERVAL`].
     pub async fn run_until_cancelled(
-        enclave_clients: Vec<Arc<EnclaveClient>>,
+        targets: Vec<Arc<EnclaveStatsTarget>>,
         poll_interval: Duration,
         cancel: CancellationToken,
     ) {
-        if enclave_clients.is_empty() {
+        if targets.is_empty() {
             cancel.cancelled().await;
             return;
         }
@@ -62,8 +137,11 @@ impl EnclaveStatsReporter {
             static DESCRIBE: std::sync::Once = std::sync::Once::new();
             DESCRIBE.call_once(NitroHostMetrics::describe);
         }
+        for target in &targets {
+            NitroHostMetrics::init_enclave(&target.enclave_index().to_string());
+        }
 
-        Self::poll_all(&enclave_clients, StatsTrigger::Startup, &cancel).await;
+        Self::poll_all(&targets, StatsTrigger::Startup, &cancel).await;
         if cancel.is_cancelled() {
             return;
         }
@@ -79,22 +157,22 @@ impl EnclaveStatsReporter {
             tokio::select! {
                 () = cancel.cancelled() => return,
                 _ = ticker.tick() => {
-                    Self::poll_all(&enclave_clients, StatsTrigger::Periodic, &cancel).await;
+                    Self::poll_all(&targets, StatsTrigger::Periodic, &cancel).await;
                 }
             }
         }
     }
 
     async fn poll_all(
-        enclave_clients: &[Arc<EnclaveClient>],
+        targets: &[Arc<EnclaveStatsTarget>],
         trigger: StatsTrigger,
         cancel: &CancellationToken,
     ) {
         let mut tasks = JoinSet::new();
-        for (enclave_index, enclave_client) in enclave_clients.iter().enumerate() {
-            let enclave_client = Arc::clone(enclave_client);
+        for target in targets {
+            let target = Arc::clone(target);
             tasks.spawn(async move {
-                Self::report(enclave_index, &enclave_client, trigger, false).await;
+                target.poll(trigger, false).await;
             });
         }
 
@@ -113,33 +191,27 @@ impl EnclaveStatsReporter {
         }
     }
 
-    /// Query one enclave and record its snapshot (or log the failure).
-    ///
-    /// When `warn_on_error` is `true`, failures log at `WARN`; otherwise they log at `DEBUG` so
-    /// periodic polls and successful-proof snapshots against older enclave images during mixed
-    /// rollouts do not spam warnings.
-    pub async fn report(
-        enclave_index: usize,
-        enclave_client: &EnclaveClient,
-        trigger: StatsTrigger,
-        warn_on_error: bool,
-    ) {
-        let result = enclave_client.stats().await;
-        Self::report_result(
-            enclave_index,
-            enclave_client.vsock_cid(),
-            trigger,
-            warn_on_error,
-            result,
-        );
+    fn is_mixed_version_error(error: &EnclaveLinkError) -> bool {
+        match error {
+            EnclaveLinkError::Frame(TransportError::Codec(_)) => true,
+            EnclaveLinkError::Frame(TransportError::Io(io)) => {
+                io.kind() == std::io::ErrorKind::UnexpectedEof
+            }
+            _ => false,
+        }
     }
 
     /// Log and record Prometheus metrics for a completed stats RPC result.
+    ///
+    /// Errors log at `WARN` whenever `warn_on_error` is `true`, whenever `seen_success` is `true`
+    /// (the enclave is already known to support `Stats`), or whenever the error is not a
+    /// mixed-version EOF/codec decode failure.
     pub fn report_result(
         enclave_index: usize,
         cid: Option<u32>,
         trigger: StatsTrigger,
         warn_on_error: bool,
+        seen_success: bool,
         result: Result<EnclaveStats, EnclaveLinkError>,
     ) {
         let enclave_label = enclave_index.to_string();
@@ -168,8 +240,10 @@ impl EnclaveStatsReporter {
                 );
             }
             Err(error) => {
-                NitroHostMetrics::enclave_stats_errors_total(enclave_label).increment(1);
-                if warn_on_error {
+                NitroHostMetrics::record_error(&enclave_label);
+                let should_warn =
+                    warn_on_error || seen_success || !Self::is_mixed_version_error(&error);
+                if should_warn {
                     warn!(
                         enclave_index,
                         cid,
@@ -195,27 +269,20 @@ impl EnclaveStatsReporter {
 /// shutdown-cancellable `after_prove` stats poll when dropped (including on cancellation).
 #[derive(Debug)]
 pub struct AfterProveReport {
-    enclave_index: usize,
-    enclave_client: Arc<EnclaveClient>,
+    target: Arc<EnclaveStatsTarget>,
     cancel: CancellationToken,
-    inflight: Arc<Semaphore>,
     prove_succeeded: bool,
 }
 
 impl AfterProveReport {
-    /// Create a new post-prove stats guard for `enclave_index`.
+    /// Create a new post-prove stats guard for `target`.
     #[must_use]
-    pub const fn new(
-        enclave_index: usize,
-        enclave_client: Arc<EnclaveClient>,
-        cancel: CancellationToken,
-        inflight: Arc<Semaphore>,
-    ) -> Self {
-        Self { enclave_index, enclave_client, cancel, inflight, prove_succeeded: false }
+    pub const fn new(target: Arc<EnclaveStatsTarget>, cancel: CancellationToken) -> Self {
+        Self { target, cancel, prove_succeeded: false }
     }
 
-    /// Mark the prove call as successful so a stats error (for example against an older enclave
-    /// image during a mixed rollout) logs at `DEBUG` rather than `WARN`.
+    /// Mark the prove call as successful so mixed-version EOF/codec stats errors before the first
+    /// successful poll log at `DEBUG` rather than `WARN`.
     pub const fn mark_succeeded(&mut self) {
         self.prove_succeeded = true;
     }
@@ -226,30 +293,27 @@ impl Drop for AfterProveReport {
         if self.cancel.is_cancelled() {
             return;
         }
-        let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+        let Some(permit) = self.target.try_acquire_after_prove_permit() else {
             return;
         };
         let Ok(handle) = Handle::try_current() else {
             return;
         };
 
-        let enclave_index = self.enclave_index;
-        let enclave_client = Arc::clone(&self.enclave_client);
+        let target = Arc::clone(&self.target);
         let cancel = self.cancel.clone();
         let warn_on_error = !self.prove_succeeded;
 
-        handle.spawn(async move {
-            let _permit = permit;
-            tokio::select! {
-                () = cancel.cancelled() => {}
-                () = EnclaveStatsReporter::report(
-                    enclave_index,
-                    &enclave_client,
-                    StatsTrigger::AfterProve,
-                    warn_on_error,
-                ) => {}
+        handle.spawn(
+            async move {
+                let _permit = permit;
+                tokio::select! {
+                    () = cancel.cancelled() => {}
+                    () = target.poll(StatsTrigger::AfterProve, warn_on_error) => {}
+                }
             }
-        });
+            .in_current_span(),
+        );
     }
 }
 
@@ -295,7 +359,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_result_logs_structured_fields_and_respects_warn_level() {
+    async fn report_result_logs_structured_fields_and_distinguishes_mixed_version_errors() {
         let _guard = STATS_LOG_LOCK.lock().await;
         let ok_log = capture_logs(|| {
             EnclaveStatsReporter::report_result(
@@ -303,6 +367,7 @@ mod tests {
                 Some(16),
                 StatsTrigger::AfterProve,
                 true,
+                false,
                 Ok(EnclaveStats {
                     mem_total_kb: Some(1024),
                     active_connections: 1,
@@ -318,43 +383,101 @@ mod tests {
         assert!(ok_log.contains("trigger=\"after_prove\""), "{ok_log}");
         assert!(ok_log.contains("in_flight_proves=0"), "{ok_log}");
 
-        let warn_log = capture_logs(|| {
+        // Connection and timeout failures warn even on Periodic polls before any prior success.
+        let connect_timeout_log = capture_logs(|| {
             EnclaveStatsReporter::report_result(
                 0,
                 Some(16),
-                StatsTrigger::AfterProve,
-                true,
+                StatsTrigger::Periodic,
+                false,
+                false,
                 Err(EnclaveLinkError::ConnectTimeout),
             );
         });
-        assert!(warn_log.contains("WARN"), "{warn_log}");
-        assert!(warn_log.contains("cid=16"), "{warn_log}");
-        assert!(warn_log.contains("enclave stats unavailable"), "{warn_log}");
+        assert!(connect_timeout_log.contains("WARN"), "{connect_timeout_log}");
+        assert!(connect_timeout_log.contains("cid=16"), "{connect_timeout_log}");
+        assert!(connect_timeout_log.contains("enclave stats unavailable"), "{connect_timeout_log}");
 
-        let debug_log = capture_logs(|| {
+        // Mixed-version EOF/codec errors stay at DEBUG before the enclave has ever answered Stats.
+        let mixed_eof_log = capture_logs(|| {
+            EnclaveStatsReporter::report_result(
+                0,
+                Some(16),
+                StatsTrigger::Periodic,
+                false,
+                false,
+                Err(EnclaveLinkError::Frame(TransportError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof",
+                )))),
+            );
+        });
+        assert!(mixed_eof_log.contains("DEBUG"), "{mixed_eof_log}");
+        assert!(!mixed_eof_log.contains("WARN"), "{mixed_eof_log}");
+        assert!(mixed_eof_log.contains("enclave stats unavailable"), "{mixed_eof_log}");
+
+        let mixed_codec_log = capture_logs(|| {
             EnclaveStatsReporter::report_result(
                 0,
                 Some(16),
                 StatsTrigger::AfterProve,
                 false,
-                Err(EnclaveLinkError::ConnectTimeout),
+                false,
+                Err(EnclaveLinkError::Frame(TransportError::Codec("unknown variant".into()))),
             );
         });
-        assert!(debug_log.contains("DEBUG"), "{debug_log}");
-        assert!(!debug_log.contains("WARN"), "{debug_log}");
-        assert!(debug_log.contains("enclave stats unavailable"), "{debug_log}");
+        assert!(mixed_codec_log.contains("DEBUG"), "{mixed_codec_log}");
+        assert!(!mixed_codec_log.contains("WARN"), "{mixed_codec_log}");
+
+        // Once the enclave has answered Stats before, even UnexpectedEof warns (e.g., OOM).
+        let post_success_eof_log = capture_logs(|| {
+            EnclaveStatsReporter::report_result(
+                0,
+                Some(16),
+                StatsTrigger::Periodic,
+                false,
+                true,
+                Err(EnclaveLinkError::Frame(TransportError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof",
+                )))),
+            );
+        });
+        assert!(post_success_eof_log.contains("WARN"), "{post_success_eof_log}");
+
+        // Failed proves always warn on stats errors, even before any prior success.
+        let failed_prove_eof_log = capture_logs(|| {
+            EnclaveStatsReporter::report_result(
+                0,
+                Some(16),
+                StatsTrigger::AfterProve,
+                true,
+                false,
+                Err(EnclaveLinkError::Frame(TransportError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "eof",
+                )))),
+            );
+        });
+        assert!(failed_prove_eof_log.contains("WARN"), "{failed_prove_eof_log}");
     }
 
     #[tokio::test]
     async fn reporter_polls_multiple_enclaves_and_stops_on_cancel() {
         let _guard = STATS_LOG_LOCK.lock().await;
-        let clients = vec![
-            Arc::new(EnclaveClient::in_process(Arc::new(Server::new_local().unwrap()))),
-            Arc::new(EnclaveClient::in_process(Arc::new(Server::new_local().unwrap()))),
+        let targets = vec![
+            Arc::new(EnclaveStatsTarget::new(
+                0,
+                Arc::new(EnclaveClient::in_process(Arc::new(Server::new_local().unwrap()))),
+            )),
+            Arc::new(EnclaveStatsTarget::new(
+                1,
+                Arc::new(EnclaveClient::in_process(Arc::new(Server::new_local().unwrap()))),
+            )),
         ];
         let cancel = CancellationToken::new();
         let task = tokio::spawn(EnclaveStatsReporter::run_until_cancelled(
-            clients,
+            targets.clone(),
             Duration::from_millis(20),
             cancel.clone(),
         ));
@@ -362,40 +485,86 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(targets[0].seen_success().await, "enclave 0 was not polled");
+        assert!(targets[1].seen_success().await, "enclave 1 was not polled");
     }
 
     #[tokio::test]
-    async fn after_prove_report_bounds_inflight_and_skips_when_cancelled() {
+    async fn after_prove_report_bounds_inflight_serializes_polls_and_skips_when_cancelled() {
         let _guard = STATS_LOG_LOCK.lock().await;
         let client = Arc::new(EnclaveClient::in_process(Arc::new(Server::new_local().unwrap())));
-        let inflight = Arc::new(Semaphore::new(1));
+        let target = Arc::new(EnclaveStatsTarget::new(0, client));
 
         // Cancelled token: drop must not acquire permit or spawn.
         let cancelled = CancellationToken::new();
         cancelled.cancel();
-        drop(AfterProveReport::new(0, Arc::clone(&client), cancelled, Arc::clone(&inflight)));
-        assert_eq!(inflight.available_permits(), 1);
+        drop(AfterProveReport::new(Arc::clone(&target), cancelled));
+        assert_eq!(target.after_prove_available_permits(), 1);
 
         // Held permit: second drop must skip instead of spawning an unbounded task.
-        let held = Arc::clone(&inflight).try_acquire_owned().unwrap();
+        let held = target.try_acquire_after_prove_permit().unwrap();
         let active = CancellationToken::new();
-        drop(AfterProveReport::new(0, Arc::clone(&client), active.clone(), Arc::clone(&inflight)));
-        assert_eq!(inflight.available_permits(), 0);
+        drop(AfterProveReport::new(Arc::clone(&target), active.clone()));
+        assert_eq!(target.after_prove_available_permits(), 0);
         drop(held);
 
-        // Normal drop: spawns a single task and releases the permit when stats finish.
-        let mut guard =
-            AfterProveReport::new(0, Arc::clone(&client), active, Arc::clone(&inflight));
+        // Normal drop: acquires permit synchronously and waits for an in-flight poll lock before
+        // running so periodic and post-prove polls cannot record out of order.
+        let poll_guard = target.lock_poll().await;
+        let mut guard = AfterProveReport::new(Arc::clone(&target), active);
         guard.mark_succeeded();
         drop(guard);
-        assert_eq!(inflight.available_permits(), 0);
+        assert_eq!(target.after_prove_available_permits(), 0);
+        tokio::task::yield_now().await;
+        assert_eq!(target.after_prove_available_permits(), 0);
+        drop(poll_guard);
 
         tokio::time::timeout(Duration::from_secs(1), async {
-            while inflight.available_permits() == 0 {
+            while target.after_prove_available_permits() == 0 {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
+        assert!(target.seen_success().await);
+    }
+
+    #[tokio::test]
+    async fn after_prove_report_preserves_current_tracing_span() {
+        let _guard = STATS_LOG_LOCK.lock().await;
+        let client = Arc::new(EnclaveClient::in_process(Arc::new(Server::new_local().unwrap())));
+        let target = Arc::new(EnclaveStatsTarget::new(0, client));
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(Arc::clone(&output));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _sub_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let span = tracing::info_span!("nitro.prove", session_id = "sess-42", l2_block = 123u64);
+        {
+            let _entered = span.enter();
+            let mut guard = AfterProveReport::new(Arc::clone(&target), CancellationToken::new());
+            guard.mark_succeeded();
+            drop(guard);
+        }
+        drop(span);
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while target.after_prove_available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("enclave stats"), "{logs}");
+        assert!(logs.contains("session_id=\"sess-42\""), "{logs}");
+        assert!(logs.contains("l2_block=123"), "{logs}");
     }
 }

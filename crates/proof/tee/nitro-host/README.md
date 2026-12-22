@@ -21,7 +21,7 @@ vsock or NSM hardware.
 | `pool` | `NitroEnclavePool` — reusable enclave selection, concurrency, and registration guard |
 | `proof_generator` | Claimed-job handler that proves via the enclave pool and submits through `base-proof-worker` |
 | `backend` | `NitroBackend` — `ProverBackend` impl dispatching to the enclave through `EnclaveClient` |
-| `stats` | `EnclaveStatsReporter`, `AfterProveReport` — periodic and post-prove enclave memory/job telemetry |
+| `stats` | `EnclaveStatsReporter`, `EnclaveStatsTarget`, `AfterProveReport` — periodic and post-prove enclave memory/job telemetry |
 | `metrics` | `NitroHostMetrics` — Prometheus gauges and error counters for enclave stats |
 
 ## Usage

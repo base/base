@@ -65,8 +65,7 @@ where
 {
     /// Runs the host until cancellation is requested.
     pub async fn run_until_cancelled(self, cancel: CancellationToken) {
-        let enclave_clients = self.pool.enclave_clients();
-        let stats_pool = Arc::clone(&self.pool);
+        let stats_targets = self.pool.stats_targets();
         let submitter = ProofSubmitter::new(self.client.clone());
         let proof_generator = Arc::new(
             ProofGenerator::new(self.pool, submitter, self.heartbeat)
@@ -77,14 +76,10 @@ where
         tokio::join!(
             discovery.run_until_cancelled(cancel.clone()),
             EnclaveStatsReporter::run_until_cancelled(
-                enclave_clients,
+                stats_targets,
                 DEFAULT_ENCLAVE_STATS_INTERVAL,
-                cancel.clone(),
+                cancel,
             ),
-            async move {
-                cancel.cancelled().await;
-                stats_pool.cancel_stats();
-            },
         );
     }
 }

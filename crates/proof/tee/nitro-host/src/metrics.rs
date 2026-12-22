@@ -66,12 +66,23 @@ base_metrics::define_metrics! {
     #[label(enclave)]
     enclave_uptime_secs: gauge,
 
+    #[describe("Whether the latest enclave stats poll succeeded (1 = up, 0 = failed)")]
+    #[no_zero]
+    #[label(enclave)]
+    enclave_stats_up: gauge,
+
     #[describe("Total failed enclave stats polls")]
     #[label(enclave)]
     enclave_stats_errors_total: counter,
 }
 
 impl NitroHostMetrics {
+    /// Pre-initialize per-enclave error counters to zero so `rate()` and `increase()` observe the
+    /// first stats poll failure.
+    pub fn init_enclave(enclave: &str) {
+        Self::enclave_stats_errors_total(enclave.to_owned()).absolute(0);
+    }
+
     /// Record an [`EnclaveStats`] snapshot into Prometheus gauges for `enclave`.
     pub fn record(enclave: &str, stats: &EnclaveStats) {
         if let Some(kb) = stats.mem_total_kb {
@@ -104,5 +115,12 @@ impl NitroHostMetrics {
         Self::enclave_active_connections(enclave.to_owned()).set(stats.active_connections as f64);
         Self::enclave_in_flight_proves(enclave.to_owned()).set(stats.in_flight_proves() as f64);
         Self::enclave_uptime_secs(enclave.to_owned()).set(stats.uptime_secs as f64);
+        Self::enclave_stats_up(enclave.to_owned()).set(1.0);
+    }
+
+    /// Record a failed stats poll for `enclave` without clearing previously observed gauges.
+    pub fn record_error(enclave: &str) {
+        Self::enclave_stats_errors_total(enclave.to_owned()).increment(1);
+        Self::enclave_stats_up(enclave.to_owned()).set(0.0);
     }
 }

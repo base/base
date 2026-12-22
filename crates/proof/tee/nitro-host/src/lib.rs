@@ -8,7 +8,8 @@ pub use metrics::NitroHostMetrics;
 
 mod stats;
 pub use stats::{
-    AfterProveReport, DEFAULT_ENCLAVE_STATS_INTERVAL, EnclaveStatsReporter, StatsTrigger,
+    AfterProveReport, DEFAULT_ENCLAVE_STATS_INTERVAL, EnclaveStatsReporter, EnclaveStatsTarget,
+    StatsTrigger,
 };
 
 mod config;

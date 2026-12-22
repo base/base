@@ -406,6 +406,7 @@ where
     }
 
     fn shutdown(&self) {
+        self.pool.cancel_stats();
         self.shutdown.cancel();
         self.tasks.cancel_submissions();
     }
@@ -826,7 +827,9 @@ mod tests {
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
 
+        assert!(!generator.pool.stats_cancelled());
         generator.shutdown();
+        assert!(generator.pool.stats_cancelled());
         let err = generator.generate_and_submit(claimed_tee_job()).await.unwrap_err();
 
         assert!(matches!(err, ProofGeneratorError::Shutdown { .. }));
