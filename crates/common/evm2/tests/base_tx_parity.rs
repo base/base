@@ -653,3 +653,115 @@ fn sponsored_tx_touches_sender_on_all_nonce_channels() {
         }
     }
 }
+
+#[test]
+fn base_tx_warms_coinbase_and_isolates_warmth_across_txs() {
+    let sender = eoa_address(&Case::sender_key());
+    let balance = U256::from(10u128.pow(18));
+    // Probes COINBASE warmth via `COINBASE BALANCE POP STOP` (warm = 100, cold = 2600).
+    let probe_coinbase = address!("0x00000000000000000000000000000000000000d1");
+    // Probes a cold account (`0x00..d3`) via `PUSH1 0xd3 BALANCE POP STOP`.
+    let probe_cold = address!("0x00000000000000000000000000000000000000d2");
+    let coinbase_code = Evm2Bytecode::new_raw(Bytes::from_static(&[0x41, 0x31, 0x50, 0x00]));
+    let cold_code = Evm2Bytecode::new_raw(Bytes::from_static(&[0x60, 0xd3, 0x31, 0x50, 0x00]));
+
+    let mode = Mode::Verified { fee_charge: false };
+    let mut evm = build_evm2_with_accounts(
+        &[
+            (sender, evm2::AccountInfo { balance, ..Default::default() }),
+            (
+                probe_coinbase,
+                evm2::AccountInfo {
+                    code_hash: coinbase_code.hash_slow(),
+                    code: Some(coinbase_code),
+                    ..Default::default()
+                },
+            ),
+            (
+                probe_cold,
+                evm2::AccountInfo {
+                    code_hash: cold_code.hash_slow(),
+                    code: Some(cold_code),
+                    ..Default::default()
+                },
+            ),
+        ],
+        mode,
+    );
+
+    // Two identical calls to `probe_cold` in separate transactions must meter the exact same gas
+    // (proving warmth from tx 1 does not leak into tx 2), while `probe_coinbase` stays warm.
+    let (tx1, ..) = Case::new("cold1", vec![vec![call(probe_cold)]]).signed();
+    let mut c2 = Case::new("cold2", vec![vec![call(probe_cold)]]);
+    c2.tx.nonce_sequence = 1;
+    let (tx2, ..) = c2.signed();
+    let mut c3 = Case::new("coinbase", vec![vec![call(probe_coinbase)]]);
+    c3.tx.nonce_sequence = 2;
+    let (tx3, ..) = c3.signed();
+
+    let r1 = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(tx1.clone(), encoded(&tx1)),
+            sender,
+        ))
+        .unwrap()
+        .commit();
+    let r2 = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(tx2.clone(), encoded(&tx2)),
+            sender,
+        ))
+        .unwrap()
+        .commit();
+    let r3 = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(tx3.clone(), encoded(&tx3)),
+            sender,
+        ))
+        .unwrap()
+        .commit();
+
+    assert!(r1.status && r2.status && r3.status);
+    assert_eq!(r1.tx_gas_used(), r2.tx_gas_used(), "account warmth must not leak across txs");
+    assert!(
+        r3.tx_gas_used() + 2_000 < r1.tx_gas_used(),
+        "coinbase must be pre-warmed under EIP-3651 (coinbase={} vs cold={})",
+        r3.tx_gas_used(),
+        r1.tx_gas_used(),
+    );
+}
+
+#[test]
+fn base_tx_estimate_mode_headroom_succeeds_in_call_mode() {
+    let sender = eoa_address(&Case::sender_key());
+    let balance = U256::from(10u128.pow(18));
+    let mut case = Case::new("estimate", vec![vec![call(STORE), call(LOGGER)]]);
+    case.tx.gas_limit = 500_000;
+    let (signed, ..) = case.signed();
+
+    let mut evm = build_evm2_with_accounts(
+        &[(sender, evm2::AccountInfo { balance, ..Default::default() })],
+        Mode::Estimate,
+    );
+    let est_env = BaseTxEnvelope::base_tx_simulation(
+        signed.clone(),
+        encoded(&signed),
+        TxBaseSimulation { mode: TxBaseSimulationMode::Estimate, unsigned_open_payer: None },
+    );
+    let est_res = evm.call_tx(&Recovered::new_unchecked(est_env, sender)).unwrap();
+    assert!(est_res.status, "estimate simulation must succeed");
+    let estimated_gas = est_res.tx_gas_used();
+    assert!(estimated_gas > 0 && estimated_gas <= 500_000);
+
+    // Re-running with `Call` mode at the exact estimated gas limit must succeed.
+    let mut tight_tx = signed.tx().clone();
+    tight_tx.gas_limit = estimated_gas;
+    let tight_signed = Case { tx: tight_tx, ..Case::new("tight", vec![]) }.signed().0;
+    let call_env = BaseTxEnvelope::base_tx_simulation(
+        tight_signed.clone(),
+        encoded(&tight_signed),
+        TxBaseSimulation { mode: TxBaseSimulationMode::Call, unsigned_open_payer: None },
+    );
+    let call_res = evm.call_tx(&Recovered::new_unchecked(call_env, sender)).unwrap();
+    assert!(call_res.status, "call at estimated gas ({estimated_gas}) must succeed");
+}

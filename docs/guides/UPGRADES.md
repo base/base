@@ -346,8 +346,7 @@ forks.push((BaseUpgrade::Azul.boxed(), self[BaseUpgrade::Azul]));  // <-- add
 
 ### Required when EVM execution changes
 
-- [ ] `BaseSpecId` variant added with `into_eth_spec` mapping and `#[strum(serialize = "...")]` attribute
+- [ ] `From<BaseSpecId> for SpecId` mapping updated in `crates/common/evm2/src/spec.rs`
 - [ ] Precompile match arm updated (or new precompile set added)
-- [ ] `spec_by_timestamp_after_bedrock` updated (`common/evm/src/spec.rs`)
-- [ ] `RollupConfig::spec_id` updated (`common/genesis/src/rollup.rs`)
+- [ ] `BaseForkActivations` updated (`crates/common/evm2/src/transition.rs`)
 - [ ] `to_chain_upgrades` updated (`execution/chainspec/src/upgrades.rs`)

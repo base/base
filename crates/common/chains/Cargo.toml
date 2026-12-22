@@ -27,9 +27,6 @@ alloy-primitives = { workspace = true, features = ["map"] }
 # base
 base-common-genesis.workspace = true
 
-# evm2
-evm2.workspace = true
-
 # misc
 spin.workspace = true
 auto_impl.workspace = true
@@ -50,7 +47,6 @@ std = [
 	"alloy-genesis/std",
 	"alloy-primitives/std",
 	"base-common-genesis/std",
-	"evm2/std",
 	"spin/std",
 ]
 serde = [

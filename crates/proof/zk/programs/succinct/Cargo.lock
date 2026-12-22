@@ -634,7 +634,6 @@ dependencies = [
  "alloy-primitives",
  "auto_impl",
  "base-common-genesis",
- "evm2",
  "spin 0.10.0",
 ]
 
@@ -665,7 +664,6 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "base-common-base-tx",
- "base-common-chains",
  "base-common-consensus",
  "base-common-flz",
  "base-common-genesis",

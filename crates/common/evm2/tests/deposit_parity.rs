@@ -52,7 +52,7 @@ struct Outcome {
     success: bool,
     gas_used: u64,
     created: Option<Address>,
-    log_count: usize,
+    logs: Vec<alloy_primitives::Log>,
     accounts: BTreeMap<Address, AccountState>,
 }
 
@@ -128,25 +128,22 @@ fn run_evm2_with(fixture: &Fixture, upgrade: BaseUpgrade, balance_check: bool) -
         success: result.status,
         gas_used: result.tx_gas_used(),
         created: result.created_address,
-        log_count: result.logs.len(),
+        logs: result.logs,
         accounts,
     }
 }
 
-/// Checks mint retention, nonce, transfer rollback and gas across every execution upgrade.
+/// Checks mint retention, nonce, transfer rollback, exact gas, and expected storage across a fork.
 fn assert_deposit_for(
     fixture: &Fixture,
     upgrade: BaseUpgrade,
     success: bool,
-    gas_used: Option<u64>,
-) {
+    gas_used: u64,
+    expected_storage: &[(Address, U256, U256)],
+) -> Outcome {
     let outcome = run_evm2(fixture, upgrade);
     assert_eq!(outcome.success, success, "{upgrade:?}");
-    if let Some(gas) = gas_used {
-        assert_eq!(outcome.gas_used, gas, "{upgrade:?}");
-    } else {
-        assert!(outcome.gas_used < fixture.gas_limit, "{upgrade:?}");
-    }
+    assert_eq!(outcome.gas_used, gas_used, "{upgrade:?}");
     let sender = &outcome.accounts[&SENDER];
     assert_eq!(sender.nonce, 1, "{upgrade:?}");
     let transfer = if success { fixture.value } else { U256::ZERO };
@@ -160,16 +157,26 @@ fn assert_deposit_for(
         if *address != SENDER {
             assert_eq!(state.balance, transfer, "{upgrade:?}");
         }
-        for value in state.storage.values() {
-            assert_eq!(*value, U256::from(42), "{upgrade:?}");
-        }
     }
+    for &(address, slot, expected) in expected_storage {
+        assert_eq!(
+            outcome.accounts[&address].storage[&slot], expected,
+            "storage mismatch at {address} slot {slot} @ {upgrade:?}",
+        );
+    }
+    outcome
 }
 
-/// Checks mint retention, nonce, transfer rollback and gas at every execution upgrade.
-fn assert_deposit(fixture: Fixture, success: bool, gas_used: Option<u64>) {
+/// Checks mint retention, nonce, transfer rollback, exact gas, and expected storage at every
+/// execution upgrade.
+fn assert_deposit(
+    fixture: Fixture,
+    success: bool,
+    gas_used: u64,
+    expected_storage: &[(Address, U256, U256)],
+) {
     for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
-        assert_deposit_for(&fixture, upgrade, success, gas_used);
+        assert_deposit_for(&fixture, upgrade, success, gas_used, expected_storage);
     }
 }
 
@@ -187,7 +194,8 @@ fn parity_mint_only_to_eoa() {
             compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
         },
         true,
-        Some(21000),
+        21_000,
+        &[],
     );
 }
 
@@ -205,7 +213,8 @@ fn parity_mint_and_value_transfer() {
             compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
         },
         true,
-        Some(21000),
+        21_000,
+        &[],
     );
 }
 
@@ -230,7 +239,8 @@ fn parity_call_contract_with_sstore() {
             compare: vec![(SENDER, vec![]), (target, vec![U256::ZERO])],
         },
         true,
-        Some(43106),
+        43_106,
+        &[(target, U256::ZERO, U256::from(42))],
     );
 }
 
@@ -255,7 +265,8 @@ fn parity_deposit_sender_is_warm() {
             compare: vec![(SENDER, vec![])],
         },
         true,
-        Some(21104),
+        21_104,
+        &[],
     );
 }
 
@@ -307,39 +318,47 @@ fn parity_balance_check_disabled_lifts_depositor_to_value() {
 #[test]
 fn parity_create_deposit() {
     // Init code: PUSH1 0x00, PUSH1 0x00, RETURN  (deploys empty runtime code, succeeds).
-    assert_deposit(
-        Fixture {
-            seed: vec![],
-            to: TxKind::Create,
-            mint: 1_000,
-            value: U256::ZERO,
-            gas_limit: 200_000,
-            input: vec![0x60, 0x00, 0x60, 0x00, 0xf3],
-            is_system: false,
-            compare: vec![(SENDER, vec![]), (SENDER.create(0), vec![])],
-        },
-        true,
-        None,
-    );
+    let fixture = Fixture {
+        seed: vec![],
+        to: TxKind::Create,
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 200_000,
+        input: vec![0x60, 0x00, 0x60, 0x00, 0xf3],
+        is_system: false,
+        compare: vec![(SENDER, vec![]), (SENDER.create(0), vec![])],
+    };
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        let expected_gas = if matches!(upgrade, BaseUpgrade::Bedrock | BaseUpgrade::Regolith) {
+            53_062
+        } else {
+            53_064
+        };
+        assert_deposit_for(&fixture, upgrade, true, expected_gas, &[]);
+    }
 }
 
 #[test]
 fn parity_reverted_deposit() {
     // Init code: PUSH1 0x00, PUSH1 0x00, REVERT.
-    assert_deposit(
-        Fixture {
-            seed: vec![],
-            to: TxKind::Create,
-            mint: 1_000,
-            value: U256::ZERO,
-            gas_limit: 200_000,
-            input: vec![0x60, 0x00, 0x60, 0x00, 0xfd],
-            is_system: false,
-            compare: vec![(SENDER, vec![])],
-        },
-        false,
-        None,
-    );
+    let fixture = Fixture {
+        seed: vec![],
+        to: TxKind::Create,
+        mint: 1_000,
+        value: U256::ZERO,
+        gas_limit: 200_000,
+        input: vec![0x60, 0x00, 0x60, 0x00, 0xfd],
+        is_system: false,
+        compare: vec![(SENDER, vec![])],
+    };
+    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        let expected_gas = if matches!(upgrade, BaseUpgrade::Bedrock | BaseUpgrade::Regolith) {
+            53_062
+        } else {
+            53_064
+        };
+        assert_deposit_for(&fixture, upgrade, false, expected_gas, &[]);
+    }
 }
 
 #[test]
@@ -357,7 +376,8 @@ fn parity_halted_deposit() {
             compare: vec![(SENDER, vec![])],
         },
         false,
-        Some(200000),
+        200_000,
+        &[],
     );
 }
 
@@ -377,9 +397,9 @@ fn parity_system_transaction_rejected() {
         // Pre-Regolith (Bedrock) executes system deposits normally; Regolith+ rejects them with
         // the full gas limit charged.
         if upgrade == BaseUpgrade::Bedrock {
-            assert_deposit_for(&fixture, upgrade, true, Some(21_000));
+            assert_deposit_for(&fixture, upgrade, true, 21_000, &[]);
         } else {
-            assert_deposit_for(&fixture, upgrade, false, Some(100_000));
+            assert_deposit_for(&fixture, upgrade, false, 100_000, &[]);
         }
     }
 }
@@ -403,7 +423,8 @@ fn parity_halted_call_with_value_rolls_back_transfer() {
             compare: vec![(SENDER, vec![]), (target, vec![])],
         },
         false,
-        Some(200000),
+        200_000,
+        &[],
     );
 }
 
@@ -424,7 +445,8 @@ fn parity_value_exceeding_post_mint_balance_charges_full_gas_limit() {
             compare: vec![(SENDER, vec![]), (target, vec![])],
         },
         false,
-        Some(200000),
+        200_000,
+        &[],
     );
     assert_deposit(
         Fixture {
@@ -438,7 +460,8 @@ fn parity_value_exceeding_post_mint_balance_charges_full_gas_limit() {
             compare: vec![(SENDER, vec![]), (SENDER.create(0), vec![])],
         },
         false,
-        Some(200000),
+        200_000,
+        &[],
     );
 }
 
@@ -467,7 +490,8 @@ fn parity_warm_account_access() {
             compare: vec![(SENDER, vec![])],
         },
         true,
-        Some(21105),
+        21_105,
+        &[],
     );
 }
 
@@ -497,12 +521,15 @@ fn parity_l1_info_system_deposit_executes_only_before_regolith() {
         if upgrade == BaseUpgrade::Bedrock {
             assert!(outcome.success, "Bedrock executes system deposits");
             assert!(outcome.gas_used < GAS_LIMIT);
-            assert_eq!(outcome.log_count, 1);
+            assert_eq!(outcome.logs.len(), 1);
+            assert_eq!(outcome.logs[0].address, l1_block);
+            assert!(outcome.logs[0].topics().is_empty());
+            assert!(outcome.logs[0].data.data.is_empty());
             assert_eq!(outcome.accounts[&l1_block].storage[&U256::ZERO], U256::from(0x2a));
         } else {
             assert!(!outcome.success, "Regolith+ rejects system deposits at {upgrade:?}");
             assert_eq!(outcome.gas_used, GAS_LIMIT, "{upgrade:?}");
-            assert_eq!(outcome.log_count, 0, "{upgrade:?}");
+            assert!(outcome.logs.is_empty(), "{upgrade:?}");
             assert_eq!(outcome.accounts[&l1_block].storage[&U256::ZERO], U256::ZERO, "{upgrade:?}");
         }
     }
@@ -528,7 +555,7 @@ fn parity_calldata_heavy_deposit_pays_the_calldata_floor() {
     };
     for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
         let expected_gas = if upgrade >= BaseUpgrade::Isthmus { 61_000 } else { 37_000 };
-        assert_deposit_for(&fixture, upgrade, true, Some(expected_gas));
+        assert_deposit_for(&fixture, upgrade, true, expected_gas, &[]);
     }
 }
 
@@ -546,9 +573,38 @@ fn parity_deposit_below_the_calldata_floor_fails() {
     };
     for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
         if upgrade >= BaseUpgrade::Isthmus {
-            assert_deposit_for(&fixture, upgrade, false, Some(50_000));
+            assert_deposit_for(&fixture, upgrade, false, 50_000, &[]);
         } else {
-            assert_deposit_for(&fixture, upgrade, true, Some(37_000));
+            assert_deposit_for(&fixture, upgrade, true, 37_000, &[]);
         }
     }
+}
+
+#[test]
+fn deposit_above_eip7825_cap_uses_full_execution_gas() {
+    // Contract: GAS PUSH1 0 SSTORE STOP — records the gas available inside the top-level frame.
+    let target = Address::repeat_byte(0x77);
+    let fixture = Fixture {
+        seed: vec![Seed {
+            address: target,
+            balance: U256::ZERO,
+            nonce: 0,
+            code: vec![0x5a, 0x60, 0x00, 0x55, 0x00],
+        }],
+        to: TxKind::Call(target),
+        mint: 0,
+        value: U256::ZERO,
+        gas_limit: 20_000_000,
+        input: vec![],
+        is_system: false,
+        compare: vec![(SENDER, vec![]), (target, vec![U256::ZERO])],
+    };
+
+    let outcome = run_evm2(&fixture, BaseUpgrade::Azul);
+    assert!(outcome.success, "deposit above 2^24 gas must succeed at Azul");
+    let observed_gas = outcome.accounts[&target].storage[&U256::ZERO];
+    assert!(
+        observed_gas > U256::from(1u64 << 24),
+        "deposit execution gas must not be clamped to EIP-7825 2^24 cap (got {observed_gas})",
+    );
 }

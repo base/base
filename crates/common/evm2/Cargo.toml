@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 # base
 base-common-flz.workspace = true
-base-common-chains.workspace = true
 base-common-genesis.workspace = true
 base-common-base-tx.workspace = true
 base-common-l1-fees.workspace = true
@@ -38,6 +37,9 @@ alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+alloy-sol-types.workspace = true
+base-common-chains.workspace = true
 base-common-precompiles = { workspace = true, default-features = false, features = ["evm2", "test-metrics-counter"] }
 
 # k256 — signs the transactions in the Base transaction test harness.
@@ -47,6 +49,11 @@ k256 = { workspace = true, features = ["ecdsa"] }
 name = "base_tx_parity"
 required-features = ["std"]
 
+[[bench]]
+name = "b20_call_cost"
+harness = false
+required-features = ["std"]
+
 [features]
 default = [ "blst", "c-kzg", "portable", "secp256k1", "std" ]
 std = [
@@ -54,7 +61,6 @@ std = [
 	"alloy-eips/std",
 	"alloy-primitives/std",
 	"base-common-base-tx/std",
-	"base-common-chains/std",
 	"base-common-consensus/std",
 	"base-common-flz/std",
 	"base-common-genesis/std",

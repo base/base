@@ -64,10 +64,10 @@ transaction registry and static handler hooks. This crate defines that family fo
 - **Base transaction primitives**: the [`NonceManager`] storage layout (untracked reads and increment)
   and the intrinsic-gas schedule re-exported from `base-common-base-tx`.
 
-## Pending
+## Tracing
 
-- **Base transaction tracing**: an inspector sees each Base transaction call as its own top-level frame, and
-  estimation probes are inspected too.
+- **Base transaction tracing**: under EVM2, an inspector observes each Base transaction call as its
+  own top-level frame, and estimation probes are inspected as well.
 
 ## Integration tests
 

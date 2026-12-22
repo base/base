@@ -3471,7 +3471,6 @@ dependencies = [
  "alloy-primitives",
  "auto_impl",
  "base-common-genesis",
- "evm2",
  "rstest",
  "spin 0.10.1",
 ]
@@ -3515,6 +3514,7 @@ dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
  "alloy-primitives",
+ "alloy-sol-types",
  "base-common-base-tx",
  "base-common-chains",
  "base-common-consensus",
@@ -3524,6 +3524,7 @@ dependencies = [
  "base-common-precompiles",
  "base-execution-base-tx",
  "base-precompile-storage",
+ "criterion",
  "evm2",
  "k256 0.13.4",
  "reth-evm",
