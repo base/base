@@ -439,11 +439,30 @@ impl RocksdbProofsStorage {
         Ok(())
     }
 
+    /// Rejects legacy MDBX proofs directories before `RocksDB` can create any files there.
+    pub fn ensure_storage_path_matches(path: &Path) -> BaseProofsStorageResult<()> {
+        for name in ["mdbx.dat", "mdbx.lck"] {
+            let marker = path.join(name);
+            match std::fs::symlink_metadata(&marker) {
+                Ok(_) => return Err(DatabaseError::Other(format!(
+                    "MDBX proofs history is no longer supported (found {}); leave this directory intact and initialize RocksDB proofs history at a separate path",
+                    marker.display(),
+                )).into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(DatabaseError::Other(format!(
+                    "cannot inspect proofs history path {}: {error}", marker.display(),
+                )).into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Creates a new [`RocksdbProofsStorage`] instance with the given path and options.
     pub fn new_with_options(
         path: &Path,
         storage_options: RocksdbProofsStorageOptions,
     ) -> Result<Self, BaseProofsStorageError> {
+        Self::ensure_storage_path_matches(path)?;
         let block_cache = Cache::new_lru_cache(storage_options.block_cache_size);
         let db_options = Self::db_options(&block_cache, storage_options);
         let descriptors = Self::column_families().into_iter().map(|name| {
@@ -721,11 +740,13 @@ impl RocksdbProofsStorage {
         Ok(self.prune_pool.get_or_init(|| pool))
     }
 
-    /// Collects raw history keys older than each survivor version to prune.
+    /// Collects raw history keys older than each survivor version, plus survivors
+    /// that represent absence.
     pub fn collect_history_preceding_deletes<T, V>(
         &self,
         snapshot: &SnapshotWithThreadMode<'_, RocksDb>,
         cutoff_items: Vec<(T::Key, u64)>,
+        is_deleted: impl Fn(&Option<V>) -> bool + Sync,
     ) -> BaseProofsStorageResult<Vec<Vec<u8>>>
     where
         T: Table<Value = VersionedValue<V>> + DupSort<SubKey = u64>,
@@ -784,7 +805,7 @@ impl RocksdbProofsStorage {
                             if block_number == *survivor_block {
                                 let raw_value = iter.value().ok_or(DatabaseError::Decode)?;
                                 let value = T::Value::decompress(raw_value)?;
-                                if value.value.0.is_none() {
+                                if is_deleted(&value.value.0) {
                                     chunk_deletes.push(raw_key.to_vec());
                                 }
                             } else if block_number < *survivor_block {
@@ -880,10 +901,9 @@ impl RocksdbProofsStorage {
             let keys = self.persist_history_batch::<HashedStorageHistory, _, _>(
                 batch,
                 block_number,
-                storage
-                    .storage_slots_ref()
-                    .iter()
-                    .map(|(key, value)| (hashed_address, *key, Some(StorageValue(*value)))),
+                storage.storage_slots_ref().iter().map(|(key, value)| {
+                    (hashed_address, *key, (!value.is_zero()).then_some(StorageValue(*value)))
+                }),
                 append_mode,
             )?;
             hashed_storage_keys.extend(keys);
@@ -1302,12 +1322,14 @@ impl RocksdbProofsStorage {
                                 self.collect_history_preceding_deletes::<AccountTrieHistory, _>(
                                     &snapshot,
                                     plan.acc_survivors,
+                                    Option::is_none,
                                 )
                             },
                             || {
                                 self.collect_history_preceding_deletes::<StorageTrieHistory, _>(
                                     &snapshot,
                                     plan.storage_survivors,
+                                    Option::is_none,
                                 )
                             },
                         )
@@ -1318,12 +1340,14 @@ impl RocksdbProofsStorage {
                                 self.collect_history_preceding_deletes::<HashedAccountHistory, _>(
                                     &snapshot,
                                     plan.hashed_acc_survivors,
+                                    Option::is_none,
                                 )
                             },
                             || {
                                 self.collect_history_preceding_deletes::<HashedStorageHistory, _>(
                                     &snapshot,
                                     plan.hashed_storage_survivors,
+                                    StorageValue::is_deleted,
                                 )
                             },
                         )
@@ -2069,8 +2093,7 @@ impl BaseProofsInitialStateStore for RocksdbProofsStorage {
 
 /// Batch session for [`RocksdbProofsStorage`].
 ///
-/// Unlike the MDBX implementation, `RocksDB` does not expose a transaction cursor readable
-/// mid-session; each `store_trie_updates` call commits immediately via a write batch. To
+/// Each `store_trie_updates` call commits immediately via a write batch. To
 /// avoid the per-cursor cost of `db.snapshot()` (which pins SST files against compaction
 /// and is expensive enough at the thousands-per-block scale to stall sync), the session
 /// holds ONE snapshot and reuses it across all cursor reads. The snapshot is refreshed
@@ -3250,6 +3273,24 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_open_mdbx_proofs_directories_without_writing() {
+        for markers in [vec!["mdbx.dat"], vec!["mdbx.lck"], vec!["mdbx.dat", "CURRENT"]] {
+            let dir = tempfile::tempdir().unwrap();
+            for marker in &markers {
+                std::fs::write(dir.path().join(marker), marker).unwrap();
+            }
+            let Err(error) = RocksdbProofsStorage::new(dir.path()) else {
+                panic!("opened a legacy MDBX directory");
+            };
+            assert!(error.to_string().contains("MDBX proofs history is no longer supported"));
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), markers.len());
+            for marker in markers {
+                assert_eq!(std::fs::read(dir.path().join(marker)).unwrap(), marker.as_bytes());
+            }
+        }
+    }
+
+    #[test]
     fn opens_with_history_prefix_filter_options() {
         let dir = TempDir::new().unwrap();
         let storage = RocksdbProofsStorage::new_with_options(
@@ -3323,6 +3364,38 @@ mod tests {
 
         // The tombstoned key must never be surfaced, and the walk terminates.
         assert!(cursor.next().unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_accepts_legacy_zero_storage_rows() {
+        let (storage, _dir) = temp_storage();
+        storage.set_earliest_block_number_hash(0, B256::ZERO).unwrap();
+        let cutoff = block(1, B256::ZERO);
+        storage.store_trie_updates(cutoff, BlockStateDiff::default()).unwrap();
+
+        // Seed the old on-disk representation directly to exercise upgrade compatibility.
+        let address = B256::repeat_byte(1);
+        let slot = B256::repeat_byte(2);
+        let mut batch = WriteBatch::default();
+        let hashed_storage_keys = storage
+            .persist_history_batch::<HashedStorageHistory, _, _>(
+                &mut batch,
+                cutoff.block.number,
+                [(address, slot, Some(StorageValue(U256::ZERO)))],
+                true,
+            )
+            .unwrap();
+        storage
+            .put_table::<BlockChangeSet>(
+                &mut batch,
+                cutoff.block.number,
+                &ChangeSet { hashed_storage_keys, ..Default::default() },
+            )
+            .unwrap();
+        storage.db.write_opt(batch, &storage.write_options).unwrap();
+
+        let counts = storage.prune_earliest_state(cutoff).unwrap();
+        assert_eq!(counts.hashed_storages_written_total, 1);
     }
 
     fn block(number: u64, parent: B256) -> BlockWithParent {
@@ -3776,10 +3849,12 @@ mod tests {
                 if i % 2 == 0 {
                     b2_storage.storage.insert(key, alloy_primitives::U256::from(2));
                     b3_storage.storage.insert(key, alloy_primitives::U256::from(3));
+                    expected_storage_deletes += 1;
                 } else {
+                    // A cleared slot is stored as a tombstone, pruned along with the b1 value.
                     b2_storage.storage.insert(key, alloy_primitives::U256::ZERO);
+                    expected_storage_deletes += 2;
                 }
-                expected_storage_deletes += 1;
             }
         }
         b1_post.storages.insert(storage_addr, b1_storage);

@@ -21,17 +21,17 @@ use base_proof_rpc::{HttpProvider, L1Client, L2Client, RollupClient, RpcClientCo
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
 };
-use base_tx_manager::{BaseTxMetrics, SimpleTxManager};
+use base_tx_manager::{BaseTxMetrics, NonceMode, SignerConfig, SimpleTxManager, TxManagerConfig};
 use eyre::{Result, WrapErr};
 use jsonrpsee::server::ServerHandle;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     BoundAdminServer, Metrics,
     config::ProposerConfig,
-    driver::{DriverConfig, PipelineHandle, ProposerDriverControl},
+    driver::{DriverConfig, DriverControlError, PipelineHandle, ProposerDriverControl},
     output_proposer::{OutputProposer, ProposalSubmitter},
     pipeline::ProvingPipeline,
     proof_collector::ProofCollector,
@@ -81,6 +81,7 @@ impl ProposerService {
             rpc_timeout = ?config.rpc_timeout,
             health_addr = %config.health_addr,
             admin_addr = ?config.admin_addr,
+            max_in_flight_proofs = config.max_in_flight_proofs.get(),
             "Resolved configuration"
         );
 
@@ -162,6 +163,31 @@ impl ProposerService {
             balance_monitor_handle,
         )
         .await
+    }
+
+    async fn build_tx_manager<P>(
+        provider: P,
+        signing: SignerConfig,
+        tx_config: TxManagerConfig,
+        l1_chain_id: u64,
+    ) -> Result<SimpleTxManager<P>>
+    where
+        P: Provider + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let tx_manager = SimpleTxManager::new(
+            provider,
+            signing,
+            tx_config,
+            l1_chain_id,
+            Arc::new(BaseTxMetrics::new("proposer")),
+        )
+        .await
+        .wrap_err("failed to construct tx manager")?
+        // The proposer submits transactions serially. After a restart or send
+        // timeout leaves a tx pending at the `latest` nonce, reprice the first
+        // send to replace it instead of looping on `ReplacementUnderpriced`.
+        .with_nonce_mode(NonceMode::ReplacePending);
+        Ok(tx_manager)
     }
 
     async fn init_components(
@@ -281,15 +307,9 @@ impl ProposerService {
 
             let l1_chain_id =
                 l1_tx_provider.get_chain_id().await.wrap_err("failed to fetch L1 chain ID")?;
-            let tx_manager = SimpleTxManager::new(
-                l1_tx_provider.clone(),
-                signing,
-                tx_config,
-                l1_chain_id,
-                Arc::new(BaseTxMetrics::new("proposer")),
-            )
-            .await
-            .wrap_err("failed to construct tx manager")?;
+            let tx_manager =
+                Self::build_tx_manager(l1_tx_provider.clone(), signing, tx_config, l1_chain_id)
+                    .await?;
             info!(addr = %sender_addr, "Transaction manager initialized");
 
             let submitter = ProposalSubmitter::new(
@@ -310,6 +330,7 @@ impl ProposerService {
         let driver_config = DriverConfig {
             poll_interval: config.poll_interval,
             recovery_scan_concurrency: config.recovery_scan_concurrency,
+            max_in_flight_proofs: config.max_in_flight_proofs,
             game_type: config.game_type,
             proposer_address: proposer_address.unwrap_or_default(),
             anchor_state_registry_address: config.anchor_state_registry_addr,
@@ -320,7 +341,7 @@ impl ProposerService {
             Arc::<L2Client>::clone(&l2_client),
             Arc::<RollupClient>::clone(&rollup_client),
             Arc::clone(&intervals),
-            driver_config.proposer_address,
+            &driver_config,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
@@ -396,12 +417,12 @@ impl ProposerService {
         let (health_exited, health_exit) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                info!("Shutdown signal received, stopping service...");
+                info!("Shutdown requested, stopping service...");
                 (false, None)
             }
             result = &mut health_handle => {
                 if cancel.is_cancelled() {
-                    info!("Shutdown signal received, stopping service...");
+                    info!("Shutdown requested, stopping service...");
                     Self::log_health_shutdown_result(result);
                     (true, None)
                 } else {
@@ -427,9 +448,21 @@ impl ProposerService {
         close_tx_manager();
 
         // Unconditional: a run that exited on the shutdown signal still needs joining.
-        if let Err(e) = driver_handle.stop_proposer().await {
-            info!(reason = %e, "Proposer driver was already stopped");
-        }
+        let pipeline_panic = match driver_handle.stop_proposer().await {
+            Ok(()) => None,
+            Err(DriverControlError::NotRunning) => {
+                info!("Proposer driver was already stopped");
+                None
+            }
+            Err(DriverControlError::Panicked(panic)) => {
+                error!(panic = %panic, "Proving pipeline panicked during run");
+                Some(panic)
+            }
+            Err(err) => {
+                warn!(error = %err, "Unexpected error stopping proposer driver");
+                None
+            }
+        };
 
         if let Some(admin_server) = admin_server {
             admin_server.stopped().await;
@@ -450,6 +483,9 @@ impl ProposerService {
         if let Some(err) = health_exit {
             return Err(err);
         }
+        if let Some(panic) = pipeline_panic {
+            return Err(DriverControlError::Panicked(panic).into());
+        }
         Ok(())
     }
 }
@@ -469,14 +505,16 @@ mod tests {
     };
 
     use alloy_primitives::B256;
-    use alloy_provider::RootProvider;
+    use alloy_provider::{ProviderBuilder, RootProvider, mock::Asserter};
     use alloy_rpc_types_eth::{Block, Transaction};
     use alloy_signer_local::PrivateKeySigner;
     use async_trait::async_trait;
     use base_health::HealthServer;
     use base_proof_primitives::ProofRequest;
     use base_prover_service_client::ProofRequesterProvider;
-    use base_tx_manager::{NoopTxMetrics, SignerConfig, TxManagerConfig};
+    use base_tx_manager::{
+        NoopTxMetrics, SignerConfig, TxCandidate, TxManager, TxManagerConfig, TxManagerError,
+    };
     use clap::Parser;
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -497,8 +535,8 @@ mod tests {
         proof_adapter::ProposerProofAdapter,
         test_utils::{
             MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
-            MockProofRequester, MockRollupClient, test_anchor_root, test_fixed_interval_resolver,
-            test_proof_request, test_sync_status,
+            MockProofRequester, MockRollupClient, PanicOnDemandRollup, test_anchor_root,
+            test_fixed_interval_resolver, test_proof_request, test_sync_status,
         },
     };
 
@@ -746,6 +784,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_with_cancel_l1_read_provider_respects_rpc_timeout() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind stalled L1 listener");
+        let l1_addr = listener.local_addr().expect("stalled L1 addr");
+        // Accept every connection and hold it open without ever responding.
+        let listener_handle = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept startup RPC connection");
+                streams.push(stream);
+            }
+        });
+
+        let mut config = dry_run_test_config(&format!("http://{l1_addr}"));
+        config.rpc_timeout = Duration::from_millis(150);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            ProposerService::run_with_cancel(config, &CancellationToken::new()),
+        )
+        .await
+        .expect("ProposerService should fail within rpc_timeout instead of hanging")
+        .expect_err("stalled startup L1 read should fail");
+        assert!(
+            err.chain().any(|cause| {
+                cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+            }),
+            "expected reqwest timeout cause in startup error chain, got: {err:#}"
+        );
+
+        listener_handle.abort();
+        let _ = listener_handle.await;
+    }
+
+    #[tokio::test]
     async fn run_until_shutdown_closes_tx_manager_before_stopping_driver() {
         let cancel = CancellationToken::new();
         let ready = AtomicBool::new(true);
@@ -780,6 +854,30 @@ mod tests {
         assert!(!ready.load(Ordering::SeqCst));
     }
 
+    #[tokio::test]
+    async fn run_until_shutdown_succeeds_when_driver_already_stopped() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(|| Err(DriverControlError::NotRunning));
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            &driver,
+            || {},
+            None,
+            health_handle,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "shutdown when already stopped should return Ok: {result:?}");
+        assert!(!ready.load(Ordering::SeqCst));
+    }
+
     /// Hand-rolled fake because `mockall::automock` cannot pause inside an
     /// `#[async_trait]` method while the test observes `admin_server.stopped()` concurrently.
     #[derive(Debug, Default)]
@@ -790,11 +888,11 @@ mod tests {
 
     #[async_trait]
     impl ProposerDriverControl for BlockingStopDriver {
-        async fn start_proposer(&self) -> Result<(), String> {
+        async fn start_proposer(&self) -> Result<(), DriverControlError> {
             Ok(())
         }
 
-        async fn stop_proposer(&self) -> Result<(), String> {
+        async fn stop_proposer(&self) -> Result<(), DriverControlError> {
             self.entered.notify_one();
             self.released.cancelled().await;
             Ok(())
@@ -1047,7 +1145,9 @@ mod tests {
         (addr, tx_published)
     }
 
-    async fn run_real_tx_manager_shutdown_scenario() {
+    async fn spawn_real_tx_manager_pipeline<R: base_proof_rpc::RollupProvider + 'static>(
+        rollup: Arc<R>,
+    ) -> (SimpleTxManager<HttpProvider>, PipelineHandle<R>, CancellationToken) {
         let (rpc_addr, tx_published) = spawn_stalled_l1_tx_rpc().await;
         let provider = RootProvider::new_http(
             format!("http://{rpc_addr}").parse().expect("valid loopback URL"),
@@ -1083,11 +1183,6 @@ mod tests {
 
         let l1 = Arc::new(MockL1::new(1000));
         let l2 = Arc::new(MockL2);
-        let rollup = Arc::new(MockRollupClient {
-            sync_status: test_sync_status(200, B256::ZERO),
-            output_roots: HashMap::new(),
-            max_safe_block: None,
-        });
         let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
             Arc::new(MockAnchorStateRegistry {
                 anchor_root: test_anchor_root(0),
@@ -1109,13 +1204,13 @@ mod tests {
             Arc::clone(&proof_requester) as Arc<dyn ProofRequesterProvider>,
             Arc::<MockL1>::clone(&l1),
             l2,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             Arc::clone(&intervals),
-            config.proposer_address,
+            &config,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             Arc::clone(&factory),
             verifier,
             Arc::clone(&intervals),
@@ -1127,7 +1222,7 @@ mod tests {
                 anchor_state_registry_address: config.anchor_state_registry_address,
                 scan_concurrency: config.recovery_scan_concurrency,
             },
-            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
             anchor_registry,
             factory,
             Arc::clone(&intervals),
@@ -1148,6 +1243,16 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), published)
             .await
             .expect("SimpleTxManager should publish the proposal transaction");
+        (tx_manager, driver, cancel)
+    }
+
+    async fn run_real_tx_manager_shutdown_scenario() {
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let (tx_manager, driver, cancel) = spawn_real_tx_manager_pipeline(rollup).await;
 
         let ready = AtomicBool::new(true);
         let health_handle = tokio::spawn(async { Ok(()) });
@@ -1197,5 +1302,102 @@ mod tests {
             !errors_incremented,
             "clean shutdown via SimpleTxManager::close() must not increment errors_total",
         );
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_closes_real_tx_manager_and_errors_on_pipeline_panic() {
+        let rollup = Arc::new(PanicOnDemandRollup::toggleable(
+            MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            "simulated recovery panic with in-flight tx",
+        ));
+        let (tx_manager, driver, cancel) =
+            spawn_real_tx_manager_pipeline(Arc::clone(&rollup)).await;
+
+        // Trigger a recovery panic while `SimpleTxManager` is awaiting the L1 receipt.
+        // Without any external cancel signal, the service must cancel shutdown, close the
+        // tx manager to unblock the in-flight tx cleanly, drain the pipeline, and return Err.
+        rollup.should_panic.store(true, Ordering::SeqCst);
+
+        let ready = AtomicBool::new(true);
+        let health_cancel = cancel.clone();
+        let health_handle = tokio::spawn(async move {
+            health_cancel.cancelled().await;
+            Ok(())
+        });
+        let tx_manager_for_close = tx_manager.clone();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                &driver,
+                move || tx_manager_for_close.close(),
+                None,
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("pipeline panic must close real SimpleTxManager and exit before tx_send_timeout")
+        .expect_err("pipeline panic must fail ProposerService");
+
+        assert!(err.to_string().contains("recovery loop panicked"), "got: {err}");
+        assert!(err.to_string().contains("simulated recovery panic"), "got: {err}");
+        assert!(cancel.is_cancelled());
+        assert!(!ready.load(Ordering::SeqCst));
+        assert!(tx_manager.is_closed(), "tx_manager should be closed by panic shutdown");
+        assert!(!driver.is_running(), "pipeline should be stopped after panic shutdown");
+    }
+
+    #[tokio::test]
+    async fn tx_manager_reprices_initial_replacement_underpriced() {
+        let asserter = Asserter::new();
+        let mut block: Block = Block::default();
+        block.header.base_fee_per_gas = Some(1_000_000_000);
+
+        // SimpleTxManager::new chain_id check
+        asserter.push_success(&1u64);
+        // First send: tip, latest block, gas estimate, nonce 0, refused as underpriced
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(&block));
+        asserter.push_success(&21_000u64);
+        asserter.push_success(&0u64);
+        asserter.push_failure_msg("replacement transaction underpriced");
+        // Reprice under NonceMode::ReplacePending: tip, latest block, replacement publish
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(&block));
+        asserter.push_failure_msg("insufficient funds for gas * price + value");
+
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let tx_config = TxManagerConfig {
+            publish_retry_delay: Duration::from_millis(1),
+            ..TxManagerConfig::default()
+        };
+        let manager = ProposerService::build_tx_manager(
+            provider,
+            SignerConfig::local(PrivateKeySigner::random()),
+            tx_config,
+            1,
+        )
+        .await
+        .expect("tx manager should build");
+
+        assert!(!manager.nonce_manager().uses_pending_tag());
+
+        let err = manager
+            .send(TxCandidate {
+                to: Some(Address::repeat_byte(0x42)),
+                gas_limit: 21_000,
+                ..Default::default()
+            })
+            .await
+            .expect_err("replacement publish should surface insufficient funds");
+
+        assert_eq!(err, TxManagerError::InsufficientFunds);
+        assert!(asserter.read_q().is_empty(), "every mocked reprice response should be consumed");
     }
 }

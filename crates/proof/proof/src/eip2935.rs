@@ -50,14 +50,16 @@ where
     // Fetch the trie account for the history accumulator.
     let mut state_trie = TrieNode::new_blinded(header.state_root);
     let account_key = Nibbles::unpack(HASHED_HISTORY_STORAGE_ADDRESS);
-    let raw_account = state_trie.open(&account_key, provider)?.ok_or(TrieNodeError::KeyNotFound)?;
+    let raw_account =
+        state_trie.open_unsealed(&account_key, provider)?.ok_or(TrieNodeError::KeyNotFound)?;
     let account =
         TrieAccount::decode(&mut raw_account.as_ref()).map_err(OracleProviderError::Rlp)?;
 
     // Fetch the storage slot value from the account.
     let mut storage_trie = TrieNode::new_blinded(account.storage_root);
     let slot_key = Nibbles::unpack(keccak256(U256::from(slot).to_be_bytes::<32>()));
-    let slot_value = storage_trie.open(&slot_key, provider)?.ok_or(TrieNodeError::KeyNotFound)?;
+    let slot_value =
+        storage_trie.open_unsealed(&slot_key, provider)?.ok_or(TrieNodeError::KeyNotFound)?;
 
     // Storage values are RLP-encoded with leading zero bytes stripped.
     U256::decode(&mut slot_value.as_ref()).map(B256::from).map_err(OracleProviderError::Rlp)

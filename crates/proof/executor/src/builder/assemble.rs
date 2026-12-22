@@ -212,3 +212,64 @@ pub fn compute_receipts_root(
         ordered_trie_with_encoder(receipts, |receipt, mut buf| receipt.encode_2718(&mut buf)).root()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::collections::BTreeMap;
+
+    use alloy_primitives::{Address, keccak256};
+    use alloy_trie::{KECCAK_EMPTY, TrieAccount};
+    use base_common_evm::BaseEvmFactory;
+    use base_proof_mpt::NoopTrieHinter;
+
+    use super::*;
+    use crate::PreimageProvider;
+
+    // Computing the output root after the block's state root is sealed reads the message passer
+    // account from a path no execution read opened. The builder goes on to build the next block,
+    // so the read must keep the commitments of the nodes it opens: the next seal reuses their
+    // labels instead of rehashing them.
+    #[test]
+    fn test_compute_output_root_reads_message_passer_retaining_commitments() {
+        let message_passer_storage_root = B256::repeat_byte(0x42);
+        let account = |storage_root| TrieAccount {
+            nonce: 1,
+            balance: U256::from(1),
+            storage_root,
+            code_hash: KECCAK_EMPTY,
+        };
+        let mut leaves = (1..=40u8)
+            .map(|i| {
+                let address = Address::repeat_byte(i);
+                (keccak256(address), alloy_rlp::encode(account(EMPTY_ROOT_HASH)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        leaves.insert(
+            keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER),
+            alloy_rlp::encode(account(message_passer_storage_root)),
+        );
+        let mut provider = PreimageProvider::labelled();
+        let parent_root = provider.add_trie(&leaves);
+        let parent =
+            Header { number: 10, state_root: parent_root, ..Default::default() }.seal_slow();
+
+        let config = RollupConfig::default();
+        let mut builder = StatelessL2Builder::new(
+            &config,
+            BaseEvmFactory::default(),
+            provider.clone(),
+            NoopTrieHinter,
+            parent.clone(),
+        );
+        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), parent_root);
+
+        assert_eq!(
+            builder.compute_output_root().unwrap(),
+            OutputRoot::from_parts(parent_root, message_passer_storage_root, parent.seal()).hash()
+        );
+        // `provider` is labelled: `parent_root` is an opaque label rather than the hash of the
+        // decoded root, so `state_root` returns `parent_root` only while the opened nodes keep
+        // their commitments instead of being rehashed.
+        assert_eq!(builder.trie_db.state_root(&BundleState::default()).unwrap(), parent_root);
+    }
+}

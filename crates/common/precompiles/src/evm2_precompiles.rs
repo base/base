@@ -24,8 +24,8 @@ use crate::{
     ActivationAdminConfig, ActivationRegistry, ActivationRegistryStorage, B20AssetPrecompile,
     B20Factory, B20FactoryStorage, B20StablecoinPrecompile, B20Variant, NonceManager,
     NonceManagerStorage, NoopPrecompileCallObserver, PolicyRegistryPrecompile,
-    PolicyRegistryStorage, PrecompileCallObserver, TxContext, TxContextStorage,
-    UpgradeGatedStorageFeatures,
+    PolicyRegistryStorage, PrecompileCallObserver, PrecompileCallRecorder, TxContext,
+    TxContextStorage, UpgradeGatedStorageFeatures,
 };
 
 /// A Base native precompile, identified by the address it is installed at.
@@ -65,8 +65,8 @@ impl BaseNativePrecompile {
         })
     }
 
-    /// Returns the precompile identifier: the revm id for a fixed-address native precompile, and
-    /// the unqualified variant name for a B-20 token (revm appends `@<token address>`).
+    /// Returns the precompile identifier, which matches the revm id: the precompile name for a
+    /// fixed-address native precompile, and the variant name for a B-20 token.
     pub const fn id(self) -> &'static str {
         match self {
             Self::B20Factory => B20Factory::ID,
@@ -214,18 +214,33 @@ impl<T: EvmTypes, O: PrecompileCallObserver> BaseEvm2Precompiles<T, O> {
         let upgrade = self.upgrade;
         let observer = self.observer.clone();
         let direct_call = message.is_direct_call();
-        let calldata = if direct_call {
+        let available_gas = gas.remaining();
+        // The precompiles that dispatch through the per-call recorder pay the per-call base cost,
+        // as their revm wrappers do.
+        let min_gas = match native {
+            BaseNativePrecompile::TxContext | BaseNativePrecompile::NonceManager => 0,
+            BaseNativePrecompile::B20Factory
+            | BaseNativePrecompile::PolicyRegistry
+            | BaseNativePrecompile::ActivationRegistry
+            | BaseNativePrecompile::B20Token(_) => {
+                PrecompileCallRecorder::<O>::call_base_gas(upgrade)
+            }
+        };
+        let calldata = if direct_call && available_gas >= min_gas {
             message.input.as_owned().map_or_else(
                 || Cow::Owned(evm.message_input(message).to_vec()),
                 |bytes| Cow::Borrowed(bytes.as_ref()),
             )
         } else {
-            // A delegated call is rejected before the calldata is read.
+            // A delegated call, or one that cannot pay the base cost, is rejected before the
+            // calldata is read.
             Cow::Borrowed(&[][..])
         };
         let calldata = calldata.as_ref();
         StorageCtx::enter_direct_call(
             direct_call,
+            available_gas,
+            min_gas,
             || {
                 Evm2PrecompileStorageProvider::new(
                     evm,
@@ -381,7 +396,7 @@ mod tests {
     use crate::{
         ActivationFeature, B20AssetStorage, B20StablecoinStorage, B20Variant, IActivationRegistry,
         IB20, IB20Factory, INonceManager, IPolicyRegistry, ITransactionContext,
-        PrecompileCallMetric, PrecompileCallOutcome,
+        PRECOMPILE_CALL_BASE_GAS, PrecompileCallMetric, PrecompileCallOutcome,
     };
 
     /// A B-20 stablecoin token address (prefix `0xb2`, discriminant at byte 10).
@@ -514,6 +529,85 @@ mod tests {
             assert_eq!(gas.spent(), 0, "{target}: the rejection is free");
         }
         assert_eq!(B20Variant::from_address(STABLECOIN_TOKEN), Some(B20Variant::Stablecoin));
+    }
+
+    /// The native precompiles that dispatch through the per-call recorder.
+    const RECORDED_NATIVES: [Address; 5] = [
+        ActivationRegistryStorage::ADDRESS,
+        PolicyRegistryStorage::ADDRESS,
+        B20FactoryStorage::ADDRESS,
+        ASSET_TOKEN,
+        STABLECOIN_TOKEN,
+    ];
+
+    /// From Everest a rejected DELEGATECALL or CALLCODE pays the per-call base cost, and one that
+    /// cannot pay halts out of gas, as on revm. Before Everest the rejection is free.
+    #[test]
+    fn delegated_call_rejection_charges_call_base_gas_from_everest() {
+        let mut evm = evm();
+        let delegated = |target: Address, gas_limit: u64| Message::<BaseEvmTypes> {
+            kind: MessageKind::DelegateCall,
+            destination: Address::repeat_byte(0x11),
+            call_target: target,
+            input: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]).into(),
+            gas_limit,
+            ..Default::default()
+        };
+        for target in RECORDED_NATIVES {
+            let message = delegated(target, 100_000);
+            let mut gas = GasTracker::new(message.gas_limit);
+            let result = provider(BaseUpgrade::Denim)
+                .execute(&mut evm, &message, &mut gas)
+                .expect("native target");
+            assert!(matches!(result, Err(PrecompileError::Revert(_))), "{target}: {result:?}");
+            assert_eq!(gas.spent(), 0, "{target}");
+
+            let mut gas = GasTracker::new(message.gas_limit);
+            let result = provider(BaseUpgrade::Everest)
+                .execute(&mut evm, &message, &mut gas)
+                .expect("native target");
+            let Err(PrecompileError::Revert(output)) = result else {
+                panic!("{target}: expected a revert, got {result:?}");
+            };
+            assert_eq!(output, Bytes::from(DelegateCallNotAllowed {}.abi_encode()), "{target}");
+            assert_eq!(gas.spent(), PRECOMPILE_CALL_BASE_GAS, "{target}");
+
+            let message = delegated(target, PRECOMPILE_CALL_BASE_GAS - 1);
+            let mut gas = GasTracker::new(message.gas_limit);
+            let result = provider(BaseUpgrade::Everest)
+                .execute(&mut evm, &message, &mut gas)
+                .expect("native target");
+            assert!(
+                matches!(result, Err(PrecompileError::Halt(PrecompileHalt::OutOfGas))),
+                "{target}: expected OutOfGas, got {result:?}"
+            );
+        }
+    }
+
+    /// From Everest a call that cannot pay the per-call base cost halts out of gas before
+    /// dispatch, so the recorder never runs.
+    #[test]
+    fn call_below_base_gas_halts_before_dispatch_from_everest() {
+        let mut evm = evm();
+        let sender = Address::repeat_byte(0x11);
+        for target in RECORDED_NATIVES {
+            let observer = RecordingObserver::default();
+            let mut everest = provider(BaseUpgrade::Everest).with_observer(observer.clone());
+            let (result, spent) = direct_call(
+                &mut everest,
+                &mut evm,
+                sender,
+                target,
+                Vec::new(),
+                PRECOMPILE_CALL_BASE_GAS - 1,
+            );
+            assert!(
+                matches!(result, Err(PrecompileError::Halt(PrecompileHalt::OutOfGas))),
+                "{target}: expected OutOfGas, got {result:?}"
+            );
+            assert_eq!(spent, PRECOMPILE_CALL_BASE_GAS - 1, "{target}");
+            assert!(observer.calls.lock().unwrap().is_empty(), "{target}");
+        }
     }
 
     #[derive(Debug, Clone, Default)]

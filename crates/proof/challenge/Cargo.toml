@@ -18,7 +18,9 @@ alloy-provider.workspace = true
 alloy-primitives.workspace = true
 alloy-signer-local.workspace = true
 alloy-trie = { workspace = true, features = ["std"] }
+alloy-contract = { workspace = true, optional = true }
 alloy-consensus = { workspace = true, optional = true }
+alloy-transport = { workspace = true, optional = true }
 alloy-rpc-types-eth = { workspace = true, optional = true }
 
 # Tx Manager
@@ -78,10 +80,11 @@ humantime.workspace = true
 
 # Test utilities (optional)
 serde_json = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+jsonrpsee = { workspace = true, features = ["http-client"], optional = true }
 
 [dev-dependencies]
 rstest.workspace = true
-tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 base-challenger = { path = ".", features = ["test-utils"] }
 metrics-util = { workspace = true, features = ["debugging"] }
@@ -92,7 +95,9 @@ base-proof-submission = { workspace = true, features = ["test-utils"] }
 metrics = [ "base-metrics/metrics", "base-tx-manager/metrics", "dep:metrics" ]
 test-utils = [
 	"alloy-consensus",
+	"alloy-contract",
 	"alloy-rpc-types-eth",
+	"alloy-transport",
 	"async-trait",
 	"base-proof-contracts/test-utils",
 	"base-proof-primitives/test-utils",
@@ -100,5 +105,7 @@ test-utils = [
 	"base-protocol/test-utils",
 	"base-runtime/test-utils",
 	"base-tx-manager/test-utils",
+	"jsonrpsee",
 	"serde_json",
+	"tracing-subscriber",
 ]

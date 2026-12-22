@@ -1,7 +1,7 @@
 //! End-to-end benchmark of the native payload builder's selection loop across consecutive blocks.
 //!
 //! Each iteration builds [`BLOCKS`] one-shot blocks, the post-Denim shape, through
-//! `BasePayloadBuilderCtx::execute_best_transactions_with_budget`. The pool holds `gated` validity
+//! `BasePayloadBuilderCtx::execute_best_transactions`. The pool holds `gated` validity
 //! transactions whose balance predicates never become satisfied, plus enough plain transfers to
 //! fill every block. Transaction events are enabled, as in production.
 //!
@@ -25,7 +25,7 @@ use fixture::{
 };
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_revm::db::State;
-use revm::database::InMemoryDB;
+use revm::database::{BundleState, InMemoryDB};
 
 /// Consecutive blocks built per iteration.
 const BLOCKS: u64 = 10;
@@ -41,18 +41,12 @@ fn run_block(ctx: &Ctx, pool: &Pool, db: &InMemoryDB, block: u64) -> usize {
     state.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("in-memory load cannot fail");
     let mut builder = ctx.block_builder(&mut state).expect("block builder");
     let mut info = ExecutionInfo::default();
-    let (transactions, mut build, budget) = pool.begin(block);
+    let (transactions, mut build) = pool.begin(block);
     black_box(
-        ctx.execute_best_transactions_with_budget(
-            &mut info,
-            &mut builder,
-            transactions,
-            Some(&mut build),
-            budget.as_ref(),
-        )
-        .expect("in-memory execution cannot fail"),
+        ctx.execute_best_transactions(&mut info, &mut builder, transactions, Some(&mut build))
+            .expect("in-memory execution cannot fail"),
     );
-    build.seal(B256::from(U256::from(block)));
+    build.seal(B256::from(U256::from(block)), &BundleState::default());
     builder.executor().receipts().len()
 }
 

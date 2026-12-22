@@ -34,8 +34,8 @@ use tokio::{
 
 use crate::{
     Behaviour, BlockHandler, ConnectionError, ConnectionGate, ConnectionGater,
-    ConnectionLimitsConfig, Event, GatedTcp, GossipDriverBuilder, Handler, HandlerEncodeError,
-    Metrics, PublishError,
+    ConnectionLimitsConfig, Direction, Event, GatedTcp, GossipDriverBuilder, Handler,
+    HandlerEncodeError, Metrics, PublishError,
 };
 
 /// Configuration applied when constructing a [`GossipDriver`].
@@ -73,6 +73,8 @@ pub struct GossipDriver<G: ConnectionGate> {
     pub peer_monitoring: Option<PeerMonitoring>,
     /// Tracks connection start time for peers
     pub peer_connection_start: HashMap<PeerId, Instant>,
+    /// Tracks the libp2p connection direction for currently connected peers.
+    pub peer_directions: HashMap<PeerId, Direction>,
     /// The connection gate.
     pub connection_gate: G,
     /// Original driver addresses awaiting a dial outcome, distinct from behaviour-initiated dials.
@@ -133,6 +135,7 @@ where
             peerstore: LruCache::new(config.max_identify_peerstore_peers),
             peer_monitoring: config.peer_monitoring,
             peer_connection_start: Default::default(),
+            peer_directions: Default::default(),
             connection_gate: gate,
             dial_addresses: HashMap::new(),
             connection_limits_config: config.connection_limits_config,
@@ -178,8 +181,11 @@ where
             }
             return Err(HandlerEncodeError::UnknownTopic(topic_hash).into());
         }
+        let block_number = payload.payload.block_number();
+        let block_hash = payload.payload.block_hash();
         let data = self.handler.encode(topic, payload)?;
         let id = self.swarm.behaviour_mut().gossipsub.publish(topic_hash, data)?;
+        self.handler.record_seen(block_number, block_hash);
         Metrics::unsafe_block_published().increment(1.0);
         Ok(Some(id))
     }
@@ -598,9 +604,17 @@ where
                 trace!(target: "gossip", peer_id = %peer_id, topic = ?topic, "Peer unsubscribed");
                 Metrics::gossip_event("unsubscribed").increment(1.0);
             }
-            libp2p::gossipsub::Event::SlowPeer { peer_id, .. } => {
-                trace!(target: "gossip", peer_id = %peer_id, "Slow peer");
+            libp2p::gossipsub::Event::SlowPeer { peer_id, failed_messages } => {
+                debug!(
+                    target: "gossip",
+                    peer_id = %peer_id,
+                    failed_messages = ?failed_messages,
+                    "Slow peer"
+                );
                 Metrics::gossip_event("slow_peer").increment(1.0);
+                if !self.connection_gate.is_protected(&peer_id) {
+                    let _ = self.swarm.disconnect_peer_id(peer_id);
+                }
             }
             libp2p::gossipsub::Event::GossipsubNotSupported { peer_id } => {
                 trace!(target: "gossip", peer_id = %peer_id, "Peer does not support gossipsub");
@@ -616,7 +630,7 @@ where
             SwarmEvent::Behaviour(behavior_event) => {
                 return self.handle_gossip_event(behavior_event);
             }
-            SwarmEvent::ConnectionEstablished { peer_id, connection_id, .. } => {
+            SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
                 self.finish_dial(connection_id, false);
                 self.connection_gate.remove_dial(&peer_id);
 
@@ -634,6 +648,11 @@ where
                 Metrics::gossip_peer_count().set(peer_count as f64);
 
                 self.peer_connection_start.insert(peer_id, Instant::now());
+                let direction =
+                    if endpoint.is_listener() { Direction::Inbound } else { Direction::Outbound };
+                // Keep the first connection's direction for the peer's connected lifetime; the
+                // entry is removed only when the last connection closes.
+                self.peer_directions.entry(peer_id).or_insert(direction);
             }
             SwarmEvent::OutgoingConnectionError { peer_id, connection_id, error } => {
                 debug!(target: "gossip", error = ?error, "Outgoing connection error");
@@ -666,7 +685,7 @@ where
                     Metrics::gossipsub_connection("incoming_error").increment(1.0);
                 }
             }
-            SwarmEvent::ConnectionClosed { peer_id, cause, .. } => {
+            SwarmEvent::ConnectionClosed { peer_id, cause, num_established, .. } => {
                 let peer_count = self.swarm.connected_peers().count();
                 debug!(target: "gossip", ?peer_id, ?cause, peer_count, "Connection closed");
                 Metrics::gossipsub_connection("closed").increment(1.0);
@@ -676,6 +695,9 @@ where
                 if let Some(start_time) = self.peer_connection_start.remove(&peer_id) {
                     Metrics::gossip_peer_connection_duration_seconds()
                         .record(start_time.elapsed().as_secs_f64());
+                }
+                if num_established == 0 {
+                    self.peer_directions.remove(&peer_id);
                 }
 
                 // Record the peer score in the metrics if available.
@@ -735,13 +757,19 @@ mod tests {
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadV4, PayloadHash};
     use base_consensus_disc::Discv5Handler;
     use futures::{FutureExt, future::poll_fn};
+    use libp2p::{
+        SwarmBuilder,
+        gossipsub::{
+            AllowAllSubscriptionFilter, IdentityTransform, Message, MessageAcceptance,
+            MessageAuthenticity,
+        },
+        multiaddr::Protocol,
+        noise,
+        swarm::{NetworkBehaviour, ToSwarm},
+        tcp, yamux,
+    };
     #[cfg(feature = "metrics")]
     use libp2p::{core::transport::timeout::TransportTimeoutError, dns};
-    use libp2p::{
-        gossipsub::{Message, MessageAcceptance},
-        multiaddr::Protocol,
-        swarm::{NetworkBehaviour, ToSwarm},
-    };
     #[cfg(feature = "metrics")]
     use metrics_exporter_prometheus::PrometheusBuilder;
 
@@ -1013,15 +1041,15 @@ mod tests {
 
             let disc =
                 Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
-            P2pRpcRequest::BlockPeer { id: PeerId::random() }.handle(&mut local, &disc);
+            P2pRpcRequest::BlockPeer { id: PeerId::random() }.handle(&mut local, Some(&disc));
             P2pRpcRequest::BlockAddr { address: "127.0.0.2".parse().unwrap() }
-                .handle(&mut local, &disc);
+                .handle(&mut local, Some(&disc));
             P2pRpcRequest::BlockSubnet { address: "127.0.1.0/24".parse().unwrap() }
-                .handle(&mut local, &disc);
+                .handle(&mut local, Some(&disc));
             drive_for(&mut local, &mut remote, Duration::from_millis(100)).await;
             assert!(local.swarm.is_connected(&remote_id));
 
-            request(remote_id).handle(&mut local, &disc);
+            request(remote_id).handle(&mut local, Some(&disc));
             drive_until(&mut local, &mut remote, |a, b| {
                 !a.swarm.is_connected(&remote_id) && !b.swarm.is_connected(&local_id)
             })
@@ -1099,11 +1127,11 @@ mod tests {
             ids
         };
         for id in [trusted, protected] {
-            P2pRpcRequest::BlockPeer { id }.handle(&mut driver, &disc);
+            P2pRpcRequest::BlockPeer { id }.handle(&mut driver, Some(&disc));
         }
         // Initialization already queued a dial for each configured peer.
         assert_eq!(dials(&mut driver), HashSet::from([trusted, control]));
-        P2pRpcRequest::UnblockPeer { id: protected }.handle(&mut driver, &disc);
+        P2pRpcRequest::UnblockPeer { id: protected }.handle(&mut driver, Some(&disc));
         assert!(!driver.connection_gate.pending_dials().contains(&protected));
         tokio::time::timeout(Duration::from_secs(2), async {
             let mut retries = HashSet::new();
@@ -1115,7 +1143,7 @@ mod tests {
         })
         .await
         .expect("the other trusted peer must still be retried");
-        P2pRpcRequest::UnblockPeer { id: trusted }.handle(&mut driver, &disc);
+        P2pRpcRequest::UnblockPeer { id: trusted }.handle(&mut driver, Some(&disc));
         assert!(dials(&mut driver).contains(&trusted));
     }
 
@@ -1181,10 +1209,10 @@ mod tests {
             }
             let disc =
                 Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
-            P2pRpcRequest::BlockPeer { id }.handle(&mut local, &disc);
-            P2pRpcRequest::UnblockPeer { id }.handle(&mut local, &disc);
+            P2pRpcRequest::BlockPeer { id }.handle(&mut local, Some(&disc));
+            P2pRpcRequest::UnblockPeer { id }.handle(&mut local, Some(&disc));
             if !trusted {
-                P2pRpcRequest::ConnectPeer { address }.handle(&mut local, &disc);
+                P2pRpcRequest::ConnectPeer { address }.handle(&mut local, Some(&disc));
             }
             drive_until(&mut local, &mut remote, |a, _| {
                 !a.connection_gate.current_dials.contains_key(&id)
@@ -1226,7 +1254,7 @@ mod tests {
             local.init_trusted_peers();
             let disc =
                 Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
-            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut local, &disc);
+            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut local, Some(&disc));
             // libp2p cancels pending dials with a known peer ID on disconnect.
             drive_until(&mut local, &mut remote, |a, _| {
                 !a.connection_gate.current_dials.contains_key(&peer) && !a.swarm.is_connected(&peer)
@@ -1235,7 +1263,7 @@ mod tests {
             // A direct swarm dial bypasses the driver's dial checks.
             assert!(matches!(local.swarm.dial(addr), Err(DialError::Denied { .. })));
             // Identify has never learned this peer's address. No periodic redial runs here.
-            P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut local, &disc);
+            P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut local, Some(&disc));
             assert_eq!(local.connection_gate.pending_dials(), vec![peer]);
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
             drive_for(&mut local, &mut remote, Duration::from_millis(100)).await;
@@ -1255,7 +1283,7 @@ mod tests {
             let mut remote = test_driver();
             let peer = *remote.local_peer_id();
             let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
-            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut local, &disc);
+            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut local, Some(&disc));
             // Omit /p2p so the peer identity is only available after Noise.
             if inbound {
                 remote.swarm.dial(local.start().await.unwrap()).unwrap();
@@ -1455,8 +1483,8 @@ mod tests {
         }
         let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
         if unblock {
-            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut driver, &disc);
-            P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, &disc);
+            P2pRpcRequest::BlockPeer { id: peer }.handle(&mut driver, Some(&disc));
+            P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, Some(&disc));
         } else {
             driver.redial_trusted_peers();
         }
@@ -1473,7 +1501,7 @@ mod tests {
         }
         assert!(listener.accept().now_or_never().is_none());
         // The first dial is no longer pending, so deduplication cannot hide another attempt.
-        P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, &disc);
+        P2pRpcRequest::UnblockPeer { id: peer }.handle(&mut driver, Some(&disc));
         assert!(driver.connection_gate.pending_dials().is_empty());
         assert!(driver.next().now_or_never().is_none());
         #[cfg(feature = "metrics")]
@@ -1674,7 +1702,7 @@ mod tests {
             local.dial_multiaddr(dns.clone());
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
             let disc = Discv5Handler::new(Chain::base_mainnet().id(), tokio::sync::mpsc::channel(1).0);
-            block.handle(&mut local, &disc);
+            block.handle(&mut local, Some(&disc));
             drive_until(&mut local, &mut remote, |a, _| !a.swarm.is_connected(&peer)).await;
 
             local.swarm.dial(dns.clone()).unwrap();
@@ -1690,13 +1718,81 @@ mod tests {
                     event = remote.next() => { remote.handle_event(event.unwrap()); }
                 }
             }
-            unblock.handle(&mut local, &disc);
+            unblock.handle(&mut local, Some(&disc));
             local.swarm.dial(dns).unwrap();
             drive_until(&mut local, &mut remote, |a, _| a.swarm.is_connected(&peer)).await;
             drive_for(&mut local, &mut other, Duration::from_millis(100)).await;
             assert!(local.swarm.is_connected(&other_id));
             assert!(local.swarm.is_connected(&peer));
         }).await.expect("only the matching DNS socket should be blocked until unblock");
+    }
+
+    #[tokio::test]
+    async fn peer_subscriptions_outside_block_topics_are_not_retained() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut node = test_driver();
+            let address = node.start().await.unwrap();
+            let v4 = node.handler.blocks_v4_topic.hash();
+
+            // A plain gossipsub peer without the node's subscription filter.
+            let mut peer = SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+                .unwrap()
+                .with_behaviour(|_| {
+                    libp2p::gossipsub::Behaviour::<IdentityTransform, AllowAllSubscriptionFilter>::new(
+                        MessageAuthenticity::Anonymous,
+                        crate::default_config(),
+                    )
+                    .unwrap()
+                })
+                .unwrap()
+                .build();
+            let peer_id = *peer.local_peer_id();
+            let node_id = *node.local_peer_id();
+            peer.dial(address).unwrap();
+
+            // Subscribe only once connected: gossipsub then sends one RPC per subscription,
+            // in order, so receiving V4 means the earlier subscriptions were processed.
+            while !peer.behaviour().all_peers().any(|(id, _)| *id == node_id) {
+                tokio::select! {
+                    event = node.next() => {
+                        node.handle_event(event.expect("node swarm remains open"));
+                    }
+                    _ = peer.select_next_some() => {}
+                }
+            }
+            // 8 KiB stays below the 16 KiB control-message cap of newer gossipsub releases.
+            for topic in [
+                IdentTopic::new("t".repeat(8 << 10)),
+                IdentTopic::new("/optimism/10/3/blocks"),
+                IdentTopic::new(v4.to_string()),
+            ] {
+                peer.behaviour_mut().subscribe(&topic).unwrap();
+            }
+
+            loop {
+                let topics = node
+                    .swarm
+                    .behaviour()
+                    .gossipsub
+                    .all_peers()
+                    .find(|(id, _)| **id == peer_id)
+                    .map(|(_, topics)| topics.into_iter().cloned().collect::<Vec<_>>());
+                if topics.as_ref().is_some_and(|topics| topics.contains(&v4)) {
+                    assert_eq!(topics.unwrap(), [v4]);
+                    break;
+                }
+                tokio::select! {
+                    event = node.next() => {
+                        node.handle_event(event.expect("node swarm remains open"));
+                    }
+                    _ = peer.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("the node must record the peer's block topic subscription");
     }
 
     #[tokio::test]
@@ -2059,6 +2155,198 @@ mod tests {
         let candidate = peerstore_eviction_candidate(&peerstore, &connected_peers);
 
         assert_eq!(candidate, Some(disconnected_peer));
+    }
+
+    #[tokio::test]
+    async fn publish_records_block_in_seen_hashes() {
+        let mut publisher = test_driver();
+        let mut receiver = test_driver();
+        let receiver_id = *receiver.local_peer_id();
+        let mut receiver_addr = receiver.start().await.unwrap();
+        receiver_addr.push(libp2p::multiaddr::Protocol::P2p(receiver_id));
+        publisher.start().await.unwrap();
+        publisher.dial_multiaddr(receiver_addr);
+
+        let v2_hash = publisher.handler.blocks_v2_topic.hash();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !publisher
+                .swarm
+                .behaviour()
+                .gossipsub
+                .all_peers()
+                .any(|(id, topics)| *id == receiver_id && topics.contains(&&v2_hash))
+            {
+                tokio::select! {
+                    event = publisher.next() => { publisher.handle_event(event.unwrap()); }
+                    event = receiver.next() => { receiver.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("peers should subscribe to v2 topic");
+
+        let envelope = NetworkPayloadEnvelope {
+            payload: BaseExecutionPayload::V2(ExecutionPayloadV2::from_block_slow(
+                &crate::v2_valid_block(),
+            )),
+            signature: Signature::test_signature(),
+            payload_hash: PayloadHash(B256::ZERO),
+            parent_beacon_block_root: None,
+        };
+        let encoded = envelope.encode_v2().unwrap();
+        let decoded = NetworkPayloadEnvelope::decode_v2(&encoded).unwrap();
+        let signing_hash = decoded
+            .payload_hash
+            .signature_message(publisher.handler.rollup_config.l2_chain_id.id());
+        let signer = decoded.signature.recover_address_from_prehash(&signing_hash).unwrap();
+        let (_, signer_recv) = tokio::sync::watch::channel(signer);
+        publisher.handler.signer_recv = signer_recv;
+
+        let block_number = envelope.payload.block_number();
+        let block_hash = envelope.payload.block_hash();
+        publisher.publish(|handler| handler.blocks_v2_topic.clone(), Some(envelope)).unwrap();
+
+        assert!(
+            publisher
+                .handler
+                .seen_hashes
+                .get(&block_number)
+                .is_some_and(|hashes| hashes.contains(&block_hash)),
+            "published block must be recorded in seen_hashes"
+        );
+
+        let echo = Message { source: None, sequence_number: None, topic: v2_hash, data: encoded };
+        assert!(matches!(publisher.handler.handle(echo), (MessageAcceptance::Ignore, None)));
+    }
+
+    #[tokio::test]
+    async fn slow_peer_disconnects_unprotected_peer_and_keeps_protected_peer() {
+        let mut a = test_driver();
+        let mut b = test_driver();
+        let b_id = *b.local_peer_id();
+        let mut b_addr = b.start().await.unwrap();
+        b_addr.push(libp2p::multiaddr::Protocol::P2p(b_id));
+        a.start().await.unwrap();
+        a.dial_multiaddr(b_addr);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !a.swarm.is_connected(&b_id) {
+                tokio::select! {
+                    event = a.next() => { a.handle_event(event.unwrap()); }
+                    event = b.next() => { b.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("peers should connect");
+
+        // Protected peer survives SlowPeer.
+        a.protect_peer(b_id);
+        let slow_event = || {
+            SwarmEvent::Behaviour(Event::Gossipsub(Box::new(libp2p::gossipsub::Event::SlowPeer {
+                peer_id: b_id,
+                failed_messages: libp2p::gossipsub::FailedMessages { priority: 0, non_priority: 1 },
+            })))
+        };
+        a.handle_event(slow_event());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(a.swarm.is_connected(&b_id), "protected peer must stay connected on SlowPeer");
+
+        // Unprotected peer is disconnected on SlowPeer.
+        a.unprotect_peer(b_id);
+        a.handle_event(slow_event());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while a.swarm.is_connected(&b_id) {
+                tokio::select! {
+                    event = a.next() => { a.handle_event(event.unwrap()); }
+                    event = b.next() => { b.handle_event(event.unwrap()); }
+                }
+            }
+        })
+        .await
+        .expect("unprotected slow peer must be disconnected");
+    }
+
+    #[tokio::test]
+    async fn opp2p_peers_reports_nanosecond_latency_libp2p_direction_and_ed25519_peers() {
+        let mut node = test_driver();
+        let mut node_addr = node.start().await.unwrap();
+        let node_id = *node.local_peer_id();
+        node_addr.push(libp2p::multiaddr::Protocol::P2p(node_id));
+
+        // Outbound secp256k1 peer: `node` dials `outbound_peer`.
+        let mut outbound_peer = test_driver();
+        let outbound_id = *outbound_peer.local_peer_id();
+        let mut outbound_addr = outbound_peer.start().await.unwrap();
+        outbound_addr.push(libp2p::multiaddr::Protocol::P2p(outbound_id));
+        node.dial_multiaddr(outbound_addr);
+
+        // Inbound ed25519 peer: `inbound_ed_peer` dials `node`.
+        let mut inbound_ed_peer = SwarmBuilder::with_existing_identity(Keypair::generate_ed25519())
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|_| {
+                libp2p::gossipsub::Behaviour::<IdentityTransform, AllowAllSubscriptionFilter>::new(
+                    MessageAuthenticity::Anonymous,
+                    crate::default_config(),
+                )
+                .unwrap()
+            })
+            .unwrap()
+            .build();
+        let inbound_ed_id = *inbound_ed_peer.local_peer_id();
+        inbound_ed_peer.dial(node_addr).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !node.swarm.is_connected(&outbound_id) || !node.swarm.is_connected(&inbound_ed_id)
+            {
+                tokio::select! {
+                    event = node.next() => { node.handle_event(event.unwrap()); }
+                    event = outbound_peer.next() => { outbound_peer.handle_event(event.unwrap()); }
+                    _ = inbound_ed_peer.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("both secp256k1 outbound and ed25519 inbound peers should connect");
+
+        {
+            let mut pings = node.ping.lock().await;
+            pings.insert(outbound_id, Duration::from_millis(42));
+            pings.insert(inbound_ed_id, Duration::from_millis(1500));
+        }
+
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::channel(4);
+        let disc_handler = base_consensus_disc::Discv5Handler::new(8453, req_tx);
+        let disc_task = tokio::spawn(async move {
+            if let Some(base_consensus_disc::HandlerRequest::TableInfos(reply)) =
+                req_rx.recv().await
+            {
+                let _ = reply.send(Vec::new());
+            }
+        });
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::P2pRpcRequest::Peers { out: tx, connected: true }
+            .handle(&mut node, Some(&disc_handler));
+        let dump = rx.await.expect("opp2p_peers should return PeerDump");
+        disc_task.abort();
+
+        assert_eq!(dump.total_connected, 2);
+        assert_eq!(dump.peers.len(), 2, "ed25519 peer must not be omitted from peers map");
+
+        let secp_info = dump.peers.get(&outbound_id.to_string()).expect("secp256k1 peer present");
+        assert_eq!(secp_info.direction, Direction::Outbound);
+        assert_eq!(secp_info.latency, 42_000_000);
+        assert!(!secp_info.node_id.is_empty());
+        assert_eq!(secp_info.connectedness, crate::Connectedness::Connected);
+
+        let ed_info = dump.peers.get(&inbound_ed_id.to_string()).expect("ed25519 peer present");
+        assert_eq!(ed_info.direction, Direction::Inbound);
+        assert_eq!(ed_info.latency, 1_500_000_000);
+        assert!(ed_info.node_id.is_empty());
+        assert_eq!(ed_info.connectedness, crate::Connectedness::Connected);
     }
 
     #[test]

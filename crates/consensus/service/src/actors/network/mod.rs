@@ -26,7 +26,7 @@ pub use gossip::{
 };
 
 mod handler;
-pub use handler::NetworkHandler;
+pub use handler::{NetworkDiscovery, NetworkHandler};
 
 mod transport;
 pub use transport::GossipTransport;
