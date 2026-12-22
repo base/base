@@ -882,15 +882,11 @@ mod tests {
 
     #[test]
     fn clears_in_flight_progress_before_commit_condition() {
-        let mut inner = FakeInner::new(vec![Ok(100_000)]);
-        inner.exec_delay = Duration::from_millis(1);
-        let config = LookaheadConfig {
-            deadline: Duration::from_secs(5),
-            ..LookaheadConfig::default()
-        };
+        let config =
+            LookaheadConfig { deadline: Duration::from_secs(5), ..LookaheadConfig::default() };
         let progress = Arc::new(LookaheadProgress::new());
         let mut adapter = LookaheadBlockBuilder::new(
-            inner,
+            make_builder(&STORE_ONCE),
             AcceptAllPolicy,
             Vec::new(),
             None,
@@ -901,7 +897,7 @@ mod tests {
         let mut saw_in_flight = true;
         adapter
             .execute_candidate(tx, meta, Some(1), |_| {
-                saw_in_flight = progress.stuck_tx(Duration::ZERO).is_some();
+                saw_in_flight = progress.current().is_some();
                 CommitChanges::Yes
             })
             .expect("commit succeeds");
@@ -910,14 +906,13 @@ mod tests {
 
     #[test]
     fn zero_drop_cap_never_reports_cap_reached() {
-        let inner = FakeInner::new(vec![Ok(100_000)]);
         let config = LookaheadConfig {
             max_drops_per_build: 0,
             deadline: Duration::from_secs(5),
             ..LookaheadConfig::default()
         };
-        let adapter = LookaheadBlockBuilder::new(
-            inner,
+        let adapter: LookaheadBlockBuilder<_, _, u64> = LookaheadBlockBuilder::new(
+            make_builder(&STORE_ONCE),
             AcceptAllPolicy,
             Vec::new(),
             None,
