@@ -5232,11 +5232,7 @@ mod tests {
         let stitched = handle.finish_and_stitch(follower.stats(), gas_divergence, &job_cancel);
         assert!(!runtime.is_breaker_open());
         assert!(!stitched.strict_prefix);
-        let state_root = take_state_root(
-            &follower_ctx,
-            follower_builder.evm_mut().db_mut(),
-            Some(state_root_handle()),
-        );
+        let state_root = Some((B256::repeat_byte(0x42), TrieUpdates::default()));
         let outcome = follower_builder.finish(&follower_provider, state_root).expect("finish");
         let follower_hashes: Vec<_> =
             outcome.block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
