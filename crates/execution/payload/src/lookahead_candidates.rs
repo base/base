@@ -103,10 +103,27 @@ where
     fn set_validity_clock(&mut self, clock: ValidityClock) {
         self.inner.set_validity_clock(clock);
     }
+
+    fn set_consideration_index(&mut self, index: u64) {
+        self.inner.set_consideration_index(index);
+    }
+
+    fn consideration_index(&self) -> Option<u64> {
+        self.inner.consideration_index()
+    }
+
+    fn check_committed_gas(&mut self, cumulative_gas: u64) {
+        self.inner.check_committed_gas(cumulative_gas);
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for [`LookaheadCandidates`].
+    //!
+    //! Uses the hand-rolled [`TestSource`] fake because `PayloadTransactions` and
+    //! `ParkablePayloadTransactions` are external traits sharing a live `VecDeque` mutated by
+    //! `next` and inspected across calls, which `mockall::automock` cannot express directly.
     use std::{collections::VecDeque, time::Instant};
 
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
@@ -118,9 +135,10 @@ mod tests {
 
     use super::*;
 
-    // Hand-rolled test fake because the tests need an ordered multi-method call log across both
-    // `PayloadTransactions` and `ParkablePayloadTransactions` plus a live `VecDeque`.
-    struct TestSource {
+    /// Hand-rolled fake because `PayloadTransactions` and `ParkablePayloadTransactions` are
+    /// external traits that share a live `VecDeque` mutated by `next` and inspected across calls,
+    /// which `mockall::automock` cannot express directly.
+    pub struct TestSource {
         queued: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
         parked: usize,
         committed: usize,

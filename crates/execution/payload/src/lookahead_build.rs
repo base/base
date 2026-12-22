@@ -5,6 +5,7 @@
 //! drive the parallel state-root task. Direct mode remains untouched when lookahead is disabled.
 
 use std::{
+    collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
@@ -21,13 +22,13 @@ use alloy_evm::{
 use alloy_primitives::{Address, TxHash};
 use base_execution_lookahead::{
     LookaheadBlockBuilder, LookaheadBreaker, LookaheadBreakerDecision, LookaheadBreakerPermit,
-    LookaheadBuildPath, LookaheadConfig, LookaheadConsumer, LookaheadDivergenceCause,
-    LookaheadDrop, LookaheadExecutor, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics,
-    LookaheadPolicy, LookaheadProgress, LookaheadStopHandle, LookaheadStopToken,
-    LookaheadTruncationCause, LookaheadTxMeta, LookaheadWorkerFailure, LookaheadWorkerHandle,
+    LookaheadBuildPath, LookaheadConfig, LookaheadConfigError, LookaheadConsumer, LookaheadDrop,
+    LookaheadExecutor, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadPolicy,
+    LookaheadProgress, LookaheadStopHandle, LookaheadStopToken, LookaheadTruncationCause,
+    LookaheadTxMeta, LookaheadWorkerFailure, LookaheadWorkerHandle,
 };
 use base_execution_txpool::{BasePooledTx, DormancyBuild, ValidityClock};
-use crossbeam_channel::{Sender, TryRecvError, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use reth_evm::execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx};
 use reth_payload_util::PayloadTransactions;
 use reth_storage_api::StateProvider;
@@ -38,12 +39,11 @@ use revm::state::EvmState;
 use tracing::{debug, warn};
 
 use crate::{
-    LookaheadCandidates, LookaheadEvictionMetrics, LookaheadFollowerDivergence,
-    LookaheadFollowerStats, LookaheadFollowerStop, ParkablePayloadTransactions,
+    LookaheadCandidates, LookaheadDropEviction, LookaheadEvictionMetrics,
+    LookaheadFollowerDivergence, LookaheadFollowerStats, LookaheadFollowerStop,
+    LookaheadScoutResult, LookaheadVerdict, ParkablePayloadTransactions, PendingScoutOutcome,
+    ScoutDormancy, ScoutPoll, ScoutRun,
 };
-
-/// Upper bound used when waiting for a scout summary in observe mode with a zero deadline.
-pub const DEFAULT_UNBOUNDED_SCOUT_WAIT: Duration = Duration::from_secs(2);
 
 /// Default maximum number of pending background pool-eviction jobs for lookahead builds.
 pub const DEFAULT_EVICTION_QUEUE_CAPACITY: usize = 64;
@@ -257,24 +257,32 @@ pub struct LookaheadRuntime {
     executor: Arc<LookaheadExecutor>,
     breaker: Mutex<LookaheadBreaker>,
     metrics: LookaheadMetrics,
+    /// Runs whose worker had not exited when their build finished. Each entry occupies a worker
+    /// slot, and admission drains the list, so the worker count bounds it.
+    pending: Mutex<Vec<PendingScoutOutcome>>,
     eviction_queue: LookaheadEvictionQueue,
 }
 
 impl LookaheadRuntime {
     /// Creates a new lookahead runtime and spawns its scout worker threads.
-    pub fn new(config: LookaheadConfig) -> Self {
+    ///
+    /// Every construction path goes through this check, so an invalid configuration
+    /// never reaches a build.
+    pub fn new(config: LookaheadConfig) -> Result<Self, LookaheadConfigError> {
+        config.validate()?;
         let executor = Arc::new(LookaheadExecutor::new(config.max_stuck_workers));
         let breaker = Mutex::new(LookaheadBreaker::new(
             config.breaker_failures,
             config.breaker_cooloff_builds,
         ));
-        Self {
+        Ok(Self {
             config,
             executor,
             breaker,
             metrics: LookaheadMetrics,
+            pending: Mutex::new(Vec::new()),
             eviction_queue: LookaheadEvictionQueue::new(DEFAULT_EVICTION_QUEUE_CAPACITY),
-        }
+        })
     }
 
     /// Replaces the background eviction queue capacity (minimum 1).
@@ -318,10 +326,14 @@ impl LookaheadRuntime {
     }
 
     /// Evaluates whether the next build may run on the lookahead path.
+    ///
+    /// Accounts for runs left over from earlier builds first, so a late failure can open the
+    /// breaker before this build is admitted.
     pub fn decide_path(&self) -> LookaheadPathDecision {
         if !self.config.is_enabled() {
             return LookaheadPathDecision { path: LookaheadBuildPath::Direct, epoch: 0 };
         }
+        self.settle_pending();
         if self.executor.is_at_stuck_cap() {
             return LookaheadPathDecision { path: LookaheadBuildPath::NoWorker, epoch: 0 };
         }
@@ -388,6 +400,47 @@ impl LookaheadRuntime {
     pub fn record_build_path(&self, path: LookaheadBuildPath) {
         self.metrics.record_build(path);
     }
+
+    /// Records a build verdict on the circuit breaker.
+    pub fn record_verdict(&self, verdict: LookaheadVerdict, epoch: u64) {
+        match verdict {
+            LookaheadVerdict::Success => self.record_success(epoch),
+            LookaheadVerdict::Inconclusive => self.cancel_probe(epoch),
+            LookaheadVerdict::Failure(kind) => {
+                self.record_failure(kind, epoch);
+            }
+        }
+    }
+
+    /// Retains a run whose worker has not exited yet.
+    pub fn retain_pending(&self, pending: PendingScoutOutcome) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(pending);
+    }
+
+    /// Returns the number of retained runs whose worker has not been seen to exit.
+    pub fn pending_outcomes(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Accounts for retained runs whose result or exit has arrived, without blocking.
+    pub fn drain_pending(&self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|run| !run.poll(self));
+    }
+
+    /// Drains retained runs, then records the verdicts still held for runs that remain.
+    ///
+    /// Bounds how long a verdict is held to one build, so an unfinished probe cannot keep the
+    /// breaker half-open. A failure that arrives later is still recorded.
+    pub fn settle_pending(&self) {
+        self.drain_pending();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for run in pending.iter_mut() {
+            run.commit_verdict(self);
+        }
+        if pending.iter().any(PendingScoutOutcome::holds_dormancy) {
+            self.metrics.record_dormancy_held();
+        }
+    }
 }
 
 /// Terminal error returned by a scout job before producing a summary.
@@ -397,6 +450,16 @@ pub enum LookaheadScoutError {
     Setup(String),
     /// Execution failed during pre-execution, sequencer transactions, or candidate selection.
     Execution(String),
+}
+
+impl LookaheadScoutError {
+    /// Returns the breaker failure kind for this error.
+    pub const fn failure_kind(&self) -> LookaheadFailureKind {
+        match self {
+            Self::Setup(_) => LookaheadFailureKind::Setup,
+            Self::Execution(_) => LookaheadFailureKind::Execution,
+        }
+    }
 }
 
 /// Result returned by a completed scout job over the executor's summary channel.
@@ -446,6 +509,37 @@ impl LookaheadScoutOutput {
             scout_duration,
         }
     }
+
+    /// Records the metrics owned by the scout side of a build that committed `committed` of this
+    /// run's transactions. Policy drops are counted per transaction by the metrics consumer.
+    pub fn record_metrics(&self, committed: u64, config: &LookaheadConfig) {
+        let metrics = LookaheadMetrics;
+        metrics.record_scout_duration(self.scout_duration);
+        for _ in 0..self.would_drops {
+            metrics.record_would_drop();
+        }
+        if config.is_deadline_enabled() {
+            for drop in &self.drops {
+                if drop.evm_duration > config.deadline {
+                    metrics.record_overshoot(drop.evm_duration.saturating_sub(config.deadline));
+                }
+            }
+        }
+        if self.drop_cap_reached {
+            metrics.record_truncated(LookaheadTruncationCause::DropCap);
+        }
+        let ratio = if self.accepted_count == 0 {
+            1.0
+        } else {
+            (committed as f64 / self.accepted_count as f64).clamp(0.0, 1.0)
+        };
+        metrics.record_fill_ratio(ratio);
+    }
+
+    /// Returns the breaker verdict for a run that produced this output without diverging.
+    pub const fn verdict(&self) -> LookaheadVerdict {
+        if self.cancelled { LookaheadVerdict::Inconclusive } else { LookaheadVerdict::Success }
+    }
 }
 
 /// Evictions and dormancy state stitched back onto the build thread after following the scout.
@@ -467,28 +561,11 @@ pub struct LookaheadStitchOutcome {
     pub strict_prefix: bool,
 }
 
-impl LookaheadStitchOutcome {
-    /// Returns transaction hashes eligible for enforce-mode eviction when the follower did not
-    /// diverge from the scout prefix.
-    ///
-    /// Scout-side validity/rejection lists are handled separately by strict-prefix gating so
-    /// unused or diverged state never triggers evictions.
-    pub fn enforce_eviction_hashes(&self, diverged: bool) -> Vec<TxHash> {
-        if diverged {
-            return Vec::new();
-        }
-        let mut hashes: Vec<TxHash> = self.drops.iter().map(|drop| drop.tx_hash).collect();
-        if let Some(stuck_tx) = self.stuck_tx {
-            hashes.push(stuck_tx);
-        }
-        hashes
-    }
-}
-
 /// Build-thread handle managing a single scout run and its isolated [`CancelOnDrop`].
 #[derive(Debug)]
 pub struct LookaheadBuildHandle {
-    worker: LookaheadWorkerHandle<Result<LookaheadScoutOutput, LookaheadScoutError>>,
+    /// Taken when the run is handed to the runtime because its worker has not exited.
+    run: Option<ScoutRun>,
     stop_handle: LookaheadStopHandle,
     scout_cancel: Option<CancelOnDrop>,
     progress: Arc<LookaheadProgress>,
@@ -496,17 +573,18 @@ pub struct LookaheadBuildHandle {
     stuck_timeout: Option<Duration>,
     build_start: Instant,
     breaker_epoch: u64,
-    dormancy_started: Arc<AtomicBool>,
-    dormancy_discarded: bool,
+    dormancy: ScoutDormancy,
     finished: bool,
-    drop_cap_flag: Option<Arc<AtomicBool>>,
-    shared_drops: Option<Arc<Mutex<Vec<LookaheadDrop>>>>,
+    shared_drops: Arc<Mutex<Vec<LookaheadDrop>>>,
+    drop_eviction: Option<LookaheadDropEviction>,
+    /// Hashes already evicted for this run, so a late result does not evict them again.
+    evicted: Vec<TxHash>,
 }
 
 impl LookaheadBuildHandle {
     /// Creates a handle for a newly dispatched scout run.
     pub fn new(
-        worker: LookaheadWorkerHandle<Result<LookaheadScoutOutput, LookaheadScoutError>>,
+        worker: LookaheadWorkerHandle<LookaheadScoutResult>,
         stop_handle: LookaheadStopHandle,
         scout_cancel: CancelOnDrop,
         progress: Arc<LookaheadProgress>,
@@ -515,7 +593,7 @@ impl LookaheadBuildHandle {
         build_start: Instant,
     ) -> Self {
         Self {
-            worker,
+            run: Some(ScoutRun { worker, published: None }),
             stop_handle,
             scout_cancel: Some(scout_cancel),
             progress,
@@ -523,42 +601,26 @@ impl LookaheadBuildHandle {
             stuck_timeout,
             build_start,
             breaker_epoch: 0,
-            dormancy_started: Arc::new(AtomicBool::new(false)),
-            dormancy_discarded: false,
+            dormancy: ScoutDormancy::default(),
             finished: false,
-            drop_cap_flag: None,
-            shared_drops: None,
+            shared_drops: Arc::default(),
+            drop_eviction: None,
+            evicted: Vec::new(),
         }
     }
 
-    /// Attaches the shared drop-cap flag so [`Self::finish_and_stitch`] reads it after drain.
-    #[must_use]
-    pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.drop_cap_flag = Some(flag);
-        self
-    }
-
-    /// Attaches a non-blocking drop log populated by the scout so earlier drops survive a summary
-    /// timeout without waiting on the worker.
-    #[must_use]
+    /// Attaches a drop log the scout updates on each policy drop, so drops are known at seal even
+    /// when the scout has not published its result.
     pub fn with_shared_drops(mut self, drops: Arc<Mutex<Vec<LookaheadDrop>>>) -> Self {
-        self.shared_drops = Some(drops);
+        self.shared_drops = drops;
         self
     }
 
-    fn shared_drops_non_blocking(&self) -> Vec<LookaheadDrop> {
-        self.shared_drops
-            .as_ref()
-            .and_then(|drops| drops.try_lock().ok().map(|guard| guard.clone()))
-            .unwrap_or_default()
-    }
-
-    fn record_drop_cap_once(&self, output_drop_cap_reached: bool) {
-        let flag_reached =
-            self.drop_cap_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire));
-        if output_drop_cap_reached || flag_reached {
-            LookaheadMetrics.record_truncated(LookaheadTruncationCause::DropCap);
-        }
+    /// Evicts candidates that exceeded the deadline, whether they are known when the build
+    /// finishes or reported later.
+    pub fn with_drop_eviction(mut self, eviction: LookaheadDropEviction) -> Self {
+        self.drop_eviction = Some(eviction);
+        self
     }
 
     /// Sets the breaker epoch that guards probe cancellation for this scout run.
@@ -569,7 +631,15 @@ impl LookaheadBuildHandle {
 
     /// Sets the flag recording whether the scout opened the dormancy filter.
     pub fn with_dormancy_started(mut self, dormancy_started: Arc<AtomicBool>) -> Self {
-        self.dormancy_started = dormancy_started;
+        self.dormancy.started = dormancy_started;
+        self
+    }
+
+    /// Sets the channel on which the scout publishes its result before closing the feed.
+    pub fn with_published(mut self, published: Receiver<LookaheadScoutResult>) -> Self {
+        if let Some(run) = &mut self.run {
+            run.published = Some(published);
+        }
         self
     }
 
@@ -592,16 +662,34 @@ impl LookaheadBuildHandle {
         &self.progress
     }
 
-    /// Records the dormancy-discard metric at most once when this build started a dormancy index.
-    fn record_dormancy_discard_once(&mut self) {
-        if !self.dormancy_discarded && self.dormancy_started.load(Ordering::Acquire) {
-            self.dormancy_discarded = true;
-            LookaheadMetrics.record_dormancy_discard();
+    /// Hands the run to the runtime so its result and exit are accounted for later.
+    pub fn retain_run(
+        &mut self,
+        committed: u64,
+        outcome_received: bool,
+        verdict: Option<LookaheadVerdict>,
+        failed: bool,
+    ) {
+        if let Some(run) = self.run.take() {
+            self.runtime.retain_pending(PendingScoutOutcome {
+                run,
+                dormancy: std::mem::take(&mut self.dormancy),
+                committed,
+                breaker_epoch: self.breaker_epoch,
+                outcome_received,
+                verdict,
+                failed,
+                drop_eviction: self.drop_eviction.take(),
+                evicted: std::mem::take(&mut self.evicted),
+            });
         }
     }
 
-    /// Stops the scout if still active, polls its summary without waiting so sealing is never
+    /// Stops the scout if still active, polls its result without waiting so sealing is never
     /// delayed, records metrics and breaker outcomes, and returns evictions and dormancy state.
+    ///
+    /// A run whose worker has not exited is retained by the runtime. Its verdict is held back
+    /// because a late failure would replace it.
     pub fn finish_and_stitch(
         &mut self,
         follower_stats: &LookaheadFollowerStats,
@@ -612,6 +700,7 @@ impl LookaheadBuildHandle {
         let metrics = LookaheadMetrics;
         self.stop_handle.stop();
         self.scout_cancel.take();
+        self.runtime.drain_pending();
 
         metrics.record_follower_wait(follower_stats.wait_duration);
         if follower_stats.stalled_at_seal {
@@ -622,183 +711,141 @@ impl LookaheadBuildHandle {
             Some(LookaheadFollowerStop::Diverged(cause)) => Some(cause),
             _ => gas_divergence,
         };
+        let mut verdict = LookaheadVerdict::Inconclusive;
         if let Some(cause) = divergence {
-            metrics.record_divergence(map_divergence_cause(cause));
+            warn!(
+                target: "payload_builder",
+                cause = %cause,
+                committed = follower_stats.committed,
+                "lookahead follower diverged from scout"
+            );
+            metrics.record_divergence(cause.metric_cause());
             metrics.record_truncated(LookaheadTruncationCause::Divergence);
+            verdict = LookaheadVerdict::Failure(LookaheadFailureKind::Divergence);
+            // A diverged scout ran on state this block does not have, so its timings prove nothing.
+            self.drop_eviction = None;
         }
 
-        // Never block sealing waiting for the scout summary; poll non-blockingly and move on.
-        match self.worker.try_recv_summary() {
-            Ok(Ok(Ok(output))) => {
-                metrics.record_scout_duration(output.scout_duration);
-                let total_wait = self.build_start.elapsed();
-                metrics.record_lag(total_wait.saturating_sub(output.scout_duration));
-
-                for _ in 0..output.would_drops {
-                    metrics.record_would_drop();
+        let ScoutPoll { outcome, exit } =
+            self.run.as_ref().map_or(ScoutPoll { outcome: None, exit: None }, ScoutRun::poll);
+        let outcome_received = outcome.is_some();
+        let mut stuck = false;
+        let mut stitched = LookaheadStitchOutcome {
+            strict_prefix: true,
+            drops: self.shared_drops.try_lock().map(|drops| drops.clone()).unwrap_or_default(),
+            ..Default::default()
+        };
+        match outcome {
+            Some(Ok(output)) => {
+                output.record_metrics(follower_stats.committed, self.runtime.config());
+                metrics
+                    .record_lag(self.build_start.elapsed().saturating_sub(output.scout_duration));
+                if divergence.is_none() {
+                    verdict = output.verdict();
                 }
-                let configured_deadline = self
-                    .runtime
-                    .config()
-                    .is_deadline_enabled()
-                    .then_some(self.runtime.config().deadline);
-                for drop in &output.drops {
-                    metrics.record_drop(drop.reason);
-                    if let Some(deadline) = configured_deadline
-                        && drop.evm_duration > deadline
-                    {
-                        metrics.record_overshoot(drop.evm_duration.saturating_sub(deadline));
-                    }
+                let truncated = follower_stats.committed < output.accepted_count;
+                if truncated
+                    && follower_stats.stop_reason == Some(LookaheadFollowerStop::SealRequested)
+                {
+                    metrics.record_truncated(LookaheadTruncationCause::Seal);
                 }
-                self.record_drop_cap_once(output.drop_cap_reached);
-
-                let ratio = if output.accepted_count == 0 {
-                    1.0
-                } else {
-                    (follower_stats.committed as f64 / output.accepted_count as f64).clamp(0.0, 1.0)
-                };
-                metrics.record_fill_ratio(ratio);
-
-                let strict_prefix = follower_stats.committed < output.accepted_count
+                stitched.drops = output.drops;
+                if truncated
                     || divergence.is_some()
                     || job_cancel.is_cancelled()
-                    || output.cancelled;
-
-                if let Some(cause) = divergence {
-                    warn!(
-                        target: "payload_builder",
-                        cause = %cause,
-                        committed = follower_stats.committed,
-                        scout_accepted = output.accepted_count,
-                        "lookahead follower diverged from scout"
-                    );
-                    self.runtime
-                        .record_failure(LookaheadFailureKind::Divergence, self.breaker_epoch);
-                } else if output.cancelled {
-                    self.runtime.cancel_probe(self.breaker_epoch);
-                } else {
-                    self.runtime.record_success(self.breaker_epoch);
-                }
-
-                if strict_prefix {
-                    if output.dormancy.is_some() {
-                        self.dormancy_discarded = true;
-                        metrics.record_dormancy_discard();
-                    } else {
-                        self.record_dormancy_discard_once();
-                    }
-                    if matches!(
-                        follower_stats.stop_reason,
-                        Some(LookaheadFollowerStop::SealRequested)
-                    ) && follower_stats.committed < output.accepted_count
-                    {
-                        metrics.record_truncated(LookaheadTruncationCause::Seal);
-                    }
+                    || output.cancelled
+                {
                     debug!(
                         target: "payload_builder",
                         committed = follower_stats.committed,
                         scout_accepted = output.accepted_count,
                         "lookahead strict prefix; discarding dormancy and skipping scout evictions"
                     );
-                    LookaheadStitchOutcome {
-                        drops: output.drops,
-                        strict_prefix: true,
-                        ..Default::default()
-                    }
                 } else {
-                    LookaheadStitchOutcome {
-                        permanently_rejected_txs: output.permanently_rejected_txs,
-                        unpayable_validity_txs: output.unpayable_validity_txs,
-                        nonce_too_low_txs: output.nonce_too_low_txs,
-                        dormancy: output.dormancy,
-                        drops: output.drops,
-                        stuck_tx: None,
-                        strict_prefix: false,
-                    }
+                    // The build thread now owns the index and seals it with the block.
+                    self.dormancy.accounted = true;
+                    stitched.strict_prefix = false;
+                    stitched.permanently_rejected_txs = output.permanently_rejected_txs;
+                    stitched.unpayable_validity_txs = output.unpayable_validity_txs;
+                    stitched.nonce_too_low_txs = output.nonce_too_low_txs;
+                    stitched.dormancy = output.dormancy;
                 }
             }
-            Ok(Ok(Err(err))) => {
-                let failure_kind = match &err {
-                    LookaheadScoutError::Setup(_) => LookaheadFailureKind::Setup,
-                    LookaheadScoutError::Execution(_) => LookaheadFailureKind::Execution,
-                };
+            Some(Err(error)) => {
                 warn!(
                     target: "payload_builder",
-                    error = ?err,
-                    kind = %failure_kind,
+                    error = ?error,
                     "lookahead scout returned an error"
                 );
                 metrics.record_truncated(LookaheadTruncationCause::Failure);
-                self.record_drop_cap_once(false);
-                self.runtime.record_failure(failure_kind, self.breaker_epoch);
-                self.record_dormancy_discard_once();
-                LookaheadStitchOutcome {
-                    drops: self.shared_drops_non_blocking(),
-                    strict_prefix: true,
-                    ..Default::default()
-                }
+                verdict = LookaheadVerdict::Failure(error.failure_kind());
             }
-            Ok(Err(LookaheadWorkerFailure::Panic(msg))) => {
-                warn!(
-                    target: "payload_builder",
-                    panic = %msg,
-                    "lookahead scout panicked"
-                );
-                metrics.record_truncated(LookaheadTruncationCause::Failure);
-                self.record_drop_cap_once(false);
-                self.runtime.record_failure(LookaheadFailureKind::Panic, self.breaker_epoch);
-                self.record_dormancy_discard_once();
-                LookaheadStitchOutcome {
-                    drops: self.shared_drops_non_blocking(),
-                    strict_prefix: true,
-                    ..Default::default()
-                }
-            }
-            Ok(Err(LookaheadWorkerFailure::Disconnected)) | Err(TryRecvError::Disconnected) => {
-                warn!(target: "payload_builder", "lookahead scout channel disconnected");
-                metrics.record_truncated(LookaheadTruncationCause::Failure);
-                self.record_drop_cap_once(false);
-                self.runtime.record_failure(LookaheadFailureKind::Disconnected, self.breaker_epoch);
-                self.record_dormancy_discard_once();
-                LookaheadStitchOutcome {
-                    drops: self.shared_drops_non_blocking(),
-                    strict_prefix: true,
-                    ..Default::default()
-                }
-            }
-            Err(TryRecvError::Empty) => {
+            None if exit.is_none() => {
                 let stuck_tx =
                     self.stuck_timeout.and_then(|timeout| self.progress.stuck_tx(timeout));
-                let is_stuck =
-                    matches!(follower_stats.stop_reason, Some(LookaheadFollowerStop::ScoutStuck))
-                        || stuck_tx.is_some();
-                if is_stuck {
+                stuck = stuck_tx.is_some()
+                    || follower_stats.stop_reason == Some(LookaheadFollowerStop::ScoutStuck);
+                if stuck {
                     warn!(
                         target: "payload_builder",
                         stuck_tx = ?stuck_tx,
                         "lookahead scout exceeded stuck timeout; marking worker stuck"
                     );
-                    self.runtime.mark_stuck(&self.worker);
+                    if let Some(run) = &self.run {
+                        self.runtime.mark_stuck(&run.worker);
+                    }
                     metrics.record_truncated(LookaheadTruncationCause::Stuck);
-                } else if matches!(
-                    follower_stats.stop_reason,
-                    Some(LookaheadFollowerStop::SealRequested)
-                ) {
+                    stitched.stuck_tx = stuck_tx;
+                } else if follower_stats.stop_reason == Some(LookaheadFollowerStop::SealRequested) {
                     metrics.record_truncated(LookaheadTruncationCause::Seal);
                 }
-                // Remaining blame-attribution dimensions (scheduling delay, cold state reads,
-                // and feed-delivery lag) are not attributed as policy drops here.
-                self.runtime.cancel_probe(self.breaker_epoch);
-                self.record_drop_cap_once(false);
-                self.record_dormancy_discard_once();
-                LookaheadStitchOutcome {
-                    drops: self.shared_drops_non_blocking(),
-                    stuck_tx: is_stuck.then_some(stuck_tx).flatten(),
-                    strict_prefix: true,
-                    ..Default::default()
-                }
             }
+            None => {}
         }
+        match &exit {
+            Some(Err(LookaheadWorkerFailure::Panic(message))) => {
+                warn!(
+                    target: "payload_builder",
+                    panic = %message,
+                    "lookahead scout panicked"
+                );
+                if !outcome_received {
+                    metrics.record_truncated(LookaheadTruncationCause::Failure);
+                }
+                verdict = LookaheadVerdict::Failure(LookaheadFailureKind::Panic);
+            }
+            Some(Err(LookaheadWorkerFailure::Disconnected)) if !outcome_received => {
+                warn!(target: "payload_builder", "lookahead scout channel disconnected");
+                metrics.record_truncated(LookaheadTruncationCause::Failure);
+                verdict = LookaheadVerdict::Failure(LookaheadFailureKind::Disconnected);
+            }
+            Some(Err(LookaheadWorkerFailure::Disconnected) | Ok(())) | None => {}
+        }
+
+        if stitched.strict_prefix {
+            self.dormancy.record_discard_once();
+        }
+        if let Some(eviction) = &self.drop_eviction {
+            self.evicted =
+                LookaheadDropEviction::overran(&stitched.drops, self.runtime.config().deadline);
+            self.evicted.extend(stitched.stuck_tx);
+            eviction.evict(&self.runtime, self.evicted.clone());
+        }
+        let failed = matches!(verdict, LookaheadVerdict::Failure(_));
+        // A stuck worker may never exit, so its verdict cannot be held back.
+        let held = exit.is_none() && !failed && !stuck;
+        if !held {
+            self.runtime.record_verdict(verdict, self.breaker_epoch);
+        }
+        if exit.is_none() {
+            self.retain_run(
+                follower_stats.committed,
+                outcome_received,
+                held.then_some(verdict),
+                failed,
+            );
+        }
+        stitched
     }
 }
 
@@ -806,8 +853,10 @@ impl Drop for LookaheadBuildHandle {
     fn drop(&mut self) {
         if !self.finished {
             self.cancel();
-            self.runtime.cancel_probe(self.breaker_epoch);
-            self.record_dormancy_discard_once();
+            // The build failed before it could tell whether the scout diverged.
+            self.drop_eviction = None;
+            self.dormancy.record_discard_once();
+            self.retain_run(0, false, Some(LookaheadVerdict::Inconclusive), false);
         }
     }
 }
@@ -815,6 +864,25 @@ impl Drop for LookaheadBuildHandle {
 /// Shared single-thread slot passing the current candidate handle from [`SlotRecordingTransactions`]
 /// to [`ScoutBlockBuilder`] during pool selection.
 pub type LookaheadCurrentSlot<T> = Arc<Mutex<Option<Arc<ValidPoolTransaction<T>>>>>;
+
+/// Validity consideration indexes the scout assigned, keyed by transaction hash.
+///
+/// The follower sees only accepted transactions, so it cannot count considered candidates itself.
+/// Each index is stored before its transaction enters the feed.
+#[derive(Debug, Default, Clone)]
+pub struct LookaheadConsiderations(Arc<Mutex<HashMap<TxHash, u64>>>);
+
+impl LookaheadConsiderations {
+    /// Stores the index assigned to `tx_hash`.
+    pub fn insert(&self, tx_hash: TxHash, index: u64) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(tx_hash, index);
+    }
+
+    /// Returns the index the scout assigned to `tx_hash`.
+    pub fn get(&self, tx_hash: &TxHash) -> Option<u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(tx_hash).copied()
+    }
+}
 
 /// Wraps [`LookaheadCandidates`] on the scout thread and mirrors the current candidate handle into
 /// a shared slot so [`ScoutBlockBuilder`] can build metadata and forward accepted items.
@@ -825,7 +893,8 @@ where
 {
     inner: LookaheadCandidates<I>,
     slot: LookaheadCurrentSlot<I::Pooled>,
-    drop_cap_flag: Option<Arc<AtomicBool>>,
+    considerations: LookaheadConsiderations,
+    drop_cap_flag: Arc<AtomicBool>,
 }
 
 impl<I> SlotRecordingTransactions<I>
@@ -833,15 +902,24 @@ where
     I: ParkablePayloadTransactions,
 {
     /// Creates a new adapter recording yielded candidates into `slot`.
-    pub const fn new(inner: I, slot: LookaheadCurrentSlot<I::Pooled>) -> Self {
-        Self { inner: LookaheadCandidates::new(inner), slot, drop_cap_flag: None }
+    pub fn new(inner: I, slot: LookaheadCurrentSlot<I::Pooled>) -> Self {
+        Self {
+            inner: LookaheadCandidates::new(inner),
+            slot,
+            considerations: LookaheadConsiderations::default(),
+            drop_cap_flag: Arc::default(),
+        }
     }
 
-    /// Attaches a flag checked before yielding each candidate so enforce-mode builds stop cleanly
-    /// once `max_drops_per_build` is reached.
-    #[must_use]
+    /// Attaches a flag that ends selection once the build reaches its drop cap.
     pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.drop_cap_flag = Some(flag);
+        self.drop_cap_flag = flag;
+        self
+    }
+
+    /// Shares validity consideration indexes with the follower through `considerations`.
+    pub fn with_considerations(mut self, considerations: LookaheadConsiderations) -> Self {
+        self.considerations = considerations;
         self
     }
 
@@ -858,7 +936,7 @@ where
     type Transaction = Arc<ValidPoolTransaction<I::Pooled>>;
 
     fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
-        if self.drop_cap_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if self.drop_cap_flag.load(Ordering::Relaxed) {
             *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return None;
         }
@@ -909,6 +987,23 @@ where
     fn set_validity_clock(&mut self, clock: ValidityClock) {
         self.inner.set_validity_clock(clock);
     }
+
+    fn set_consideration_index(&mut self, index: u64) {
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = slot.as_ref() {
+            self.considerations.insert(*current.hash(), index);
+        }
+        drop(slot);
+        self.inner.set_consideration_index(index);
+    }
+
+    fn consideration_index(&self) -> Option<u64> {
+        self.inner.consideration_index()
+    }
+
+    fn check_committed_gas(&mut self, cumulative_gas: u64) {
+        self.inner.check_committed_gas(cumulative_gas);
+    }
 }
 
 /// [`BlockBuilder`] wrapper used on the scout thread so `execute_best_transactions`
@@ -922,9 +1017,8 @@ where
     adapter: LookaheadBlockBuilder<B, P, Arc<ValidPoolTransaction<T>>>,
     slot: LookaheadCurrentSlot<T>,
     feed_active: bool,
-    drop_cap_flag: Option<Arc<AtomicBool>>,
-    shared_drops: Option<Arc<Mutex<Vec<LookaheadDrop>>>>,
-    enforce_mode: bool,
+    drop_cap_flag: Arc<AtomicBool>,
+    shared_drops: Arc<Mutex<Vec<LookaheadDrop>>>,
 }
 
 impl<B, P, T> ScoutBlockBuilder<B, P, T>
@@ -947,26 +1041,23 @@ where
             adapter: LookaheadBlockBuilder::new(inner, policy, consumers, feed, progress, config),
             slot,
             feed_active: false,
-            drop_cap_flag: None,
-            shared_drops: None,
-            enforce_mode: config.mode.is_enforce(),
+            drop_cap_flag: Arc::default(),
+            shared_drops: Arc::default(),
         }
     }
 
-    /// Attaches a shared flag raised when enforce mode reaches `max_drops_per_build`.
-    #[must_use]
+    /// Attaches a flag raised once policy drops reach the per-build cap.
     pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.drop_cap_flag = Some(flag);
+        self.drop_cap_flag = flag;
         self
     }
 
-    /// Attaches a shared drop log populated immediately on each policy drop so earlier drops
-    /// survive a summary timeout without blocking sealing.
-    #[must_use]
+    /// Attaches a drop log updated on each policy drop.
     pub fn with_shared_drops(mut self, drops: Arc<Mutex<Vec<LookaheadDrop>>>) -> Self {
-        self.shared_drops = Some(drops);
+        self.shared_drops = drops;
         self
     }
+
     /// Enables policy evaluation and accepted-transaction forwarding for pool selection.
     pub const fn enable_feed(&mut self) {
         self.feed_active = true;
@@ -977,17 +1068,19 @@ where
         &self.adapter
     }
 
-    /// Consumes the builder and returns the summary fields collected during the scout run.
-    pub fn into_summary(self) -> ScoutSummaryParts {
-        let mut adapter = self.adapter;
-        let drops = adapter.take_drops();
+    /// Takes the summary fields collected during the scout run.
+    ///
+    /// Borrows the builder so the feed stays open until the scout has published its result.
+    pub fn take_summary(&mut self) -> ScoutSummaryParts {
+        // Read before the drops are taken, because the cap is derived from their count.
+        let drop_cap_reached = self.adapter.drop_cap_reached();
         ScoutSummaryParts {
-            drops,
-            would_drops: adapter.would_drops(),
-            accepted_count: adapter.accepted_count(),
-            cumulative_gas_used: adapter.cumulative_gas_used(),
-            cumulative_da_bytes: adapter.cumulative_da_bytes(),
-            drop_cap_reached: adapter.drop_cap_reached(),
+            drops: self.adapter.take_drops(),
+            would_drops: self.adapter.would_drops(),
+            accepted_count: self.adapter.accepted_count(),
+            cumulative_gas_used: self.adapter.cumulative_gas_used(),
+            cumulative_da_bytes: self.adapter.cumulative_da_bytes(),
+            drop_cap_reached,
         }
     }
 }
@@ -1046,26 +1139,20 @@ where
             da_bytes: pooled.transaction.estimated_da_size(),
         };
 
-        let outcome = self.adapter.execute_candidate(tx, meta, Some(pooled), f)?;
-        if self.enforce_mode
-            && self.adapter.drop_cap_reached()
-            && let Some(flag) = &self.drop_cap_flag
-        {
-            flag.store(true, Ordering::Relaxed);
-        }
-        if matches!(outcome, base_execution_lookahead::LookaheadExecOutcome::Dropped(_))
-            && let Some(shared) = &self.shared_drops
-            && let Some(latest) = self.adapter.drops().last().copied()
-            && let Ok(mut guard) = shared.lock()
-        {
-            guard.push(latest);
-        }
-        match outcome {
+        match self.adapter.execute_candidate(tx, meta, Some(pooled), f)? {
             base_execution_lookahead::LookaheadExecOutcome::Committed(gas_output) => {
                 Ok(Some(gas_output))
             }
-            base_execution_lookahead::LookaheadExecOutcome::Dropped(_)
-            | base_execution_lookahead::LookaheadExecOutcome::RejectedByCommitCondition => Ok(None),
+            base_execution_lookahead::LookaheadExecOutcome::Dropped(_) => {
+                if let Some(dropped) = self.adapter.drops().last() {
+                    self.shared_drops.lock().unwrap_or_else(|e| e.into_inner()).push(*dropped);
+                }
+                if self.adapter.drop_cap_reached() {
+                    self.drop_cap_flag.store(true, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+            base_execution_lookahead::LookaheadExecOutcome::RejectedByCommitCondition => Ok(None),
         }
     }
 
@@ -1090,21 +1177,13 @@ where
     }
 }
 
-const fn map_divergence_cause(cause: LookaheadFollowerDivergence) -> LookaheadDivergenceCause {
-    match cause {
-        LookaheadFollowerDivergence::Parked => LookaheadDivergenceCause::Parked,
-        LookaheadFollowerDivergence::Invalid => LookaheadDivergenceCause::Invalid,
-        LookaheadFollowerDivergence::Skipped => LookaheadDivergenceCause::Excluded,
-        LookaheadFollowerDivergence::GasMismatch => LookaheadDivergenceCause::GasMismatch,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use base_execution_lookahead::{LookaheadDropReason, LookaheadMode};
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
+    use crate::RejectionCache;
 
     fn read_counter(rendered: &str, name: &str) -> u64 {
         rendered
@@ -1117,8 +1196,39 @@ mod tests {
     }
 
     #[test]
+    fn runtime_rejects_invalid_configs() {
+        let observe =
+            LookaheadConfig { mode: LookaheadMode::Observe, ..LookaheadConfig::default() };
+        for (config, expected) in [
+            (
+                LookaheadConfig { mode: LookaheadMode::Enforce, max_drops_per_build: 0, ..observe },
+                LookaheadConfigError::ZeroMaxDropsPerBuild,
+            ),
+            (
+                LookaheadConfig { deadline_check_interval_steps: 0, ..observe },
+                LookaheadConfigError::ZeroDeadlineCheckIntervalSteps,
+            ),
+            (
+                LookaheadConfig { queue_capacity: 0, ..observe },
+                LookaheadConfigError::ZeroQueueCapacity,
+            ),
+            (
+                LookaheadConfig { breaker_failures: 0, ..observe },
+                LookaheadConfigError::ZeroBreakerFailures,
+            ),
+            (
+                LookaheadConfig { max_stuck_workers: 0, ..observe },
+                LookaheadConfigError::ZeroMaxStuckWorkers,
+            ),
+        ] {
+            assert_eq!(LookaheadRuntime::new(config).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn runtime_returns_direct_when_mode_is_off() {
-        let runtime = LookaheadRuntime::new(LookaheadConfig::default());
+        let runtime =
+            LookaheadRuntime::new(LookaheadConfig::default()).expect("valid lookahead config");
         assert!(!runtime.is_enabled());
         assert_eq!(runtime.decide_path().path, LookaheadBuildPath::Direct);
         assert!(!runtime.is_breaker_open());
@@ -1134,7 +1244,7 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = LookaheadRuntime::new(config);
+        let runtime = LookaheadRuntime::new(config).expect("valid lookahead config");
         let d1 = runtime.decide_path();
         assert_eq!(d1.path, LookaheadBuildPath::Lookahead);
 
@@ -1154,7 +1264,7 @@ mod tests {
             deadline: Duration::from_millis(50),
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
         let job_cancel = CancelOnDrop::default();
@@ -1216,7 +1326,6 @@ mod tests {
         assert!(stitched.permanently_rejected_txs.is_empty());
         assert!(stitched.unpayable_validity_txs.is_empty());
         assert!(stitched.nonce_too_low_txs.is_empty());
-
         assert!(stitched.dormancy.is_none());
         assert!(!runtime.is_breaker_open());
         assert_eq!(
@@ -1236,7 +1345,7 @@ mod tests {
             breaker_failures: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let epoch = runtime.decide_path().epoch;
         let worker = runtime
@@ -1278,7 +1387,7 @@ mod tests {
                 breaker_failures: 1,
                 ..LookaheadConfig::default()
             };
-            let runtime = Arc::new(LookaheadRuntime::new(config));
+            let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
             let (stop_handle, _stop_token) = LookaheadStopHandle::new();
             let epoch = runtime.decide_path().epoch;
             let worker = runtime.try_spawn(move || Err(err)).ok().expect("spawn failing scout");
@@ -1325,7 +1434,7 @@ mod tests {
             deadline: Duration::from_secs(5),
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
         let epoch = runtime.decide_path().epoch;
@@ -1379,7 +1488,7 @@ mod tests {
             breaker_failures: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let epoch = runtime.decide_path().epoch;
         let worker = runtime
@@ -1424,71 +1533,144 @@ mod tests {
     }
 
     #[test]
-    fn runtime_returns_no_worker_when_stuck_cap_reached() {
+    fn dormancy_taken_after_stitch_is_counted_once_when_worker_exits() {
+        let runtime = Arc::new(
+            LookaheadRuntime::new(LookaheadConfig {
+                mode: LookaheadMode::Observe,
+                ..LookaheadConfig::default()
+            })
+            .expect("valid lookahead config"),
+        );
+        let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
+        let started = Arc::new(AtomicBool::new(false));
+        let scout_started = Arc::clone(&started);
+        let epoch = runtime.decide_path().epoch;
+        let worker = runtime
+            .try_spawn(move || {
+                let _ = gate_rx.recv();
+                scout_started.store(true, Ordering::Release);
+                Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(1)))
+            })
+            .ok()
+            .expect("spawn blocked scout");
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            stop_handle,
+            CancelOnDrop::default(),
+            Arc::new(LookaheadProgress::new()),
+            Arc::clone(&runtime),
+            None,
+            Instant::now(),
+        )
+        .with_breaker_epoch(epoch)
+        .with_dormancy_started(started);
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let prometheus_handle = recorder.handle();
+        let discards = || {
+            read_counter(
+                &prometheus_handle.render(),
+                "base_builder_lookahead_dormancy_discards_total",
+            )
+        };
+        metrics::with_local_recorder(&recorder, || {
+            handle.finish_and_stitch(
+                &LookaheadFollowerStats::default(),
+                None,
+                &CancelOnDrop::default(),
+            );
+            assert_eq!(discards(), 0, "the scout has not taken the index yet");
+            drop(gate_tx);
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while runtime.pending_outcomes() > 0 {
+                assert!(Instant::now() < give_up, "scout worker must exit");
+                runtime.drain_pending();
+                std::thread::yield_now();
+            }
+            runtime.drain_pending();
+            assert_eq!(discards(), 1);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::follows_scout(None)]
+    #[case::diverged(Some(LookaheadFollowerDivergence::GasMismatch))]
+    fn drops_reported_after_stitch_are_evicted_once(
+        #[case] divergence: Option<LookaheadFollowerDivergence>,
+    ) {
         let config = LookaheadConfig {
             mode: LookaheadMode::Enforce,
             deadline: Duration::from_millis(50),
-            max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
-        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
-
-        let first = runtime
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
+        let dropped = |byte, millis| LookaheadDrop {
+            tx_hash: TxHash::with_last_byte(byte),
+            sender: Address::ZERO,
+            nonce: 0,
+            reason: LookaheadDropReason::Interrupted,
+            evm_duration: Duration::from_millis(millis),
+        };
+        let known = dropped(1, 60);
+        let late = dropped(2, 60);
+        // Interrupted because the build ended, not because it exceeded the deadline.
+        let stopped = dropped(3, 5);
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
+        let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+        let epoch = runtime.decide_path().epoch;
+        let worker = runtime
             .try_spawn(move || {
-                let _ = started_tx.send(());
-                let _ = release_rx.recv();
-                Ok::<LookaheadScoutOutput, LookaheadScoutError>(LookaheadScoutOutput {
-                    drops: vec![],
-                    would_drops: 0,
-                    accepted_count: 0,
-                    cumulative_gas_used: 0,
-                    cumulative_da_bytes: 0,
-                    drop_cap_reached: false,
-                    permanently_rejected_txs: vec![],
-                    unpayable_validity_txs: vec![],
-                    nonce_too_low_txs: vec![],
-                    dormancy: None,
-                    cancelled: false,
-                    scout_duration: Duration::from_millis(1),
-                })
+                let _ = gate_rx.recv();
+                let mut output = LookaheadScoutOutput::cancelled(Duration::from_millis(70));
+                output.drops = vec![known, late, stopped];
+                Ok(output)
             })
             .ok()
-            .expect("spawn first worker");
-        started_rx.recv().expect("worker started");
-        assert!(runtime.mark_stuck(&first));
-        assert_eq!(runtime.stuck_workers(), 1);
-
-        // With max_stuck_workers = 1, a single stuck worker blocks further spawns until it returns.
-        assert!(
-            runtime
-                .try_spawn(|| Ok::<LookaheadScoutOutput, LookaheadScoutError>(
-                    LookaheadScoutOutput {
-                        drops: vec![],
-                        would_drops: 0,
-                        accepted_count: 0,
-                        cumulative_gas_used: 0,
-                        cumulative_da_bytes: 0,
-                        drop_cap_reached: false,
-                        permanently_rejected_txs: vec![],
-                        unpayable_validity_txs: vec![],
-                        nonce_too_low_txs: vec![],
-                        dormancy: None,
-                        cancelled: false,
-                        scout_duration: Duration::ZERO,
-                    }
-                ))
-                .is_err()
+            .expect("spawn blocked scout");
+        let rejection_cache = RejectionCache::default();
+        let (removed_tx, removed_rx) = crossbeam_channel::unbounded();
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            stop_handle,
+            CancelOnDrop::default(),
+            Arc::new(LookaheadProgress::new()),
+            Arc::clone(&runtime),
+            config.stuck_timeout(),
+            Instant::now(),
+        )
+        .with_breaker_epoch(epoch)
+        .with_shared_drops(Arc::new(Mutex::new(vec![known])))
+        .with_drop_eviction(LookaheadDropEviction::new(
+            rejection_cache.clone(),
+            move |hashes| {
+                let _ = removed_tx.send(hashes);
+            },
+        ));
+        handle.finish_and_stitch(
+            &LookaheadFollowerStats::default(),
+            divergence,
+            &CancelOnDrop::default(),
         );
+        let evicts = divergence.is_none();
+        assert_eq!(rejection_cache.is_rejected(&known.tx_hash), evicts);
+        assert!(!rejection_cache.is_rejected(&late.tx_hash));
 
-        let _ = release_tx.send(());
-        let _ = first.recv_summary_timeout(Duration::from_secs(2));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while runtime.stuck_workers() > 0 && Instant::now() < deadline {
-            std::thread::yield_now();
+        drop(gate_tx);
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while runtime.pending_outcomes() > 0 {
+            assert!(Instant::now() < give_up, "scout worker must exit");
+            runtime.drain_pending();
+            thread::yield_now();
         }
-        assert_eq!(runtime.stuck_workers(), 0);
+        assert_eq!(rejection_cache.is_rejected(&late.tx_hash), evicts);
+        assert!(!rejection_cache.is_rejected(&stopped.tx_hash));
+        let expected =
+            if evicts { vec![vec![known.tx_hash], vec![late.tx_hash]] } else { Vec::new() };
+        for hashes in expected {
+            assert_eq!(removed_rx.recv_timeout(Duration::from_secs(10)), Ok(hashes));
+        }
+        drop(handle);
+        assert_eq!(runtime.eviction_stats().enqueued, if evicts { 2 } else { 0 });
     }
 
     #[test]
@@ -1501,7 +1683,7 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
         let job_cancel = CancelOnDrop::default();
@@ -1568,7 +1750,7 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let dropped_hash = TxHash::with_last_byte(0xcd);
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
@@ -1662,7 +1844,8 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
+        let rejection_cache = RejectionCache::default();
         let dropped_hash = TxHash::with_last_byte(0x42);
         let stuck_hash = TxHash::with_last_byte(0x99);
         let shared_drops = Arc::new(Mutex::new(vec![LookaheadDrop {
@@ -1702,7 +1885,8 @@ mod tests {
             Instant::now(),
         )
         .with_breaker_epoch(epoch)
-        .with_shared_drops(shared_drops);
+        .with_shared_drops(shared_drops)
+        .with_drop_eviction(LookaheadDropEviction::new(rejection_cache.clone(), |_| {}));
         let stats = LookaheadFollowerStats {
             stop_reason: Some(LookaheadFollowerStop::ScoutStuck),
             ..Default::default()
@@ -1712,60 +1896,9 @@ mod tests {
         assert_eq!(stitched.drops.len(), 1);
         assert_eq!(stitched.drops[0].tx_hash, dropped_hash);
         assert_eq!(stitched.stuck_tx, Some(stuck_hash));
-        assert_eq!(stitched.enforce_eviction_hashes(false), vec![dropped_hash, stuck_hash]);
-        assert!(stitched.enforce_eviction_hashes(true).is_empty());
+        assert!(rejection_cache.is_rejected(&dropped_hash));
+        assert!(rejection_cache.is_rejected(&stuck_hash));
         let _ = release_tx.send(());
-    }
-
-    #[test]
-    fn finish_and_stitch_records_drop_cap_flag_after_drain() {
-        let recorder = PrometheusBuilder::new().build_recorder();
-        let prom = recorder.handle();
-        metrics::with_local_recorder(&recorder, || {
-            let config = LookaheadConfig {
-                mode: LookaheadMode::Enforce,
-                deadline: Duration::from_secs(5),
-                max_stuck_workers: 1,
-                ..LookaheadConfig::default()
-            };
-            let runtime = Arc::new(LookaheadRuntime::new(config));
-            let drop_cap_flag = Arc::new(AtomicBool::new(true));
-            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
-            let (stop_handle, _stop_token) = LookaheadStopHandle::new();
-            let epoch = runtime.decide_path().epoch;
-            let worker = runtime
-                .try_spawn(move || {
-                    let _ = release_rx.recv();
-                    Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(10)))
-                })
-                .ok()
-                .expect("spawn scout");
-            let mut handle = LookaheadBuildHandle::new(
-                worker,
-                stop_handle,
-                CancelOnDrop::default(),
-                Arc::new(LookaheadProgress::new()),
-                Arc::clone(&runtime),
-                config.stuck_timeout(),
-                Instant::now(),
-            )
-            .with_breaker_epoch(epoch)
-            .with_drop_cap_flag(drop_cap_flag);
-            let _ = handle.finish_and_stitch(
-                &LookaheadFollowerStats::default(),
-                None,
-                &CancelOnDrop::default(),
-            );
-            let _ = release_tx.send(());
-        });
-        let rendered = prom.render();
-        assert_eq!(
-            read_counter(
-                &rendered,
-                "base_builder_lookahead_truncated_builds_total{cause=\"drop_cap\"}"
-            ),
-            1
-        );
     }
 
     #[test]

@@ -10,7 +10,7 @@ use base_builder_core::{
     DEFAULT_MAX_STUCK_WORKERS, DEFAULT_MAX_VALIDITY_PREDICATES,
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
     DEFAULT_QUEUE_CAPACITY as DEFAULT_LOOKAHEAD_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
-    LookaheadConfig, LookaheadMode, RejectionCache, ResourceMeteringConfig,
+    LookaheadConfig, LookaheadConfigError, LookaheadMode, RejectionCache, ResourceMeteringConfig,
     SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
@@ -243,8 +243,9 @@ pub struct Args {
     #[arg(long = "builder.lookahead-mode", default_value_t = LookaheadMode::Off)]
     pub lookahead_mode: LookaheadMode,
 
-    /// Per-transaction execution deadline in milliseconds for the lookahead scout. Zero disables
-    /// the deadline policy while leaving the lookahead stage enabled.
+    /// Per-transaction execution deadline in milliseconds for the lookahead scout. Observe mode
+    /// only counts candidates that exceed it. Zero disables the deadline policy and the stuck-scout
+    /// timeout, so a build follows the scout until it finishes or the payload is sealed.
     #[arg(long = "builder.lookahead-deadline-ms", default_value_t = DEFAULT_LOOKAHEAD_DEADLINE_MS)]
     pub lookahead_deadline_ms: u64,
 
@@ -256,14 +257,16 @@ pub struct Args {
     )]
     pub lookahead_deadline_check_interval_steps: u32,
 
-    /// Minimum transaction gas limit for arming the interrupting inspector (`0` arms all).
+    /// Minimum transaction gas limit for interrupting execution at the deadline (`0` covers all).
+    /// Applies to enforce mode only; observe mode never interrupts execution.
     #[arg(
         long = "builder.lookahead-deadline-min-gas-limit",
         default_value_t = DEFAULT_DEADLINE_MIN_GAS_LIMIT
     )]
     pub lookahead_deadline_min_gas_limit: u64,
 
-    /// Grace period in milliseconds past the deadline before the follower treats the scout as stuck.
+    /// Grace period in milliseconds past the deadline before the follower treats the scout as
+    /// stuck. Has no effect when the deadline is zero.
     #[arg(long = "builder.lookahead-stuck-grace-ms", default_value_t = DEFAULT_STUCK_GRACE_MS)]
     pub lookahead_stuck_grace_ms: u64,
 
@@ -276,6 +279,7 @@ pub struct Args {
     pub lookahead_max_stuck_workers: usize,
 
     /// Maximum deadline drops per build before the scout stops selecting further candidates.
+    /// Applies to enforce mode only; observe mode never drops candidates.
     #[arg(
         long = "builder.lookahead-max-drops-per-build",
         default_value_t = DEFAULT_MAX_DROPS_PER_BUILD
@@ -427,9 +431,6 @@ impl Args {
                     breaker_failures: self.lookahead_breaker_failures,
                     breaker_cooloff_builds: self.lookahead_breaker_cooloff_builds,
                 };
-                if cfg.mode == LookaheadMode::Enforce && cfg.max_drops_per_build == 0 {
-                    eyre::bail!("lookahead max_drops_per_build must be >= 1 when mode is enforce");
-                }
                 cfg.validate().wrap_err("invalid lookahead configuration")?;
                 cfg.is_enabled().then_some(cfg)
             },
@@ -568,7 +569,10 @@ mod tests {
             CommandParser::parse_from(["builder", "--builder.max-uncompressed-block-size", "1000"]);
         let config = convert(parsed.args);
         assert_eq!(config.max_uncompressed_block_size, Some(1_000));
-        assert_eq!(config.payload_builder_config().max_uncompressed_block_size, Some(1_000));
+        assert_eq!(
+            config.payload_builder_config().unwrap().max_uncompressed_block_size,
+            Some(1_000)
+        );
     }
 
     #[test]
@@ -730,7 +734,10 @@ mod tests {
             .args
             .into_builder_config(Arc::new(NoopMeteringProvider))
             .expect_err("enforce mode with zero max drops must be rejected");
-        assert!(err.to_string().contains("max_drops_per_build"));
+        assert_eq!(
+            err.downcast_ref::<LookaheadConfigError>(),
+            Some(&LookaheadConfigError::ZeroMaxDropsPerBuild)
+        );
     }
 
     #[test]

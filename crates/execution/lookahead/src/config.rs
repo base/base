@@ -125,6 +125,9 @@ pub enum LookaheadConfigError {
     /// `max_stuck_workers` must be non-zero so lookahead builds can start.
     #[error("max_stuck_workers must be greater than zero")]
     ZeroMaxStuckWorkers,
+    /// `max_drops_per_build` must be non-zero in enforce mode so selection can stop at the cap.
+    #[error("max_drops_per_build must be greater than zero in enforce mode")]
+    ZeroMaxDropsPerBuild,
 }
 
 /// Configuration for the lookahead execution stage.
@@ -132,7 +135,8 @@ pub enum LookaheadConfigError {
 pub struct LookaheadConfig {
     /// Operating mode (`off`, `observe`, or `enforce`).
     pub mode: LookaheadMode,
-    /// Per-transaction execution deadline; [`Duration::ZERO`] disables the deadline policy.
+    /// Per-transaction execution deadline; [`Duration::ZERO`] disables both the deadline policy
+    /// and the stuck-scout timeout derived from it.
     pub deadline: Duration,
     /// Interpreter step interval between deadline clock checks on the worker EVM.
     pub deadline_check_interval_steps: u32,
@@ -197,6 +201,9 @@ impl LookaheadConfig {
 
     /// Validates that fields requiring strictly positive bounds are non-zero.
     pub const fn validate(&self) -> Result<(), LookaheadConfigError> {
+        if self.mode.is_enforce() && self.max_drops_per_build == 0 {
+            return Err(LookaheadConfigError::ZeroMaxDropsPerBuild);
+        }
         if self.deadline_check_interval_steps == 0 {
             return Err(LookaheadConfigError::ZeroDeadlineCheckIntervalSteps);
         }
@@ -288,5 +295,11 @@ mod tests {
 
         let zero_stuck = LookaheadConfig { max_stuck_workers: 0, ..LookaheadConfig::default() };
         assert_eq!(zero_stuck.validate(), Err(LookaheadConfigError::ZeroMaxStuckWorkers));
+
+        let enforce =
+            LookaheadConfig { mode: LookaheadMode::Enforce, ..LookaheadConfig::default() };
+        assert_eq!(enforce.validate(), Ok(()));
+        let zero_drops = LookaheadConfig { max_drops_per_build: 0, ..enforce };
+        assert_eq!(zero_drops.validate(), Err(LookaheadConfigError::ZeroMaxDropsPerBuild));
     }
 }
