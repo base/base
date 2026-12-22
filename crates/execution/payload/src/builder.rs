@@ -2,7 +2,7 @@
 use std::{
     marker::PhantomData,
     ops::DerefMut,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
