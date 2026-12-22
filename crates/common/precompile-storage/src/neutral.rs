@@ -183,9 +183,8 @@ pub enum PrecompileError {
 
 /// Rich precompile execution output with gas accounting and status support.
 ///
-/// Field-for-field mirror of `revm`'s `PrecompileOutput`, including the
-/// EIP-8037 state-gas accounting fields, so every engine rebuilds the same
-/// frame gas from it.
+/// Engine-neutral precompile output, including the EIP-8037 state-gas accounting
+/// fields, so `evm2` can rebuild the exact frame gas from it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PrecompileOutput {
     /// Status of the precompile execution.

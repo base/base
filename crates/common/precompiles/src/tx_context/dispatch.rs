@@ -11,12 +11,12 @@ use crate::{
 };
 
 /// Base transaction getter output price per 32-byte word: the EVM copy-word cost
-/// (`W_copy`, revm's `gas::COPY`). Unlike the sibling nonce-manager dispatcher —
+/// (`W_copy`, `evm2::gas::COPY`). Unlike the sibling nonce-manager dispatcher —
 /// which prices *input* calldata words at `G_SHA3WORD` (see
 /// [`crate::nonce::dispatch`]) — the transaction-context getters price the
 /// *returned* words per the Base transaction output schedule, so the two dispatchers use
 /// deliberately different word costs. `gas_matches_evm_reference` pins this to
-/// revm's canonical constant as a drift tripwire.
+/// `evm2`'s canonical constant as a drift tripwire.
 const OUTPUT_WORD_GAS: u64 = 3;
 
 impl TxContextStorage<'_> {
