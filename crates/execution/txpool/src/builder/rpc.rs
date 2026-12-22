@@ -30,7 +30,8 @@ use super::metrics::Metrics as BuilderApiMetrics;
 use crate::{
     BasePooledTransaction, BasePooledTx, BaseTxPoolError, LimitRejection, NoExtensions,
     PoolRejectionLabel, ValidatedTransaction, ValidatedTransactionExtensions,
-    ValidityPoolFullReason, ValidityPredicate, ValiditySignatureMetrics, ValiditySignatureMode,
+    ValidityPoolFullReason, ValidityPredicate, ValidityPredicateError, ValiditySignatureMetrics,
+    ValiditySignatureMode,
 };
 
 /// Host name of this builder, part of the validated-insert event ID.
@@ -442,7 +443,12 @@ where
         )
         .map_err(|error| {
             debug!(error = ?error, "rejected validity transaction block expiry at builder insert");
-            ErrorObjectOwned::owned(ErrorCode::InvalidParams.code(), error.to_string(), None::<()>)
+            let class = InsertRejectionClass::from_block_expiry_error(&error);
+            ErrorObjectOwned::owned(
+                ErrorCode::InvalidParams.code(),
+                error.to_string(),
+                Some(class.as_str()),
+            )
         })
     }
 
@@ -722,6 +728,12 @@ impl InsertRejectionClass {
                 match source.to_string().as_str() {
                     "payer Base transaction payment limit reached" => Self::DiscardedOnInsert,
                     "payer cannot fund another Base transaction" => Self::HeadDependentInvalid,
+                    // The readmission guard refuses a remembered hash until the transaction's
+                    // last includable block, so resending the same payload cannot succeed.
+                    "validity transaction resubmission refused"
+                    | "validity transaction resubmission requires a sender signature" => {
+                        Self::PermanentInvalid
+                    }
                     _ => Self::Transient,
                 }
             }
@@ -744,7 +756,11 @@ impl InsertRejectionClass {
                     match error.as_any().downcast_ref::<BaseTxPoolError>() {
                         Some(
                             BaseTxPoolError::DelegatedValidityTransaction
-                            | BaseTxPoolError::DaFootprintExceedsBlockGasLimit { .. },
+                            | BaseTxPoolError::DaFootprintExceedsBlockGasLimit { .. }
+                            // A reorg that lowers the head can make the bound live again.
+                            | BaseTxPoolError::TxBaseValidation {
+                                reason: "validity transaction block expiry passed before admission",
+                            },
                         ) => Self::HeadDependentInvalid,
                         _ => Self::Transient,
                     }
@@ -760,6 +776,17 @@ impl InsertRejectionClass {
                     _ => Self::HeadDependentInvalid,
                 },
             },
+        }
+    }
+
+    /// Classifies a builder-side validity block-expiry rejection.
+    ///
+    /// An expired bound is head-dependent: a reorg that lowers the builder's head can make it
+    /// live again. A missing bound is structural and never changes.
+    pub const fn from_block_expiry_error(error: &ValidityPredicateError) -> Self {
+        match error {
+            ValidityPredicateError::ExpiredBlockBound { .. } => Self::HeadDependentInvalid,
+            _ => Self::PermanentInvalid,
         }
     }
 
@@ -809,6 +836,8 @@ impl InsertRejectionClass {
         if msg.contains("below chain minimum")
             || msg.contains("fee cap below minimum")
             || msg.contains("nonce too low")
+            || msg.contains("validity transaction resubmission")
+            || msg.contains("require a block-number predicate with an upper bound")
         {
             return Self::PermanentInvalid;
         }
@@ -820,6 +849,8 @@ impl InsertRejectionClass {
             || msg.contains("payer cannot fund another Base transaction")
             || msg.contains("payer balance is insufficient for reservation")
             || msg.contains("validity predicates are not allowed on EIP-7702")
+            || msg.contains("validity transaction block expiry passed before admission")
+            || msg.contains("already expired: last satisfiable block")
         {
             return Self::HeadDependentInvalid;
         }
@@ -1639,6 +1670,17 @@ mod tests {
                 cost: alloy_primitives::U256::from(100),
                 balance: alloy_primitives::U256::from(10),
             }),
+            PoolErrorKind::Other(Box::new(std::io::Error::other(
+                "validity transaction resubmission refused",
+            ))),
+            PoolErrorKind::Other(Box::new(std::io::Error::other(
+                "validity transaction resubmission requires a sender signature",
+            ))),
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                BaseTxPoolError::TxBaseValidation {
+                    reason: "validity transaction block expiry passed before admission",
+                },
+            )),
         ] {
             let structured = InsertRejectionClass::from_pool_error_kind(&kind);
             let legacy = ErrorObjectOwned::owned(
@@ -1670,6 +1712,85 @@ mod tests {
         );
         assert_eq!(
             InsertRejectionClass::from_rpc_error(&decode_err),
+            InsertRejectionClass::PermanentInvalid
+        );
+    }
+
+    #[test]
+    fn validity_readmission_and_expiry_rejections_have_bounded_retry_classes() {
+        for (kind, expected) in [
+            (
+                PoolErrorKind::Other(Box::new(std::io::Error::other(
+                    "validity transaction resubmission refused",
+                ))),
+                InsertRejectionClass::PermanentInvalid,
+            ),
+            (
+                PoolErrorKind::Other(Box::new(std::io::Error::other(
+                    "validity transaction resubmission requires a sender signature",
+                ))),
+                InsertRejectionClass::PermanentInvalid,
+            ),
+            (
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                    BaseTxPoolError::TxBaseValidation {
+                        reason: "validity transaction block expiry passed before admission",
+                    },
+                )),
+                InsertRejectionClass::HeadDependentInvalid,
+            ),
+            (
+                PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(
+                    BaseTxPoolError::TxBaseValidation {
+                        reason: "canonical head unavailable to validate validity block expiry",
+                    },
+                )),
+                InsertRejectionClass::Transient,
+            ),
+        ] {
+            assert_eq!(InsertRejectionClass::from_pool_error_kind(&kind), expected, "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_block_expiry_rejection_carries_its_retry_class() {
+        let handler = BuilderApiImpl::<_, TransactionValidity>::with_extensions(
+            NoopTransactionPool::<BasePooledTransaction>::new(),
+            true,
+            DEFAULT_MAX_VALIDITY_PREDICATES,
+        )
+        .with_validity_signature_mode(ValiditySignatureMode::Required)
+        .with_builder_head(fixed_head(32));
+        let tx = signed_validity_transaction();
+
+        let single = handler.insert_validated_transaction(tx.clone()).await.unwrap_err();
+        let batch = handler.insert_validated_transactions(vec![tx]).await.unwrap();
+        let batched = batch[0].clone().expect("expired validity entry must be rejected");
+        for error in [single, batched] {
+            assert_eq!(error.code(), ErrorCode::InvalidParams.code());
+            assert_eq!(
+                InsertRejectionClass::from_rpc_error(&error),
+                InsertRejectionClass::HeadDependentInvalid
+            );
+            let legacy = ErrorObjectOwned::owned(error.code(), error.message(), None::<()>);
+            assert_eq!(
+                InsertRejectionClass::from_rpc_error(&legacy),
+                InsertRejectionClass::HeadDependentInvalid
+            );
+        }
+
+        let missing = ValidityPredicateError::MissingBlockExpiry;
+        assert_eq!(
+            InsertRejectionClass::from_block_expiry_error(&missing),
+            InsertRejectionClass::PermanentInvalid
+        );
+        let legacy = ErrorObjectOwned::owned(
+            ErrorCode::InvalidParams.code(),
+            missing.to_string(),
+            None::<()>,
+        );
+        assert_eq!(
+            InsertRejectionClass::from_rpc_error(&legacy),
             InsertRejectionClass::PermanentInvalid
         );
     }
