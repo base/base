@@ -13,7 +13,8 @@ use crate::{
     HostConfig, HostError, HostProviders, Metrics, PAYLOAD_WITNESS_RPC_TIMEOUT,
     SharedKeyValueStore,
     handler::{
-        L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessPrefetcher, handle_hint_with_prefetchers,
+        L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessFetchState, PayloadWitnessPrefetcher,
+        handle_hint_with_prefetchers, is_terminal_proactive_rpc_error,
     },
 };
 
@@ -95,9 +96,30 @@ impl HintRouter for OnlineHostBackend {
             debug!(target: "host_backend", raw_hint = %hint, "proactive hint received, immediately fetching");
             // An error here would end the hint router and the proof session, so a fetch that keeps
             // failing is logged and execution falls back to fine-grained hints.
-            let started = time::Instant::now();
+            let witness_deadline = time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT;
             let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
+            let mut payload_witness = PayloadWitnessFetchState::new(witness_deadline);
             for attempt in 1..=MAX_HINT_ATTEMPTS {
+                if time::Instant::now() >= witness_deadline {
+                    warn!(
+                        target: "host_backend",
+                        hint_type = %parsed_hint.ty,
+                        attempt,
+                        "proactive hint fetch budget exhausted, falling back to fine-grained hints",
+                    );
+                    break;
+                }
+                if payload_witness.skip_full_witness()
+                    && self.payload_witness_prefetcher.is_without_bytecode_unsupported()
+                {
+                    warn!(
+                        target: "host_backend",
+                        hint_type = %parsed_hint.ty,
+                        attempt,
+                        "proactive witness oversized and fallback unsupported, falling back to fine-grained hints",
+                    );
+                    break;
+                }
                 let Err(e) = handle_hint_with_prefetchers(
                     parsed_hint.clone(),
                     &self.cfg,
@@ -105,6 +127,7 @@ impl HintRouter for OnlineHostBackend {
                     Arc::clone(&self.kv),
                     Some(self.payload_witness_prefetcher.clone()),
                     Some(self.l1_header_prefetcher.clone()),
+                    &mut payload_witness,
                 )
                 .await
                 else {
@@ -117,10 +140,13 @@ impl HintRouter for OnlineHostBackend {
                     return Err(PreimageOracleError::Other(e.to_string()));
                 }
 
-                // Retries stop once they have used one witness RPC deadline in total, so a wedged
-                // or slowly failing endpoint costs about one deadline per block, not
-                // `MAX_HINT_ATTEMPTS` of them.
-                if started.elapsed() >= PAYLOAD_WITNESS_RPC_TIMEOUT || attempt == MAX_HINT_ATTEMPTS
+                // Retries stop once they have used one witness RPC deadline in total or hit a
+                // deterministic RPC failure (oversized response with terminal fallback failure,
+                // unsupported method, invalid params), so a wedged or unsupported endpoint costs
+                // at most one deadline per block instead of looping across `MAX_HINT_ATTEMPTS`.
+                if is_terminal_proactive_rpc_error(&e)
+                    || time::Instant::now() >= witness_deadline
+                    || attempt == MAX_HINT_ATTEMPTS
                 {
                     warn!(
                         target: "host_backend",
@@ -128,6 +154,17 @@ impl HintRouter for OnlineHostBackend {
                         hint_type = %parsed_hint.ty,
                         attempt,
                         "proactive hint fetch failed, falling back to fine-grained hints",
+                    );
+                    break;
+                }
+                let remaining = witness_deadline.saturating_duration_since(time::Instant::now());
+                if remaining <= backoff {
+                    warn!(
+                        target: "host_backend",
+                        error = %e,
+                        hint_type = %parsed_hint.ty,
+                        attempt,
+                        "proactive hint fetch budget exhausted before retry backoff, falling back to fine-grained hints",
                     );
                     break;
                 }
@@ -189,6 +226,9 @@ impl PreimageFetcher for OnlineHostBackend {
                 Arc::clone(&self.kv),
                 Some(self.payload_witness_prefetcher.clone()),
                 Some(self.l1_header_prefetcher.clone()),
+                &mut PayloadWitnessFetchState::new(
+                    time::Instant::now() + PAYLOAD_WITNESS_RPC_TIMEOUT,
+                ),
             )
             .await
             {
@@ -256,6 +296,7 @@ mod tests {
         HintRouter, PreimageFetcher, PreimageKey, errors::PreimageOracleError,
     };
     use base_proof_primitives::ProofRequest;
+    use httpmock::{Method::POST, MockServer};
     use tokio::sync::RwLock;
 
     use super::*;
@@ -456,5 +497,245 @@ mod tests {
             elapsed >= PAYLOAD_WITNESS_RPC_TIMEOUT && elapsed < PAYLOAD_WITNESS_RPC_TIMEOUT * 2,
             "expected exactly one timed-out attempt, took {elapsed:?}",
         );
+    }
+
+    /// When `debug_executePayload` returns `OVERSIZED_RESPONSE_CODE` and the bytecode-free fallback
+    /// is unsupported, proactive hint routing falls back to fine-grained hints after one attempt
+    /// instead of repeating across `MAX_HINT_ATTEMPTS`.
+    #[tokio::test]
+    async fn does_not_retry_oversized_witness_when_fallback_fails_terminally() {
+        let server = MockServer::start_async().await;
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes("debug_executePayloadWithoutCodes");
+                then.json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "error": { "code": crate::handler::OVERSIZED_RESPONSE_CODE, "message": "Response is too big" }
+                }));
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes("debug_executePayloadWithoutCodes");
+                then.json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": crate::handler::METHOD_NOT_FOUND_CODE, "message": "method not found" }
+                }));
+            })
+            .await;
+        let backend = witness_backend(RootProvider::new_http(server.url("/").parse().unwrap()));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("terminal oversized witness failure must fall back cleanly");
+
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(1).await;
+    }
+
+    /// When `debug_executePayload` returns `OVERSIZED_RESPONSE_CODE` but the bytecode-free fallback
+    /// fails transiently, proactive hint routing still retries within the shared budget.
+    #[tokio::test]
+    async fn retries_oversized_witness_when_fallback_fails_transiently() {
+        let server = MockServer::start_async().await;
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes("debug_executePayloadWithoutCodes");
+                then.json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "error": { "code": crate::handler::OVERSIZED_RESPONSE_CODE, "message": "Response is too big" }
+                }));
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes("debug_executePayloadWithoutCodes");
+                then.json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": -32000, "message": "temporary upstream failure" }
+                }));
+            })
+            .await;
+        let backend = witness_backend(RootProvider::new_http(server.url("/").parse().unwrap()));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("exhausted transient fallback retries must fall back cleanly");
+
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(MAX_HINT_ATTEMPTS as usize).await;
+    }
+
+    /// When `debug_executePayload` drops transiently on a node that does not implement
+    /// `debug_executePayloadWithoutCodes` (`-32601`), proactive hint routing remembers that the
+    /// fallback is unsupported and retries `debug_executePayload` directly instead of stopping on
+    /// attempt 1.
+    #[tokio::test]
+    async fn retries_dropped_full_witness_without_retrying_unsupported_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let full_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fallback_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let full_counter = Arc::clone(&full_calls);
+        let fallback_counter = Arc::clone(&fallback_calls);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let full_counter = Arc::clone(&full_counter);
+                let fallback_counter = Arc::clone(&fallback_counter);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body_json = req
+                        .split("\r\n\r\n")
+                        .nth(1)
+                        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok());
+                    let method = body_json
+                        .as_ref()
+                        .and_then(|json| json.get("method"))
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("");
+                    let id = body_json
+                        .as_ref()
+                        .and_then(|json| json.get("id").cloned())
+                        .unwrap_or_else(|| serde_json::json!(1));
+                    if method == "debug_executePayloadWithoutCodes" {
+                        fallback_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let body = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": crate::handler::METHOD_NOT_FOUND_CODE, "message": "method not found" }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body,
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else if method == "debug_executePayload" {
+                        let attempt =
+                            full_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempt == 0 {
+                            drop(socket);
+                        } else {
+                            let body = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": alloy_rpc_types::debug::ExecutionWitness::default(),
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body,
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+        let backend = witness_backend(RootProvider::new_http(url.parse().unwrap()));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("retry after unsupported fallback must succeed");
+
+        assert_eq!(full_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(backend.payload_witness_prefetcher.is_without_bytecode_unsupported());
+        server_task.abort();
+    }
+
+    /// When `debug_executePayload` drops and `debug_executePayloadWithoutCodes` fails with a
+    /// shared terminal error (`-32602` invalid params), proactive hint routing stops after one
+    /// attempt.
+    #[tokio::test]
+    async fn does_not_retry_dropped_full_witness_when_fallback_returns_invalid_params() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let count = accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if count == 0 {
+                    drop(socket);
+                } else {
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let id = req
+                            .split("\r\n\r\n")
+                            .nth(1)
+                            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                            .and_then(|json| json.get("id").cloned())
+                            .unwrap_or_else(|| serde_json::json!(1));
+                        let body = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": crate::handler::INVALID_PARAMS_CODE, "message": "invalid params" }
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body,
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+        let backend = witness_backend(RootProvider::new_http(url.parse().unwrap()));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("terminal invalid-params fallback must fall back cleanly");
+
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Non-2xx HTTP responses carrying a bare JSON-RPC terminal error object with trailing text
+    /// stop after a single attempt without triggering the bytecode-free fallback.
+    #[tokio::test]
+    async fn does_not_retry_http_error_carrying_terminal_json_rpc_error() {
+        let server = MockServer::start_async().await;
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes("debug_executePayloadWithoutCodes");
+                then.status(500)
+                    .body(r#"{"code":-32601,"message":"method not found"} trailing diagnostic"#);
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes("debug_executePayloadWithoutCodes");
+                then.status(500).body("unexpected fallback call");
+            })
+            .await;
+        let backend = witness_backend(RootProvider::new_http(server.url("/").parse().unwrap()));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("HTTP error carrying terminal RPC code must fall back cleanly");
+
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(0).await;
     }
 }

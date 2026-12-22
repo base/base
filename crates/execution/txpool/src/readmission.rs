@@ -1,18 +1,23 @@
 //! Bounded readmission guard for validity transactions that left the pool.
 //!
-//! A block's consensus encoding carries no validity predicates, so a copy of a
-//! validity transaction rebuilt from an orphaned block looks like a plain
-//! transaction. This guard remembers hashes of validity transactions that have
-//! left the validity pool and refuses to admit an unpredecated copy while the
-//! hash is remembered.
+//! This guard remembers hashes of validity transactions that have left the
+//! validity pool and applies bounded admission rules while a hash is
+//! remembered.
 //!
 //! The guard has five strictly isolated tiers with independent hard logical
 //! entry caps. `Mined` holds only hashes proven mined; the other tiers hold
 //! departures whose competing branch may still reappear. Settlement is anchored
 //! to canonical block hashes, not block numbers alone.
+//!
+//! Only departures the chain or the node operator caused create an entry: a
+//! mined block, a canonical state change, an explicit removal, or a snapshot
+//! taken when canonical continuity is lost. Departures the pool decides on its
+//! own (expiry, replacement, capacity eviction) cost a submitter nothing, so
+//! they never create one and cannot displace remembered hashes; they only
+//! extend the horizon of a hash that is already remembered.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Bound,
     time::{Duration, Instant},
 };
@@ -26,7 +31,10 @@ use crate::ValidityGuardMetrics;
 /// Maximum logical entries in the protected `Mined` tier.
 pub const MAX_MINED_ENTRIES: usize = 65_536;
 /// Maximum mined block records retained in the `Mined` tier.
-pub const MAX_MINED_BLOCKS: usize = 16_384;
+///
+/// At Base's 200 ms cadence this retains roughly 3.6 hours of mined blocks,
+/// beyond ordinary L1 finality windows.
+pub const MAX_MINED_BLOCKS: usize = 65_536;
 /// Maximum logical entries in the `UnverifiedJump` tier.
 pub const MAX_UNVERIFIED_JUMP: usize = 16_384;
 /// Maximum logical entries in the `Abandoned` tier.
@@ -34,9 +42,15 @@ pub const MAX_ABANDONED: usize = 16_384;
 /// Maximum logical entries in the `PendingMinedRace` tier.
 pub const MAX_PENDING_MINED_RACE: usize = 16_384;
 /// Maximum logical entries in the `Tier2Unmined` tier.
-pub const MAX_TIER2_UNMINED: usize = 16_384;
+///
+/// The tier is fed only by demotions from the other non-mined tiers. Exceeding
+/// the cap evicts the oldest entry; admission is never refused globally, so a
+/// stalled finality window cannot block unrelated senders.
+pub const MAX_TIER2_UNMINED: usize = 65_536;
 /// Maximum single-block canonical headers retained for in-memory settlement.
-pub const MAX_CONTIGUOUS_HEADERS: usize = 8_192;
+///
+/// At Base's 200 ms cadence this retains roughly 3.6 hours of headers.
+pub const MAX_CONTIGUOUS_HEADERS: usize = 65_536;
 /// Maximum provider block-hash lookups one canonical update may make.
 pub const MAX_SETTLE_LOOKUPS_PER_UPDATE: usize = 32;
 
@@ -48,15 +62,17 @@ const OVERFLOW_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// a higher-precedence entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
-    /// Non-mined departures watched through the bounded finality horizon.
+    /// Entries demoted from `PendingMinedRace` or `UnverifiedJump`, watched
+    /// through the bounded finality horizon.
     Tier2Unmined = 0,
     /// Canonical-state removals awaiting the matching local canonical update.
     PendingMinedRace = 1,
-    /// Hashes whose recorded block failed canonical hash verification, or that were snapshotted
-    /// on two distinct jump tips. Kept until mined or evicted by the cap.
+    /// Hashes whose recorded block failed canonical hash verification, or that were
+    /// unsettled when canonical feed continuity was lost. Kept until mined or
+    /// evicted by the cap.
     Abandoned = 2,
-    /// Live hashes snapshotted on a deep jump or feed gap before exact mining
-    /// was known.
+    /// Live hashes snapshotted on a deep jump or non-contiguous commit before
+    /// exact mining was known.
     UnverifiedJump = 3,
     /// Hashes proven mined in a specific canonical block.
     Mined = 4,
@@ -79,12 +95,12 @@ impl Tier {
     }
 }
 
+/// One remembered validity transaction hash and its guard metadata.
 #[derive(Debug)]
-struct Entry {
+pub struct ValidityReadmissionEntry {
     hash: TxHash,
     tier: Tier,
-    /// Inclusive last block the transaction could have been included in, or
-    /// `u64::MAX` when the pool had no block bound.
+    /// Inclusive last block the transaction could have been included in.
     horizon: u64,
     /// Mined block number, jump tip number, or departure block depending on tier.
     block_number: u64,
@@ -107,7 +123,7 @@ pub struct FastSettleOutcome {
 #[derive(Debug)]
 pub struct ValidityReadmissionGuard {
     entries: HashMap<TxHash, u32>,
-    slots: Vec<Entry>,
+    slots: Vec<ValidityReadmissionEntry>,
     free: Vec<u32>,
     heads: [u32; TIER_COUNT],
     tails: [u32; TIER_COUNT],
@@ -122,6 +138,8 @@ pub struct ValidityReadmissionGuard {
     safe_finalized: Option<u64>,
     /// Last canonical tip observed by the guard.
     tip: Option<BlockNumHash>,
+    /// Rotation cursor for bounded provider block-hash fallback lookups.
+    fallback_cursor: Option<u64>,
     last_overflow_warn: [Option<Instant>; TIER_COUNT],
 }
 
@@ -139,6 +157,7 @@ impl Default for ValidityReadmissionGuard {
             verify_hashes_through: 0,
             safe_finalized: None,
             tip: None,
+            fallback_cursor: None,
             last_overflow_warn: [None; TIER_COUNT],
         }
     }
@@ -193,13 +212,18 @@ impl ValidityReadmissionGuard {
         self.tip
     }
 
+    /// Returns the highest finalized height whose canonical hashes were verified.
+    pub const fn safe_finalized(&self) -> Option<u64> {
+        self.safe_finalized
+    }
+
     /// Returns whether any entry is recorded in the `UnverifiedJump` tier.
     #[cfg(test)]
     pub const fn has_unverified_jump_entries(&self) -> bool {
         self.tier_len[Tier::UnverifiedJump.index()] > 0
     }
 
-    fn alloc(&mut self, entry: Entry) -> u32 {
+    fn alloc(&mut self, entry: ValidityReadmissionEntry) -> u32 {
         if let Some(idx) = self.free.pop() {
             self.slots[idx as usize] = entry;
             idx
@@ -280,7 +304,7 @@ impl ValidityReadmissionGuard {
         block_number: u64,
         block_hash: BlockHash,
     ) {
-        let idx = self.alloc(Entry {
+        let idx = self.alloc(ValidityReadmissionEntry {
             hash,
             tier,
             horizon,
@@ -363,6 +387,8 @@ impl ValidityReadmissionGuard {
     }
 
     fn enforce_abandoned_cap(&mut self) {
+        // Evict the oldest entry on overflow so newly reorged-out or feed-gap
+        // entries stay remembered and admission is never refused globally.
         while self.tier_len[Tier::Abandoned.index()] > MAX_ABANDONED {
             let idx = self.heads[Tier::Abandoned.index()];
             if idx == NONE {
@@ -374,6 +400,8 @@ impl ValidityReadmissionGuard {
     }
 
     fn enforce_tier2_cap(&mut self) {
+        // Evict the oldest entry on overflow so newer departures are protected
+        // without a fail-closed global admission budget.
         while self.tier_len[Tier::Tier2Unmined.index()] > MAX_TIER2_UNMINED {
             let idx = self.heads[Tier::Tier2Unmined.index()];
             if idx == NONE {
@@ -479,14 +507,23 @@ impl ValidityReadmissionGuard {
         self.free_headers_if_empty();
     }
 
-    /// Records `hash` as a non-mined departure watched through finality.
-    pub fn insert_tier2_unmined(&mut self, hash: TxHash, horizon: u64) {
+    /// Raises the horizon of an already remembered `hash` to at least `horizon`.
+    ///
+    /// Reports a departure the pool decided on its own. It never creates an
+    /// entry and never changes a tier; a remembered hash that was admitted
+    /// again with a later bound learns that bound when it leaves.
+    pub fn extend_horizon(&mut self, hash: TxHash, horizon: u64) {
         if let Some(idx) = self.entries.get(&hash).copied() {
-            // Lower-precedence inserts never downgrade the tier, but they still
-            // learn a later competition horizon from a predicated re-admission.
-            self.slots[idx as usize].horizon = self.slots[idx as usize].horizon.max(horizon);
-            return;
+            let slot = &mut self.slots[idx as usize];
+            slot.horizon = slot.horizon.max(horizon);
         }
+    }
+
+    /// Remembers a new `hash` in the `Tier2Unmined` tier as a demotion would
+    /// leave it, for tests.
+    #[cfg(test)]
+    pub fn insert_demoted(&mut self, hash: TxHash, horizon: u64) {
+        debug_assert!(!self.contains(&hash));
         if self.safe_finalized.is_some_and(|finalized| horizon <= finalized) {
             return;
         }
@@ -494,65 +531,53 @@ impl ValidityReadmissionGuard {
         self.enforce_tier2_cap();
     }
 
-    /// Snapshots `hash` into the isolated `UnverifiedJump` tier for `jump_tip`.
-    pub fn insert_unverified_jump(&mut self, hash: TxHash, horizon: u64, jump_tip: BlockNumHash) {
+    fn reanchor_live_unverified_jump(
+        &mut self,
+        hash: TxHash,
+        horizon: u64,
+        jump_tip: BlockNumHash,
+    ) {
         if let Some(idx) = self.entries.get(&hash).copied() {
-            let slot = &self.slots[idx as usize];
-            // `Abandoned` entries leave only when mined or evicted by the cap. An entry there may
-            // stand for a stripped copy on an orphaned branch, or only for a hash seen on two
-            // distinct jump tips; neither is resolved by a horizon, so a new jump must not settle it.
-            if matches!(slot.tier, Tier::Mined | Tier::Abandoned) {
-                return;
-            }
-            if slot.tier == Tier::UnverifiedJump {
-                if slot.block_number == jump_tip.number && slot.block_hash == jump_tip.hash {
+            match self.slots[idx as usize].tier {
+                // An `Abandoned` entry has conflicting or missing finality
+                // evidence that a horizon does not resolve, so a new jump must
+                // not settle it.
+                Tier::Mined | Tier::Abandoned => return,
+                Tier::UnverifiedJump => {
                     let slot = &mut self.slots[idx as usize];
                     slot.horizon = slot.horizon.max(horizon);
+                    slot.block_number = jump_tip.number;
+                    slot.block_hash = jump_tip.hash;
                     return;
                 }
-                // One entry anchors one tip, and settling on either tip leaves the other
-                // unverified, so a second distinct tip fails closed.
-                self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
-                self.enforce_abandoned_cap();
-                return;
+                _ => {
+                    self.promote(
+                        idx,
+                        Tier::UnverifiedJump,
+                        horizon,
+                        jump_tip.number,
+                        jump_tip.hash,
+                    );
+                }
             }
-            self.promote(idx, Tier::UnverifiedJump, horizon, jump_tip.number, jump_tip.hash);
         } else {
             self.place_new(hash, Tier::UnverifiedJump, horizon, jump_tip.number, jump_tip.hash);
         }
         self.enforce_unverified_cap();
     }
 
-    /// Moves `hash` to the `Abandoned` tier after its recorded block failed
-    /// canonical hash verification.
-    pub fn insert_abandoned(&mut self, hash: TxHash) {
-        if let Some(idx) = self.entries.get(&hash).copied() {
-            let tier = self.slots[idx as usize].tier;
-            if tier == Tier::Abandoned {
-                return;
-            }
-            if tier != Tier::Mined && tier != Tier::UnverifiedJump {
-                // Respect monotonic precedence for non-settlement inserts.
-                if tier > Tier::Abandoned {
-                    return;
-                }
-            }
-            self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
-        } else {
-            self.place_new(hash, Tier::Abandoned, 0, 0, BlockHash::ZERO);
-        }
-        self.enforce_abandoned_cap();
-    }
-
-    /// Snapshot live validity transactions into `UnverifiedJump` and promote any
-    /// `PendingMinedRace` entries to it. Used on deep jumps and feed gaps.
+    /// Snapshots live validity transactions into `UnverifiedJump` and promotes any
+    /// `PendingMinedRace` entries to it. Used on deep jumps and non-contiguous commits.
+    ///
+    /// A live hash already anchored to an earlier jump tip is re-anchored to the
+    /// newer tip instead of failing closed, because the pool still holds it.
     pub fn snapshot_unverified_jump(
         &mut self,
         jump_tip: BlockNumHash,
         live: impl Iterator<Item = (TxHash, u64)>,
     ) {
         for (hash, horizon) in live {
-            self.insert_unverified_jump(hash, horizon, jump_tip);
+            self.reanchor_live_unverified_jump(hash, horizon, jump_tip);
         }
         while self.heads[Tier::PendingMinedRace.index()] != NONE {
             let idx = self.heads[Tier::PendingMinedRace.index()];
@@ -560,6 +585,34 @@ impl ValidityReadmissionGuard {
             self.promote(idx, Tier::UnverifiedJump, horizon, jump_tip.number, jump_tip.hash);
             self.enforce_unverified_cap();
         }
+    }
+
+    /// Fails closed after canonical feed continuity is lost: remembers live
+    /// hashes and promotes unsettled guard entries to `Abandoned`.
+    ///
+    /// The skipped updates may have mined any of them, so these entries are not
+    /// tied to a horizon: they stay until they are seen mined or the tier's cap
+    /// evicts the oldest.
+    pub fn abandon_unsettled(&mut self, live: impl Iterator<Item = (TxHash, u64)>) {
+        for (hash, horizon) in live {
+            if let Some(idx) = self.entries.get(&hash).copied() {
+                if matches!(self.slots[idx as usize].tier, Tier::Mined | Tier::Abandoned) {
+                    continue;
+                }
+                self.promote(idx, Tier::Abandoned, horizon, 0, BlockHash::ZERO);
+            } else {
+                self.place_new(hash, Tier::Abandoned, horizon, 0, BlockHash::ZERO);
+            }
+        }
+        while self.heads[Tier::PendingMinedRace.index()] != NONE {
+            let idx = self.heads[Tier::PendingMinedRace.index()];
+            self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+        }
+        while self.heads[Tier::UnverifiedJump.index()] != NONE {
+            let idx = self.heads[Tier::UnverifiedJump.index()];
+            self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+        }
+        self.enforce_abandoned_cap();
     }
 
     /// Records a single-block canonical commit header while the guard is active.
@@ -761,26 +814,38 @@ impl ValidityReadmissionGuard {
 
     /// Returns up to [`MAX_SETTLE_LOOKUPS_PER_UPDATE`] block numbers to verify
     /// through the provider for the bounded fallback path.
-    pub fn fallback_block_numbers(&self, finalized: u64) -> Vec<u64> {
-        let mut numbers = Vec::new();
+    ///
+    /// Selection rotates across eligible heights so persistently missing heights
+    /// cannot starve newer blocks or unverified jump tips.
+    pub fn fallback_block_numbers(&mut self, finalized: u64) -> Vec<u64> {
+        let mut heights = BTreeSet::new();
         for (&(number, _), _) in self.blocks.range(..=(finalized, BlockHash::repeat_byte(u8::MAX)))
         {
-            if !numbers.contains(&number) {
-                numbers.push(number);
-                if numbers.len() >= MAX_SETTLE_LOOKUPS_PER_UPDATE {
-                    return numbers;
-                }
-            }
+            heights.insert(number);
         }
-        if self.tier_len[Tier::UnverifiedJump.index()] > 0 {
-            let mut idx = self.heads[Tier::UnverifiedJump.index()];
-            while idx != NONE && numbers.len() < MAX_SETTLE_LOOKUPS_PER_UPDATE {
-                let number = self.slots[idx as usize].block_number;
-                if number <= finalized && !numbers.contains(&number) {
-                    numbers.push(number);
-                }
-                idx = self.slots[idx as usize].next;
+        let mut idx = self.heads[Tier::UnverifiedJump.index()];
+        while idx != NONE {
+            let number = self.slots[idx as usize].block_number;
+            if number <= finalized {
+                heights.insert(number);
             }
+            idx = self.slots[idx as usize].next;
+        }
+        if heights.is_empty() {
+            self.fallback_cursor = None;
+            return Vec::new();
+        }
+        let cursor = self.fallback_cursor.unwrap_or(u64::MIN);
+        let mut numbers: Vec<u64> =
+            heights.range(cursor..).take(MAX_SETTLE_LOOKUPS_PER_UPDATE).copied().collect();
+        if numbers.len() < MAX_SETTLE_LOOKUPS_PER_UPDATE {
+            let remaining = MAX_SETTLE_LOOKUPS_PER_UPDATE - numbers.len();
+            // Wrap around to the heights before the cursor only, so no height is
+            // returned, and looked up, twice.
+            numbers.extend(heights.range(..cursor).take(remaining).copied());
+        }
+        if let Some(&last) = numbers.last() {
+            self.fallback_cursor = Some(last.saturating_add(1));
         }
         numbers
     }
@@ -790,8 +855,12 @@ impl ValidityReadmissionGuard {
     /// A lookup value of `None` means the provider had no hash or errored, and
     /// the entry is retained for a later update.
     pub fn apply_fallback_lookups(&mut self, finalized: u64, lookups: &[(u64, Option<BlockHash>)]) {
-        for &(number, canonical) in lookups {
-            let Some(canonical) = canonical else { continue };
+        let resolved: HashMap<u64, BlockHash> = lookups
+            .iter()
+            .filter_map(|&(number, canonical)| canonical.map(|canonical| (number, canonical)))
+            .collect();
+        for &(number, _) in lookups {
+            let Some(&canonical) = resolved.get(&number) else { continue };
             // Mined blocks at this height.
             let upper = (number, BlockHash::repeat_byte(u8::MAX));
             let keys: Vec<_> = self
@@ -829,28 +898,28 @@ impl ValidityReadmissionGuard {
                     self.enforce_abandoned_cap();
                 }
             }
-            // Unverified jump entries with this tip height.
-            let mut idx = self.heads[Tier::UnverifiedJump.index()];
-            while idx != NONE {
-                let next = self.slots[idx as usize].next;
-                let tip_number = self.slots[idx as usize].block_number;
-                let tip_hash = self.slots[idx as usize].block_hash;
-                let horizon = self.slots[idx as usize].horizon;
-                if tip_number == number {
-                    if canonical == tip_hash {
-                        if horizon > finalized {
-                            self.promote(idx, Tier::Tier2Unmined, horizon, 0, BlockHash::ZERO);
-                            self.enforce_tier2_cap();
-                        } else {
-                            self.remove_index(idx);
-                        }
+        }
+        // Unverified jump entries are settled in one pass over the tier.
+        let mut idx = self.heads[Tier::UnverifiedJump.index()];
+        while idx != NONE {
+            let next = self.slots[idx as usize].next;
+            let tip_number = self.slots[idx as usize].block_number;
+            let tip_hash = self.slots[idx as usize].block_hash;
+            let horizon = self.slots[idx as usize].horizon;
+            if let Some(&canonical) = resolved.get(&tip_number) {
+                if canonical == tip_hash {
+                    if horizon > finalized {
+                        self.promote(idx, Tier::Tier2Unmined, horizon, 0, BlockHash::ZERO);
+                        self.enforce_tier2_cap();
                     } else {
-                        self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
-                        self.enforce_abandoned_cap();
+                        self.remove_index(idx);
                     }
+                } else {
+                    self.promote(idx, Tier::Abandoned, 0, 0, BlockHash::ZERO);
+                    self.enforce_abandoned_cap();
                 }
-                idx = next;
             }
+            idx = next;
         }
         self.advance_safe_finalized(finalized);
     }
@@ -881,7 +950,7 @@ mod tests {
         assert!(guard.contains(&hash(1)));
         // A lower-precedence departure never downgrades a Mined entry.
         guard.insert_pending_mined_race(hash(1), 100, 11);
-        guard.insert_tier2_unmined(hash(1), 100);
+        guard.extend_horizon(hash(1), 100);
         assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Mined));
     }
 
@@ -889,11 +958,11 @@ mod tests {
     fn unverified_jump_settles_to_tier2_then_promotes_and_refuses() {
         let mut guard = ValidityReadmissionGuard::new();
         let h = hash(7);
-        guard.insert_unverified_jump(h, 110, tip(100, 0x64));
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(h, 110)].into_iter());
         // Header ring at 100 so fast settlement can verify tip 100.
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
-        // Fee-bumped replacement removes H; lower-tier insert keeps the tier.
-        guard.insert_tier2_unmined(h, 110);
+        // Fee-bumped replacement removes H; a local departure keeps the tier.
+        guard.extend_horizon(h, 110);
         assert_eq!(guard.tier_of(&h), Some(Tier::UnverifiedJump));
 
         let outcome = guard.settle_fast(tip(100, 0x64));
@@ -908,11 +977,11 @@ mod tests {
     }
 
     #[test]
-    fn lower_tier_insert_extends_horizon_on_fast_and_fallback_settlement() {
+    fn local_departure_extends_horizon_on_fast_and_fallback_settlement() {
         let mut guard = ValidityReadmissionGuard::new();
         let fast = hash(11);
-        guard.insert_unverified_jump(fast, 100, tip(100, 0x64));
-        guard.insert_tier2_unmined(fast, 110);
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(fast, 100)].into_iter());
+        guard.extend_horizon(fast, 110);
         assert_eq!(guard.tier_of(&fast), Some(Tier::UnverifiedJump));
         assert_eq!(guard.horizon_of(&fast), Some(110));
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
@@ -923,17 +992,33 @@ mod tests {
 
         let mut guard = ValidityReadmissionGuard::new();
         let fallback = hash(12);
-        guard.insert_unverified_jump(fallback, 100, tip(100, 0x64));
-        guard.insert_tier2_unmined(fallback, 110);
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(fallback, 100)].into_iter());
+        guard.extend_horizon(fallback, 110);
         guard.apply_fallback_lookups(100, &[(100, Some(block_hash(0x64)))]);
         assert_eq!(guard.tier_of(&fallback), Some(Tier::Tier2Unmined));
         assert_eq!(guard.horizon_of(&fallback), Some(110));
     }
 
     #[test]
+    fn local_departure_updates_only_remembered_hashes() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.extend_horizon(hash(1), 100);
+        assert!(guard.is_empty());
+
+        guard.insert_pending_mined_race(hash(2), 100, 5);
+        guard.extend_horizon(hash(1), 100);
+        guard.extend_horizon(hash(2), 90);
+        assert_eq!(guard.horizon_of(&hash(2)), Some(100));
+        guard.extend_horizon(hash(2), 120);
+        assert_eq!(guard.horizon_of(&hash(2)), Some(120));
+        assert_eq!(guard.tier_of(&hash(2)), Some(Tier::PendingMinedRace));
+        assert_eq!(guard.len(), 1);
+    }
+
+    #[test]
     fn unverified_jump_with_expired_horizon_is_dropped_on_settlement() {
         let mut guard = ValidityReadmissionGuard::new();
-        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x64));
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(hash(1), 100)].into_iter());
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
         guard.settle_fast(tip(100, 0x64));
         assert!(!guard.contains(&hash(1)));
@@ -942,7 +1027,7 @@ mod tests {
     #[test]
     fn mismatched_jump_tip_moves_to_abandoned() {
         let mut guard = ValidityReadmissionGuard::new();
-        guard.insert_unverified_jump(hash(1), 110, tip(100, 0x63));
+        guard.snapshot_unverified_jump(tip(100, 0x63), [(hash(1), 110)].into_iter());
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
         guard.settle_fast(tip(100, 0x64));
         assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
@@ -951,12 +1036,13 @@ mod tests {
     #[test]
     fn unverified_jump_overflow_demotes_to_tier2_never_mined() {
         let mut guard = ValidityReadmissionGuard::new();
-        for i in 0..MAX_UNVERIFIED_JUMP as u64 {
-            guard.insert_unverified_jump(hash(i), 10_000, tip(1, 0x01));
-        }
+        guard.snapshot_unverified_jump(
+            tip(1, 0x01),
+            (0..MAX_UNVERIFIED_JUMP as u64).map(|i| (hash(i), 10_000)),
+        );
         guard.insert_mined(hash(u64::MAX), 1, block_hash(0x01));
         let mined_before = guard.tier_len(Tier::Mined);
-        guard.insert_unverified_jump(hash(999_999), 10_000, tip(1, 0x01));
+        guard.snapshot_unverified_jump(tip(1, 0x01), [(hash(999_999), 10_000)].into_iter());
         assert_eq!(guard.tier_len(Tier::Mined), mined_before);
         assert_eq!(guard.tier_len(Tier::UnverifiedJump), MAX_UNVERIFIED_JUMP);
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), 1);
@@ -970,11 +1056,12 @@ mod tests {
             guard.insert_mined(hash(i), 1 + i % 100, block_hash(0xaa));
         }
         assert_eq!(guard.tier_len(Tier::Mined), MAX_MINED_ENTRIES);
-        for i in 0..(MAX_UNVERIFIED_JUMP as u64 + 4_000) {
-            guard.insert_unverified_jump(hash(1_000_000 + i), 50_000, tip(2, 0xbb));
-        }
+        guard.snapshot_unverified_jump(
+            tip(2, 0xbb),
+            (0..(MAX_UNVERIFIED_JUMP as u64 + 4_000)).map(|i| (hash(1_000_000 + i), 50_000)),
+        );
         for i in 0..(MAX_TIER2_UNMINED as u64 + 4_000) {
-            guard.insert_tier2_unmined(hash(2_000_000 + i), 50_000);
+            guard.insert_demoted(hash(2_000_000 + i), 50_000);
         }
         assert_eq!(guard.tier_len(Tier::Mined), MAX_MINED_ENTRIES);
         for i in 0..MAX_MINED_ENTRIES as u64 {
@@ -991,7 +1078,7 @@ mod tests {
         assert_eq!(guard.tier_len(Tier::PendingMinedRace), MAX_PENDING_MINED_RACE);
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_PENDING_MINED_RACE);
         for i in 0..(MAX_TIER2_UNMINED as u64 * 2) {
-            guard.insert_tier2_unmined(hash(3_000_000 + i), 100_000);
+            guard.insert_demoted(hash(3_000_000 + i), 100_000);
         }
         assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
         assert_eq!(guard.len(), MAX_PENDING_MINED_RACE + MAX_TIER2_UNMINED);
@@ -1020,32 +1107,124 @@ mod tests {
     #[test]
     fn jump_snapshot_keeps_abandoned_entry() {
         let mut guard = ValidityReadmissionGuard::new();
-        guard.insert_abandoned(hash(1));
-        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x64));
-        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
-
+        guard.snapshot_unverified_jump(tip(100, 0x63), [(hash(1), 110)].into_iter());
         guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
         guard.settle_fast(tip(100, 0x64));
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(hash(1), 100)].into_iter());
         assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
     }
 
     #[test]
-    fn second_distinct_jump_tip_abandons_entry() {
+    fn snapshot_reanchors_live_unverified_entry() {
         let mut guard = ValidityReadmissionGuard::new();
-        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x63));
-        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x63));
+        guard.snapshot_unverified_jump(tip(100, 0x64), [(hash(1), 100)].into_iter());
+        guard.snapshot_unverified_jump(tip(110, 0x65), [(hash(1), 200)].into_iter());
         assert_eq!(guard.tier_of(&hash(1)), Some(Tier::UnverifiedJump));
-        guard.insert_unverified_jump(hash(1), 100, tip(100, 0x64));
-        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Abandoned));
+        assert_eq!(guard.horizon_of(&hash(1)), Some(200));
 
-        guard.insert_unverified_jump(hash(2), 100, tip(90, 0x5a));
-        guard.insert_unverified_jump(hash(2), 100, tip(100, 0x64));
+        guard.note_commit_header(110, block_hash(0x65), BlockHash::ZERO);
+        let outcome = guard.settle_fast(tip(110, 0x65));
+        assert!(outcome.applied);
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Tier2Unmined));
+    }
+
+    #[test]
+    fn abandon_unsettled_fails_closed_and_preserves_mined() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.insert_mined(hash(1), 10, block_hash(0xaa));
+        // The snapshot comes first: it would move a pending entry to its tip.
+        guard.snapshot_unverified_jump(tip(9, 0x09), [(hash(3), 100)].into_iter());
+        guard.insert_pending_mined_race(hash(2), 100, 9);
+        guard.abandon_unsettled([(hash(4), 100)].into_iter());
+        assert_eq!(guard.tier_of(&hash(1)), Some(Tier::Mined));
         assert_eq!(guard.tier_of(&hash(2)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_of(&hash(3)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_of(&hash(4)), Some(Tier::Abandoned));
+    }
 
-        guard.note_commit_header(100, block_hash(0x64), BlockHash::ZERO);
-        guard.settle_fast(tip(100, 0x64));
-        assert!(guard.contains(&hash(1)));
-        assert!(guard.contains(&hash(2)));
+    #[test]
+    fn tier2_overflow_evicts_oldest_and_keeps_newest() {
+        let mut guard = ValidityReadmissionGuard::new();
+        for i in 0..MAX_TIER2_UNMINED as u64 {
+            guard.insert_demoted(hash(i), 100_000);
+        }
+        assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
+        guard.insert_demoted(hash(u64::MAX), 100_000);
+        assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
+        assert!(!guard.contains(&hash(0)));
+        assert!(guard.contains(&hash(u64::MAX)));
+    }
+
+    #[test]
+    fn frozen_finality_churn_keeps_tier2_bounded_and_newest() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.insert_demoted(hash(0), 100_000);
+        guard.note_commit_header(10, block_hash(0xaa), BlockHash::ZERO);
+        assert!(guard.settle_fast(tip(10, 0xaa)).applied);
+        assert_eq!(guard.safe_finalized(), Some(10));
+
+        let last = MAX_TIER2_UNMINED as u64 + 100;
+        for i in 1..=last {
+            guard.insert_demoted(hash(i), 100_000);
+        }
+        assert_eq!(guard.tier_len(Tier::Tier2Unmined), MAX_TIER2_UNMINED);
+        assert!(!guard.contains(&hash(0)));
+        assert!(guard.contains(&hash(last)));
+    }
+
+    #[test]
+    fn abandoned_overflow_evicts_oldest_and_keeps_mismatched_mined() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.abandon_unsettled((1..=MAX_ABANDONED as u64).map(|i| (hash(i), 100)));
+        guard.insert_mined(hash(999_999), 10, block_hash(0xaa));
+        guard.apply_fallback_lookups(10, &[(10, Some(block_hash(0xbb)))]);
+        assert_eq!(guard.tier_of(&hash(999_999)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_len(Tier::Abandoned), MAX_ABANDONED);
+        assert!(!guard.contains(&hash(1)));
+    }
+
+    #[test]
+    fn abandoned_overflow_keeps_new_pending_and_unverified_promotions() {
+        let mut guard = ValidityReadmissionGuard::new();
+        guard.abandon_unsettled((1..=MAX_ABANDONED as u64).map(|i| (hash(i), 100)));
+        // The snapshot comes first: it would move a pending entry to its tip.
+        guard.snapshot_unverified_jump(tip(10, 0x01), [(hash(1_000_002), 100)].into_iter());
+        guard.insert_pending_mined_race(hash(1_000_001), 100, 10);
+        guard.abandon_unsettled(std::iter::empty::<(TxHash, u64)>());
+        assert_eq!(guard.tier_of(&hash(1_000_001)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_of(&hash(1_000_002)), Some(Tier::Abandoned));
+        assert_eq!(guard.tier_len(Tier::Abandoned), MAX_ABANDONED);
+        assert!(!guard.contains(&hash(1)));
+    }
+
+    #[test]
+    fn fallback_rotates_through_persistently_missing_heights() {
+        let mut guard = ValidityReadmissionGuard::new();
+        for number in 1..=40u64 {
+            guard.insert_mined(hash(number), number, block_hash(number as u8));
+        }
+        let first = guard.fallback_block_numbers(50);
+        assert_eq!(first, (1..=MAX_SETTLE_LOOKUPS_PER_UPDATE as u64).collect::<Vec<_>>());
+        let lookups: Vec<_> = first.iter().map(|&number| (number, None)).collect();
+        guard.apply_fallback_lookups(50, &lookups);
+
+        let second = guard.fallback_block_numbers(50);
+        assert_eq!(second.len(), MAX_SETTLE_LOOKUPS_PER_UPDATE);
+        assert_ne!(first, second);
+        assert!(second.contains(&(MAX_SETTLE_LOOKUPS_PER_UPDATE as u64 + 1)));
+        assert!(second.contains(&40));
+    }
+
+    #[test]
+    fn fallback_wrap_around_returns_each_height_once() {
+        let mut guard = ValidityReadmissionGuard::new();
+        for number in 1..=3u64 {
+            guard.insert_mined(hash(number), number, block_hash(number as u8));
+        }
+        assert_eq!(guard.fallback_block_numbers(50), vec![1, 2, 3]);
+        // The cursor now sits past every height, so this call wraps around.
+        assert_eq!(guard.fallback_block_numbers(50), vec![1, 2, 3]);
     }
 
     #[test]

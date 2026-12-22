@@ -110,8 +110,10 @@ pub use pool::{
     AccountStateDiff, BUILD_END_CHUNK, BaseTransactionPool, DORMANCY_SEAL_WAIT, DORMANCY_TIP_WAIT,
     PendingOffer, REMOVAL_CHUNK, VALIDITY_CLASSIFIER_BATCH, VALIDITY_CLASSIFIER_IDLE,
     VALIDITY_CLASSIFIER_PANIC_BACKOFF, VALIDITY_CLASSIFIER_THREADS, VALIDITY_WAKE_BATCH,
-    ValidationSnapshot, ValidityClassifier, WOKEN_OFFER_MIN, WokenOfferSlot,
+    ValidationSnapshot, ValidityClassifier, ValidityDeparture, WOKEN_OFFER_MIN, WokenOfferSlot,
 };
+#[cfg(test)]
+pub use pool::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{
@@ -162,7 +164,7 @@ mod readmission;
 pub use readmission::{
     FastSettleOutcome, MAX_ABANDONED, MAX_CONTIGUOUS_HEADERS, MAX_MINED_BLOCKS, MAX_MINED_ENTRIES,
     MAX_PENDING_MINED_RACE, MAX_SETTLE_LOOKUPS_PER_UPDATE, MAX_TIER2_UNMINED, MAX_UNVERIFIED_JUMP,
-    Tier, ValidityReadmissionGuard,
+    Tier, ValidityReadmissionEntry, ValidityReadmissionGuard,
 };
 
 pub mod estimated_da_size;

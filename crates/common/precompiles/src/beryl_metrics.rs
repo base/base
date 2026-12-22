@@ -1,5 +1,7 @@
 //! Metrics observer for Beryl-native precompile calls.
 
+#[cfg(feature = "metrics")]
+use alloc::borrow::Cow;
 #[cfg(any(test, feature = "test-metrics-counter"))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -51,6 +53,15 @@ base_metrics::define_metrics! {
     internal_call_bytes: histogram,
 }
 
+#[cfg(feature = "metrics")]
+#[inline]
+fn method_shared_string(call: &PrecompileCallMetric) -> SharedString {
+    match &call.method {
+        Cow::Borrowed(s) => SharedString::const_str(s),
+        Cow::Owned(s) => SharedString::from(s.clone()),
+    }
+}
+
 #[cfg(any(test, feature = "test-metrics-counter"))]
 static RECORDED_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -79,7 +90,7 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
 
         #[cfg(feature = "metrics")]
         {
-            let method: SharedString = call.method.clone().into_owned().into();
+            let method = method_shared_string(call);
             let variant = call.variant_label();
             let status = outcome.status.as_label();
 
@@ -114,7 +125,7 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
         #[cfg(feature = "metrics")]
         BerylPrecompileMetrics::batch_items(
             call.precompile,
-            call.method.clone().into_owned(),
+            method_shared_string(call),
             call.variant_label(),
         )
         .record(count as f64);
@@ -125,7 +136,7 @@ impl PrecompileCallObserver for BerylPrecompileMetricsObserver {
     fn record_internal_calls(&self, call: &PrecompileCallMetric, calls: usize, bytes: usize) {
         #[cfg(feature = "metrics")]
         {
-            let method = call.method.clone().into_owned();
+            let method = method_shared_string(call);
             let variant = call.variant_label();
             BerylPrecompileMetrics::internal_calls(call.precompile, method.clone(), variant)
                 .record(calls as f64);

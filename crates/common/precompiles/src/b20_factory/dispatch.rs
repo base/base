@@ -131,11 +131,11 @@ impl<'a> B20FactoryStorage<'a> {
             }
             IB20Factory::IB20FactoryCalls::isB20(call) => {
                 let result = logic.is_b20(self, call.token)?;
-                Ok(IB20Factory::isB20Call::abi_encode_returns(&result).into())
+                Ok(crate::macros::encode_abi_bool!(result))
             }
             IB20Factory::IB20FactoryCalls::isB20Initialized(call) => {
                 let initialized = logic.is_b20_initialized(self, call.token)?;
-                Ok(IB20Factory::isB20InitializedCall::abi_encode_returns(&initialized).into())
+                Ok(crate::macros::encode_abi_bool!(initialized))
             }
         }
     }

@@ -111,7 +111,7 @@ test-utils = [
 	"base-precompile-storage/test-utils",
 	"std",
 ]
-# Node-only wall-clock call timing and Prometheus metrics. Leave off in zkVM guests.
+# Node-only Prometheus metrics. Leave off in zkVM guests.
 metrics = [ "base-metrics/metrics", "dep:base-metrics", "dep:metrics", "std" ]
 # Opt-in process-global call counter for unit tests verifying BerylPrecompileMetricsObserver wiring.
 # Kept separate from `test-utils` so workspace builds that unify `test-utils` do not pay an atomic RMW.

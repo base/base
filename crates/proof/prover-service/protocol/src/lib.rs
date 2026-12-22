@@ -20,7 +20,8 @@ pub use types::{
     PROOF_REQUEST_CANCELLED_MESSAGE, PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofJob, ProofJobStatus,
     ProofRequest, ProofRequestIdCollisionMessage, ProofRequestKind, ProofResult, ProofStatus,
     ProofSummary, ProofType, ProveBlockRangeRequest, ProveBlockRangeResponse,
-    RecordProofSessionRequest, RecordProofSessionResponse, SessionType, SnarkPlonkProofRequest,
-    SnarkPlonkProofResult, TeeKind, TeeProofRequest, TeeProofResult, WorkerSubmitProofRequest,
-    WorkerSubmitProofResponse, ZkBackend, ZkProofRequest, ZkProofResult, ZkRangeError, ZkVm,
+    RecordProofSessionRequest, RecordProofSessionResponse, RpcBodyLimits, SessionType,
+    SnarkPlonkProofRequest, SnarkPlonkProofResult, TeeKind, TeeProofRequest, TeeProofResult,
+    WorkerSubmitProofRequest, WorkerSubmitProofResponse, ZkBackend, ZkProofRequest, ZkProofResult,
+    ZkRangeError, ZkVm,
 };

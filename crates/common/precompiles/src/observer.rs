@@ -8,6 +8,12 @@ pub struct NoopPrecompileCallObserver;
 
 /// Observer for native precompile call execution.
 pub trait PrecompileCallObserver: Clone + Send + Sync + 'static {
+    /// Whether this observer consumes per-call metrics via [`Self::record_call`].
+    ///
+    /// Observers that do not record call metrics can set this to `false` so dispatch skips
+    /// outcome construction.
+    const RECORDS_CALLS: bool = true;
+
     /// Called before executing a labeled precompile operation.
     fn start(&self, _label: &'static str) {}
 
@@ -37,7 +43,9 @@ pub trait PrecompileCallObserver: Clone + Send + Sync + 'static {
     fn record_internal_calls(&self, _call: &PrecompileCallMetric, _calls: usize, _bytes: usize) {}
 }
 
-impl PrecompileCallObserver for NoopPrecompileCallObserver {}
+impl PrecompileCallObserver for NoopPrecompileCallObserver {
+    const RECORDS_CALLS: bool = false;
+}
 
 /// Guard that calls [`PrecompileCallObserver::end`] when observed work finishes.
 #[derive(Debug)]
