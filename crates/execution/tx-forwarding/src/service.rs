@@ -266,7 +266,7 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{BasePooledTransaction, ValidatedTransaction};
-    use jsonrpsee::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
+    use jsonrpsee_reth::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
     use reth_rpc_layer::DecompressionLayer;
     use reth_tasks::{RuntimeBuilder, RuntimeConfig, TokioConfig};
     use reth_transaction_pool::noop::NoopTransactionPool;
@@ -331,24 +331,24 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
         module
-            .register_method("base_insertValidatedTransaction", |params, received, _| {
+            .register_method("base_insertValidatedTransaction", |params, received| {
                 let (transaction,): (Value,) = params.parse()?;
                 received.lock().unwrap().push(transaction);
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(())
+                Ok::<_, jsonrpsee_reth::types::ErrorObjectOwned>(())
             })
             .unwrap();
         module
-            .register_method("base_insertValidatedTransactions", |params, received, _| {
+            .register_method("base_insertValidatedTransactions", |params, received| {
                 let (transactions,): (Vec<Value>,) = params.parse()?;
                 let accepted = vec![None::<()>; transactions.len()];
                 received.lock().unwrap().extend(transactions);
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(accepted)
+                Ok::<_, jsonrpsee_reth::types::ErrorObjectOwned>(accepted)
             })
             .unwrap();
         let encodings = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let recorded = Arc::clone(&encodings);
         let middleware = tower::ServiceBuilder::new()
-            .map_request(move |request: jsonrpsee::server::HttpRequest| {
+            .map_request(move |request: jsonrpsee_reth::server::HttpRequest| {
                 let encoding = request.headers().get(http::header::CONTENT_ENCODING);
                 recorded.lock().unwrap().push(encoding.map(|value| value.to_str().unwrap().into()));
                 request

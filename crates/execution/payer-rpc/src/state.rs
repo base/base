@@ -2,8 +2,9 @@
 
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, U256};
+use async_trait::async_trait;
 use base_execution_base_tx_rpc::TxBaseEthApiOverrideServer;
-use jsonrpsee::{core::async_trait, types::ErrorObjectOwned};
+use jsonrpsee_reth::types::ErrorObjectOwned;
 
 /// The latest-block state a transaction is checked against before it is forwarded to the payer.
 #[cfg_attr(test, mockall::automock)]

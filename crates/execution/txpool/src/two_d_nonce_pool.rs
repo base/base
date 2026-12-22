@@ -16,6 +16,9 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap, IndexSet},
 };
 use base_common_consensus::TxBaseConstants;
+use evm2::evm::TxStateChanges;
+use reth_evm::BundleState;
+use reth_execution_types::StateUpdate;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use reth_transaction_pool::{
     AddedTransactionOutcome, BestTransactions, LocalTransactionConfig, PoolConfig, PoolResult,
@@ -23,10 +26,6 @@ use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
     identifier::{SenderId, TransactionId},
     pool::{AddedTransactionState, QueuedReason},
-};
-use revm::{
-    database::{BundleState, TransitionState},
-    state::EvmState,
 };
 
 use crate::{
@@ -2513,7 +2512,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &mut self,
         parent: B256,
         block_number: u64,
-        pre_selection: Option<&TransitionState>,
+        pre_selection: Option<&[StateUpdate]>,
         clock: &ValidityClock,
     ) -> Option<u64> {
         if self.dormancy.owner.is_some() {
@@ -2521,7 +2520,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => self.wake_at_build_start(block_number, transitions, clock),
+            Some(updates) => self.wake_at_build_start(block_number, updates, clock),
             None => self.discard_dormancy(),
         }
         self.dormancy.builds += 1;
@@ -2543,7 +2542,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     fn wake_at_build_start(
         &mut self,
         block_number: u64,
-        pre_selection: &TransitionState,
+        pre_selection: &[StateUpdate],
         clock: &ValidityClock,
     ) {
         let allowance = clock.build_start_allowance();
@@ -2552,7 +2551,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         let start = (self.now)();
         let mut satisfied = self.dormancy.released_by(block_number);
-        satisfied.extend(self.dormancy.affected_by_transitions(pre_selection));
+        satisfied.extend(self.dormancy.affected_by_updates(pre_selection));
         if satisfied.is_empty() {
             return;
         }
@@ -2672,7 +2671,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn dormant_affected_by(&self, state: &EvmState) -> Vec<TxHash> {
+    pub(crate) fn dormant_affected_by(&self, state: TxStateChanges<'_>) -> Vec<TxHash> {
         if self.dormancy.is_empty() {
             return Vec::new();
         }

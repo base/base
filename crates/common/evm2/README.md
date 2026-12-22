@@ -2,9 +2,9 @@
 
 Base's execution engine on [EVM2](https://github.com/alloy-rs/evm2), the EVM that Reth uses
 in place of revm from Reth v2.12. It is the node-side counterpart of the revm engine in
-`base-common-evm`, which the proof stack keeps using. The node still executes on revm until it
-moves to Reth v2.12. The two engines must agree byte for byte on every consensus-relevant result,
-so this crate is differentially tested against `base-common-evm`.
+`base-common-evm`, which the proof stack keeps using until its EVM2 migration lands. The two
+engines must agree byte for byte on every consensus-relevant result, so this crate is
+differentially tested against `base-common-evm`.
 
 EVM2 composes an engine from one associated-type family, [`evm2::EvmTypesHost`], plus a
 transaction registry and static handler hooks. This crate defines that family for Base as

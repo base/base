@@ -3,11 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use alloy_genesis::{Genesis, GenesisAccount};
-use alloy_primitives::{Address, B256, Bytes, U256, bytes, keccak256, uint};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256, bytes, keccak256, uint};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types::{AccessList, AccessListItem, AccessListResult};
 use alloy_sol_types::{SolCall, SolError, SolValue};
-use base_common_evm::{BaseContext, BaseSpecId, BaseUpgrade, DefaultBase};
+use base_common_evm2::BaseSpecId;
+use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     ActivationFeature, ActivationRegistryStorage, B20Variant, IActivationRegistry, IB20,
     IPolicyRegistry, PolicyRegistryStorage,
@@ -17,6 +18,7 @@ use base_node_runner::test_utils::TestHarness;
 use base_test_utils::{
     Account, build_test_genesis_azul, build_test_genesis_cobalt, build_test_genesis_everest,
 };
+use evm2::{SpecId, Version};
 use eyre::{OptionExt, Result};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -283,18 +285,20 @@ async fn skipped_cold() -> Result<()> {
     let mut request = call(REGISTRY, data.clone());
     let expected = sorted(vec![item(REGISTRY, [feature_key(feature)])]);
     assert_eq!(success(&client, &request, &Value::Null).await?, expected);
-    let cfg = BaseContext::base()
-        .cfg
-        .with_spec_and_mainnet_gas_params(BaseSpecId::new(BaseUpgrade::Everest));
+    let version = Version::base(SpecId::from(BaseSpecId::new(BaseUpgrade::Everest)));
+    let input = Bytes::from(data.clone());
     // Enough for dispatch and a warm SLOAD, but less than the cold surcharge.
-    let limit = |entries| {
-        U256::from(
-            1_000
-                + cfg
-                    .gas_params
-                    .initial_tx_gas(&data, false, entries, entries, 0, None)
-                    .initial_total_gas(),
-        )
+    let limit = |entries: u64| {
+        let (intrinsic, floor) = evm2::ethereum::intrinsic_and_floor_gas(
+            version,
+            ALICE,
+            TxKind::Call(REGISTRY),
+            &input,
+            entries,
+            entries,
+            U256::ZERO,
+        );
+        U256::from(1_000 + intrinsic.max(floor))
     };
     request["gas"] = json!(limit(0));
     let cold = access_list(&client, &request, &Value::Null).await?;
@@ -443,10 +447,17 @@ async fn replay_validation_error() -> Result<()> {
         sorted(vec![item(BOB, [B256::ZERO])])
     );
     let metered = simulate(&client, &request, &overrides, "0x1").await?;
-    let cfg = BaseContext::base()
-        .cfg
-        .with_spec_and_mainnet_gas_params(BaseSpecId::new(BaseUpgrade::Cobalt));
-    let intrinsic = cfg.gas_params.initial_tx_gas(&[], false, 1, 1, 0, None).initial_total_gas();
+    let version = Version::base(SpecId::from(BaseSpecId::new(BaseUpgrade::Cobalt)));
+    let (intrinsic, floor) = evm2::ethereum::intrinsic_and_floor_gas(
+        version,
+        ALICE,
+        TxKind::Call(BOB),
+        &Bytes::new(),
+        1,
+        1,
+        U256::ZERO,
+    );
+    let intrinsic = intrinsic.max(floor);
     assert!(metered < U256::from(intrinsic));
     request["gas"] = json!(metered);
     assert_eq!(simulate(&client, &request, &overrides, "0x1").await?, metered);
