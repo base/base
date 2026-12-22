@@ -373,8 +373,7 @@ mod tests {
     use alloy_eips::Encodable2718;
     use alloy_primitives::{Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
-    use base_execution_lookahead::LookaheadChannel;
-    use base_execution_lookahead::LookaheadStopHandle;
+    use base_execution_lookahead::{LookaheadChannel, LookaheadStopHandle};
     use base_execution_txpool::BasePooledTransaction;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
