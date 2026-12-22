@@ -5,8 +5,8 @@ use std::num::NonZeroU64;
 use alloy_primitives::{Address, B256};
 use base_proof_primitives::ProofRequest as PrimitiveProofRequest;
 use base_prover_service_protocol::{
-    ProofRequest, ProofRequestKind, ProofResult, ProofSessionId, ProveBlockRangeRequest, TeeKind,
-    TeeProofRequest, TeeProofResult,
+    ClaimPriority, ProofRequest, ProofRequestKind, ProofResult, ProofSessionId,
+    ProveBlockRangeRequest, TeeKind, TeeProofRequest, TeeProofResult,
 };
 
 use crate::ProposerError;
@@ -80,6 +80,7 @@ impl ProposerProofAdapter {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
@@ -278,6 +279,21 @@ mod tests {
             assert_eq!(collect_cursor.l2_block_number, 200);
             assert_eq!(collect_cursor.output_root, B256::repeat_byte(200));
         }
+    }
+
+    #[test]
+    fn tee_requests_after_rotation_use_a_new_session() {
+        let old = test_request(B256::repeat_byte(0xaa));
+        let new =
+            base_proof_primitives::ProofRequest { proposer: Address::repeat_byte(0x05), ..old };
+        let old_id = ProposerProofAdapter::tee_prove_block_range_request(old).proof.session_id;
+        let new_id =
+            ProposerProofAdapter::tee_prove_block_range_request(new.clone()).proof.session_id;
+        assert_ne!(old_id, new_id);
+        assert_eq!(
+            new_id,
+            ProposerProofAdapter::tee_prove_block_range_request(new).proof.session_id
+        );
     }
 
     #[test]

@@ -302,6 +302,15 @@ impl NetworkPayloadEnvelope {
         Ok(snap::raw::Decoder::new().decompress_vec(data)?)
     }
 
+    #[cfg(feature = "std")]
+    fn decode_signature(signature: &[u8]) -> Result<Signature, PayloadEnvelopeError> {
+        // Alloy also accepts legacy and EIP-155 recovery bytes. Gossip uses raw y-parity only.
+        if !matches!(signature.last(), Some(0 | 1)) {
+            return Err(PayloadEnvelopeError::InvalidSignature);
+        }
+        Ok(Signature::try_from(signature)?)
+    }
+
     /// Decode a payload envelope from a snappy-compressed byte array.
     /// The payload version decoded is `ExecutionPayloadV1` from SSZ bytes.
     #[cfg(feature = "std")]
@@ -316,7 +325,7 @@ impl NetworkPayloadEnvelope {
         let sig_data = &decompressed[..65];
         let block_data = &decompressed[65..];
 
-        let signature = Signature::try_from(sig_data)?;
+        let signature = Self::decode_signature(sig_data)?;
         let hash = PayloadHash::from(block_data);
 
         let payload =
@@ -358,7 +367,7 @@ impl NetworkPayloadEnvelope {
         let sig_data = &decompressed[..65];
         let block_data = &decompressed[65..];
 
-        let signature = Signature::try_from(sig_data)?;
+        let signature = Self::decode_signature(sig_data)?;
         let hash = PayloadHash::from(block_data);
 
         let payload =
@@ -401,7 +410,7 @@ impl NetworkPayloadEnvelope {
         let parent_beacon_block_root = &decompressed[65..97];
         let block_data = &decompressed[97..];
 
-        let signature = Signature::try_from(sig_data)?;
+        let signature = Self::decode_signature(sig_data)?;
         let parent_beacon_block_root = B256::from_slice(parent_beacon_block_root);
         let hash = PayloadHash::from(
             [parent_beacon_block_root.as_slice(), block_data].concat().as_slice(),
@@ -455,7 +464,7 @@ impl NetworkPayloadEnvelope {
         let parent_beacon_block_root = &decompressed[65..97];
         let block_data = &decompressed[97..];
 
-        let signature = Signature::try_from(sig_data)?;
+        let signature = Self::decode_signature(sig_data)?;
         let parent_beacon_block_root = B256::from_slice(parent_beacon_block_root);
         let hash = PayloadHash::from(
             [parent_beacon_block_root.as_slice(), block_data].concat().as_slice(),
@@ -631,11 +640,36 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "std")]
+    fn assert_canonical_recovery_byte(
+        data: &[u8],
+        decode: fn(&[u8]) -> Result<NetworkPayloadEnvelope, PayloadEnvelopeError>,
+    ) {
+        let mut wire = snap::raw::Decoder::new().decompress_vec(data).unwrap();
+        let mut encoder = snap::raw::Encoder::new();
+
+        for parity in [0, 1] {
+            wire[64] = parity;
+            let envelope = decode(&encoder.compress_vec(&wire).unwrap()).unwrap();
+            assert_eq!(u8::from(envelope.signature.v()), parity);
+        }
+
+        for recovery_byte in [2, 27, 28, 35, 36, 255] {
+            wire[64] = recovery_byte;
+            assert_eq!(
+                decode(&encoder.compress_vec(&wire).unwrap()),
+                Err(PayloadEnvelopeError::InvalidSignature),
+                "recovery byte {recovery_byte}"
+            );
+        }
+    }
+
     #[test]
     #[cfg(feature = "std")]
     fn test_roundtrip_encode_envelope_v1() {
         let data = hex::decode("0xbd04f043128457c6ccf35128497167442bcc0f8cce78cda8b366e6a12e526d938d1e4c1046acffffbfc542a7e212bb7d80d3a4b2f84f7b196d935398a24eb84c519789b401000000fe0300fe0300fe0300fe0300fe0300fe0300a203000c4a8fd56621ad04fc0101067601008ce60be0005b220117c32c0f3b394b346c2aa42cfa8157cd41f891aa0bec485a62fc010000").unwrap();
         let payload_envelop = NetworkPayloadEnvelope::decode_v1(&data).unwrap();
+        assert_canonical_recovery_byte(&data, NetworkPayloadEnvelope::decode_v1);
         assert_eq!(1725271882, payload_envelop.payload.timestamp());
         let encoded = payload_envelop.encode_v1().unwrap();
         assert_eq!(data, encoded);
@@ -646,6 +680,7 @@ mod tests {
     fn test_roundtrip_encode_envelope_v2() {
         let data = hex::decode("0xc104f0433805080eb36c0b130a7cc1dc74c3f721af4e249aa6f61bb89d1557143e971bb738a3f3b98df7c457e74048e9d2d7e5cd82bb45e3760467e2270e9db86d1271a700000000fe0300fe0300fe0300fe0300fe0300fe0300a203000c6b89d46525ad000205067201009cda69cb5b9b73fc4eb2458b37d37f04ff507fe6c9cd2ab704a05ea9dae3cd61760002000000020000").unwrap();
         let payload_envelop = NetworkPayloadEnvelope::decode_v2(&data).unwrap();
+        assert_canonical_recovery_byte(&data, NetworkPayloadEnvelope::decode_v2);
         assert_eq!(1708427627, payload_envelop.payload.timestamp());
         let encoded = payload_envelop.encode_v2().unwrap();
         assert_eq!(data, encoded);
@@ -674,6 +709,7 @@ mod tests {
     fn test_roundtrip_encode_envelope_v3() {
         let data = hex::decode("0xf104f0434442b9eb38b259f5b23826e6b623e829d2fb878dac70187a1aecf42a3f9bedfd29793d1fcb5822324be0d3e12340a95855553a65d64b83e5579dffb31470df5d010000006a03000412346a1d00fe0100fe0100fe0100fe0100fe0100fe01004201000cc588d465219504100201067601007cfece77b89685f60e3663b6e0faf2de0734674eb91339700c4858c773a8ff921e014401043e0100").unwrap();
         let payload_envelop = NetworkPayloadEnvelope::decode_v3(&data).unwrap();
+        assert_canonical_recovery_byte(&data, NetworkPayloadEnvelope::decode_v3);
         assert_eq!(1708427461, payload_envelop.payload.timestamp());
         let encoded = payload_envelop.encode_v3().unwrap();
         assert_eq!(data, encoded);
@@ -684,6 +720,7 @@ mod tests {
     fn test_roundtrip_encode_envelope_v4() {
         let data = hex::decode("0x9105f043cee25401b6853202950d1d8a082f31a80c4fef5782c049a731f5d104b1b9b9aa7618605b420438ae98b44c8aaaebd482854473c2ae57c079286bb634bece5210000000006a03000412346a1d00fe0100fe0100fe0100fe0100fe0100fe01004201000c5766d26721950430020106f6010001440104b60100049876").unwrap();
         let payload_envelop = NetworkPayloadEnvelope::decode_v4(&data).unwrap();
+        assert_canonical_recovery_byte(&data, NetworkPayloadEnvelope::decode_v4);
         assert_eq!(1741842007, payload_envelop.payload.timestamp());
         let encoded = payload_envelop.encode_v4().unwrap();
         assert_eq!(data, encoded);

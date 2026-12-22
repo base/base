@@ -3,7 +3,7 @@
 use alloc::string::ToString;
 
 use revm::{
-    context::{ErasedError, journaled_state::JournalLoadError},
+    context::journaled_state::JournalLoadError,
     precompile::{
         PrecompileError as RevmPrecompileError, PrecompileHalt as RevmPrecompileHalt,
         PrecompileOutput as RevmPrecompileOutput, PrecompileResult as RevmPrecompileResult,
@@ -81,8 +81,8 @@ impl From<PrecompileOutput> for RevmPrecompileOutput {
     }
 }
 
-impl From<JournalLoadError<ErasedError>> for BasePrecompileError {
-    fn from(value: JournalLoadError<ErasedError>) -> Self {
+impl<E: core::fmt::Display> From<JournalLoadError<E>> for BasePrecompileError {
+    fn from(value: JournalLoadError<E>) -> Self {
         match value {
             JournalLoadError::DBError(e) => Self::Fatal(e.to_string()),
             JournalLoadError::ColdLoadSkipped => Self::OutOfGas,

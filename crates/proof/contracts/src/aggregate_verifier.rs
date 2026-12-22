@@ -139,6 +139,10 @@ sol! {
         /// Error returned when the game has already resolved.
         error ClaimAlreadyResolved();
 
+        /// Error returned by `resolve` while the parent game is unresolved and
+        /// neither blacklisted nor retired.
+        error ParentGameNotResolved();
+
         /// Error returned by a verifier's `nullify` when the caller is not a
         /// registered, respected, unblacklisted, unretired dispute game.
         error NotProperGame();
@@ -359,6 +363,10 @@ pub trait AggregateVerifierClient: Send + Sync {
     /// Queries game details from a game proxy address.
     async fn game_info(&self, game_address: Address) -> Result<GameInfo, ContractError>;
 
+    /// Returns the parent game's proxy address (the `AnchorStateRegistry` address when the game
+    /// starts from the anchor state).
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError>;
+
     /// Returns the game type ID of a game proxy.
     async fn game_type(&self, game_address: Address) -> Result<u32, ContractError>;
 
@@ -434,6 +442,14 @@ pub trait AggregateVerifierClient: Send + Sync {
     /// Returns the timestamp at which the game was resolved (`0` if unresolved).
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError>;
 
+    /// Simulates `resolve()` on the game with an `eth_call`, without sending a transaction.
+    ///
+    /// Returns the status `resolve()` would return, or an error when it would revert;
+    /// [`ContractError::is_revert_with`] tells which custom error it reverted with. A simulated
+    /// [`GameStatus::InProgress`] means `resolve()` would return without resolving the game, as
+    /// it does after clearing a nullified proof.
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError>;
+
     /// Returns the address that will receive the bond.
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError>;
 
@@ -499,6 +515,16 @@ pub const fn invalid_proof_selector() -> [u8; 4] {
 /// The 4-byte selector for `AlreadyProven(uint8)`.
 pub const fn already_proven_selector() -> [u8; 4] {
     IAggregateVerifier::AlreadyProven::SELECTOR
+}
+
+/// The 4-byte selector for `ParentGameNotResolved()`.
+pub const fn parent_game_not_resolved_selector() -> [u8; 4] {
+    IAggregateVerifier::ParentGameNotResolved::SELECTOR
+}
+
+/// The 4-byte selector for `ClaimAlreadyResolved()`.
+pub const fn claim_already_resolved_selector() -> [u8; 4] {
+    IAggregateVerifier::ClaimAlreadyResolved::SELECTOR
 }
 
 /// Encodes the calldata for `IAggregateVerifier.verifyProposalProof()`.
@@ -601,6 +627,13 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
             .map_err(|_| ContractError::validation("l2SequenceNumber overflows u64"))?;
 
         Ok(GameInfo { root_claim, l2_block_number, parent_address })
+    }
+
+    async fn parent_address(&self, game_address: Address) -> Result<Address, ContractError> {
+        let contract =
+            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
+
+        contract_call!(contract.parentAddress().call(), "parentAddress failed")
     }
 
     async fn game_type(&self, game_address: Address) -> Result<u32, ContractError> {
@@ -782,6 +815,19 @@ impl AggregateVerifierClient for AggregateVerifierContractClient {
 
     async fn resolved_at(&self, game_address: Address) -> Result<u64, ContractError> {
         contract_call!(self.contract(game_address).resolvedAt().call(), "resolvedAt failed")
+    }
+
+    async fn simulate_resolve(&self, game_address: Address) -> Result<GameStatus, ContractError> {
+        let contract =
+            IAggregateVerifier::IAggregateVerifierInstance::new(game_address, &self.provider);
+
+        let raw: u8 = contract_call!(contract.resolve().call(), "resolve simulation failed")?;
+
+        GameStatus::try_from(raw).map_err(|unknown| {
+            ContractError::validation(format!(
+                "game {game_address} simulated resolve returned unrecognized status {unknown}"
+            ))
+        })
     }
 
     async fn bond_recipient(&self, game_address: Address) -> Result<Address, ContractError> {

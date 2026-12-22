@@ -11,6 +11,7 @@ use base_consensus_gossip::{
 };
 use base_consensus_sources::BlockSignerHandler;
 use discv5::Enr;
+use futures::future::OptionFuture;
 use tokio::{
     select,
     sync::{mpsc, watch},
@@ -18,15 +19,22 @@ use tokio::{
 
 use crate::actors::network::{NetworkActorError, transport::GossipTransport};
 
+/// Active Discv5 discovery state owned by a running [`NetworkHandler`].
+#[derive(Debug)]
+pub struct NetworkDiscovery {
+    /// The discovery handler.
+    pub handler: Discv5Handler,
+    /// The receiver for discovered ENRs.
+    pub enr_receiver: mpsc::Receiver<Enr>,
+}
+
 /// A network handler used to communicate with the network once it is started.
 #[derive(Debug)]
 pub struct NetworkHandler {
     /// The gossip driver.
     pub gossip: GossipDriver<ConnectionGater>,
-    /// The discovery handler.
-    pub discovery: Discv5Handler,
-    /// The receiver for the ENRs.
-    pub enr_receiver: mpsc::Receiver<Enr>,
+    /// Active Discv5 discovery state, or `None` when discovery is disabled.
+    pub discovery: Option<NetworkDiscovery>,
     /// The sender for the unsafe block signer.
     pub unsafe_block_signer_sender: watch::Sender<Address>,
     /// The peer score inspector. Is used to ban peers that are below a given threshold.
@@ -103,14 +111,15 @@ impl NetworkHandler {
             .collect::<HashSet<_>>();
 
         // We send a request to the discovery handler to ban the set of addresses.
-        if let Err(send_err) = self
-            .discovery
-            .sender
-            .send(HandlerRequest::BanAddrs {
-                addrs_to_ban: addrs_to_ban.into(),
-                ban_duration: ban_peers.ban_duration,
-            })
-            .await
+        if let Some(discovery) = &self.discovery
+            && let Err(send_err) = discovery
+                .handler
+                .sender
+                .send(HandlerRequest::BanAddrs {
+                    addrs_to_ban: addrs_to_ban.into(),
+                    ban_duration: ban_peers.ban_duration,
+                })
+                .await
         {
             warn!(err = ?send_err, "Impossible to send a request to the discovery handler. The channel connection is dropped.");
         }
@@ -130,7 +139,7 @@ impl GossipTransport for NetworkHandler {
             return Ok(());
         };
 
-        let chain_id = self.discovery.chain_id;
+        let chain_id = self.gossip.handler.rollup_config.l2_chain_id.id();
         let sender_address = *self.unsafe_block_signer_sender.borrow();
         let payload_hash: PayloadHash = block.payload_hash();
         let signature = signer.sign_block(payload_hash, chain_id, sender_address).await?;
@@ -152,6 +161,7 @@ impl GossipTransport for NetworkHandler {
 
     async fn next_unsafe_block(&mut self) -> Option<NetworkPayloadEnvelope> {
         loop {
+            let has_discovery = self.discovery.is_some();
             let has_peer_monitoring = self.gossip.peer_monitoring.as_ref().is_some();
             let has_trusted_peers = !self.gossip.trusted_peers.is_empty();
             select! {
@@ -161,7 +171,9 @@ impl GossipTransport for NetworkHandler {
                         return Some(payload);
                     }
                 }
-                enr = self.enr_receiver.recv() => {
+                Some(enr) = OptionFuture::from(
+                    self.discovery.as_mut().map(|d| d.enr_receiver.recv())
+                ), if has_discovery => {
                     let enr = enr?;
                     self.gossip.dial(enr);
                 }
@@ -178,6 +190,10 @@ impl GossipTransport for NetworkHandler {
                     self.gossip.redial_trusted_peers();
                 }
             }
+
+            // Give the actor's select a chance to poll its other branches before processing
+            // another transport event. A swarm event need not consume Tokio's task budget.
+            tokio::task::yield_now().await;
         }
     }
 
@@ -192,6 +208,6 @@ impl GossipTransport for NetworkHandler {
     }
 
     fn handle_p2p_rpc(&mut self, request: P2pRpcRequest) {
-        request.handle(&mut self.gossip, &self.discovery);
+        request.handle(&mut self.gossip, self.discovery.as_ref().map(|d| &d.handler));
     }
 }

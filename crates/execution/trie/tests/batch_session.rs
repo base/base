@@ -1,5 +1,4 @@
-//! Integration tests for [`MdbxProofsStorage`]'s batch session: cross-block atomicity,
-//! transaction-local read visibility, and abort-on-error rollback.
+//! Integration tests for `RocksDB` proof batches: ordered block commits and snapshot refresh.
 
 use std::sync::Arc;
 
@@ -7,7 +6,7 @@ use alloy_eips::{NumHash, eip1898::BlockWithParent};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use base_execution_trie::{
     BaseProofsBatchSession, BaseProofsBatchStateProviderRef, BaseProofsBatchStore, BaseProofsStore,
-    BlockStateDiff, MdbxProofsStorage,
+    BlockStateDiff, RocksdbProofsStorage,
 };
 use reth_provider::{HashedPostStateProvider, noop::NoopProvider};
 use reth_revm::{
@@ -31,16 +30,16 @@ const fn block(num: u64) -> BlockWithParent {
     BlockWithParent::new(parent, NumHash::new(num, b256(num as u8)))
 }
 
-fn setup() -> (TempDir, Arc<MdbxProofsStorage>) {
+fn setup() -> (TempDir, Arc<RocksdbProofsStorage>) {
     let dir = TempDir::new().expect("tmp dir");
-    let store = Arc::new(MdbxProofsStorage::new(dir.path()).expect("mdbx env"));
+    let store = Arc::new(RocksdbProofsStorage::new(dir.path()).expect("rocksdb"));
     store.set_earliest_block_number(0, b256(0)).expect("set earliest");
     store.store_trie_updates(block(0), BlockStateDiff::default()).expect("seed block 0");
     (dir, store)
 }
 
 #[test]
-fn batch_session_commits_all_blocks_atomically() {
+fn batch_session_commits_all_blocks_in_order() {
     let (_dir, store) = setup();
 
     store
@@ -57,7 +56,7 @@ fn batch_session_commits_all_blocks_atomically() {
 }
 
 #[test]
-fn batch_session_aborts_on_error() {
+fn batch_session_keeps_completed_blocks_on_error() {
     let (_dir, store) = setup();
 
     let result: Result<(), _> = store.with_batch_session(|session| {
@@ -68,22 +67,22 @@ fn batch_session_aborts_on_error() {
     assert!(result.is_err());
 
     let (latest, _) = store.get_latest_block_number().expect("latest").expect("some");
-    assert_eq!(latest, 0, "writes from aborted batch must not be visible");
+    assert_eq!(latest, 2, "successfully written blocks remain durable");
 }
 
 #[test]
-fn batch_session_reads_see_uncommitted_writes() {
+fn batch_session_reads_see_earlier_writes() {
     let (_dir, store) = setup();
 
     store
         .with_batch_session(|session| {
             session.store_trie_updates(block(1), BlockStateDiff::default())?;
             let (mid, _) = session.get_latest_block_number()?.expect("latest in session");
-            assert_eq!(mid, 1, "session read must see uncommitted block 1");
+            assert_eq!(mid, 1, "session read must see block 1");
 
             session.store_trie_updates(block(2), BlockStateDiff::default())?;
             let (end, _) = session.get_latest_block_number()?.expect("latest in session");
-            assert_eq!(end, 2, "session read must see uncommitted block 2");
+            assert_eq!(end, 2, "session read must see block 2");
             Ok(())
         })
         .expect("batch commit");
@@ -92,9 +91,9 @@ fn batch_session_reads_see_uncommitted_writes() {
     assert_eq!(latest, 2);
 }
 
-/// Explicit slot deletions must hide writes staged by an earlier block in the same batch.
+/// Explicit slot deletions must hide slots written by an earlier block in the same batch.
 #[test]
-fn batch_session_wipe_sees_uncommitted_parent_storage_slots() {
+fn batch_session_wipe_sees_earlier_parent_storage_slots() {
     let (_dir, store) = setup();
 
     let address = Address::with_last_byte(0xAB);
@@ -157,14 +156,14 @@ fn batch_session_wipe_sees_uncommitted_parent_storage_slots() {
     let after_wipe: Vec<_> = std::iter::from_fn(|| at_block_2.next().expect("next")).collect();
     assert!(
         after_wipe.is_empty(),
-        "wipe at block 2 must tombstone slots staged at block 1 inside the same batch; \
+        "wipe at block 2 must tombstone slots written at block 1 inside the same batch; \
          leaked entries: {after_wipe:?}",
     );
 }
 
-/// Explicit trie-node removals must hide nodes staged by an earlier block in the same batch.
+/// Explicit trie-node removals must hide nodes written by an earlier block in the same batch.
 #[test]
-fn batch_session_wipe_sees_uncommitted_parent_storage_trie_nodes() {
+fn batch_session_wipe_sees_earlier_parent_storage_trie_nodes() {
     let (_dir, store) = setup();
 
     let addr = B256::repeat_byte(0xCD);
@@ -208,7 +207,7 @@ fn batch_session_wipe_sees_uncommitted_parent_storage_trie_nodes() {
     }
     assert!(
         leaked.is_empty(),
-        "removals at block 2 must tombstone trie paths staged at block 1 inside the same batch; \
+        "removals at block 2 must tombstone trie paths written at block 1 inside the same batch; \
          leaked: {leaked:?}",
     );
 }
@@ -229,5 +228,5 @@ fn batch_session_rejects_out_of_order_block() {
     ));
 
     let (latest, _) = store.get_latest_block_number().expect("latest").expect("some");
-    assert_eq!(latest, 0, "any error in batch must abort the entire transaction");
+    assert_eq!(latest, 1, "the invalid block must not advance the stored head");
 }

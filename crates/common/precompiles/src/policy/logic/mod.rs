@@ -28,8 +28,8 @@ mod tests {
     use base_precompile_storage::{BasePrecompileError, Result};
 
     use crate::{
-        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryStorage,
-        PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion,
+        FakePolicyAccounting, IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyAccounting,
+        PolicyRegistryStorage, PolicyRegistryV1, PolicyRegistryV2, PolicyRegistryV3, PolicyVersion,
     };
 
     pub(super) const ADMIN: Address = address!("0x1000000000000000000000000000000000000001");
@@ -117,6 +117,25 @@ mod tests {
             .implementation()
             .create_composite_policy(rt, ADMIN, PolicyType::INTERSECT, children)
             .unwrap()
+    }
+
+    /// Creates a valid composite, then overwrites its child set directly in storage, bypassing
+    /// creation-time validation the way an RPC state override can.
+    pub(super) fn planted_composite(
+        version: PolicyVersion,
+        rt: &mut Storage,
+        policy_type: PolicyType,
+        children: &[u64],
+    ) -> u64 {
+        let a = create_allowlist(version, rt);
+        let b = create_allowlist(version, rt);
+        rt.set_caller(ADMIN);
+        let id = version
+            .implementation()
+            .create_composite_policy(rt, ADMIN, policy_type, vec![a, b])
+            .unwrap();
+        rt.write_children(id, children).unwrap();
+        id
     }
 
     // --- version matrix ---
@@ -218,6 +237,12 @@ mod tests {
             union_is_authorized_if_any_child_authorizes,
             intersect_is_authorized_only_if_all_children_authorize,
             composite_evaluates_children_live,
+            union_skips_planted_self_referential_composite_child,
+            intersect_denies_planted_self_referential_composite_child,
+            union_with_planted_composite_child_still_evaluates_simple_children,
+            intersect_with_planted_composite_child_fails_closed,
+            planted_mutually_recursive_composites_terminate,
+            planted_builtin_children_evaluate_unchanged,
             update_composite_replaces_child_set,
             composite_policy_child_ids_returns_the_set_in_creation_order,
             composite_policy_child_ids_tracks_update_composite,
@@ -872,6 +897,61 @@ mod tests {
         // Adding ALICE to B flips the result live, without touching the composite.
         logic.update_allowlist(&mut rt, b, true, vec![ALICE]).unwrap();
         assert!(logic.is_authorized(&rt, id, ALICE).unwrap());
+    }
+
+    fn union_skips_planted_self_referential_composite_child(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id = planted_composite(version, &mut rt, PolicyType::UNION, &[]);
+        rt.write_children(id, &[id]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn intersect_denies_planted_self_referential_composite_child(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id = planted_composite(version, &mut rt, PolicyType::INTERSECT, &[]);
+        // An empty intersection authorizes, so `false` proves the composite child fails closed.
+        assert!(is_authorized(version, &rt, id, ALICE));
+        rt.write_children(id, &[id]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn union_with_planted_composite_child_still_evaluates_simple_children(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        version.implementation().update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        let id = planted_composite(version, &mut rt, PolicyType::UNION, &[]);
+        rt.write_children(id, &[id, a]).unwrap();
+        assert!(is_authorized(version, &rt, id, ALICE));
+        assert!(!is_authorized(version, &rt, id, BOB));
+    }
+
+    fn intersect_with_planted_composite_child_fails_closed(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let a = create_allowlist(version, &mut rt);
+        version.implementation().update_allowlist(&mut rt, a, true, vec![ALICE]).unwrap();
+        let id = planted_composite(version, &mut rt, PolicyType::INTERSECT, &[]);
+        rt.write_children(id, &[a, id]).unwrap();
+        assert!(!is_authorized(version, &rt, id, ALICE));
+    }
+
+    fn planted_mutually_recursive_composites_terminate(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let union = planted_composite(version, &mut rt, PolicyType::UNION, &[]);
+        let intersect = planted_composite(version, &mut rt, PolicyType::INTERSECT, &[union]);
+        rt.write_children(union, &[intersect]).unwrap();
+        assert!(!is_authorized(version, &rt, union, ALICE));
+        assert!(!is_authorized(version, &rt, intersect, ALICE));
+    }
+
+    fn planted_builtin_children_evaluate_unchanged(version: PolicyVersion) {
+        let mut rt = initialized(version);
+        let id = planted_composite(
+            version,
+            &mut rt,
+            PolicyType::UNION,
+            &[PolicyRegistryStorage::ALWAYS_ALLOW_ID],
+        );
+        assert!(is_authorized(version, &rt, id, ALICE));
     }
 
     fn update_composite_replaces_child_set(version: PolicyVersion) {

@@ -285,19 +285,21 @@ impl ReplayBenchmarkArgs {
     pub async fn run(self) -> Result<()> {
         let manifest = read_export_manifest(&self.export_dir)?;
         let (chain_spec, block_interval) = Self::replay_chain_spec(&manifest)?;
-        Self::prepare_output_dir(&self.output_dir)?;
         // Opening a directory without a store would create an empty one that covers no block.
         let proofs_store = match &self.proofs_dir {
-            Some(dir) if dir.join("CURRENT").exists() => {
-                Some((dir, ProofsHistoryDbBackend::Rocksdb))
-            }
-            Some(dir) if dir.join("mdbx.dat").exists() => Some((dir, ProofsHistoryDbBackend::Mdbx)),
             Some(dir) => {
-                eyre::bail!("{} holds no RocksDB or MDBX proofs store", dir.display());
+                ProofsHistoryDbBackend::Rocksdb.ensure_storage_path_matches(dir)?;
+                eyre::ensure!(
+                    dir.join("CURRENT").exists(),
+                    "{} holds no RocksDB proofs store",
+                    dir.display()
+                );
+                Some(dir)
             }
             None => None,
         };
 
+        Self::prepare_output_dir(&self.output_dir)?;
         let jwt_secret = JwtSecret::random();
         let client = InProcessClient::start(InProcessClientConfig {
             runtime: InProcessNodeRuntime::Host,
@@ -322,11 +324,10 @@ impl ReplayBenchmarkArgs {
             upgrade_signal: None,
             extra_extensions: proofs_store
                 .into_iter()
-                .map(|(dir, proofs_history_db)| {
+                .map(|dir| {
                     Box::new(ProofsHistoryExtension::new(RollupArgs {
                         proofs_history: true,
                         proofs_history_storage_path: Some(dir.clone()),
-                        proofs_history_db,
                         ..Default::default()
                     })) as Box<dyn BaseNodeExtension>
                 })

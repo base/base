@@ -183,17 +183,24 @@ where
 mod tests {
     use alloc::vec::Vec;
 
-    use alloy_evm::precompiles::PrecompilesMap;
-    use alloy_primitives::{B256, Bytes, U256};
-    use base_common_evm::{BaseContext, BaseUpgrade, DefaultBase as _};
+    use alloy_evm::{EvmEnv, EvmFactory, precompiles::PrecompilesMap};
+    use alloy_primitives::{B256, Bytes, U256, keccak256};
+    use alloy_sol_types::{SolCall, SolValue};
+    use base_common_evm::{BaseContext, BaseEvmFactory, BaseUpgrade, DefaultBase as _};
     use base_common_precompiles::{
-        ActivationRegistryStorage, B20FactoryStorage, B20Variant, PolicyRegistryStorage,
+        ActivationFeature, ActivationRegistryStorage, B20AssetStorage, B20FactoryStorage,
+        B20Variant, CALLDATA_WORD_GAS, IActivationRegistry, IB20, IB20Asset, IB20Factory,
+        INonceManager, IPolicyRegistry, ITransactionContext, NonceManagerStorage,
+        PRECOMPILE_CALL_BASE_GAS, PolicyRegistryStorage, TxContextStorage,
     };
     use revm::{
         Context,
-        database::EmptyDB,
-        handler::PrecompileProvider,
+        context::CfgEnv,
+        context_interface::cfg::GasParams,
+        database::{EmptyDB, InMemoryDB},
+        handler::{EvmTr, PrecompileProvider},
         interpreter::{CallInput, CallScheme, CallValue, InstructionResult},
+        state::{AccountInfo, Bytecode},
     };
     use revm_precompile::secp256r1;
 
@@ -457,6 +464,457 @@ mod tests {
                     "ZKVM install state diverged for {address:?} at {upgrade:?}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn native_calls_match_on_execution_and_proof_factories_across_everest() {
+        let admin = Address::repeat_byte(0x11);
+        let salt = B256::repeat_byte(0x22);
+        let (asset, _) = B20Variant::Asset.compute_address(admin, salt);
+        let (stablecoin, _) = B20Variant::Stablecoin.compute_address(admin, salt);
+        let mut db = InMemoryDB::default();
+        for token in [asset, stablecoin] {
+            db.insert_account_info(
+                token,
+                AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0xef]))),
+            );
+        }
+        let feature = ActivationFeature::B20Asset.id();
+        let nonce =
+            |key| INonceManager::getNonceCall { account: admin, nonceKey: key }.abi_encode();
+        let calls = [
+            (asset, IB20::totalSupplyCall {}.abi_encode(), InstructionResult::Return),
+            (stablecoin, IB20::totalSupplyCall {}.abi_encode(), InstructionResult::Return),
+            (
+                B20FactoryStorage::ADDRESS,
+                IB20Factory::isB20InitializedCall { token: asset }.abi_encode(),
+                InstructionResult::Return,
+            ),
+            (
+                PolicyRegistryStorage::ADDRESS,
+                IPolicyRegistry::policyExistsCall { policyId: 8 }.abi_encode(),
+                InstructionResult::Return,
+            ),
+            (
+                TxContextStorage::ADDRESS,
+                ITransactionContext::getTransactionSenderCall {}.abi_encode(),
+                InstructionResult::Return,
+            ),
+            (NonceManagerStorage::ADDRESS, nonce(U256::ONE), InstructionResult::Return),
+            (NonceManagerStorage::ADDRESS, nonce(U256::ZERO), InstructionResult::Revert),
+            (
+                ActivationRegistryStorage::ADDRESS,
+                IActivationRegistry::activateCall { feature }.abi_encode(),
+                InstructionResult::Return,
+            ),
+        ];
+        for upgrade in [BaseUpgrade::Denim, BaseUpgrade::Everest] {
+            let env =
+                EvmEnv::new(CfgEnv::new_with_spec(BaseSpecId::new(upgrade)), Default::default());
+            let mut execution =
+                BaseEvmFactory::new(Some(admin)).create_evm(db.clone(), env.clone());
+            let mut proof = ZkvmBaseEvmFactory::new_with_activation_admin_address(Some(admin))
+                .create_evm(db.clone(), env);
+            let (execution_ctx, _, execution_map, _) = execution.all_mut();
+            let (proof_ctx, _, proof_map, _) = proof.all_mut();
+            if upgrade == BaseUpgrade::Everest {
+                // One affordable warm read, on a token absent from both fixture databases.
+                let (unloaded, _) = B20Variant::Asset.compute_address(admin, B256::ZERO);
+                let data = IB20Factory::isB20InitializedCall { token: unloaded }.abi_encode();
+                let gas = PRECOMPILE_CALL_BASE_GAS
+                    + CALLDATA_WORD_GAS * (data.len() as u64).div_ceil(32)
+                    + GasParams::default().warm_storage_read_cost();
+                let mut call = create_call_inputs(B20FactoryStorage::ADDRESS, data.into(), gas);
+                call.target_address = B20FactoryStorage::ADDRESS;
+                let execution_result = execution_map.run(execution_ctx, &call).unwrap().unwrap();
+                let proof_result = proof_map.run(proof_ctx, &call).unwrap().unwrap();
+                assert_eq!(execution_result.result, InstructionResult::PrecompileOOG);
+                assert_eq!(execution_result, proof_result);
+                assert!(
+                    !execution_ctx.journaled_state.database.cache.accounts.contains_key(&unloaded)
+                );
+                assert!(!proof_ctx.journaled_state.database.cache.accounts.contains_key(&unloaded));
+            }
+            for (address, data, expected) in &calls {
+                let mut call =
+                    create_call_inputs(*address, Bytes::copy_from_slice(data), 1_000_000);
+                call.target_address = *address;
+                call.caller = admin;
+                let result = execution_map
+                    .run(execution_ctx, &call)
+                    .unwrap()
+                    .expect("installed execution precompile");
+                let proof_result =
+                    proof_map.run(proof_ctx, &call).unwrap().expect("installed proof precompile");
+                assert_eq!(result.result, *expected, "{address} at {upgrade:?}");
+                assert_eq!(
+                    result, proof_result,
+                    "status, output or gas at {address} on {upgrade:?}"
+                );
+                assert_eq!(execution_ctx.journaled_state.state, proof_ctx.journaled_state.state);
+                assert_eq!(execution_ctx.journaled_state.logs, proof_ctx.journaled_state.logs);
+            }
+            assert!(!execution_ctx.journaled_state.logs.is_empty(), "activation must emit a log");
+        }
+    }
+
+    /// A 32-byte big-endian ABI word.
+    fn abi_word(value: usize) -> [u8; 32] {
+        U256::from(value).to_be_bytes()
+    }
+
+    /// The ABI tail of a `bytes` or `string` value: its length, then its bytes padded to a word.
+    fn abi_tail(bytes: &[u8]) -> Vec<u8> {
+        let mut encoded = abi_word(bytes.len()).to_vec();
+        encoded.extend_from_slice(bytes);
+        encoded.resize(encoded.len().next_multiple_of(32), 0);
+        encoded
+    }
+
+    /// The ABI tail of a `bytes[]` whose `references` offsets all point at one copy of `call`.
+    fn aliased_calls(references: usize, call: &[u8]) -> Vec<u8> {
+        let mut encoded = abi_word(references).to_vec();
+        for _ in 0..references {
+            // Offsets count from the first offset word, so the shared call follows all of them.
+            encoded.extend_from_slice(&abi_word(references * 32));
+        }
+        encoded.extend(abi_tail(call));
+        encoded
+    }
+
+    /// Encodes an asset `createB20` whose `references` init calls all point at one `init_call`.
+    fn aliased_create_b20_calldata(salt: B256, references: usize, init_call: &[u8]) -> Bytes {
+        let params = abi_tail(
+            &IB20Factory::B20AssetCreateParams {
+                version: B20Variant::Asset.supported_version(),
+                name: "Aliased Token".into(),
+                symbol: "ALS".into(),
+                initialAdmin: Address::repeat_byte(0xab),
+                decimals: B20AssetStorage::MIN_DECIMALS,
+            }
+            .abi_encode(),
+        );
+        // Head: variant, salt, then the offsets of `params` and `initCalls`.
+        let head_len = 4 * 32;
+        let mut calldata = IB20Factory::createB20Call::SELECTOR.to_vec();
+        calldata.extend_from_slice(&abi_word(IB20Factory::B20Variant::ASSET as usize));
+        calldata.extend_from_slice(salt.as_slice());
+        calldata.extend_from_slice(&abi_word(head_len));
+        calldata.extend_from_slice(&abi_word(head_len + params.len()));
+        calldata.extend(params);
+        calldata.extend(aliased_calls(references, init_call));
+        calldata.into()
+    }
+
+    /// Encodes asset `createB20` `params` whose `name` and `symbol` both point at one `string`.
+    fn aliased_asset_params(string: &[u8]) -> Vec<u8> {
+        // Both string offsets point past the five head words, at the one shared tail.
+        let string_offset = abi_word(5 * 32);
+        let mut params = abi_word(32).to_vec();
+        params.extend_from_slice(&abi_word(usize::from(B20Variant::Asset.supported_version())));
+        params.extend_from_slice(&string_offset);
+        params.extend_from_slice(&string_offset);
+        params.extend_from_slice(Address::repeat_byte(0xab).into_word().as_slice());
+        params.extend_from_slice(&abi_word(usize::from(B20AssetStorage::MIN_DECIMALS)));
+        params.extend(abi_tail(string));
+        params
+    }
+
+    /// Encodes an `announce` whose `references` internal calls all point at one `call`.
+    fn aliased_announce_calldata(references: usize, call: &[u8]) -> Bytes {
+        let calls = aliased_calls(references, call);
+        let id = abi_tail(b"aliased");
+        let empty = abi_tail(b"");
+        // Head: the offsets of `internalCalls`, `id`, `description` and `uri`.
+        let head_len = 4 * 32;
+        let mut calldata = IB20Asset::announceCall::SELECTOR.to_vec();
+        calldata.extend_from_slice(&abi_word(head_len));
+        calldata.extend_from_slice(&abi_word(head_len + calls.len()));
+        calldata.extend_from_slice(&abi_word(head_len + calls.len() + id.len()));
+        calldata.extend_from_slice(&abi_word(head_len + calls.len() + id.len() + empty.len()));
+        calldata.extend(calls);
+        calldata.extend(id);
+        calldata.extend_from_slice(&empty);
+        calldata.extend_from_slice(&empty);
+        calldata.into()
+    }
+
+    /// Runs `calls` in order as `caller`, the activation admin, on fresh execution and proof EVMs
+    /// at `upgrade`. Asserts each call's status, and that both precompile sets agree on every
+    /// result, the journaled state and the logs.
+    fn assert_calls_on_both_factories(
+        upgrade: BaseUpgrade,
+        caller: Address,
+        gas_limit: u64,
+        calls: &[(Address, Bytes, InstructionResult)],
+    ) {
+        let env = EvmEnv::new(CfgEnv::new_with_spec(BaseSpecId::new(upgrade)), Default::default());
+        let mut execution =
+            BaseEvmFactory::new(Some(caller)).create_evm(InMemoryDB::default(), env.clone());
+        let mut proof = ZkvmBaseEvmFactory::new_with_activation_admin_address(Some(caller))
+            .create_evm(InMemoryDB::default(), env);
+        let (execution_ctx, _, execution_map, _) = execution.all_mut();
+        let (proof_ctx, _, proof_map, _) = proof.all_mut();
+        for (address, data, expected) in calls {
+            let mut call = create_call_inputs(*address, data.clone(), gas_limit);
+            call.target_address = *address;
+            call.caller = caller;
+            let result = execution_map
+                .run(execution_ctx, &call)
+                .unwrap()
+                .expect("installed execution precompile");
+            let proof_result =
+                proof_map.run(proof_ctx, &call).unwrap().expect("installed proof precompile");
+            assert_eq!(result.result, *expected, "{address} at {upgrade:?}");
+            assert_eq!(result, proof_result, "status, output or gas at {address} on {upgrade:?}");
+            assert_eq!(execution_ctx.journaled_state.state, proof_ctx.journaled_state.state);
+            assert_eq!(execution_ctx.journaled_state.logs, proof_ctx.journaled_state.logs);
+        }
+    }
+
+    /// An aliased `createB20` costs little calldata but routes every reference. From Everest the
+    /// routed bytes are charged up front, so the same call that fits its gas limit at Denim runs
+    /// out of gas, identically on the execution and proof precompile sets.
+    #[test]
+    fn aliased_create_b20_runs_out_of_gas_from_everest_on_both_factories() {
+        let admin = Address::repeat_byte(0x11);
+        let references = 256;
+        let init_call = IB20Asset::extraMetadataCall { key: "k".repeat(32 * 1024) }.abi_encode();
+        let routed_calldata_gas =
+            references as u64 * (init_call.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS;
+        let gas_limit = 1_000_000;
+        assert!(routed_calldata_gas > gas_limit, "the routed bytes must not fit the gas limit");
+        let create = aliased_create_b20_calldata(B256::repeat_byte(0x33), references, &init_call);
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Return),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), expected),
+                ],
+            );
+        }
+    }
+
+    /// An asset `createB20` whose `name` and `symbol` alias one string that is not UTF-8. At Denim
+    /// the factory decodes `params` and reverts on the invalid string. From Everest each string is
+    /// charged before that decode, so the same call runs out of gas first, identically on the
+    /// execution and proof precompile sets.
+    #[test]
+    fn aliased_params_strings_are_charged_before_decoding_from_everest_on_both_factories() {
+        let admin = Address::repeat_byte(0x11);
+        let string = alloc::vec![0xff; 2 * 1024 * 1024];
+        let create: Bytes = IB20Factory::createB20Call {
+            variant: IB20Factory::B20Variant::ASSET,
+            salt: B256::repeat_byte(0x34),
+            params: aliased_asset_params(&string).into(),
+            initCalls: Vec::new(),
+        }
+        .abi_encode()
+        .into();
+        let calldata_gas = (create.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS;
+        let string_gas = 2 * (string.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS;
+        let gas_limit = 1_000_000;
+        assert!(calldata_gas < gas_limit / 2, "the call must leave Denim room to reach the decode");
+        assert!(
+            calldata_gas + string_gas > gas_limit,
+            "the string charge must not fit the gas limit"
+        );
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Revert),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), expected),
+                ],
+            );
+        }
+    }
+
+    /// An `announce` whose entries alias one long `isAnnouncementIdUsed(string)` call decodes that
+    /// string once per entry. From Everest each entry pays for its bytes, so the call that fits
+    /// its gas limit at Denim runs out of gas, identically on the execution and proof precompile
+    /// sets.
+    #[test]
+    fn aliased_announce_runs_out_of_gas_from_everest_on_both_factories() {
+        let admin = Address::repeat_byte(0x11);
+        let salt = B256::repeat_byte(0x44);
+        let (token, _) = B20Variant::Asset.compute_address(admin, salt);
+        let references = 256;
+        let lookup = IB20Asset::isAnnouncementIdUsedCall { id: "k".repeat(32 * 1024) }.abi_encode();
+        let routed_calldata_gas =
+            references as u64 * (lookup.len() as u64).div_ceil(32) * CALLDATA_WORD_GAS;
+        let gas_limit = 1_000_000;
+        assert!(routed_calldata_gas > gas_limit, "the routed bytes must not fit the gas limit");
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+        // `announce` needs the operator role, granted here to the creator as an init call.
+        let grant_operator: Bytes =
+            IB20::grantRoleCall { role: keccak256("OPERATOR_ROLE"), account: admin }
+                .abi_encode()
+                .into();
+        let create: Bytes = IB20Factory::createB20Call {
+            variant: IB20Factory::B20Variant::ASSET,
+            salt,
+            params: IB20Factory::B20AssetCreateParams {
+                version: B20Variant::Asset.supported_version(),
+                name: "Announced Token".into(),
+                symbol: "ANN".into(),
+                initialAdmin: admin,
+                decimals: B20AssetStorage::MIN_DECIMALS,
+            }
+            .abi_encode()
+            .into(),
+            initCalls: Vec::from([grant_operator]),
+        }
+        .abi_encode()
+        .into();
+        let announce = aliased_announce_calldata(references, &lookup);
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Return),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), InstructionResult::Return),
+                    (token, announce.clone(), expected),
+                ],
+            );
+        }
+    }
+
+    /// A reverting first init call must not run before the full batch is charged.
+    #[test]
+    fn create_b20_charges_full_batch_before_reverting_init_call() {
+        let admin = Address::repeat_byte(0x11);
+        let references = 256;
+        let init_call = vec![0xff; 32 * 1024];
+        let gas_limit = 1_000_000;
+        assert!(init_call.len() as u64 / 32 * CALLDATA_WORD_GAS < gas_limit);
+        assert!(references as u64 * (init_call.len() as u64 / 32) * CALLDATA_WORD_GAS > gas_limit);
+        let create = aliased_create_b20_calldata(B256::repeat_byte(0x33), references, &init_call);
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Revert),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), expected),
+                ],
+            );
+        }
+    }
+
+    /// A reverting first internal call must not run before the full batch is charged.
+    #[test]
+    fn announce_charges_full_batch_before_reverting_internal_call() {
+        let admin = Address::repeat_byte(0x11);
+        let salt = B256::repeat_byte(0x44);
+        let (token, _) = B20Variant::Asset.compute_address(admin, salt);
+        let references = 256;
+        let internal_call = vec![0xff; 32 * 1024];
+        let gas_limit = 1_000_000;
+        assert!(internal_call.len() as u64 / 32 * CALLDATA_WORD_GAS < gas_limit);
+        assert!(
+            references as u64 * (internal_call.len() as u64 / 32) * CALLDATA_WORD_GAS > gas_limit
+        );
+        let activate: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
+        let grant_operator: Bytes =
+            IB20::grantRoleCall { role: keccak256("OPERATOR_ROLE"), account: admin }
+                .abi_encode()
+                .into();
+        let create: Bytes = IB20Factory::createB20Call {
+            variant: IB20Factory::B20Variant::ASSET,
+            salt,
+            params: IB20Factory::B20AssetCreateParams {
+                version: B20Variant::Asset.supported_version(),
+                name: "Announced Token".into(),
+                symbol: "ANN".into(),
+                initialAdmin: admin,
+                decimals: B20AssetStorage::MIN_DECIMALS,
+            }
+            .abi_encode()
+            .into(),
+            initCalls: Vec::from([grant_operator]),
+        }
+        .abi_encode()
+        .into();
+        let announce = aliased_announce_calldata(references, &internal_call);
+
+        for (upgrade, expected) in [
+            (BaseUpgrade::Denim, InstructionResult::Revert),
+            (BaseUpgrade::Everest, InstructionResult::PrecompileOOG),
+        ] {
+            assert_calls_on_both_factories(
+                upgrade,
+                admin,
+                gas_limit,
+                &[
+                    (
+                        ActivationRegistryStorage::ADDRESS,
+                        activate.clone(),
+                        InstructionResult::Return,
+                    ),
+                    (B20FactoryStorage::ADDRESS, create.clone(), InstructionResult::Return),
+                    (token, announce.clone(), expected),
+                ],
+            );
         }
     }
 

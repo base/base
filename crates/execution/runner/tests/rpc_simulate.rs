@@ -1,7 +1,8 @@
-//! Wire checks for timestamp-dependent simulation environments.
+//! Wire checks for simulation environments and state overrides.
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use alloy_eips::eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE};
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{B256, Bytes, U256, bytes, keccak256};
 use base_common_consensus::Predeploys;
@@ -9,7 +10,7 @@ use base_common_evm::L1BlockInfo;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
-use base_test_utils::{Account, build_test_genesis};
+use base_test_utils::{Account, build_test_genesis, build_test_genesis_cobalt};
 use serde_json::{Value, json};
 
 #[tokio::test]
@@ -353,5 +354,96 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
     assert_eq!(simulate(modes[0], json!("0x0"), json!([{}])).await?, vec![genesis_root]);
     let error = simulate(modes[0], json!("0x0"), json!([{ "calls": [write] }])).await.unwrap_err();
     assert!(error.to_string().contains("proof window"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn simulation_rejects_moving_dynamic_b20_precompile() -> eyre::Result<()> {
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(build_test_genesis_cobalt())))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let dynamic = "0xb200000000000000000000000000000000000001";
+    let identity = "0x0000000000000000000000000000000000000004";
+    let destination = "0x0000000000000000000000000000000000000123";
+    for trace_transfers in [false, true] {
+        let simulate_move = |source: &str, dest: &str, to: &str, input: &str| {
+            client.request::<_, Value>("eth_simulateV1", json!([{
+                "traceTransfers": trace_transfers,
+                "blockStateCalls": [{
+                    "stateOverrides": { (source): { "movePrecompileToAddress": dest } },
+                    "calls": [{ "from": Account::Alice.address(), "to": to, "gas": "0x186a0", "input": input }]
+                }]
+            }, "latest"]))
+        };
+        let err = simulate_move(
+            dynamic,
+            "0x000000000000000000000000000000000000dead",
+            &Account::Bob.address().to_string(),
+            "0x",
+        )
+        .await
+        .unwrap_err();
+        let error = err.as_error_resp().expect("JSON-RPC error response");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.to_ascii_lowercase().contains(dynamic));
+
+        let response = simulate_move(identity, destination, destination, "0xdeadbeef").await?;
+        let result = &response[0]["calls"][0];
+        assert_eq!(result["status"], "0x1");
+        assert_eq!(result["returnData"], "0xdeadbeef");
+    }
+    Ok(())
+}
+
+/// Each chained block must expose its literal override in the header and EIP-4788 state.
+#[tokio::test]
+async fn simulation_honors_chained_beacon_root_overrides() -> eyre::Result<()> {
+    let mut genesis = build_test_genesis();
+    genesis.alloc.insert(
+        BEACON_ROOTS_ADDRESS,
+        GenesisAccount::default().with_code(Some(BEACON_ROOTS_CODE.clone())),
+    );
+    let harness = TestHarness::builder()
+        .with_chain_spec(Arc::new(BaseChainSpec::from_genesis(genesis)))
+        .build()
+        .await?;
+    let client = harness.rpc_client()?;
+    let response: Value = client.request("eth_simulateV1", json!([{
+        "blockStateCalls": [
+            { "blockOverrides": { "time": "0x3", "beaconRoot": "0x1111111111111111111111111111111111111111111111111111111111111111" },
+              "calls": [{ "to": BEACON_ROOTS_ADDRESS, "data": "0x0000000000000000000000000000000000000000000000000000000000000003", "gas": "0x186a0" }] },
+            { "blockOverrides": { "time": "0x5", "beaconRoot": "0x2222222222222222222222222222222222222222222222222222222222222222" },
+              "calls": [{ "to": BEACON_ROOTS_ADDRESS, "data": "0x0000000000000000000000000000000000000000000000000000000000000005", "gas": "0x186a0" }] }
+        ]
+    }, "latest"])).await?;
+    let blocks = response.as_array().expect("simulation returns blocks");
+    assert_eq!(blocks.len(), 2, "exactly two chained blocks must execute");
+    for (index, expected) in [
+        "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "0x2222222222222222222222222222222222222222222222222222222222222222",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            blocks[index]["parentBeaconBlockRoot"], expected,
+            "block {index} header must contain its override"
+        );
+        assert_eq!(
+            blocks[index]["calls"].as_array().unwrap().len(),
+            1,
+            "block {index} must execute one read"
+        );
+        assert_eq!(
+            blocks[index]["calls"][0]["status"], "0x1",
+            "block {index} beacon roots read must succeed"
+        );
+        assert_eq!(
+            blocks[index]["calls"][0]["returnData"], expected,
+            "block {index} EIP-4788 read must return its override"
+        );
+    }
     Ok(())
 }

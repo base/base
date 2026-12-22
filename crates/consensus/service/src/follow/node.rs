@@ -159,23 +159,16 @@ where
             tasks.spawn(rpc.start(cancellation.clone()));
         }
 
-        tokio::select! {
-            result = tasks.join_next() => {
-                cancellation.cancel();
-                if let Some(result) = result {
-                    result??;
-                }
-                while let Some(result) = tasks.join_next().await {
-                    result??;
-                }
-            }
-            _ = ShutdownSignal::wait() => {
-                cancellation.cancel();
-                while let Some(result) = tasks.join_next().await {
-                    result??;
-                }
-            }
+        let first = tokio::select! {
+            result = tasks.join_next() => result,
+            _ = ShutdownSignal::wait() => None,
+        };
+        cancellation.cancel();
+        let mut outcome = first.map_or(Ok(()), |result| result?);
+        // Even if the RPC actor failed, let follow mode finish any pending engine mutation.
+        while let Some(result) = tasks.join_next().await {
+            outcome = outcome.and_then(|()| result?);
         }
-        Ok(())
+        outcome
     }
 }

@@ -552,14 +552,14 @@ mod tests {
         AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
         game_lookup_key,
     };
-    use base_proof_primitives::Proposal;
+    use base_proof_primitives::{ProofRequest, Proposal};
     use base_proof_rpc::{RollupProvider, RpcResult};
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
     use base_prover_service_protocol::{
-        DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-        ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
-        ProveBlockRangeRequest, ProveBlockRangeResponse,
+        DeleteProofRequest, DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest,
+        GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind,
+        ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -572,11 +572,12 @@ mod tests {
     use super::*;
     use crate::{
         DryRunProposer, OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
+        ProposerProofAdapter,
         test_utils::{
             BlockingOutputProposer, MockAggregateVerifier, MockAnchorStateRegistry,
             MockDisputeGameFactory, MockL1, MockL2, MockOutputProposer, MockProofRequester,
             MockRollupClient, TEST_IMPL_ADDRESS, test_anchor_root, test_fixed_interval_resolver,
-            test_sync_status,
+            test_l1_block_ref, test_proof_request, test_sync_status,
         },
     };
 
@@ -620,6 +621,13 @@ mod tests {
             _request: DeleteProofsByTeeSignerRequest,
         ) -> Result<u64, ProverServiceClientError> {
             unimplemented!("pipeline tests do not delete proofs")
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            _request: DeleteStaleTeeProofsRequest,
+        ) -> Result<u64, ProverServiceClientError> {
+            unimplemented!("pipeline tests do not delete stale proofs")
         }
 
         async fn list_proofs(
@@ -723,6 +731,7 @@ mod tests {
                     status: ProofStatus::Running,
                     error_message: None,
                     result: None,
+                    generation: None,
                 });
             }
             Ok(response)
@@ -740,6 +749,13 @@ mod tests {
             request: DeleteProofsByTeeSignerRequest,
         ) -> Result<u64, ProverServiceClientError> {
             self.inner.delete_proofs_by_tee_signer(request).await
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            request: DeleteStaleTeeProofsRequest,
+        ) -> Result<u64, ProverServiceClientError> {
+            self.inner.delete_stale_tee_proofs(request).await
         }
 
         async fn list_proofs(
@@ -1772,5 +1788,173 @@ mod tests {
 
         cancel.cancel();
         handle.await.unwrap().expect("dry-run pipeline should stop cleanly on cancel");
+    }
+
+    /// EIP-2935 blockhash history window enforced onchain by `AggregateVerifier` (in L1 blocks).
+    const EIP2935_L1_ORIGIN_WINDOW_BLOCKS: u64 = 8_191;
+
+    /// [`RecordingOutputProposer`] wrapper that reverts proposals whose L1 origin has left the
+    /// EIP-2935 window at `head_l1`, as `AggregateVerifier` does onchain.
+    ///
+    /// Hand-rolled instead of `mockall::automock` because accepted proposals must create games
+    /// in the factory state shared with the recovery and submitter lookups.
+    #[derive(Debug)]
+    struct L1OriginWindowProposer {
+        inner: RecordingOutputProposer,
+        head_l1: u64,
+        l1_origin_reverts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OutputProposer for L1OriginWindowProposer {
+        async fn propose_output(
+            &self,
+            proposal: &Proposal,
+            parent_address: Address,
+            intermediate_roots: &[B256],
+            init_bond: U256,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            if self.head_l1.saturating_sub(proposal.l1_origin_number)
+                > EIP2935_L1_ORIGIN_WINDOW_BLOCKS
+            {
+                self.l1_origin_reverts.fetch_add(1, Ordering::SeqCst);
+                return Err(ProposerError::Submission(ProofSubmissionError::L1OriginTooOld));
+            }
+            self.inner.propose_output(proposal, parent_address, intermediate_roots, init_bond).await
+        }
+
+        async fn verify_proposal_proof(
+            &self,
+            game_address: Address,
+            proposal: &Proposal,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            self.inner.verify_proposal_proof(game_address, proposal).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pipeline_recovers_stale_backlog_in_one_wave_after_l1_origin_too_old() {
+        let proposer_address = Address::repeat_byte(0x17);
+        let head_l1 = 28_500;
+        let finalized_l1 = 28_436;
+        let prover =
+            Arc::new(MockProofRequester { enforce_l1_head_conflict: true, ..Default::default() });
+        // Three aged run-ahead proofs (100, 200, 300) and one fresh proof (400), each chained
+        // onto the previous target's root and proved against an older L1 head.
+        let mut agreed_root = B256::ZERO;
+        for (block, l1_head_number) in
+            [(100_u64, 19_936), (200, 20_036), (300, 20_136), (400, 27_500)]
+        {
+            let claimed_root = B256::repeat_byte(block as u8);
+            let request = ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
+                l1_head: B256::repeat_byte(0xee),
+                agreed_l2_output_root: agreed_root,
+                claimed_l2_output_root: claimed_root,
+                claimed_l2_block_number: block,
+                l1_head_number,
+                proposer: proposer_address,
+                ..test_proof_request()
+            });
+            prover.requests.lock().unwrap().insert(request.proof.session_id.clone(), request);
+            agreed_root = claimed_root;
+        }
+
+        let mut sync_status = test_sync_status(400, B256::ZERO);
+        sync_status.head_l1 = test_l1_block_ref(head_l1);
+        sync_status.finalized_l1 = test_l1_block_ref(finalized_l1);
+        let rollup = Arc::new(MockRollupClient {
+            sync_status,
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let factory: Arc<dyn DisputeGameFactoryClient> =
+            DynamicFactory::new(Arc::clone(&factory_state));
+        let output_proposer = Arc::new(L1OriginWindowProposer {
+            inner: RecordingOutputProposer::new(factory_state, ProposalFault::None),
+            head_l1,
+            l1_origin_reverts: AtomicUsize::new(0),
+        });
+        let config = DriverConfig {
+            poll_interval: Duration::from_secs(5),
+            proposer_address,
+            ..Default::default()
+        };
+        // Built by hand instead of through `build_pipeline` because the dispatcher's L1 client
+        // must serve the finalized L1 head used above.
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let proof_requester: Arc<dyn ProofRequesterProvider> =
+            Arc::<MockProofRequester>::clone(&prover);
+        let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester),
+            Arc::new(MockL1::new(finalized_l1)),
+            Arc::new(MockL2),
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::<MockRollupClient>::clone(&rollup),
+            anchor_registry,
+            Arc::clone(&factory),
+            Arc::clone(&intervals),
+        ));
+        let proof_submitter = ProofSubmitter::new(
+            Arc::<L1OriginWindowProposer>::clone(&output_proposer) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory,
+            Arc::new(MockAggregateVerifier::default().client()),
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_collector = ProofCollector::new(
+            proof_requester,
+            rollup,
+            proof_submitter,
+            intervals,
+            config.proposer_address,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        cancel.cancel();
+        handle.await.unwrap().expect("pipeline should stop cleanly on cancel");
+
+        assert_eq!(
+            *output_proposer.inner.submitted.lock().unwrap(),
+            vec![
+                (100, Address::ZERO),
+                (200, Address::with_last_byte(1)),
+                (300, Address::with_last_byte(2)),
+                (400, Address::with_last_byte(3)),
+            ]
+        );
+        assert_eq!(
+            output_proposer.l1_origin_reverts.load(Ordering::SeqCst),
+            1,
+            "only the head aged proof should revert; the stale cohort is purged together"
+        );
+        assert_eq!(
+            *prover.dispatched_l1_heads.lock().unwrap(),
+            vec![(100, finalized_l1), (200, finalized_l1), (300, finalized_l1)],
+            "aged targets are re-dispatched once with the fresh finalized L1 head while fresh \
+             target 400 is reused"
+        );
     }
 }

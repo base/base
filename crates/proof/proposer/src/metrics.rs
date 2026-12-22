@@ -48,6 +48,9 @@ base_metrics::define_metrics! {
     #[describe("Total number of TEE proofs skipped due to invalid signer")]
     tee_signer_invalid_total: counter,
 
+    #[describe("Total number of stale TEE proofs deleted after L1OriginTooOld")]
+    stale_tee_proofs_deleted_total: counter,
+
     #[describe("Total errors by type")]
     #[label(
         name = "error_type",

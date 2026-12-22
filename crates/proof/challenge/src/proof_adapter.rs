@@ -4,8 +4,8 @@ use alloy_primitives::{Address, B256, Bytes};
 use base_proof_primitives::{ProofEncoder, ProofRequest as PrimitiveProofRequest};
 use base_proof_submission::SnarkReceiptEncoder;
 use base_prover_service_protocol::{
-    ProofRequest, ProofRequestKind, ProofResult, ProofSessionId, ProveBlockRangeRequest,
-    SnarkPlonkProofRequest, TeeKind, TeeProofRequest,
+    ClaimPriority, ProofRequest, ProofRequestKind, ProofResult, ProofSessionId,
+    ProveBlockRangeRequest, SnarkPlonkProofRequest, TeeKind, TeeProofRequest,
 };
 use eyre::{Result, WrapErr, bail};
 
@@ -15,48 +15,68 @@ pub struct ChallengerProofAdapter;
 
 impl ChallengerProofAdapter {
     /// Namespace used to derive challenger proof session IDs.
-    const SESSION_NAMESPACE: &'static [u8] = b"base/challenger/proof-session/v2";
+    ///
+    /// `v3` binds the requester address into the id; `v2` ids did not.
+    const SESSION_NAMESPACE: &'static [u8] = b"base/challenger/proof-session/v3";
 
     /// Derives an idempotent challenger SNARK proof session ID.
-    pub fn snark_plonk_session_id(game_address: Address, invalid_index: u64) -> String {
+    ///
+    /// The prover service refuses a reused session id whose request carries a
+    /// different `prover_address`, so the id binds `prover_address`. After a key
+    /// rotation the challenger then requests a new session instead of being
+    /// refused for the session stored under the old key.
+    pub fn snark_plonk_session_id(
+        game_address: Address,
+        invalid_index: u64,
+        prover_address: Address,
+    ) -> String {
         let invalid_index = invalid_index.to_be_bytes();
         ProofSessionId::derive_from_components(
             Self::SESSION_NAMESPACE,
             "zk/sp1/snark_plonk",
-            &[game_address.as_slice(), &invalid_index],
+            &[game_address.as_slice(), &invalid_index, prover_address.as_slice()],
         )
     }
 
     /// Derives an idempotent challenger TEE proof session ID.
-    pub fn tee_session_id(game_address: Address, invalid_index: u64) -> String {
+    ///
+    /// A TEE request has no `prover_address`; its requester identity is the
+    /// `proposer` the proof journal commits to, which the prover service compares
+    /// as part of the stored request payload when a session id is reused. The id
+    /// binds `proposer` for the same reason the SNARK id binds `prover_address`.
+    pub fn tee_session_id(game_address: Address, invalid_index: u64, proposer: Address) -> String {
         let invalid_index = invalid_index.to_be_bytes();
         ProofSessionId::derive_from_components(
             Self::SESSION_NAMESPACE,
             "tee/aws_nitro",
-            &[game_address.as_slice(), &invalid_index],
+            &[game_address.as_slice(), &invalid_index, proposer.as_slice()],
         )
     }
 
-    /// Builds a prover-service request for a challenger SNARK proof.
+    /// Builds a prover-service request for a challenger SNARK proof, keyed by the
+    /// request's own `prover_address`.
     pub fn snark_plonk_prove_block_range_request(
         game_address: Address,
         invalid_index: u64,
         request: SnarkPlonkProofRequest,
     ) -> ProveBlockRangeRequest {
-        let session_id = Self::snark_plonk_session_id(game_address, invalid_index);
+        let session_id =
+            Self::snark_plonk_session_id(game_address, invalid_index, request.prover_address);
         ProveBlockRangeRequest {
             proof: ProofRequest { session_id, request: ProofRequestKind::SnarkPlonk(request) },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
-    /// Builds a prover-service request for a challenger TEE proof.
+    /// Builds a prover-service request for a challenger TEE proof, keyed by the
+    /// request's own `proposer`.
     pub fn tee_prove_block_range_request(
         game_address: Address,
         invalid_index: u64,
         request: PrimitiveProofRequest,
     ) -> ProveBlockRangeRequest {
-        let session_id = Self::tee_session_id(game_address, invalid_index);
+        let session_id = Self::tee_session_id(game_address, invalid_index, request.proposer);
         ProveBlockRangeRequest {
             proof: ProofRequest {
                 session_id,
@@ -66,6 +86,7 @@ impl ChallengerProofAdapter {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
@@ -138,18 +159,20 @@ mod tests {
         }
     }
 
+    const PROVER: Address = Address::repeat_byte(0x11);
+
     #[test]
     fn challenger_session_ids_are_stable_and_type_separated() {
         let game_address = Address::repeat_byte(0xaa);
         let invalid_index = 1;
 
         assert_eq!(
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index),
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index)
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index, PROVER),
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index, PROVER)
         );
         assert_ne!(
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index),
-            ChallengerProofAdapter::tee_session_id(game_address, invalid_index)
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index, PROVER),
+            ChallengerProofAdapter::tee_session_id(game_address, invalid_index, PROVER)
         );
     }
 
@@ -158,12 +181,27 @@ mod tests {
         let game_address = Address::repeat_byte(0xaa);
 
         assert_ne!(
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, 1),
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, 2)
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, 1, PROVER),
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, 2, PROVER)
         );
         assert_ne!(
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, 1),
-            ChallengerProofAdapter::snark_plonk_session_id(Address::repeat_byte(0xbb), 1)
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, 1, PROVER),
+            ChallengerProofAdapter::snark_plonk_session_id(Address::repeat_byte(0xbb), 1, PROVER)
+        );
+    }
+
+    #[test]
+    fn challenger_session_ids_separate_prover_address() {
+        let game_address = Address::repeat_byte(0xaa);
+        let rotated = Address::repeat_byte(0x12);
+
+        assert_ne!(
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, 1, PROVER),
+            ChallengerProofAdapter::snark_plonk_session_id(game_address, 1, rotated)
+        );
+        assert_ne!(
+            ChallengerProofAdapter::tee_session_id(game_address, 1, PROVER),
+            ChallengerProofAdapter::tee_session_id(game_address, 1, rotated)
         );
     }
 
@@ -171,9 +209,12 @@ mod tests {
     fn snark_plonk_prove_block_range_request_converts_zk_request() {
         let game_address = Address::repeat_byte(0xaa);
         let invalid_index = 1;
-        let session_id =
-            ChallengerProofAdapter::snark_plonk_session_id(game_address, invalid_index);
         let prover_address = Address::repeat_byte(0x11);
+        let session_id = ChallengerProofAdapter::snark_plonk_session_id(
+            game_address,
+            invalid_index,
+            prover_address,
+        );
         let l1_head = B256::repeat_byte(0x22);
         let proof = ZkProofRequest {
             start_block_number: 100,
@@ -213,7 +254,8 @@ mod tests {
             schedule_l2_block_number: None,
             intermediate_block_interval: NonZeroU64::new(30).unwrap(),
         };
-        let session_id = ChallengerProofAdapter::tee_session_id(game_address, invalid_index);
+        let session_id =
+            ChallengerProofAdapter::tee_session_id(game_address, invalid_index, request.proposer);
 
         let wrapped = ChallengerProofAdapter::tee_prove_block_range_request(
             game_address,

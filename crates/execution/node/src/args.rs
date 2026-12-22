@@ -8,7 +8,7 @@ use std::{
 };
 
 use alloy_primitives::Address;
-use base_execution_trie::{MdbxProofsStorageOptions, RocksdbProofsStorageOptions};
+use base_execution_trie::{RocksdbProofsStorage, RocksdbProofsStorageOptions};
 use base_execution_txpool::{
     DEFAULT_ALLOWLISTED_PAYMENT_LIMIT, DEFAULT_PAYMENT_LIMIT, ValidityPoolLimits,
 };
@@ -51,77 +51,22 @@ pub enum TxpoolOrdering {
     Timestamp,
 }
 
-/// On-disk database backend for proofs history.
+/// Accepted proofs-history backend names. Only `RocksDB` is supported.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "kebab-case")]
 pub enum ProofsHistoryDbBackend {
     /// Store proofs history in `RocksDB`. Also accepted as `v2`.
+    #[default]
     #[value(alias = "v2")]
     Rocksdb,
-    /// Store proofs history in `MDBX`.
-    #[default]
-    Mdbx,
 }
 
 impl ProofsHistoryDbBackend {
-    /// Returns an error if an existing proofs-history directory belongs to a different backend.
+    /// Rejects an existing legacy MDBX proofs directory without opening it.
     pub fn ensure_storage_path_matches(self, path: &Path) -> eyre::Result<()> {
-        if !path.exists() {
-            return Ok(());
-        }
-
-        let has_rocksdb_marker = path.join("CURRENT").exists();
-        let has_mdbx_marker = path.join("mdbx.dat").exists();
-
-        if has_rocksdb_marker && has_mdbx_marker {
-            return Err(eyre::eyre!(
-                "storage path contains both RocksDB marker CURRENT and MDBX marker mdbx.dat: {}",
-                path.display()
-            ));
-        }
-
-        match self {
-            Self::Rocksdb if has_mdbx_marker => Err(eyre::eyre!(
-                "proofs-history.db=rocksdb but storage path contains MDBX marker mdbx.dat: {}",
-                path.display()
-            )),
-            Self::Mdbx if has_rocksdb_marker => Err(eyre::eyre!(
-                "proofs-history.db=mdbx but storage path contains RocksDB marker CURRENT: {}",
-                path.display()
-            )),
-            _ => Ok(()),
-        }
+        RocksdbProofsStorage::ensure_storage_path_matches(path)?;
+        Ok(())
     }
-}
-
-/// Runtime tuning options for the `MDBX` proofs history backend.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::Args)]
-pub struct ProofsHistoryMdbxArgs {
-    /// Maximum duration a read transaction can stay open.
-    #[arg(
-        long = "proofs-history.mdbx.max-read-transaction-duration",
-        value_name = "PROOFS_HISTORY_MDBX_MAX_READ_TRANSACTION_DURATION",
-        value_parser = parse_positive_duration,
-        hide = true
-    )]
-    pub max_read_transaction_duration: Option<Duration>,
-}
-
-impl ProofsHistoryMdbxArgs {
-    /// Converts CLI arguments into storage options.
-    pub const fn storage_options(self) -> MdbxProofsStorageOptions {
-        MdbxProofsStorageOptions {
-            max_read_transaction_duration: self.max_read_transaction_duration,
-        }
-    }
-}
-
-fn parse_positive_duration(s: &str) -> Result<Duration, String> {
-    let d = humantime::parse_duration(s).map_err(|e| e.to_string())?;
-    if d.is_zero() {
-        return Err("duration must be greater than zero".to_owned());
-    }
-    Ok(d)
 }
 
 /// Runtime tuning options for the `RocksDB` proofs history backend.
@@ -451,17 +396,13 @@ pub struct RollupArgs {
         long = "proofs-history.db",
         visible_alias = "proofs.db",
         value_name = "PROOFS_HISTORY_DB",
-        default_value = "mdbx"
+        default_value = "rocksdb"
     )]
     pub proofs_history_db: ProofsHistoryDbBackend,
 
     /// Runtime tuning options for the `RocksDB` proofs history backend.
     #[command(flatten)]
     pub proofs_history_rocksdb: ProofsHistoryRocksdbArgs,
-
-    /// Runtime tuning options for the `MDBX` proofs history backend.
-    #[command(flatten)]
-    pub proofs_history_mdbx: ProofsHistoryMdbxArgs,
 
     /// The window to span blocks for proofs history. Value is the number of blocks.
     /// Default is 15 days of blocks based on 200ms block time.
@@ -562,7 +503,6 @@ impl Default for RollupArgs {
             proofs_history_storage_path: None,
             proofs_history_db: ProofsHistoryDbBackend::default(),
             proofs_history_rocksdb: Default::default(),
-            proofs_history_mdbx: Default::default(),
             proofs_history_window: DEFAULT_PROOFS_HISTORY_WINDOW_BLOCKS,
             proofs_history_prune_interval: Duration::from_secs(15),
             proofs_history_verification_interval: 0,
@@ -759,7 +699,7 @@ mod tests {
     #[test]
     fn test_parse_proofs_history_db_default() {
         let args = CommandParser::<RollupArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.proofs_history_db, ProofsHistoryDbBackend::Mdbx);
+        assert_eq!(args.proofs_history_db, ProofsHistoryDbBackend::Rocksdb);
     }
 
     #[test]
@@ -792,75 +732,21 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_proofs_history_db_mdbx() {
-        let args = CommandParser::<RollupArgs>::parse_from([
-            "reth",
-            "--proofs-history",
-            "--proofs-history.db",
-            "mdbx",
-        ])
-        .args;
-        assert!(args.proofs_history);
-        assert_eq!(args.proofs_history_db, ProofsHistoryDbBackend::Mdbx);
-    }
-
-    #[test]
-    fn test_parse_proofs_history_db_without_enabling_history() {
-        let args =
-            CommandParser::<RollupArgs>::parse_from(["reth", "--proofs-history.db", "mdbx"]).args;
-        assert!(!args.proofs_history);
-        assert_eq!(args.proofs_history_db, ProofsHistoryDbBackend::Mdbx);
-    }
-
-    #[test]
-    fn test_parse_proofs_history_mdbx_tuning_options() {
-        let args = CommandParser::<RollupArgs>::parse_from([
-            "reth",
-            "--proofs-history.mdbx.max-read-transaction-duration",
-            "30s",
-        ])
-        .args;
-
-        let options = args.proofs_history_mdbx.storage_options();
-        assert_eq!(options.max_read_transaction_duration, Some(Duration::from_secs(30)));
-    }
-
-    #[test]
-    fn test_proofs_history_mdbx_rejects_zero_duration() {
-        let result = CommandParser::<RollupArgs>::try_parse_from([
-            "reth",
-            "--proofs-history.mdbx.max-read-transaction-duration",
-            "0s",
-        ]);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_proofs_history_db_rejects_ambiguous_storage_markers() {
-        let dir = std::env::temp_dir().join(format!(
-            "proofs-history-markers-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("CURRENT"), b"rocksdb").unwrap();
-        std::fs::write(dir.join("mdbx.dat"), b"mdbx").unwrap();
-
-        let rocksdb_error =
-            ProofsHistoryDbBackend::Rocksdb.ensure_storage_path_matches(&dir).unwrap_err();
+    fn test_proofs_history_rejects_removed_mdbx_options() {
+        for flag in ["--proofs-history.db", "--proofs.db"] {
+            let err = CommandParser::<RollupArgs>::try_parse_from(["reth", flag, "mdbx"])
+                .err()
+                .expect("MDBX is no longer supported");
+            assert!(err.to_string().contains("rocksdb"));
+        }
         assert!(
-            rocksdb_error
-                .to_string()
-                .contains("both RocksDB marker CURRENT and MDBX marker mdbx.dat")
+            CommandParser::<RollupArgs>::try_parse_from([
+                "reth",
+                "--proofs-history.mdbx.max-read-transaction-duration",
+                "30s",
+            ])
+            .is_err()
         );
-
-        let mdbx_error =
-            ProofsHistoryDbBackend::Mdbx.ensure_storage_path_matches(&dir).unwrap_err();
-        assert!(
-            mdbx_error.to_string().contains("both RocksDB marker CURRENT and MDBX marker mdbx.dat")
-        );
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
