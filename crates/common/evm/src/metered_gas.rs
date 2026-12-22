@@ -89,10 +89,16 @@ impl MeteredGas {
     /// Records the metered gas of the transaction being executed on this thread,
     /// to be consumed by the next [`Self::take`] once `transact` returns. No-op
     /// in `no_std` builds, which have no builder to read it.
+    #[cfg(feature = "std")]
     pub fn set(self) {
-        #[cfg(feature = "std")]
         METERED_GAS.with(|cell| cell.set(Some(self)));
-        #[cfg(not(feature = "std"))]
+    }
+
+    /// Records the metered gas of the transaction being executed on this thread,
+    /// to be consumed by the next [`Self::take`] once `transact` returns. No-op
+    /// in `no_std` builds, which have no builder to read it.
+    #[cfg(not(feature = "std"))]
+    pub const fn set(self) {
         let _ = self;
     }
 
