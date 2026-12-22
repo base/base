@@ -252,6 +252,7 @@ mod tests {
             "--sequencer.stopped",
             "--conductor.rpc",
             "http://localhost:9090",
+            "--p2p.no-discovery",
             "--p2p.sequencer.key",
             SEQUENCER_KEY,
         ]));
@@ -277,6 +278,7 @@ mod tests {
             Some("http://localhost:9090/")
         );
         assert!(sequencer.consensus.p2p_flags.signer.sequencer_key.is_some());
+        assert!(sequencer.consensus.p2p_flags.network.no_discovery);
     }
 
     #[test]
