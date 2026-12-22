@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use base_prover_service_db::{FailExpiredProofJobs, ProofJob, ProofRequestRepo, RetryOutcome};
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span, warn};
 
 use crate::metrics;
@@ -73,21 +74,39 @@ impl StatusPoller {
         }
     }
 
-    /// Run the status poller in a loop
-    pub async fn run(&self) {
+    /// Run the status poller until `cancel` is triggered.
+    pub async fn run(&self, cancel: CancellationToken) {
         info!(poll_interval_secs = self.poll_interval_secs, "Starting status poller");
 
         loop {
-            if let Err(e) = self.poll_once().await {
-                error!(error = %e, "Status poll failed");
+            if cancel.is_cancelled() {
+                break;
             }
 
-            sleep(Duration::from_secs(self.poll_interval_secs)).await;
+            self.poll_once(&cancel).await;
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = sleep(Duration::from_secs(self.poll_interval_secs)) => {}
+            }
         }
+
+        info!("Status poller stopped");
     }
 
-    async fn poll_once(&self) -> anyhow::Result<()> {
-        let stuck_requests = self.repo.get_stuck_requests(self.stuck_timeout_mins).await?;
+    async fn poll_once(&self, cancel: &CancellationToken) {
+        let stuck_requests = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            res = self.repo.get_stuck_requests(self.stuck_timeout_mins) => match res {
+                Ok(requests) => requests,
+                Err(e) => {
+                    error!(error = %e, "Status poll failed");
+                    return;
+                }
+            },
+        };
 
         if !stuck_requests.is_empty() {
             info!(
@@ -97,6 +116,9 @@ impl StatusPoller {
             );
 
             for request in stuck_requests {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let span = info_span!(
                     "prover.stuck_request",
                     proof_request_id = %request.id,
@@ -151,9 +173,11 @@ impl StatusPoller {
             }
         }
 
-        self.reap_expired_claims().await;
+        if cancel.is_cancelled() {
+            return;
+        }
 
-        Ok(())
+        self.reap_expired_claims().await;
     }
 
     /// Fail claimed jobs whose lock expired after exhausting the reclaim budget.
@@ -184,5 +208,51 @@ impl StatusPoller {
             metrics::inc_worker_jobs_failed(reason, proof_type);
             metrics::record_terminal_proof_job(metrics::PROOF_STATUS_FAILED, job);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::{PgPool, postgres::PgConnectOptions};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn run_exits_immediately_when_cancelled() {
+        let pool = PgPool::connect_lazy_with(PgConnectOptions::new());
+        let repo = ProofRequestRepo::new(pool);
+        let poller = StatusPoller::new(repo, 30, 10, 3, WorkerQueueConfig::default());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(1), poller.run(cancel))
+            .await
+            .expect("pre-cancelled poller should return immediately");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_exits_promptly_when_cancelled_during_sleep() {
+        let pool = PgPool::connect_lazy_with(PgConnectOptions::new());
+        pool.close().await;
+        let repo = ProofRequestRepo::new(pool);
+        let poller = StatusPoller::new(repo, 3600, 10, 3, WorkerQueueConfig::default());
+
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move { poller.run(task_cancel).await });
+
+        // Advance past the first failing poll_once into the 3600s sleep and prove the task is
+        // still sleeping before cancelling.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished(), "poller should be waiting in its 3600s sleep interval");
+
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("poller sleeping between ticks should wake promptly on cancel")
+            .expect("poller task should not panic");
     }
 }

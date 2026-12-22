@@ -18,7 +18,7 @@ workspace = true
 # Workspace – prover service
 base-prover-service.workspace = true
 base-prover-service-db.workspace = true
-base-prover-service-protocol = { workspace = true, features = ["rpc-server"] }
+base-prover-service-protocol.workspace = true
 
 # CLI
 eyre.workspace = true
@@ -26,11 +26,8 @@ clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive", "std"] }
 base-cli-utils = { workspace = true, features = ["otlp"] }
 
-# RPC
-jsonrpsee = { workspace = true, features = ["server"] }
-
 # Async
-tokio = { workspace = true, features = ["full"] }
+tokio-util.workspace = true
 
 # Tracing
 tracing.workspace = true
