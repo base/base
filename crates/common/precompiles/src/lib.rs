@@ -72,8 +72,8 @@ pub use calldata_gas::{CALLDATA_WORD_GAS, CalldataGas};
 mod metrics;
 pub use metrics::{
     PRECOMPILE_CALL_BASE_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric,
-    PrecompileCallOutcome, PrecompileCallRecorder, PrecompileCallStatus, PrecompileCallTimer,
-    PrecompileErrorClassifier, PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
+    PrecompileCallOutcome, PrecompileCallRecorder, PrecompileCallStatus, PrecompileErrorClassifier,
+    PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
 };
 
 mod b20_asset;
