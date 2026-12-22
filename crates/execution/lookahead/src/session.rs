@@ -25,11 +25,16 @@ pub struct InFlightTx {
 #[derive(Debug, Default)]
 pub struct LookaheadProgress {
     in_flight: Mutex<Option<InFlightTx>>,
+    finished: AtomicBool,
+}
+    in_flight: Mutex<Option<InFlightTx>>,
 }
 
 impl LookaheadProgress {
     /// Creates an empty progress slot.
     pub const fn new() -> Self {
+        Self { in_flight: Mutex::new(None), finished: AtomicBool::new(false) }
+    }
         Self { in_flight: Mutex::new(None) }
     }
 
@@ -54,6 +59,16 @@ impl LookaheadProgress {
     pub fn stuck_tx(&self, timeout: Duration) -> Option<TxHash> {
         let current = self.current()?;
         (current.started_at.elapsed() >= timeout).then_some(current.tx_hash)
+
+    /// Marks that the scout finished candidate selection cleanly before closing the feed.
+    pub fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if the scout signaled clean completion before closing the feed.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
     }
 }
 
@@ -229,5 +244,13 @@ mod tests {
         session.stop_handle.stop();
         assert!(session.stop_handle.is_stopped());
         assert!(session.stop_token.is_stopped());
+    }
+
+    #[test]
+    fn progress_tracks_clean_completion_flag() {
+        let progress = LookaheadProgress::new();
+        assert!(!progress.is_finished());
+        progress.mark_finished();
+        assert!(progress.is_finished());
     }
 }
