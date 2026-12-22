@@ -5479,7 +5479,7 @@ mod tests {
     /// Hand-rolled fake because `mockall::automock` cannot express `ParkableTransactionPool`
     /// returning a boxed `dyn ParkableBestTransactions` trait object or coordinate blocking gates
     /// across scout, eviction, and builder threads.
-    #[derive(Default)]
+    #[derive(Debug, Default)]
     struct ScriptedPoolState {
         txs: Vec<PooledCandidate>,
         removed: Vec<TxHash>,
@@ -5492,7 +5492,7 @@ mod tests {
         dormancy_parks: Vec<TxHash>,
     }
 
-    #[derive(Clone, Default)]
+    #[derive(Clone, Debug, Default)]
     struct ScriptedLookaheadPool {
         state: Arc<Mutex<ScriptedPoolState>>,
     }
@@ -5931,7 +5931,7 @@ mod tests {
         }
 
         fn blob_store(&self) -> Box<dyn BlobStore> {
-            Box::new(NoopBlobStore)
+            Box::new(NoopBlobStore::default())
         }
     }
 
@@ -6032,12 +6032,9 @@ mod tests {
         outcome: BuildOutcome<crate::BaseBuiltPayload<BasePrimitives>>,
     ) -> Vec<TxHash> {
         match outcome {
-            BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => payload
-                .block()
-                .body()
-                .transactions()
-                .map(|tx| *SignedTransaction::tx_hash(tx))
-                .collect(),
+            BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => {
+                payload.block().body().transactions().map(|tx| *tx.tx_hash()).collect()
+            }
             other => panic!("expected built payload, got {other:?}"),
         }
     }
@@ -6079,8 +6076,12 @@ mod tests {
         let mut builder_config = ctx.builder_config.clone();
         builder_config.lookahead = Some(Arc::clone(&runtime));
         let rejection_cache = builder_config.rejection_cache.clone();
-        let builder = super::BasePayloadBuilder::new(pool.clone(), provider, evm_config)
-            .with_builder_config(builder_config);
+        let builder = super::BasePayloadBuilder::with_builder_config(
+            pool.clone(),
+            provider,
+            evm_config,
+            builder_config,
+        );
 
         let outcome = builder.try_build(enforce_build_args(&ctx)).expect("enforce build");
         let included = payload_tx_hashes(outcome);
@@ -6140,8 +6141,12 @@ mod tests {
 
         let mut builder_config = ctx.builder_config.clone();
         builder_config.lookahead = Some(Arc::clone(&runtime));
-        let builder = super::BasePayloadBuilder::new(pool.clone(), provider, evm_config)
-            .with_builder_config(builder_config);
+        let builder = super::BasePayloadBuilder::with_builder_config(
+            pool.clone(),
+            provider,
+            evm_config,
+            builder_config,
+        );
 
         let outcome = builder.try_build(enforce_build_args(&ctx)).expect("enforce build seals");
         scout_started_rx
@@ -6195,8 +6200,12 @@ mod tests {
         let mut builder_config = ctx.builder_config.clone();
         builder_config.lookahead = Some(Arc::clone(&runtime));
         let rejection_cache = builder_config.rejection_cache.clone();
-        let builder = super::BasePayloadBuilder::new(pool.clone(), provider, evm_config)
-            .with_builder_config(builder_config);
+        let builder = super::BasePayloadBuilder::with_builder_config(
+            pool.clone(),
+            provider,
+            evm_config,
+            builder_config,
+        );
 
         // Build 1 drops `slow_tx` while holding the eviction gate so it remains in the pool.
         let first = builder.try_build(enforce_build_args(&ctx)).expect("first build");
