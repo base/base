@@ -43,6 +43,13 @@ impl BondStorage {
         word
     }
 
+    /// `word` with `resolvedAt` set to `timestamp`; every other field kept.
+    pub fn with_resolved_at(word: B256, timestamp: u64) -> B256 {
+        let mut word = word;
+        word[16..24].copy_from_slice(&timestamp.to_be_bytes());
+        word
+    }
+
     /// `word` with `expectedResolution` set to `timestamp`; every other field kept.
     pub fn with_expected_resolution(word: B256, timestamp: u64) -> B256 {
         let mut word = word;
@@ -112,6 +119,18 @@ mod tests {
             b256!("0x000000000000000000000000000101020000000000000000000000006acf9fec")
         );
         assert_eq!(BondStorage::with_status(patched, GameStatus::InProgress), SLOT0);
+    }
+
+    #[test]
+    fn resolved_at_patch_keeps_created_at_and_status() {
+        let patched = BondStorage::with_resolved_at(
+            BondStorage::with_status(SLOT0, GameStatus::DefenderWins),
+            0x1234,
+        );
+        assert_eq!(
+            patched,
+            b256!("0x000000000000000000000000000101020000000000001234000000006acf9fec")
+        );
     }
 
     #[test]

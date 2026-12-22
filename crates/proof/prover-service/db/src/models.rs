@@ -1,6 +1,7 @@
 use base_prover_service_protocol::{
-    ProofRequest as ProtocolProofRequest, ProofRequestKind as ProtocolProofRequestKind,
-    ProofResult as ProtocolProofResult, ZkBackend, ZkRangeError,
+    ClaimPriority, ProofRequest as ProtocolProofRequest,
+    ProofRequestKind as ProtocolProofRequestKind, ProofResult as ProtocolProofResult, ZkBackend,
+    ZkRangeError,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,8 @@ pub enum DeleteProofRequestOutcome {
     NotFound,
     /// The proof request exists but is not terminal.
     NotCompleted(ProofStatus),
+    /// The proof request is terminal, but its status or generation no longer matches the guard.
+    Stale(ProofStatus),
 }
 
 /// Errors returned while creating proof requests.
@@ -262,6 +265,8 @@ pub struct ProofRequest {
     pub completed_at: Option<DateTime<Utc>>,
     /// Number of times this request has been retried after getting stuck.
     pub retry_count: i32,
+    /// Monotonic sequence-backed generation token, incremented on creation and in-place requeues.
+    pub generation: i64,
 }
 
 /// Receipt-free proof request row used by list endpoints.
@@ -315,6 +320,8 @@ pub struct ProofJob {
     pub job_status: ProofJobStatus,
     /// Number of times the job has been claimed.
     pub attempt: i32,
+    /// Number of times the request has been requeued after failing or getting stuck.
+    pub retry_count: i32,
     /// Worker that currently holds (or last held) the claim.
     pub worker_id: Option<String>,
     /// Active fencing token for the claim.
@@ -329,6 +336,8 @@ pub struct ProofJob {
     pub error_message: Option<String>,
     /// Stored protocol result payload once the job has completed.
     pub result_payload: Option<serde_json::Value>,
+    /// Order in which workers claim this job relative to others of its proof type.
+    pub claim_priority: ClaimPriority,
     /// Timestamp when the job was created.
     pub created_at: DateTime<Utc>,
     /// Timestamp of the last update.
@@ -474,6 +483,12 @@ pub struct CreateProofRequest {
     pub prover_address: Option<String>,
     /// Explicit L1 head hash for witness generation.
     pub l1_head: Option<String>,
+    /// Order in which workers claim this request relative to others of its proof type.
+    ///
+    /// Not part of the request identity: an idempotent replay of a non-terminal
+    /// request promotes the stored priority to this one when it ranks ahead, and
+    /// never demotes it; a failed-request requeue adopts this one.
+    pub claim_priority: ClaimPriority,
 }
 
 impl CreateProofRequest {
@@ -496,7 +511,15 @@ impl CreateProofRequest {
             sequence_window: fields.sequence_window,
             prover_address: fields.prover_address,
             l1_head: fields.l1_head,
+            claim_priority: ClaimPriority::Normal,
         })
+    }
+
+    /// Sets the order in which workers claim this request.
+    #[must_use]
+    pub const fn with_claim_priority(mut self, claim_priority: ClaimPriority) -> Self {
+        self.claim_priority = claim_priority;
+        self
     }
 
     /// Validate that explicit DB fields match the protocol payload and supported backends.
@@ -944,6 +967,7 @@ mod tests {
             tee_kind,
             job_status: ProofJobStatus::Claimed,
             attempt: 1,
+            retry_count: 0,
             worker_id: Some("worker-1".to_owned()),
             lock_id: Some(Uuid::new_v4()),
             lock_expires_at: Some(now),
@@ -951,6 +975,7 @@ mod tests {
             last_heartbeat_at: Some(now),
             error_message: None,
             result_payload: None,
+            claim_priority: ClaimPriority::Normal,
             created_at: now,
             updated_at: now,
             completed_at: None,

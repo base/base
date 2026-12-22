@@ -22,7 +22,7 @@ use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
-    PredicateContext, UnixMillis, estimated_da_size::DataAvailabilitySized,
+    PredicateContext, UnixMillis, ValidityClock, estimated_da_size::DataAvailabilitySized,
 };
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -206,7 +206,13 @@ where
         &self,
         args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
         best: impl FnOnce(BestTransactionsAttributes, Option<&DormancyBuild>) -> Txs + Send + Sync + 'a,
-        begin_dormancy: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
+        begin_dormancy: impl FnOnce(
+            B256,
+            u64,
+            Option<&TransitionState>,
+            Duration,
+        ) -> Option<DormancyBuild>
+        + 'a,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError>
     where
         Txs: ParkablePayloadTransactions<
@@ -333,8 +339,8 @@ where
                     self.pool.best_transactions_with_attributes_and_parking(attrs, dormancy),
                 )
             },
-            |parent, block_number, pre_selection| {
-                self.pool.begin_dormancy_build(parent, block_number, pre_selection)
+            |parent, block_number, pre_selection, cutoff| {
+                self.pool.begin_dormancy_build(parent, block_number, pre_selection, cutoff)
             },
         )?;
         if !no_tx_pool && let BuildOutcome::Freeze(payload) = &outcome {
@@ -373,7 +379,7 @@ where
             |_, _| {
                 NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
             },
-            |_, _, _| None,
+            |_, _, _, _| None,
         )?
         .into_payload()
         .ok_or_else(|| PayloadBuilderError::MissingPayload)
@@ -385,10 +391,10 @@ pub type BestTransactionsFactory<'a, Txs> =
     dyn FnOnce(BestTransactionsAttributes, Option<&DormancyBuild>) -> Txs + 'a;
 
 /// Starts a build against the validity pool's dormancy index from the parent's hash, the number of
-/// the block being built and the writes made before selection; see
-/// [`ParkableTransactionPool::begin_dormancy_build`].
+/// the block being built, the writes made before selection and the build's validity time budget;
+/// see [`ParkableTransactionPool::begin_dormancy_build`].
 pub type BeginDormancyFn<'a> =
-    dyn FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a;
+    dyn FnOnce(B256, u64, Option<&TransitionState>, Duration) -> Option<DormancyBuild> + 'a;
 
 /// The type that builds the payload.
 ///
@@ -432,7 +438,7 @@ impl<'a, Txs> Builder<'a, Txs> {
             best: Box::new(best),
             evict_permanently_rejected: Box::new(|_| {}),
             evict_nonce_too_low: Box::new(|_| {}),
-            begin_dormancy: Box::new(|_, _, _| None),
+            begin_dormancy: Box::new(|_, _, _, _| None),
         }
     }
 
@@ -452,7 +458,7 @@ impl<'a, Txs> Builder<'a, Txs> {
     /// Sets the callback that starts the build against the validity pool's dormancy index.
     pub fn with_dormancy(
         mut self,
-        begin: impl FnOnce(B256, u64, Option<&TransitionState>) -> Option<DormancyBuild> + 'a,
+        begin: impl FnOnce(B256, u64, Option<&TransitionState>, Duration) -> Option<DormancyBuild> + 'a,
     ) -> Self {
         self.begin_dormancy = Box::new(begin);
         self
@@ -517,6 +523,7 @@ impl<Txs> Builder<'_, Txs> {
                     ctx.parent().hash(),
                     ctx.parent().number().saturating_add(1),
                     builder.evm_mut().db_mut().transition_state.as_ref(),
+                    ctx.builder_config.predicate_eval_hard_cutoff,
                 );
             }
             let best_txs =
@@ -621,7 +628,7 @@ impl<Txs> Builder<'_, Txs> {
         let sealed_block = Arc::new(block.sealed_block().clone());
         debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
         if let Some(dormancy) = dormancy {
-            dormancy.seal(sealed_block.hash());
+            dormancy.seal(sealed_block.hash(), &db.bundle_state);
         }
 
         let execution_outcome =
@@ -1199,7 +1206,15 @@ where
             ParkedPredicateIndex::new(self.builder_config.predicate_bucket_ordered_threshold);
         let mut predicate_loads = PredicateLoadTracker::default();
         let mut evaluation_counters = ValidityEvaluationCounters::default();
-        let mut predicate_eval_duration = None;
+        // The one budget for this build's validity work. A build that owns the dormancy index
+        // continues the clock its build-start wakes were charged to. The iterator shares it: it
+        // charges the validity transactions it pulls from the pool, and once the clock is spent
+        // it offers none and wakes none, at no cost per transaction left in the pool.
+        let validity_clock = dormancy.as_ref().map_or_else(
+            || ValidityClock::new(self.builder_config.predicate_eval_hard_cutoff),
+            |dormancy| dormancy.clock(),
+        );
+        best_txs.set_validity_clock(validity_clock.clone());
         let mut predicate_bucket_wakeups = 0;
         let mut validity_consideration_index = 0_u64;
         let mut validity_candidates_evaluated = 0_u64;
@@ -1246,7 +1261,11 @@ where
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
         let mut cancelled = false;
-        while let Some(pooled) = best_txs.next(()) {
+        loop {
+            // Read before the pull, as the iterator does: the candidate whose pull spends the
+            // clock is still evaluated.
+            let validity_open = !validity_clock.is_spent();
+            let Some(pooled) = best_txs.next(()) else { break };
             let tx = &pooled.transaction;
             if self.cancel.is_cancelled() {
                 cancelled = true;
@@ -1280,11 +1299,8 @@ where
                 validity_consideration_index += 1;
             }
 
-            if has_validity_predicates
-                && predicate_eval_duration.is_some_and(|duration| {
-                    duration >= self.builder_config.predicate_eval_hard_cutoff
-                })
-            {
+            // Reached only for an iterator that ignores the clock.
+            if has_validity_predicates && !validity_open {
                 evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
                 validity_candidates_deferred += 1;
                 predicate_eval_cutoff_hit = true;
@@ -1311,8 +1327,7 @@ where
                         &predicate_context,
                     )
                 };
-                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                    evaluation_start.elapsed();
+                validity_clock.charge(evaluation_start.elapsed());
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
@@ -1356,8 +1371,10 @@ where
                             ?blocker,
                             "parking transaction with unsatisfied validity predicate"
                         );
+                        let park_start = Instant::now();
                         best_txs.park_current();
                         predicate_index.park(tx_hash, pooled, predicate);
+                        validity_clock.charge(park_start.elapsed());
                         continue;
                     }
                     Err(error) => {
@@ -1605,13 +1622,15 @@ where
                                 predicate_index.affected_by_state(&result_and_state.state);
                             predicate_bucket_wakeups += state_change_effects.woken_buckets as u64;
                         }
-                        let dormancy_woke =
-                            owns_dormancy && best_txs.wake_by_state(&result_and_state.state);
+                        // Waking dormant transactions is best-effort: a wake the spent clock
+                        // skips or cuts short is settled when the build seals.
+                        let dormancy_woke = owns_dormancy
+                            && !validity_clock.is_spent()
+                            && best_txs.wake_by_state(&result_and_state.state);
                         // A commit that wakes nothing is not charged, so plain commits and lock
                         // waits shared with the pool never spend the budget.
                         if !state_change_effects.affected_transactions.is_empty() || dormancy_woke {
-                            *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                                wake_start.elapsed();
+                            validity_clock.charge(wake_start.elapsed());
                         }
                         CommitChanges::Yes
                     }
@@ -1727,9 +1746,7 @@ where
             for (rescanned, parked_hash) in
                 state_change_effects.affected_transactions.iter().copied().enumerate()
             {
-                if predicate_eval_duration.is_some_and(|duration| {
-                    duration >= self.builder_config.predicate_eval_hard_cutoff
-                }) {
+                if validity_clock.is_spent() {
                     let remaining = state_change_effects.affected_transactions.len() - rescanned;
                     evaluation_counters.increment(
                         ValidityEvaluationOutcome::RescanBudgetExhausted,
@@ -1783,8 +1800,7 @@ where
                         best_txs.discard_parked(parked_hash);
                     }
                 }
-                *predicate_eval_duration.get_or_insert(Duration::ZERO) +=
-                    evaluation_start.elapsed();
+                validity_clock.charge(evaluation_start.elapsed());
             }
             if predicates_need_rescan {
                 ValidityMetrics::validity_predicate_rescan_duration()
@@ -1842,13 +1858,13 @@ where
             }
         }
 
-        if let Some(predicate_eval_duration) = predicate_eval_duration {
-            ValidityMetrics::record_predicate_eval_duration(predicate_eval_duration);
+        if let Some(validity_work) = validity_clock.charged() {
+            ValidityMetrics::record_predicate_eval_duration(validity_work);
         }
         ValidityMetrics::record_predicate_evaluation_coverage(
             validity_candidates_evaluated,
             validity_candidates_deferred,
-            predicate_eval_cutoff_hit,
+            predicate_eval_cutoff_hit || validity_clock.is_spent(),
         );
         ValidityMetrics::record_predicate_loads(&predicate_loads);
         ValidityMetrics::record_predicate_index_diagnostics(
@@ -1909,8 +1925,8 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityOperator,
-        ValidityPredicate, WatchManifest,
+        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityClock,
+        ValidityOperator, ValidityPredicate, WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -2378,6 +2394,22 @@ mod tests {
         invalid: Arc<Mutex<Vec<(Address, u64)>>>,
         /// Reports a dormancy wake for every commit that writes this account.
         wake_on: Option<Address>,
+        /// When set, the iterator records what the builder asked of it and, as the pool's
+        /// iterator does, yields no validity transaction once the clock the builder gave it is
+        /// spent.
+        calls: Option<Arc<Mutex<IteratorCalls>>>,
+        validity_clock: Option<ValidityClock>,
+    }
+
+    /// What the builder asked of a [`TestParkableTransactions`].
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct IteratorCalls {
+        /// The candidates pulled, in order.
+        pulled: Vec<TxHash>,
+        /// Dormancy wakes requested.
+        wakes: usize,
+        /// Validity clocks received.
+        clocks: usize,
     }
 
     impl TestParkableTransactions {
@@ -2397,7 +2429,15 @@ mod tests {
                 current: None,
                 invalid,
                 wake_on: None,
+                calls: None,
+                validity_clock: None,
             }
+        }
+
+        /// Honours the validity clock and records the builder's calls into `calls`.
+        fn observed(mut self, calls: Arc<Mutex<IteratorCalls>>) -> Self {
+            self.calls = Some(calls);
+            self
         }
 
         /// Reports a dormancy wake for every commit that writes `account`.
@@ -2412,7 +2452,16 @@ mod tests {
 
         fn next(&mut self, _ctx: ()) -> Option<Self::Transaction> {
             assert!(self.current.is_none(), "current transaction was not lifecycle-managed");
-            let transaction = self.ready.pop_front().or_else(|| self.queued.pop_front())?;
+            let validity_open = self.validity_clock.as_ref().is_none_or(|clock| !clock.is_spent());
+            let transaction = loop {
+                let transaction = self.ready.pop_front().or_else(|| self.queued.pop_front())?;
+                if validity_open || transaction.transaction.validity_conditions().is_empty() {
+                    break transaction;
+                }
+            };
+            if let Some(calls) = &self.calls {
+                calls.lock().unwrap().pulled.push(*transaction.hash());
+            }
             self.current = Some(Arc::clone(&transaction));
             Some(transaction)
         }
@@ -2449,7 +2498,17 @@ mod tests {
         }
 
         fn wake_by_state(&mut self, state: &EvmState) -> bool {
+            if let Some(calls) = &self.calls {
+                calls.lock().unwrap().wakes += 1;
+            }
             self.wake_on.is_some_and(|account| state.contains_key(&account))
+        }
+
+        fn set_validity_clock(&mut self, clock: ValidityClock) {
+            if let Some(calls) = &self.calls {
+                calls.lock().unwrap().clocks += 1;
+                self.validity_clock = Some(clock);
+            }
         }
     }
 
@@ -3178,12 +3237,18 @@ mod tests {
         let record = Arc::clone(&sealed);
 
         let outcome = Builder::new(|_, _| TestParkableTransactions::new(vec![gated, trigger]))
-            .with_dormancy(move |begun_on, number, pre_selection| {
+            .with_dormancy(move |begun_on, number, pre_selection, cutoff| {
                 assert_eq!(
                     (begun_on, number, pre_selection.is_some()),
                     (parent, block_number, true)
                 );
-                Some(DormancyBuild::new(1, move |seal| record.lock().unwrap().extend(seal)))
+                Some(DormancyBuild::new(1, ValidityClock::new(cutoff), move |seal| {
+                    record.lock().unwrap().extend(seal.map(|(hash, written, parked)| {
+                        // The seal carries the block's writes, which settle the index.
+                        assert!(written.state.contains_key(&watched_address));
+                        (hash, parked)
+                    }));
+                }))
             })
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
@@ -3232,7 +3297,9 @@ mod tests {
             TestParkableTransactions::new(transactions).with_wake_on(wakes.then_some(written))
         });
         if dormancy {
-            builder = builder.with_dormancy(|_, _, _| Some(DormancyBuild::new(1, |_| {})));
+            builder = builder.with_dormancy(|_, _, _, cutoff| {
+                Some(DormancyBuild::new(1, ValidityClock::new(cutoff), |_| {}))
+            });
         }
         let outcome = builder
             .build(
@@ -3251,6 +3318,93 @@ mod tests {
         let expected =
             if evaluated { vec![*plain.hash(), *matching.hash()] } else { vec![*plain.hash()] };
         assert_eq!(included.collect::<Vec<_>>(), expected);
+    }
+
+    /// The builder gives its iterator the validity clock it charges, so a spent clock stops
+    /// validity transactions at the iterator. The candidates behind the one that spent the clock
+    /// are never pulled, however many the pool holds, and the standard transaction behind them is
+    /// still included.
+    #[test]
+    fn native_builder_stops_validity_transactions_once_the_clock_is_spent() {
+        let watched = Address::repeat_byte(0x71);
+        let gated = (1..=16_u8)
+            .map(|index| {
+                pool_transaction_to(0, Address::with_last_byte(index), U256::ZERO)
+                    .with_validity_predicates(vec![ValidityPredicate::Balance {
+                        address: watched,
+                        op: ValidityOperator::Equal,
+                        value: U256::ONE,
+                    }])
+            })
+            .collect::<Vec<_>>();
+        let plain = pool_transaction_to(0, Address::repeat_byte(0x72), U256::ONE);
+        let funded_senders = gated
+            .iter()
+            .chain([&plain])
+            .map(|transaction| transaction.sender())
+            .collect::<Vec<_>>();
+        let (first_gated, plain_hash) = (*gated[0].hash(), *plain.hash());
+        let calls = Arc::new(Mutex::new(IteratorCalls::default()));
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        // Any charged work spends a zero cutoff, so the first evaluation does.
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::ZERO;
+        let transactions =
+            TestParkableTransactions::new(gated.into_iter().chain([plain]).collect())
+                .observed(Arc::clone(&calls));
+
+        let BuildOutcomeKind::Freeze(payload) =
+            build_parkable_pool_payload(ctx, transactions, &funded_senders)
+        else {
+            panic!("Denim payload must freeze")
+        };
+
+        let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
+        assert_eq!(included.collect::<Vec<_>>(), vec![plain_hash]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            IteratorCalls { pulled: vec![first_gated, plain_hash], wakes: 0, clocks: 1 }
+        );
+    }
+
+    /// A build that owns the dormancy index asks for a dormancy wake after each commit only
+    /// while its validity clock is open. Once the clock is spent the wake is skipped and left to
+    /// the seal.
+    #[rstest::rstest]
+    #[case::open_clock(Duration::MAX, 1)]
+    #[case::spent_clock(Duration::ZERO, 0)]
+    fn native_builder_wakes_dormant_transactions_only_while_the_clock_is_open(
+        #[case] cutoff: Duration,
+        #[case] wakes: usize,
+    ) {
+        let gated = pool_transaction_to(0, Address::repeat_byte(0x73), U256::ZERO)
+            .with_validity_predicates(vec![ValidityPredicate::Balance {
+                address: Address::repeat_byte(0x74),
+                op: ValidityOperator::Equal,
+                value: U256::ONE,
+            }]);
+        let written = Address::repeat_byte(0x75);
+        let plain = pool_transaction_to(0, written, U256::ONE);
+        let provider = funded_provider(&[gated.sender(), plain.sender()]);
+        let calls = Arc::new(Mutex::new(IteratorCalls::default()));
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = cutoff;
+        let transactions = TestParkableTransactions::new(vec![gated, plain])
+            .with_wake_on(Some(written))
+            .observed(Arc::clone(&calls));
+
+        Builder::new(move |_, _| transactions)
+            .with_dormancy(|_, _, _, cutoff| {
+                Some(DormancyBuild::new(1, ValidityClock::new(cutoff), |_| {}))
+            })
+            .build(
+                StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                &provider,
+                Some(state_root_handle()),
+                ctx,
+            )
+            .expect("payload must build");
+
+        assert_eq!(calls.lock().unwrap().wakes, wakes);
     }
 
     /// Builds a gated transaction, a predicate-matching transaction, and two triggers that each

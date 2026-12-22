@@ -111,6 +111,7 @@ impl ProverServiceServer {
                     worker_id = %worker_id,
                     session_id = %job.session_id,
                     api_proof_type = %job.api_proof_type,
+                    claim_priority = job.claim_priority.as_str(),
                     attempt = job.attempt,
                     "claimed proof job for worker"
                 );

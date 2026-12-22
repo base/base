@@ -395,7 +395,7 @@ where
         let response_payload = reset_res
             .as_ref()
             .map(|_| ())
-            .map_err(|e| EngineClientError::ResetForkchoiceError(e.to_string()));
+            .map_err(|error| self.processor.reset_error_response(error));
         let reset_succeeded = reset_res.is_ok();
         if !responder.finish(reset_outcome, unsafe_after, response_payload).await {
             reset_res?;
@@ -763,6 +763,15 @@ where
                             )
                         {
                             gate.buffer_finalized(*finalized_l2_block_number);
+                            continue;
+                        }
+                        if *finalized_l2_block_number > safe_head_number {
+                            warn!(
+                                target: "engine",
+                                block_number = *finalized_l2_block_number,
+                                safe_head_number,
+                                "Skipping stale finalize request above current safe head"
+                            );
                             continue;
                         }
                         // Finalize the L2 block at the provided block number.

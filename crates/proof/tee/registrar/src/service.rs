@@ -4,14 +4,15 @@ use std::{
     fmt,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use alloy_primitives::Address;
-use alloy_provider::{Provider, ProviderBuilder};
+use alloy_provider::{Provider, ProviderBuilder, RootProvider};
+use async_trait::async_trait;
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
@@ -25,8 +26,8 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::{
-    AwsTargetGroupDiscovery, DriverConfig, ProverClient, RegistrarError, RegistrarMetrics,
-    RegistrationDriver, Result, SignerManager, SignerManagerConfig,
+    AwsTargetGroupDiscovery, CertManagerResolver, DriverConfig, ProverClient, RegistrarError,
+    RegistrarMetrics, RegistrationDriver, Result, SignerManager, SignerManagerConfig,
 };
 
 /// Configuration needed to run the registrar service.
@@ -176,22 +177,10 @@ impl RegistrarConfig {
             self.tee_prover_registry_address,
             self.l1_rpc_url.clone(),
         );
-        let nitro_validator_address = registry.nitro_validator().await?;
-        if nitro_validator_address.is_zero() {
-            return Err(RegistrarError::Service(
-                "TEEProverRegistry returned a zero NitroValidator address".into(),
-            ));
-        }
-        let nitro_validator =
-            NitroValidatorContractClient::new(nitro_validator_address, self.l1_rpc_url.clone());
-        let cert_manager_address = nitro_validator.cert_manager().await?;
-        if cert_manager_address.is_zero() {
-            return Err(RegistrarError::Service(
-                "NitroValidator returned a zero CertManager address".into(),
-            ));
-        }
-        let cert_manager =
-            CertManagerContractClient::new(cert_manager_address, self.l1_rpc_url.clone());
+        let resolver =
+            RegistryCertManagerResolver::new(RootProvider::new_http(self.l1_rpc_url.clone()));
+        // Fail startup on a misconfigured registry before serving readiness.
+        resolver.resolve(&registry).await?;
 
         let ready = Arc::new(AtomicBool::new(false));
         let health_handle =
@@ -199,7 +188,7 @@ impl RegistrarConfig {
 
         let signer_manager = Arc::new(SignerManager::new(
             registry,
-            cert_manager,
+            resolver,
             tx_manager.clone(),
             SignerManagerConfig {
                 registry_address: self.tee_prover_registry_address,
@@ -255,10 +244,206 @@ impl RegistrarConfig {
     }
 }
 
+/// Resolves the active certificate manager through the registry proxy.
+///
+/// Every resolved client shares one L1 provider, so repeated resolution reuses its connection
+/// pool. `RootProvider`'s `Debug` output does not include the RPC URL.
+///
+/// Logs the first resolved address and every later change, so operators can confirm that a live
+/// registry or validator upgrade took effect.
+#[derive(Debug)]
+pub struct RegistryCertManagerResolver {
+    provider: RootProvider,
+    last_resolved: Mutex<Option<Address>>,
+}
+
+impl RegistryCertManagerResolver {
+    /// Creates a resolver that reads and binds contracts through `provider`.
+    pub const fn new(provider: RootProvider) -> Self {
+        Self { provider, last_resolved: Mutex::new(None) }
+    }
+}
+
+#[async_trait]
+impl CertManagerResolver<CertManagerContractClient> for RegistryCertManagerResolver {
+    async fn resolve(
+        &self,
+        registry: &dyn TEEProverRegistryClient,
+    ) -> Result<CertManagerContractClient> {
+        let validator = registry.nitro_validator().await?;
+        if validator.is_zero() {
+            return Err(RegistrarError::Service(
+                "TEEProverRegistry returned a zero NitroValidator address".into(),
+            ));
+        }
+        let manager = NitroValidatorContractClient::new(validator, self.provider.clone())
+            .cert_manager()
+            .await?;
+        if manager.is_zero() {
+            return Err(RegistrarError::Service(
+                "NitroValidator returned a zero CertManager address".into(),
+            ));
+        }
+        let previous =
+            self.last_resolved.lock().unwrap_or_else(PoisonError::into_inner).replace(manager);
+        match previous {
+            None => {
+                info!(cert_manager = %manager, nitro_validator = %validator, "resolved CertManager");
+            }
+            Some(previous) if previous != manager => {
+                info!(
+                    previous = %previous,
+                    cert_manager = %manager,
+                    nitro_validator = %validator,
+                    "CertManager binding changed"
+                );
+            }
+            Some(_) => {}
+        }
+        Ok(CertManagerContractClient::new(manager, self.provider.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    //! `FixedValidatorRegistry` is hand-rolled because `TEEProverRegistryClient` is an external
+    //! trait without an automock.
+
+    use std::fmt::Debug;
+
+    use alloy_primitives::{B256, Bytes};
+    use alloy_provider::{ProviderBuilder, mock::Asserter};
+    use alloy_sol_types::SolValue;
+    use base_proof_contracts::{CertManagerClient, ContractError};
+    use tracing::{
+        Event, Subscriber,
+        field::{Field, Visit},
+    };
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
     use super::*;
     use crate::test_utils::TEST_REGISTRY_ADDRESS;
+
+    #[derive(Debug)]
+    struct FixedValidatorRegistry(Address);
+
+    #[async_trait]
+    impl TEEProverRegistryClient for FixedValidatorRegistry {
+        fn address(&self) -> Address {
+            TEST_REGISTRY_ADDRESS
+        }
+
+        async fn nitro_validator(&self) -> std::result::Result<Address, ContractError> {
+            Ok(self.0)
+        }
+
+        async fn is_valid_signer(&self, _: Address) -> std::result::Result<bool, ContractError> {
+            unreachable!("resolver only reads the validator")
+        }
+
+        async fn is_registered_signer(
+            &self,
+            _: Address,
+        ) -> std::result::Result<bool, ContractError> {
+            unreachable!("resolver only reads the validator")
+        }
+
+        async fn signer_image_hash(&self, _: Address) -> std::result::Result<B256, ContractError> {
+            unreachable!("resolver only reads the validator")
+        }
+
+        async fn get_registered_signers(&self) -> std::result::Result<Vec<Address>, ContractError> {
+            unreachable!("resolver only reads the validator")
+        }
+    }
+
+    fn mocked_resolver(asserter: &Asserter) -> RegistryCertManagerResolver {
+        RegistryCertManagerResolver::new(
+            ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .connect_mocked_client(asserter.clone()),
+        )
+    }
+
+    #[tokio::test]
+    async fn resolver_binds_cert_manager_reported_by_current_validator() {
+        let asserter = Asserter::new();
+        let manager = Address::repeat_byte(0x55);
+        asserter.push_success(&Bytes::from(manager.abi_encode()));
+
+        let client = mocked_resolver(&asserter)
+            .resolve(&FixedValidatorRegistry(Address::repeat_byte(0x33)))
+            .await
+            .unwrap();
+
+        assert_eq!(client.address(), manager);
+    }
+
+    /// Records the `cert_manager` field of every event that has one.
+    struct CertManagerFieldCapture(Arc<Mutex<Vec<String>>>);
+
+    impl Visit for CertManagerFieldCapture {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            if field.name() == "cert_manager" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for CertManagerFieldCapture {
+        fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+            event.record(&mut Self(Arc::clone(&self.0)));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolver_logs_first_binding_and_each_change() {
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        // Two dispatchers prevent parallel tests from caching this callsite as disabled.
+        let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CertManagerFieldCapture(Arc::clone(&logged))),
+        );
+        let asserter = Asserter::new();
+        let resolver = mocked_resolver(&asserter);
+        let registry = FixedValidatorRegistry(Address::repeat_byte(0x33));
+        let (first, second) = (Address::repeat_byte(0x55), Address::repeat_byte(0x66));
+
+        for manager in [first, first, second, second] {
+            asserter.push_success(&Bytes::from(manager.abi_encode()));
+            resolver.resolve(&registry).await.unwrap();
+        }
+
+        assert_eq!(*logged.lock().unwrap(), [first.to_string(), second.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn resolver_rejects_zero_validator_without_reading_cert_manager() {
+        let asserter = Asserter::new();
+
+        let result =
+            mocked_resolver(&asserter).resolve(&FixedValidatorRegistry(Address::ZERO)).await;
+
+        assert!(
+            matches!(&result, Err(RegistrarError::Service(message)) if message.contains("zero NitroValidator")),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_rejects_zero_cert_manager() {
+        let asserter = Asserter::new();
+        asserter.push_success(&Bytes::from(Address::ZERO.abi_encode()));
+
+        let result = mocked_resolver(&asserter)
+            .resolve(&FixedValidatorRegistry(Address::repeat_byte(0x33)))
+            .await;
+
+        assert!(
+            matches!(&result, Err(RegistrarError::Service(message)) if message.contains("zero CertManager")),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn debug_redacts_l1_rpc_url_path() {
@@ -293,5 +478,16 @@ mod tests {
 
         assert!(!debug.contains(api_key), "L1 RPC URL path must not appear in Debug output");
         assert!(debug.contains("mainnet.infura.io"), "L1 RPC host should still be visible");
+    }
+
+    #[test]
+    fn resolver_debug_redacts_l1_rpc_url() {
+        let api_key = "SECRET_KEY";
+        let url = Url::parse(&format!("https://mainnet.infura.io/v3/{api_key}")).unwrap();
+        let resolver = RegistryCertManagerResolver::new(RootProvider::new_http(url));
+
+        let debug = format!("{resolver:?}");
+
+        assert!(!debug.contains(api_key), "L1 RPC URL path must not appear in Debug output");
     }
 }

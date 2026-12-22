@@ -32,9 +32,9 @@ pub use rpc::{
 mod derivation;
 pub use derivation::{
     DerivationActor, DerivationActorRequest, DerivationClientError, DerivationClientResult,
-    DerivationEngineClient, DerivationError, DerivationState, DerivationStateMachine,
-    DerivationStateTransitionError, DerivationStateUpdate, L2Finalizer,
-    QueuedDerivationEngineClient,
+    DerivationEngineClient, DerivationError, DerivationResetRetry, DerivationState,
+    DerivationStateMachine, DerivationStateTransitionError, DerivationStateUpdate, L2Finalizer,
+    QueuedDerivationEngineClient, ResetRecovery,
 };
 
 mod l1_watcher;
@@ -52,8 +52,8 @@ mod network;
 pub use network::MockUnsafePayloadGossipClient;
 pub use network::{
     GossipTransport, NetworkActor, NetworkActorError, NetworkBuilder, NetworkBuilderError,
-    NetworkConfig, NetworkDriver, NetworkDriverError, NetworkEngineClient, NetworkHandler,
-    NetworkInboundData, QueuedNetworkEngineClient, QueuedUnsafePayloadGossipClient,
+    NetworkConfig, NetworkDiscovery, NetworkDriver, NetworkDriverError, NetworkEngineClient,
+    NetworkHandler, NetworkInboundData, QueuedNetworkEngineClient, QueuedUnsafePayloadGossipClient,
     UnsafePayloadGossipClient, UnsafePayloadGossipClientError,
 };
 

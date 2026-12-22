@@ -147,15 +147,15 @@ pub trait CertManagerClient: Send + Sync + std::fmt::Debug {
 }
 
 /// Concrete implementation backed by Alloy's sol-generated contract bindings.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CertManagerContractClient {
     contract: ICertManager::ICertManagerInstance<RootProvider>,
 }
 
 impl CertManagerContractClient {
-    /// Creates a client for the `CertManager` returned by `NitroValidator.certManager()`.
-    pub fn new(address: Address, l1_rpc_url: url::Url) -> Self {
-        let provider = RootProvider::new_http(l1_rpc_url);
+    /// Creates a client for the `CertManager` returned by `NitroValidator.certManager()` on an
+    /// existing L1 provider.
+    pub const fn new(address: Address, provider: RootProvider) -> Self {
         let contract = ICertManager::ICertManagerInstance::new(address, provider);
         Self { contract }
     }

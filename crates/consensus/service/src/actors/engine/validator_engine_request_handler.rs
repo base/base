@@ -142,6 +142,17 @@ where
                         )));
                     }
                     EngineActorRequest::ProcessFinalizedL2BlockNumberRequest(block_number) => {
+                        let safe_head_number =
+                            self.processor.engine_state().sync_state.safe_head().block_info.number;
+                        if *block_number > safe_head_number {
+                            warn!(
+                                target: "engine",
+                                block_number = *block_number,
+                                safe_head_number,
+                                "Skipping stale finalize request above current safe head"
+                            );
+                            continue;
+                        }
                         self.processor.enqueue(EngineTask::Finalize(Box::new(FinalizeTask::new(
                             Arc::clone(self.processor.client()),
                             Arc::clone(self.processor.rollup()),
@@ -230,8 +241,7 @@ where
                                     unsafe_before,
                                     self.processor.engine_state().sync_state.unsafe_head(),
                                 );
-                                let response =
-                                    Err(EngineClientError::ResetForkchoiceError(error.to_string()));
+                                let response = Err(self.processor.reset_error_response(&error));
                                 if result_tx.send(response).await.is_err() {
                                     warn!(target: "engine", "Sending reset response failed");
                                     return Err(error);

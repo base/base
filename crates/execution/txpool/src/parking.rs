@@ -3,6 +3,7 @@
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use alloy_primitives::{
@@ -17,7 +18,7 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering,
+    BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering, ValidityClock,
     best::MergeBestTransactions,
 };
 
@@ -82,18 +83,27 @@ where
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>);
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy, each
-    /// followed by the rest of its lane, and returns whether it offered any. The default keeps no
-    /// dormancy index and wakes nothing.
+    /// followed by the rest of its lane, and returns whether it offered any. The wake stops once
+    /// the build's validity clock allows no more; what it leaves dormant waits for the build's
+    /// seal. The default keeps no dormancy index and wakes nothing.
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }
+
+    /// Bounds the iterator's work on validity transactions by the build's validity `clock`.
+    /// The iterator charges the clock for the validity transactions it pulls from the pool, and
+    /// once the clock is spent it offers no validity transaction, pulls none and wakes no dormant
+    /// one, whoever spent it. A call to `next` that starts before the clock is spent may still
+    /// yield one. The default ignores the clock and keeps offering them.
+    fn set_validity_clock(&mut self, _clock: ValidityClock) {}
 }
 
 /// A woken dormant transaction followed by the rest of its lane, in nonce order.
 pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransaction<T>>>);
 
-/// Wakes the dormant transactions a commit that wrote the given state may satisfy.
-pub type DormancyWake<T> = Box<dyn Fn(&EvmState) -> Vec<WokenLane<T>> + Send + Sync>;
+/// Wakes the dormant transactions a commit that wrote the given state may satisfy, for at most
+/// the given time.
+pub type DormancyWake<T> = Box<dyn Fn(&EvmState, Duration) -> Vec<WokenLane<T>> + Send + Sync>;
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -116,13 +126,17 @@ where
 
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
-    /// before it takes its snapshot. Returns `None` if the pool has no index or another build
-    /// owns it.
+    /// before it takes its snapshot. The build may spend `cutoff` on validity transactions; the
+    /// wakes that start it are the first charge on the returned build's clock, and they are
+    /// charged at most half of it. They can take longer than that half: what to wake is
+    /// collected before the first check of the limit, and a batch of 64 that has started
+    /// finishes. Returns `None` if the pool has no index or another build owns it.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
         _block_number: u64,
         _pre_selection: Option<&TransitionState>,
+        _cutoff: Duration,
     ) -> Option<DormancyBuild> {
         None
     }
@@ -148,6 +162,10 @@ where
     ready: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
     ready_heap: BinaryHeap<(BestTransactionPriority<O::PriorityValue>, TxHash)>,
     wake: Option<DormancyWake<T>>,
+    /// Hands `inner` the build's validity clock.
+    set_source_validity_clock: Option<fn(&mut I, ValidityClock)>,
+    /// The build's validity clock; no validity transaction is yielded or woken once it is spent.
+    validity_clock: Option<ValidityClock>,
 }
 
 impl<T, I, O> std::fmt::Debug for ParkedBestTransactions<T, I, O>
@@ -162,6 +180,7 @@ where
             .field("parked", &self.parked.len())
             .field("ready", &self.ready.len())
             .field("wake", &self.wake.is_some())
+            .field("validity_clock", &self.validity_clock)
             .finish_non_exhaustive()
     }
 }
@@ -184,6 +203,8 @@ where
             ready: HashMap::default(),
             ready_heap: BinaryHeap::new(),
             wake: None,
+            set_source_validity_clock: None,
+            validity_clock: None,
         }
     }
 
@@ -191,6 +212,19 @@ where
     pub fn with_dormancy_wake(mut self, wake: Option<DormancyWake<T>>) -> Self {
         self.wake = wake;
         self
+    }
+
+    /// Hands the source the build's validity clock through `set`, so the source charges the
+    /// validity transactions it pulls and stops pulling them once the clock is spent, without
+    /// this adapter pulling each one to drop it.
+    pub fn with_source_validity_clock(mut self, set: fn(&mut I, ValidityClock)) -> Self {
+        self.set_source_validity_clock = Some(set);
+        self
+    }
+
+    /// Whether the build's validity clock still allows validity work.
+    pub fn validity_open(&self) -> bool {
+        self.validity_clock.as_ref().is_none_or(|clock| !clock.is_spent())
     }
 
     /// Offers a transaction the source never yielded, followed in its lane by `run`, as if it had
@@ -371,23 +405,37 @@ where
     type Item = Arc<ValidPoolTransaction<T>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.fill_source_head();
+        // Read before pulling: the validity transaction whose pull spends the clock is still
+        // yielded, so the work already done on it is not thrown away.
+        let validity_open = self.validity_open();
+        loop {
+            self.fill_source_head();
 
-        let ready_priority = self.ready_priority().cloned();
-        let source_priority = self.source_head.as_ref().map(|(source, _)| self.priority(source));
-        let take_ready = match (source_priority, ready_priority) {
-            (Some(source), Some(ready)) => ready >= source,
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
-            (None, None) => return None,
-        };
+            let ready_priority = self.ready_priority().cloned();
+            let source_priority =
+                self.source_head.as_ref().map(|(source, _)| self.priority(source));
+            let take_ready = match (source_priority, ready_priority) {
+                (Some(source), Some(ready)) => ready >= source,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => return None,
+            };
 
-        let (transaction, lane) = if take_ready {
-            self.pop_ready().expect("ready priority requires a ready transaction")
-        } else {
-            self.source_head.take().expect("source priority requires a source transaction")
-        };
-        Some(self.record_yielded(transaction, lane))
+            let (transaction, lane) = if take_ready {
+                self.pop_ready().expect("ready priority requires a ready transaction")
+            } else {
+                self.source_head.take().expect("source priority requires a source transaction")
+            };
+            let transaction = self.record_yielded(transaction, lane);
+            // A validity transaction this adapter buffered before the clock was spent is dropped
+            // here. It still occupies its lane, so nothing sequenced behind it is offered either.
+            // Each one was pulled, woken or promoted by work charged to the clock, so there are
+            // no more of them than that work paid for.
+            if !validity_open && !transaction.transaction.validity_conditions().is_empty() {
+                continue;
+            }
+            return Some(transaction);
+        }
     }
 }
 
@@ -466,13 +514,24 @@ where
     }
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
+        if !self.validity_open() {
+            return false;
+        }
         let Some(wake) = &self.wake else { return false };
-        let woken = wake(state);
+        let budget = self.validity_clock.as_ref().map_or(Duration::MAX, ValidityClock::remaining);
+        let woken = wake(state, budget);
         let any = !woken.is_empty();
         for (transaction, run) in woken {
             self.inject(transaction, run);
         }
         any
+    }
+
+    fn set_validity_clock(&mut self, clock: ValidityClock) {
+        if let Some(set) = self.set_source_validity_clock {
+            set(&mut self.inner, clock.clone());
+        }
+        self.validity_clock = Some(clock);
     }
 }
 

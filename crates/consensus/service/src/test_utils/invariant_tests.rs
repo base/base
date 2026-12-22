@@ -1,13 +1,17 @@
 //! Direct Tier-0 invariant tests for currently-untested strategy.md labels.
 
 use alloy_consensus::Header as ConsensusHeader;
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{ForkchoiceUpdated, PayloadStatus, PayloadStatusEnum};
+use base_consensus_derive::test_utils::{TestPipeline, TestPollingTraversal};
 use base_consensus_safedb::SafeHeadResponse;
 use base_protocol::{BlockInfo, L2BlockInfo};
+#[cfg(feature = "metrics")]
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::{Driver, EngineClientCall, HarnessBuilder, ScriptedForkchoiceResponse};
-use crate::{EngineActorRequest, NodeMode};
+use crate::{DerivationState, EngineActorRequest, NodeMode};
 
 fn valid_fcu() -> ScriptedForkchoiceResponse {
     ScriptedForkchoiceResponse::Ok(ForkchoiceUpdated {
@@ -57,13 +61,14 @@ async fn v2_bootstrap_consistency() {
         .spawn_node(
             NodeMode::Validator,
             HarnessBuilder::new()
+                .with_reset_recovery_support()
                 .with_initial_safedb([SafeHeadResponse {
                     l1_block: initial_safe.id(),
                     safe_head: initial_safe.id(),
                 }])
                 .with_scripted_el_responses([
                     syncing_fcu(),
-                    syncing_fcu(),
+                    valid_fcu(),
                     valid_fcu(),
                     valid_fcu(),
                     valid_fcu(),
@@ -93,6 +98,8 @@ async fn v2_bootstrap_consistency() {
     }
 
     fake_l1.extend(block(4, hash_for(3), hash_for(4), 4)).await;
+    driver.tick(20).await;
+    fake_l1.extend(block(5, hash_for(4), hash_for(5), 5)).await;
 
     let mut saw_transition_to_derived_progress = false;
     let mut transition_count = 0_u64;
@@ -296,6 +303,7 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
             NodeMode::Validator,
             HarnessBuilder::new()
                 .with_reset_recovery_support()
+                .with_pipeline(|pipeline| pipeline.l2_chain_provider.system_config_misses = 2)
                 .with_scripted_el_responses([invalid_fcu(), valid_fcu()]),
         )
         .await;
@@ -318,7 +326,17 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
         .await
         .expect("engine actor must accept the derived attributes");
 
-    driver.tick(50).await;
+    // Two unavailable config reads delay pipeline acceptance by 100 + 200 ms.
+    driver.tick(299).await;
+    assert!(matches!(
+        driver.harness(node_id).derivation_state().await,
+        DerivationState::AwaitingSignal | DerivationState::AwaitingSignalAndELSync
+    ));
+    driver.tick(200).await;
+    assert_eq!(driver.harness(node_id).derivation_state().await, DerivationState::AwaitingL1Data);
+    // The reset echo is not a locally derived safe head and the harness configures no L1 block
+    // zero anchor, so the accepted genesis reset leaves SafeDB empty.
+    assert!(driver.harness(node_id).fake_safedb_handle().latest().await.is_none());
 
     let fcu_heads: Vec<B256> = fake_engine_handle
         .calls()
@@ -347,4 +365,102 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
         fcu_heads.get(1),
         poisoned.block_info.hash
     );
+}
+
+fn traversal(pipeline: &mut TestPipeline) -> &mut TestPollingTraversal {
+    let channels = pipeline.attributes.prev.prev.as_mut().expect("batch stage not activated");
+    &mut channels.prev.prev.prev.as_mut().expect("channel stage not activated").prev.prev
+}
+
+async fn spawn_with_derived_block(
+    driver: &mut Driver,
+    configure: impl FnOnce(&mut TestPipeline),
+    responses: Vec<ScriptedForkchoiceResponse>,
+) -> usize {
+    let builder = HarnessBuilder::new()
+        .with_reset_recovery_support()
+        .with_pipeline(configure)
+        .with_scripted_el_responses(responses);
+    let node_id = driver.spawn_node(NodeMode::Validator, builder).await;
+    let harness = driver.harness(node_id);
+    let (attributes, _) = harness.fake_l1().derive(block(1, B256::ZERO, hash_for(1), 1));
+    harness
+        .engine_request_sender()
+        .send(EngineActorRequest::ProcessDerivedAttributesRequest(Box::new(attributes)))
+        .await
+        .unwrap();
+    node_id
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_step_reorg_backs_off_engine_resets() {
+    let mut driver = Driver::new();
+    let node_id = spawn_with_derived_block(
+        &mut driver,
+        // L1 block 1 does not build on the origin, so every replay detects the same reorg.
+        |pipeline| {
+            traversal(pipeline).data_source.insert_block(1, block(1, hash_for(9), hash_for(1), 1))
+        },
+        (0..8).map(|_| valid_fcu()).collect(),
+    )
+    .await;
+    // Each engine reset reads the finalized label once.
+    let resets = |driver: &Driver| {
+        driver
+            .harness(node_id)
+            .fake_engine_handle()
+            .calls()
+            .iter()
+            .filter(|call| {
+                matches!(call, EngineClientCall::L2BlockByLabel(BlockNumberOrTag::Finalized))
+            })
+            .count()
+    };
+    // Startup resets the engine once, then each step reorg requests another reset. The first
+    // is immediate and replays of the same reorg wait 100, 200 and 400 ms.
+    for (expected, delay) in [(2, 0u64), (3, 100), (4, 200), (5, 400)] {
+        if delay > 0 {
+            driver.tick(delay - 10).await;
+            assert_eq!(resets(&driver), expected - 1, "reset before the {delay} ms backoff");
+        }
+        for _ in 0..20 {
+            if resets(&driver) == expected {
+                break;
+            }
+            driver.tick(1).await;
+        }
+        assert_eq!(resets(&driver), expected, "no reset after the {delay} ms backoff");
+    }
+    assert_eq!(driver.harness(node_id).derivation_state().await, DerivationState::AwaitingSignal);
+}
+
+#[tokio::test(start_paused = true)]
+async fn critical_reset_failure_stops_derivation() {
+    #[cfg(feature = "metrics")]
+    let recorder = DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let snapshotter = recorder.snapshotter();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut driver = Driver::new();
+    // The batch stage cannot select its active stage without an L1 origin.
+    let node_id = spawn_with_derived_block(
+        &mut driver,
+        |pipeline| traversal(pipeline).block = None,
+        vec![invalid_fcu(), valid_fcu()],
+    )
+    .await;
+    driver.tick(200).await;
+    assert!(driver.harness(node_id).derivation_request_sender().is_closed());
+    // A closed channel alone would also pass on an invalid transition or a send failure.
+    #[cfg(feature = "metrics")]
+    {
+        let critical = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .find(|(key, ..)| key.key().name() == "base_node.derivation_critical_errors")
+            .map(|(.., value)| value);
+        assert_eq!(critical, Some(DebugValue::Counter(1)));
+    }
 }

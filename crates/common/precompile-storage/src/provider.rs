@@ -169,17 +169,32 @@ pub enum StorageFeatures {
     Legacy,
     /// Apply Cobalt behavior, including dynamic tail cleanup and compact ABI decode errors.
     Cobalt,
+    /// Preserve Cobalt behavior, require gas admission for journal reads, and charge calldata gas
+    /// for internal calls routed by batch entry points and for B20 `createB20` `params` strings.
+    Everest,
 }
 
 impl StorageFeatures {
+    /// Returns whether EVM reads must check affordability before loading cold data.
+    pub const fn read_admission_enabled(self) -> bool {
+        matches!(self, Self::Everest)
+    }
+
+    /// Returns whether precompiles charge calldata gas for each nested payload they decode again:
+    /// internal calls routed by batch entry points, and dynamic fields copied out of nested ABI
+    /// payloads.
+    pub const fn decoded_calldata_gas_enabled(self) -> bool {
+        matches!(self, Self::Everest)
+    }
+
     /// Returns whether dynamic storage tail cleanup is enabled.
     pub const fn dynamic_storage_tail_cleanup_enabled(self) -> bool {
-        matches!(self, Self::Cobalt)
+        matches!(self, Self::Cobalt | Self::Everest)
     }
 
     /// Returns whether ABI decode failures should omit the decoder message.
     pub const fn selector_only_abi_decode_errors_enabled(self) -> bool {
-        matches!(self, Self::Cobalt)
+        matches!(self, Self::Cobalt | Self::Everest)
     }
 }
 

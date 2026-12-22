@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -15,28 +15,33 @@ use async_trait::async_trait;
 use base_optimism_rpc::{L1BlockId, L1BlockRef, L2BlockRef, OutputAtBlock, SyncStatus};
 use base_proof_contracts::{
     AnchorRoot, AnchorSnapshot, AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient,
-    GameAtIndex, MockAggregateVerifierClient,
+    GameAtIndex, GameLookupKey, MockAggregateVerifierClient,
 };
 use base_proof_primitives::{ProofRequest, Proposal};
 use base_proof_rpc::{BaseHeader, L1Provider, L2Provider, RollupProvider, RpcError, RpcResult};
 use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
 use base_prover_service_protocol::{
-    DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-    ListProofsRequest, ListProofsResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE,
-    ProofRequestIdCollisionMessage, ProofRequestKind as ApiProofRequestKind,
-    ProofResult as ApiProofResult, ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse,
-    TeeKind, TeeProofResult,
+    DeleteProofRequest, DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest,
+    GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
+    PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofRequestIdCollisionMessage,
+    ProofRequestKind as ApiProofRequestKind, ProofResult as ApiProofResult, ProofStatus,
+    ProveBlockRangeRequest, ProveBlockRangeResponse, TeeKind, TeeProofResult,
 };
-use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+use jsonrpsee::{
+    core::client::Error as JsonRpcClientError,
+    types::{ErrorCode, ErrorObjectOwned},
+};
 #[cfg(feature = "metrics")]
 use metrics_util::{
     MetricKind,
     debugging::{DebugValue, DebuggingRecorder},
 };
+use tokio::sync::Notify;
 
 use crate::{
     error::ProposerError,
     output_proposer::{OutputProposer, ProposalOutcome},
+    proof_adapter::ProposerProofAdapter,
     proposal_intervals::IntervalResolver,
 };
 
@@ -142,6 +147,56 @@ impl RollupProvider for MockRollupClient {
     }
 }
 
+/// Rollup provider fake whose `sync_status` panics once armed.
+///
+/// Hand-rolled instead of `mockall::automock` because pipeline panic tests arm the panic
+/// concurrently while `ProvingPipeline` and `SimpleTxManager` hold an in-flight L1 transaction.
+#[derive(Debug)]
+pub struct PanicOnDemandRollup {
+    inner: MockRollupClient,
+    /// When `true`, the next `sync_status()` call panics with the configured message.
+    pub should_panic: AtomicBool,
+    panic_message: &'static str,
+}
+
+impl PanicOnDemandRollup {
+    /// Creates a fake that panics immediately on every `sync_status()` call.
+    pub fn always(panic_message: &'static str) -> Self {
+        Self {
+            inner: MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            should_panic: AtomicBool::new(true),
+            panic_message,
+        }
+    }
+
+    /// Creates a fake backed by `inner` that starts disarmed and panics once `should_panic` is set.
+    pub const fn toggleable(inner: MockRollupClient, panic_message: &'static str) -> Self {
+        Self { inner, should_panic: AtomicBool::new(false), panic_message }
+    }
+}
+
+#[async_trait]
+impl RollupProvider for PanicOnDemandRollup {
+    async fn sync_status(&self) -> RpcResult<SyncStatus> {
+        if self.should_panic.load(Ordering::SeqCst) {
+            panic!("{}", self.panic_message);
+        }
+        self.inner.sync_status().await
+    }
+
+    async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.output_at_block(block_number).await
+    }
+
+    async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.fresh_output_at_block(block_number).await
+    }
+}
+
 /// Mock anchor state registry contract client for tests.
 #[derive(Debug)]
 pub struct MockAnchorStateRegistry {
@@ -182,6 +237,8 @@ pub struct MockDisputeGameFactory {
     pub init_bond_should_fail: bool,
     /// Number of `games()` calls observed.
     pub games_calls: AtomicUsize,
+    /// Notified each time `games()` is called.
+    pub games_called: Notify,
 }
 
 impl MockDisputeGameFactory {
@@ -217,6 +274,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
         self.games_calls.fetch_add(1, Ordering::SeqCst);
+        self.games_called.notify_one();
         if self.games_should_fail {
             return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
         }
@@ -225,6 +283,144 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         }
         Ok(self
             .uuid_games
+            .get(&(game_type, root_claim, extra_data))
+            .copied()
+            .unwrap_or(Address::ZERO))
+    }
+}
+
+/// Mutable `AnchorStateRegistry` client for simulating anchor updates and L1 reorgs across ticks.
+///
+/// Hand-rolled rather than `mockall::automock` because tests mutate L1 state
+/// between recovery calls while `ProofRecovery` holds `Arc<dyn AnchorStateRegistryClient>`.
+#[derive(Debug)]
+pub struct StatefulAnchorStateRegistry {
+    /// Current anchor snapshot returned by `anchor_snapshot()`.
+    pub snapshot: Mutex<AnchorSnapshot>,
+}
+
+impl StatefulAnchorStateRegistry {
+    /// Creates a stateful anchor registry initialized with `snapshot`.
+    pub const fn new(snapshot: AnchorSnapshot) -> Self {
+        Self { snapshot: Mutex::new(snapshot) }
+    }
+
+    /// Replaces the current anchor snapshot.
+    pub fn set_snapshot(&self, snapshot: AnchorSnapshot) {
+        *self.snapshot.lock().unwrap() = snapshot;
+    }
+}
+
+#[async_trait]
+impl AnchorStateRegistryClient for StatefulAnchorStateRegistry {
+    async fn anchor_snapshot(&self) -> Result<AnchorSnapshot, ContractError> {
+        Ok(*self.snapshot.lock().unwrap())
+    }
+}
+
+/// Mutable `DisputeGameFactory` client for simulating game creations and L1 reorgs across ticks.
+///
+/// Hand-rolled rather than `mockall::automock` because tests mutate L1 state
+/// between concurrent pipeline ticks and share it across the factory and
+/// `OutputProposer` test doubles.
+#[derive(Debug, Default)]
+pub struct StatefulDisputeGameFactory {
+    /// Current `game_count()` value.
+    pub game_count: Mutex<u64>,
+    /// Current canonical games keyed by `(game_type, root_claim, extra_data)`.
+    pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// When true, all `games()` calls return a contract error.
+    pub games_should_fail: AtomicBool,
+    /// Number of `games()` calls observed.
+    pub games_calls: AtomicUsize,
+    /// When set to `Some(n)`, fails `games()` once `games_calls >= n`.
+    pub fail_games_after: Mutex<Option<usize>>,
+}
+
+impl StatefulDisputeGameFactory {
+    /// Inserts a game into the factory and increments `game_count`.
+    pub fn insert_game(&self, game_type: u32, key: &GameLookupKey, proxy: Address) {
+        self.uuid_games
+            .lock()
+            .unwrap()
+            .insert((game_type, key.root_claim, key.extra_data.clone()), proxy);
+        *self.game_count.lock().unwrap() += 1;
+    }
+
+    /// Simulates an L1 reorg by clearing all games and setting `game_count`.
+    pub fn reorg_clear(&self, new_game_count: u64) {
+        self.uuid_games.lock().unwrap().clear();
+        *self.game_count.lock().unwrap() = new_game_count;
+    }
+
+    /// Simulates an L1 reorg replacing `key` with `replacement` (or removing it when `None`)
+    /// and setting `game_count`.
+    pub fn reorg_replace(
+        &self,
+        game_type: u32,
+        key: &GameLookupKey,
+        replacement: Option<Address>,
+        new_game_count: u64,
+    ) {
+        let mut games = self.uuid_games.lock().unwrap();
+        let map_key = (game_type, key.root_claim, key.extra_data.clone());
+        match replacement {
+            Some(addr) => {
+                games.insert(map_key, addr);
+            }
+            None => {
+                games.remove(&map_key);
+            }
+        }
+        *self.game_count.lock().unwrap() = new_game_count;
+    }
+
+    /// Returns the number of `games()` calls made so far.
+    pub fn games_calls(&self) -> usize {
+        self.games_calls.load(Ordering::SeqCst)
+    }
+
+    /// Resets the observed `games()` call counter to zero.
+    pub fn reset_games_calls(&self) {
+        self.games_calls.store(0, Ordering::SeqCst);
+    }
+
+    /// Configures `games()` to fail once the observed call count reaches `call_limit`.
+    pub fn set_fail_games_after(&self, call_limit: Option<usize>) {
+        *self.fail_games_after.lock().unwrap() = call_limit;
+    }
+}
+
+#[async_trait]
+impl DisputeGameFactoryClient for StatefulDisputeGameFactory {
+    async fn game_count(&self) -> Result<u64, ContractError> {
+        Ok(*self.game_count.lock().unwrap())
+    }
+    async fn game_at_index(&self, _: u64) -> Result<GameAtIndex, ContractError> {
+        unimplemented!("unused in proposer tests")
+    }
+    async fn init_bonds(&self, _: u32) -> Result<U256, ContractError> {
+        Ok(U256::ZERO)
+    }
+    async fn game_impls(&self, _: u32) -> Result<Address, ContractError> {
+        Ok(TEST_IMPL_ADDRESS)
+    }
+    async fn games(
+        &self,
+        game_type: u32,
+        root_claim: B256,
+        extra_data: Bytes,
+    ) -> Result<Address, ContractError> {
+        let call_index = self.games_calls.fetch_add(1, Ordering::SeqCst);
+        let exceeded_limit =
+            self.fail_games_after.lock().unwrap().is_some_and(|limit| call_index >= limit);
+        if self.games_should_fail.load(Ordering::SeqCst) || exceeded_limit {
+            return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
+        }
+        Ok(self
+            .uuid_games
+            .lock()
+            .unwrap()
             .get(&(game_type, root_claim, extra_data))
             .copied()
             .unwrap_or(Address::ZERO))
@@ -387,12 +583,36 @@ pub struct MockProofRequester {
     pub failed_sessions: Mutex<HashMap<String, String>>,
     /// TEE signers passed to batch deletion.
     pub deleted_tee_signers: Mutex<Vec<Address>>,
+    /// Stale TEE proof deletion requests recorded by `delete_stale_tee_proofs`.
+    pub deleted_stale_tee_proofs: Mutex<Vec<DeleteStaleTeeProofsRequest>>,
+    /// `(claimed_l2_block_number, l1_head_number)` pairs recorded when new TEE requests are inserted.
+    pub dispatched_l1_heads: Mutex<Vec<(u64, u64)>>,
     /// Reject every `prove_block_range` call with an L1 head conflict.
     pub reject_l1_head_conflict: bool,
+    /// Reject `prove_block_range` with an L1 head conflict when an existing session has a different `l1_head`.
+    pub enforce_l1_head_conflict: bool,
     /// Return a mismatched session id from `prove_block_range`.
     pub return_wrong_session_id: bool,
     /// Reject every `delete_proof_request` call with a timeout.
     pub reject_delete: bool,
+    /// Reject `delete_stale_tee_proofs` with JSON-RPC `MethodNotFound` to simulate an older server.
+    pub reject_stale_delete_method_not_found: bool,
+}
+
+impl MockProofRequester {
+    /// Inserts a pre-existing TEE request without recording it in `dispatched_l1_heads`.
+    pub fn seed_tee_request(&self, block: u64, l1_head_number: u64, proposer: Address) {
+        let root = B256::repeat_byte(block as u8);
+        let req = ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
+            claimed_l2_output_root: root,
+            claimed_l2_block_number: block,
+            l1_head: B256::repeat_byte((l1_head_number & 0xff) as u8),
+            l1_head_number,
+            proposer,
+            ..test_proof_request()
+        });
+        self.requests.lock().unwrap().insert(req.proof.session_id.clone(), req);
+    }
 }
 
 #[async_trait]
@@ -412,7 +632,30 @@ impl ProofRequesterProvider for MockProofRequester {
             )));
         }
 
-        self.requests.lock().unwrap().insert(session_id.clone(), request);
+        let mut requests = self.requests.lock().unwrap();
+        if self.enforce_l1_head_conflict
+            && let Some(existing) = requests.get(&session_id)
+            && let (ApiProofRequestKind::Tee(stored), ApiProofRequestKind::Tee(incoming)) =
+                (&existing.proof.request, &request.proof.request)
+        {
+            if stored.proof.l1_head != incoming.proof.l1_head {
+                return Err(ProverServiceClientError::from(JsonRpcClientError::Call(
+                    ErrorObjectOwned::owned(
+                        ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                        ProofRequestIdCollisionMessage::for_field(&session_id, "l1_head"),
+                        None::<()>,
+                    ),
+                )));
+            }
+            return Ok(ProveBlockRangeResponse { session_id });
+        }
+        if let ApiProofRequestKind::Tee(incoming) = &request.proof.request {
+            self.dispatched_l1_heads
+                .lock()
+                .unwrap()
+                .push((incoming.proof.claimed_l2_block_number, incoming.proof.l1_head_number));
+        }
+        requests.insert(session_id.clone(), request);
         if self.return_wrong_session_id {
             return Ok(ProveBlockRangeResponse { session_id: "wrong-session".to_owned() });
         }
@@ -429,6 +672,7 @@ impl ProofRequesterProvider for MockProofRequester {
                 status: ProofStatus::Failed,
                 error_message: Some(message.clone()),
                 result: None,
+                generation: None,
             });
         }
 
@@ -484,6 +728,7 @@ impl ProofRequesterProvider for MockProofRequester {
                 tee_kind: TeeKind::AwsNitro,
                 tee_signer: Address::repeat_byte(0x11),
             })),
+            generation: None,
         })
     }
 
@@ -513,6 +758,38 @@ impl ProofRequesterProvider for MockProofRequester {
         Ok(deleted_count)
     }
 
+    async fn delete_stale_tee_proofs(
+        &self,
+        request: DeleteStaleTeeProofsRequest,
+    ) -> Result<u64, ProverServiceClientError> {
+        if self.reject_stale_delete_method_not_found {
+            return Err(ProverServiceClientError::from(JsonRpcClientError::Call(
+                ErrorObjectOwned::owned(
+                    ErrorCode::MethodNotFound.code(),
+                    "Method not found",
+                    None::<()>,
+                ),
+            )));
+        }
+        if self.reject_delete {
+            return Err(ProverServiceClientError::Timeout("simulated delete failure".into()));
+        }
+
+        self.deleted_stale_tee_proofs.lock().unwrap().push(request);
+        let mut requests = self.requests.lock().unwrap();
+        let before = requests.len();
+        requests.retain(|_, stored| {
+            let ApiProofRequestKind::Tee(tee) = &stored.proof.request else {
+                return true;
+            };
+            let matches = tee.proof.proposer == request.proposer
+                && tee.proof.claimed_l2_block_number >= request.min_l2_block_number
+                && tee.proof.l1_head_number <= request.max_l1_origin_number;
+            !matches
+        });
+        Ok((before - requests.len()) as u64)
+    }
+
     async fn list_proofs(
         &self,
         _request: ListProofsRequest,
@@ -526,6 +803,8 @@ impl ProofRequesterProvider for MockProofRequester {
 pub struct MockOutputProposer {
     /// Number of `propose_output()` calls.
     pub created: Mutex<u32>,
+    /// Init bond values passed to `propose_output()`.
+    pub init_bonds: Mutex<Vec<U256>>,
     /// Game addresses passed to `verify_proposal_proof()`.
     pub verified: Mutex<Vec<Address>>,
     /// Error returned by the next `propose_output` call.
@@ -548,8 +827,10 @@ impl OutputProposer for MockOutputProposer {
         _proposal: &Proposal,
         _parent_address: Address,
         _intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError> {
         *self.created.lock().unwrap() += 1;
+        self.init_bonds.lock().unwrap().push(init_bond);
         if let Some(error) = self.create_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -566,6 +847,60 @@ impl OutputProposer for MockOutputProposer {
             return Err(error);
         }
         Ok(ProposalOutcome::Submitted)
+    }
+}
+
+/// Output proposer fake that signals entry and waits on a release gate before completing.
+///
+/// Hand-rolled instead of `mockall::automock` because cancel-safety tests pause inside
+/// `propose_output` or `verify_proposal_proof` while cancelling the pipeline/collector
+/// concurrently and then release the gate to verify the in-flight send finishes cleanly
+/// without being dropped.
+#[derive(Debug, Default)]
+pub struct BlockingOutputProposer {
+    /// Notified once `propose_output()` or `verify_proposal_proof()` begins executing.
+    pub entered: Notify,
+    /// Released by the test to let the in-flight submission complete.
+    pub release: Notify,
+    /// Number of submission calls started.
+    pub started: AtomicUsize,
+    /// Number of submission calls that ran to completion.
+    pub completed: AtomicUsize,
+    /// Optional error returned when the in-flight submission completes.
+    pub result_error: Mutex<Option<ProposerError>>,
+}
+
+impl BlockingOutputProposer {
+    async fn wait_gate(&self) -> Result<ProposalOutcome, ProposerError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.result_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(ProposalOutcome::Submitted)
+    }
+}
+
+#[async_trait]
+impl OutputProposer for BlockingOutputProposer {
+    async fn propose_output(
+        &self,
+        _proposal: &Proposal,
+        _parent_address: Address,
+        _intermediate_roots: &[B256],
+        _init_bond: U256,
+    ) -> Result<ProposalOutcome, ProposerError> {
+        self.wait_gate().await
+    }
+
+    async fn verify_proposal_proof(
+        &self,
+        _game_address: Address,
+        _proposal: &Proposal,
+    ) -> Result<ProposalOutcome, ProposerError> {
+        self.wait_gate().await
     }
 }
 

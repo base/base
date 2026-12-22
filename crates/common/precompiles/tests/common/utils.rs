@@ -9,6 +9,10 @@ use base_common_precompiles::{
 use base_precompile_storage::HashMapStorageProvider;
 use k256::ecdsa::SigningKey;
 
+/// Exhaustive ABI matches in anonymous constants reference real tests through this signature.
+/// Adding a selector or removing a referenced test then fails at compile time.
+pub fn covered(_goldens: &[fn()]) {}
+
 // --- shared fixtures --------------------------------------------------------
 
 pub const CHAIN_ID: u64 = 8453;
@@ -209,42 +213,6 @@ macro_rules! token_golden_harness {
     };
 }
 
-/// Generates `gas_unprivileged_revert`, the unprivileged reject-path footprint helper, for suites
-/// that already expand [`token_golden_harness`] (it relies on that macro's `fresh`, `seed` and
-/// `op`).
-#[macro_export]
-macro_rules! unprivileged_revert_gas_harness {
-    ($storage:ident) => {
-        /// Unprivileged reject-path footprint: `(sload, sstore, keccak256)` after `calldata`
-        /// reverts.
-        ///
-        /// Locks that a zero-address `transfer` rejects before the transfer-policy-id SLOAD
-        /// (Cantina #13 / BOP-600). Privileged success-path `gas()` cannot catch that.
-        fn gas_unprivileged_revert(
-            setup: impl FnOnce(&mut $storage<'_>),
-            caller: ::alloy_primitives::Address,
-            policy: ::base_common_precompiles::FakePolicyAccounting,
-            calldata: Vec<u8>,
-        ) -> (u64, u64, u64) {
-            let mut s = fresh();
-            seed(&mut s, setup);
-            s.set_timestamp(::alloy_primitives::U256::ZERO);
-            s.reset_counters();
-            let err = op(&mut s, caller, policy, calldata)
-                .expect_err("reject-path gas golden must revert");
-            assert_eq!(
-                err,
-                ::base_precompile_storage::BasePrecompileError::revert(
-                    ::base_common_precompiles::IB20::InvalidReceiver {
-                        receiver: ::alloy_primitives::Address::ZERO
-                    }
-                )
-            );
-            (s.counter_sload(), s.counter_sstore(), s.counter_keccak256())
-        }
-    };
-}
-
 // --- permit signing ---------------------------------------------------------
 
 /// Recovers the anvil account-0 address from [`PRIVATE_KEY`].
@@ -334,4 +302,21 @@ pub fn bless_or_assert_gas(
         return;
     }
     assert_eq!(actual, expected, "storage-access footprint (sload, sstore, keccak256) drift");
+}
+
+/// Asserts the gas charged per case at `upgrade` matches its pins, or prints it under
+/// `BLESS_GOLDEN=1`.
+#[track_caller]
+pub fn bless_or_assert_gas_charged(
+    upgrade: BaseUpgrade,
+    actual: &[(&str, u64)],
+    expected: &[(&str, u64)],
+) {
+    if std::env::var("BLESS_GOLDEN").ok().as_deref() == Some("1") {
+        for (label, gas) in actual {
+            println!("GAS_CHARGED {upgrade:?} {label} = {gas}");
+        }
+        return;
+    }
+    assert_eq!(actual, expected, "charged gas drift at {upgrade:?}");
 }

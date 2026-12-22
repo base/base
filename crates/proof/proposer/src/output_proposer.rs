@@ -4,11 +4,9 @@
 //! Delegates all transaction lifecycle management (nonce, fees, signing, resubmission)
 //! to the shared [`TxManager`].
 
-use std::sync::Arc;
-
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, U256};
 use async_trait::async_trait;
-use base_proof_contracts::{DisputeGameFactoryClient, encode_create_calldata, encode_extra_data};
+use base_proof_contracts::{encode_create_calldata, encode_extra_data};
 use base_proof_primitives::{ProofEncoder, Proposal};
 use base_proof_submission::{AggregateProofSubmitter, ProofSubmissionError};
 use base_tx_manager::{TxCandidate, TxManager};
@@ -34,6 +32,7 @@ pub trait OutputProposer: Send + Sync {
         proposal: &Proposal,
         parent_address: Address,
         intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError>;
 
     /// Attaches a proof to an already-existing matching dispute game.
@@ -55,11 +54,13 @@ impl OutputProposer for DryRunProposer {
         proposal: &Proposal,
         parent_address: Address,
         intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError> {
         info!(
             l2_block_number = proposal.l2_block_number,
             parent_address = %parent_address,
             output_root = ?proposal.output_root,
+            init_bond = %init_bond,
             intermediate_roots_count = intermediate_roots.len(),
             "DRY RUN: would create dispute game (skipping submission)"
         );
@@ -89,9 +90,12 @@ impl OutputProposer for DryRunProposer {
 pub const GAME_CREATION_GAS_ESTIMATE_MARGIN_PERCENT: u64 = 20;
 
 /// Submits output proposals to L1 via the [`TxManager`].
+///
+/// Callers resolve the factory's current `initBonds` value during pre-send
+/// validation and pass it to [`OutputProposer::propose_output`] so every read-only
+/// contract call shares the same cancellation boundary.
 pub struct ProposalSubmitter<T> {
     tx_manager: T,
-    factory_client: Arc<dyn DisputeGameFactoryClient>,
     factory_address: Address,
     game_type: u32,
 }
@@ -107,13 +111,8 @@ impl<T> std::fmt::Debug for ProposalSubmitter<T> {
 
 impl<T> ProposalSubmitter<T> {
     /// Creates a new [`ProposalSubmitter`] backed by the given transaction manager.
-    pub const fn new(
-        tx_manager: T,
-        factory_client: Arc<dyn DisputeGameFactoryClient>,
-        factory_address: Address,
-        game_type: u32,
-    ) -> Self {
-        Self { tx_manager, factory_client, factory_address, game_type }
+    pub const fn new(tx_manager: T, factory_address: Address, game_type: u32) -> Self {
+        Self { tx_manager, factory_address, game_type }
     }
 }
 
@@ -124,6 +123,7 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
         proposal: &Proposal,
         parent_address: Address,
         intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError> {
         let l2_block_number = proposal.l2_block_number;
         let proof_data =
@@ -131,12 +131,6 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
         let extra_data = encode_extra_data(l2_block_number, parent_address, intermediate_roots);
         let calldata =
             encode_create_calldata(self.game_type, proposal.output_root, extra_data, proof_data);
-        let init_bond = self
-            .factory_client
-            .init_bonds(self.game_type)
-            .await
-            .map_err(|e| ProposerError::Contract(format!("initBonds lookup failed: {e}")))?;
-
         let candidate = TxCandidate {
             tx_data: calldata,
             to: Some(self.factory_address),
@@ -203,32 +197,33 @@ impl<T: TxManager + 'static> OutputProposer for ProposalSubmitter<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use alloy_primitives::{Address, U256};
     use base_tx_manager::{SendResponse, TxManagerError, test_utils::MockTxManager};
 
     use super::*;
-    use crate::test_utils::{MockDisputeGameFactory, test_proposal};
+    use crate::test_utils::test_proposal;
 
     fn test_submitter(response: SendResponse) -> ProposalSubmitter<MockTxManager> {
-        let factory = Arc::new(MockDisputeGameFactory::default());
-        *factory.init_bond.lock().unwrap() = U256::from(100_u64);
-        ProposalSubmitter::new(MockTxManager::new(response), factory, Address::repeat_byte(0x01), 1)
+        ProposalSubmitter::new(MockTxManager::new(response), Address::repeat_byte(0x01), 1)
     }
 
     #[tokio::test]
     async fn propose_output_reverted() {
         let submitter = test_submitter(Ok(MockTxManager::receipt_with_status(false, B256::ZERO)));
-        let err =
-            submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
+        let err = submitter
+            .propose_output(&test_proposal(200), Address::ZERO, &[], U256::from(100_u64))
+            .await
+            .unwrap_err();
         assert!(matches!(err, ProposerError::Submission(ProofSubmissionError::TxReverted(_))));
     }
 
     #[tokio::test]
     async fn propose_output_asks_for_a_gas_estimate_margin() {
         let submitter = test_submitter(Ok(MockTxManager::receipt_with_status(true, B256::ZERO)));
-        submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap();
+        submitter
+            .propose_output(&test_proposal(200), Address::ZERO, &[], U256::from(100_u64))
+            .await
+            .unwrap();
         let sent = submitter.tx_manager.recorded_calls();
         assert_eq!(sent[0].gas_estimate_margin_percent, 20);
     }
@@ -236,8 +231,10 @@ mod tests {
     #[tokio::test]
     async fn propose_output_tx_manager_error() {
         let submitter = test_submitter(Err(TxManagerError::NonceTooLow));
-        let err =
-            submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
+        let err = submitter
+            .propose_output(&test_proposal(200), Address::ZERO, &[], U256::from(100_u64))
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -250,9 +247,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn propose_output_reads_init_bond_dynamically() {
-        let factory = Arc::new(MockDisputeGameFactory::default());
-        *factory.init_bond.lock().unwrap() = U256::from(100_u64);
+    async fn propose_output_forwards_init_bond_as_tx_value() {
         let submitter = ProposalSubmitter::new(
             MockTxManager::with_responses(vec![
                 Ok(MockTxManager::receipt_with_status(
@@ -261,21 +256,18 @@ mod tests {
                 ));
                 2
             ]),
-            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
             Address::repeat_byte(0x01),
             1,
         );
 
         let first = submitter
-            .propose_output(&test_proposal(200), Address::ZERO, &[])
+            .propose_output(&test_proposal(200), Address::ZERO, &[], U256::from(100_u64))
             .await
             .expect("first proposal should succeed");
         assert_eq!(first, ProposalOutcome::Submitted);
 
-        *factory.init_bond.lock().unwrap() = U256::from(250_u64);
-
         let second = submitter
-            .propose_output(&test_proposal(300), Address::ZERO, &[])
+            .propose_output(&test_proposal(300), Address::ZERO, &[], U256::from(250_u64))
             .await
             .expect("second proposal should succeed");
         assert_eq!(second, ProposalOutcome::Submitted);
@@ -283,26 +275,5 @@ mod tests {
         let sent_values: Vec<_> =
             submitter.tx_manager.recorded_calls().iter().map(|c| c.value).collect();
         assert_eq!(sent_values, vec![U256::from(100_u64), U256::from(250_u64)]);
-    }
-
-    #[tokio::test]
-    async fn propose_output_maps_init_bond_lookup_error_without_sending_tx() {
-        let factory =
-            Arc::new(MockDisputeGameFactory { init_bond_should_fail: true, ..Default::default() });
-        let submitter = ProposalSubmitter::new(
-            MockTxManager::with_responses(vec![]),
-            factory,
-            Address::repeat_byte(0x01),
-            1,
-        );
-
-        let err =
-            submitter.propose_output(&test_proposal(200), Address::ZERO, &[]).await.unwrap_err();
-
-        assert!(
-            matches!(err, ProposerError::Contract(ref msg) if msg.contains("initBonds lookup failed")),
-            "expected Contract initBonds lookup error, got {err:?}",
-        );
-        assert!(submitter.tx_manager.recorded_calls().is_empty());
     }
 }

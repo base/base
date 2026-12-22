@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
     ops::{Bound, Range},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::BlockNumHash;
@@ -24,11 +24,14 @@ use reth_transaction_pool::{
     identifier::{SenderId, TransactionId},
     pool::{AddedTransactionState, QueuedReason},
 };
-use revm::{database::TransitionState, state::EvmState};
+use revm::{
+    database::{BundleState, TransitionState},
+    state::EvmState,
+};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityPoolFullReason,
-    ValidityPoolMetrics, ValidityPredicate,
+    BasePooledTx, BestTransactionPriority, BuildParks, UnifiedTipPriority, ValidityClock,
+    ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
     dormancy::{Dormancy, DormantSlot},
 };
@@ -41,6 +44,11 @@ pub(crate) type LaneId = (Address, U256);
 /// block, and a validation spanning more than this many is left with an unknown
 /// balance and rejected; the sender can resubmit.
 pub(crate) const RECENT_BALANCE_BATCHES: usize = 8;
+
+/// Validity transactions woken, or pulled from the validity store, between
+/// two reads of the build's validity clock. A loop over validity transactions
+/// overruns the clock by at most one batch of them.
+pub(crate) const WAKE_BATCH: usize = 64;
 
 /// Where a lane's cursor stands relative to canonical state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +81,9 @@ struct NonceLane<T: BasePooledTx> {
     /// Length of the consecutive pending run from `next_nonce`. Kept in step
     /// by every mutation, so pending and queued splits never walk the lane.
     pending_len: u64,
+    /// Whether the owner found a fee-blocked standard transaction at this
+    /// lane's anchor that a pending-base-fee drop can move.
+    fee_drop_recheck_eligible: bool,
     transactions: BTreeMap<u64, Arc<ValidPoolTransaction<T>>>,
 }
 
@@ -91,6 +102,7 @@ impl<T: BasePooledTx> NonceLane<T> {
             next_nonce: cursor.next_nonce,
             run_bid: cursor.run_bid,
             pending_len: 0,
+            fee_drop_recheck_eligible: false,
             transactions,
         };
         lane.extend_pending_run();
@@ -270,7 +282,7 @@ pub(crate) struct PruneMinedOutcome<T: BasePooledTx> {
 pub(crate) struct SidecarLimits {
     /// Count and byte caps across all sidecar transactions.
     pub capacity: SubPoolLimit,
-    /// Transactions one non-local sender may hold beyond its lane heads.
+    /// Per-sender transaction slot cap; one existing lane head may exceed it.
     pub max_account_slots: usize,
     /// Minimum `max_fee_per_gas` accepted, in wei.
     pub minimal_protocol_basefee: u64,
@@ -812,9 +824,20 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// The pending block's base fee, which ranks the candidates in
     /// `eviction_order`. See [`Self::set_base_fee`].
     base_fee: u64,
+    #[cfg(test)]
+    base_fee_candidate_visits: Arc<std::sync::atomic::AtomicUsize>,
     /// Lanes whose executable cursor sits past their canonical anchor, with
     /// that anchor. Kept in step with `lanes` so a build never scans them.
     ahead_of_state: HashMap<LaneId, u64>,
+    /// Protocol-nonce lanes ahead of state. Only these ahead lanes depend on
+    /// the protocol pending base fee, so a fee update iterates this index
+    /// instead of every ahead lane.
+    protocol_ahead_of_state: IndexSet<LaneId>,
+    /// Protocol-nonce lanes whose queued members sit behind a cursor at the
+    /// canonical anchor with no pending run and whose owner flagged a
+    /// fee-blocked standard transaction at that anchor. Kept in step with
+    /// `lanes` so a fee change never scans queued transactions.
+    fee_drop_recheck_lanes: IndexSet<LaneId>,
     /// Lanes another store also holds transactions in, flagged by the owner
     /// when the two meet. Cleared with the lane; a flag may outlive the other
     /// store's transactions, so readers verify before relying on it.
@@ -827,6 +850,9 @@ pub(crate) struct TwoDNoncePool<T: BasePooledTx> {
     /// Replay ids of the nonce-free transactions that are not dormant.
     ready_nonce_free: IndexSet<B256>,
     dormancy: Dormancy,
+    /// Reads the time for the wakes that start a build. Tests replace it to
+    /// script how long those wakes take.
+    now: fn() -> Instant,
 }
 
 impl<T: BasePooledTx> TwoDNoncePool<T> {
@@ -844,12 +870,23 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             lane_candidates: HashMap::default(),
             nonce_free_candidates: B256Map::default(),
             base_fee: 0,
+            #[cfg(test)]
+            base_fee_candidate_visits: Arc::default(),
             ahead_of_state: HashMap::default(),
+            protocol_ahead_of_state: IndexSet::default(),
+            fee_drop_recheck_lanes: IndexSet::default(),
             shared_lanes: HashSet::default(),
             ready_lanes: IndexSet::default(),
             ready_nonce_free: IndexSet::default(),
             dormancy: Dormancy::default(),
+            now: Instant::now,
         }
+    }
+
+    /// Replaces the time source of the wakes that start a build.
+    #[cfg(test)]
+    pub(crate) const fn set_now(&mut self, now: fn() -> Instant) {
+        self.now = now;
     }
 
     /// Applies admission and capacity limits. Call before inserting.
@@ -890,6 +927,11 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.len()
     }
 
+    /// Returns whether the pool holds no transactions.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
     /// Returns the configured per-sender transaction slot cap.
     pub(crate) const fn max_account_slots(&self) -> usize {
         self.limits.max_account_slots
@@ -899,10 +941,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// the protocol floor, or a transaction from a non-local sender that already
     /// fills its slots. Replacements never add a slot.
     ///
-    /// Reth exempts an account's next nonce from the slot cap. A sender can open
-    /// any number of lanes, each with its own head, so only the head of a lane
-    /// already holding queued transactions is exempt; a head on a fresh lane
-    /// counts against the cap.
+    /// Reth exempts an account's next nonce from the slot cap, which lets an
+    /// account hold one transaction past it. A sender can open any number of
+    /// lanes, each with its own head, so only the head of a lane already
+    /// holding queued transactions is exempt, a head on a fresh lane counts
+    /// against the cap, and the exemption admits one transaction past the cap
+    /// per sender rather than one per lane.
     fn ensure_admissible(
         &self,
         transaction: &ValidPoolTransaction<T>,
@@ -918,12 +962,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             ));
         }
         let sender = transaction.sender();
-        if !is_replacement
-            && !fills_existing_lane_head
-            && !self.limits.local_transactions.is_local(transaction.origin, &sender)
-            && self.usage.sender_count(&sender) >= self.limits.max_account_slots
-        {
-            return Err(PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)));
+        let local = &self.limits.local_transactions;
+        if !is_replacement && !local.is_local(transaction.origin, &sender) {
+            let limit = if fills_existing_lane_head {
+                self.limits.max_account_slots.saturating_add(1)
+            } else {
+                self.limits.max_account_slots
+            };
+            if self.usage.sender_count(&sender) >= limit {
+                return Err(PoolError::new(hash, PoolErrorKind::SpammerExceededCapacity(sender)));
+            }
         }
         Ok(())
     }
@@ -1420,16 +1468,32 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Sets the pending block's base fee and moves the candidates whose
-    /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none.
+    /// [`EvictionGroup`] it changes. Scans the candidates once, re-sorting none,
+    /// and returns without scanning when the fee is unchanged.
     pub(crate) fn set_base_fee(&mut self, base_fee: u64) {
+        if self.base_fee == base_fee {
+            return;
+        }
         let previous = std::mem::replace(&mut self.base_fee, base_fee);
         for key in self.lane_candidates.values().chain(self.nonce_free_candidates.values()) {
+            #[cfg(test)]
+            self.base_fee_candidate_visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (from, to) = (key.group(previous), key.group(base_fee));
             if from != to {
                 self.eviction_order.remove(key, from);
                 self.eviction_order.insert(key, to);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn base_fee_candidate_visits(&self) -> usize {
+        self.base_fee_candidate_visits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_base_fee_candidate_visits(&self) {
+        self.base_fee_candidate_visits.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Re-ranks the nonce-free transaction stored under `replay_id` after it
@@ -1463,6 +1527,8 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let dormant_root = self.dormancy.lane_root(&lane_id);
         let Some(lane) = self.lanes.get(&lane_id) else {
             self.ahead_of_state.remove(&lane_id);
+            self.protocol_ahead_of_state.swap_remove(&lane_id);
+            self.fee_drop_recheck_lanes.swap_remove(&lane_id);
             self.shared_lanes.remove(&lane_id);
             self.ready_lanes.swap_remove(&lane_id);
             if let Some(root) = dormant_root {
@@ -1482,8 +1548,24 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         if lane.next_nonce > lane.state_nonce {
             self.ahead_of_state.insert(lane_id, lane.state_nonce);
+            if self.protocol_nonce_lanes && lane_id.1.is_zero() {
+                self.protocol_ahead_of_state.insert(lane_id);
+            } else {
+                self.protocol_ahead_of_state.swap_remove(&lane_id);
+            }
         } else {
             self.ahead_of_state.remove(&lane_id);
+            self.protocol_ahead_of_state.swap_remove(&lane_id);
+        }
+        let fee_drop_recheck = self.protocol_nonce_lanes
+            && lane_id.1.is_zero()
+            && lane.fee_drop_recheck_eligible
+            && lane.pending_len == 0
+            && lane.next_nonce == lane.state_nonce;
+        if fee_drop_recheck {
+            self.fee_drop_recheck_lanes.insert(lane_id);
+        } else {
+            self.fee_drop_recheck_lanes.swap_remove(&lane_id);
         }
         if let Some((_, tail)) = lane.transactions.last_key_value()
             && let Some(bid) = lane.bid()
@@ -2135,6 +2217,52 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         &self.ahead_of_state
     }
 
+    /// Protocol-nonce lanes ahead of state. Their cursor follows the protocol
+    /// store's pending run, which a pending base-fee change can move.
+    pub(crate) fn protocol_lanes_ahead_of_state(&self) -> impl Iterator<Item = LaneId> + '_ {
+        self.protocol_ahead_of_state.iter().copied()
+    }
+
+    /// Protocol-nonce lanes whose queued members wait behind a cursor at the
+    /// canonical anchor with no pending run and whose owner flagged a
+    /// fee-blocked standard transaction at that anchor. A fee drop rechecks
+    /// these lanes instead of scanning queued transactions.
+    pub(crate) fn lanes_awaiting_base_fee_recheck(&self) -> impl Iterator<Item = LaneId> + '_ {
+        self.fee_drop_recheck_lanes.iter().copied()
+    }
+
+    /// Returns the lane's anchor nonce and current fee-drop flag when the lane
+    /// is queued-only: no pending transactions and its executable cursor at
+    /// the anchor. Lanes with a pending run or an ahead cursor cannot enter
+    /// the fee-drop index until their cursor moves back and sync refreshes it.
+    pub(crate) fn fee_drop_recheck_candidate(&self, lane_id: &LaneId) -> Option<(u64, bool)> {
+        let lane = self.lanes.get(lane_id)?;
+        (lane.pending_len == 0 && lane.next_nonce == lane.state_nonce)
+            .then_some((lane.state_nonce, lane.fee_drop_recheck_eligible))
+    }
+
+    /// Flags whether a fee-blocked standard transaction sits at `lane_id`'s
+    /// anchor. Only a lane that is also queued-only enters the fee-drop index.
+    pub(crate) fn set_fee_drop_recheck_eligible(&mut self, lane_id: &LaneId, eligible: bool) {
+        let recheck = {
+            let Some(lane) = self.lanes.get_mut(lane_id) else { return };
+            if lane.fee_drop_recheck_eligible == eligible {
+                return;
+            }
+            lane.fee_drop_recheck_eligible = eligible;
+            self.protocol_nonce_lanes
+                && lane_id.1.is_zero()
+                && eligible
+                && lane.pending_len == 0
+                && lane.next_nonce == lane.state_nonce
+        };
+        if recheck {
+            self.fee_drop_recheck_lanes.insert(*lane_id);
+        } else {
+            self.fee_drop_recheck_lanes.swap_remove(lane_id);
+        }
+    }
+
     /// Flags `lane_id` as one another store also holds transactions in. No-op
     /// for a lane this pool does not hold.
     pub(crate) fn mark_shared_lane(&mut self, lane_id: LaneId) {
@@ -2378,26 +2506,22 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// owns the dormancy index until it seals or is abandoned. `None` while
     /// another build owns it. The index is kept only when `parent` is the tip
     /// and `pre_selection`, the writes made before selection, is known; those
-    /// writes and the block's height then wake what they may satisfy.
-    /// Otherwise it is discarded.
+    /// writes and the block's height then wake what they may satisfy, until
+    /// `clock`'s build-start allowance has passed. What they leave dormant is
+    /// settled when the build seals. Otherwise the index is discarded.
     pub(crate) fn begin_build(
         &mut self,
         parent: B256,
         block_number: u64,
         pre_selection: Option<&TransitionState>,
+        clock: &ValidityClock,
     ) -> Option<u64> {
         if self.dormancy.owner.is_some() {
             return None;
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => {
-                let mut woken = self.dormancy.released_by(block_number);
-                woken.extend(self.dormancy.affected_by_transitions(transitions));
-                for hash in woken {
-                    self.wake(hash);
-                }
-            }
+            Some(transitions) => self.wake_at_build_start(block_number, transitions, clock),
             None => self.discard_dormancy(),
         }
         self.dormancy.builds += 1;
@@ -2406,30 +2530,89 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.owner
     }
 
+    /// Wakes the dormant transactions the height of build `block_number` or
+    /// its `pre_selection` writes may satisfy, a batch at a time, and charges
+    /// the time to `clock`.
+    ///
+    /// `clock`'s build-start allowance caps what the wakes are charged, not
+    /// how long they take. No batch starts once that much time has passed,
+    /// and no more than it is charged, so the wakes cannot spend the clock
+    /// before selection. The time they take beyond it, collecting what to
+    /// wake and finishing a batch, is not charged. With no allowance nothing
+    /// is woken or charged.
+    fn wake_at_build_start(
+        &mut self,
+        block_number: u64,
+        pre_selection: &TransitionState,
+        clock: &ValidityClock,
+    ) {
+        let allowance = clock.build_start_allowance();
+        if allowance.is_zero() || self.dormancy.is_empty() {
+            return;
+        }
+        let start = (self.now)();
+        let mut satisfied = self.dormancy.released_by(block_number);
+        satisfied.extend(self.dormancy.affected_by_transitions(pre_selection));
+        if satisfied.is_empty() {
+            return;
+        }
+        let mut elapsed = (self.now)().saturating_duration_since(start);
+        for batch in satisfied.chunks(WAKE_BATCH) {
+            if elapsed >= allowance {
+                break;
+            }
+            for hash in batch {
+                self.wake(*hash);
+            }
+            elapsed = (self.now)().saturating_duration_since(start);
+        }
+        clock.charge(elapsed.min(allowance));
+    }
+
     /// Ends build `build`, which sealed `block_hash`: the block becomes the
     /// tip, and each of `parked` that is still pooled with the predicate it
     /// failed, as a nonce-free transaction or the root of a lane anchored at
-    /// canonical state, becomes dormant. What the build carried is discarded
-    /// first when the index lost its tip mid-build. Ignored unless `build`
-    /// owns the index.
-    pub(crate) fn seal_build(&mut self, build: u64, block_hash: B256, parked: BuildParks) {
+    /// canonical state, becomes dormant. What the build carried is settled
+    /// first: every entry the block's net writes, `written`, or its height
+    /// may satisfy is woken, whether or not the build woke it at the time,
+    /// so each entry left failed its predicate on the new tip. The carried
+    /// entries are discarded instead when the index lost its tip mid-build.
+    /// Ignored unless `build` owns the index.
+    pub(crate) fn seal_build(
+        &mut self,
+        build: u64,
+        block_hash: B256,
+        written: &BundleState,
+        parked: BuildParks,
+    ) {
         if self.dormancy.owner != Some(build) {
             return;
         }
         self.dormancy.owner = None;
         if self.dormancy.tip.is_none() {
             self.discard_dormancy();
+        } else if !self.dormancy.is_empty() {
+            let start = Instant::now();
+            let dormant = self.dormancy.len();
+            let mut satisfied = self.dormancy.released_by(self.dormancy.height);
+            satisfied.extend(self.dormancy.affected_by_bundle(written));
+            for hash in satisfied {
+                self.wake(hash);
+            }
+            ValidityPoolMetrics::dormancy_settle_seconds().record(start.elapsed().as_secs_f64());
+            ValidityPoolMetrics::dormancy_settle_wakes()
+                .record((dormant - self.dormancy.len()) as f64);
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
             let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
             self.dormancy.park(hash, slot, predicate);
+            // Dormancy changes whether a lane is ready and none of its other
+            // indexes, so the lane is not re-indexed.
             match slot {
-                DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
-                DormantSlot::NonceFree(replay_id) => {
-                    self.ready_nonce_free.swap_remove(&replay_id);
-                }
-            }
+                DormantSlot::Lane(lane_id) => self.ready_lanes.swap_remove(&lane_id),
+                DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.swap_remove(&replay_id),
+            };
         }
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
     }
@@ -2496,17 +2679,29 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.dormancy.affected_by_state(state)
     }
 
-    /// Wakes `hashes`, which a commit of build `build` may satisfy, returning
-    /// those that were dormant. Wakes nothing unless `build` owns the index.
+    /// Wakes `hashes`, which a commit of build `build` may satisfy, a batch
+    /// at a time until `budget` has passed since `start`, returning those
+    /// that were dormant. The first batch always runs. The rest stay dormant
+    /// until a later wake or the build's seal. Wakes nothing unless `build`
+    /// owns the index.
     pub(crate) fn wake_for_commit(
         &mut self,
         build: u64,
         hashes: &[TxHash],
+        start: Instant,
+        budget: Duration,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if self.dormancy.owner != Some(build) {
             return Vec::new();
         }
-        hashes.iter().filter_map(|hash| self.wake(*hash)).collect()
+        let mut woken = Vec::new();
+        for batch in hashes.chunks(WAKE_BATCH) {
+            woken.extend(batch.iter().filter_map(|hash| self.wake(*hash)));
+            if start.elapsed() >= budget {
+                break;
+            }
+        }
+        woken
     }
 
     /// The rest of the pending run `root` heads in `lane_id`, or `None` when
@@ -2527,10 +2722,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.hashes.get(&hash).cloned()
     }
 
-    /// Puts what was dormant in `slot` back into snapshots.
+    /// Puts what was dormant in `slot`, which the index no longer holds, back
+    /// into snapshots. Dormancy changes whether a lane is ready and none of
+    /// its other indexes, so the lane is not re-indexed.
     fn make_ready(&mut self, slot: DormantSlot) {
         match slot {
-            DormantSlot::Lane(lane_id) => self.refresh_lane_indexes(lane_id),
+            DormantSlot::Lane(lane_id) => {
+                if self.lanes.get(&lane_id).is_some_and(|lane| lane.pending_len > 0) {
+                    self.ready_lanes.insert(lane_id);
+                }
+            }
             DormantSlot::NonceFree(replay_id) => {
                 if self.nonce_free.contains_key(&replay_id) {
                     self.ready_nonce_free.insert(replay_id);
@@ -3726,6 +3927,24 @@ mod tests {
     }
 
     #[test]
+    fn sender_slot_cap_admits_one_lane_head_past_the_cap() {
+        let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
+            .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
+        let signer = signer();
+        for nonce_key in 1..=2 {
+            let queued = signed_channel_tx(&signer, U256::from(nonce_key), 1, 1_000);
+            pool.insert_validated(valid_pool_transaction(queued), 0).unwrap();
+        }
+
+        let first_head = signed_channel_tx(&signer, U256::from(1), 0, 1_000);
+        pool.insert_validated(valid_pool_transaction(first_head), 0).unwrap();
+        let second_head = signed_channel_tx(&signer, U256::from(2), 0, 1_000);
+        let error = pool.insert_validated(valid_pool_transaction(second_head), 0).unwrap_err();
+        assert!(matches!(error.kind, PoolErrorKind::SpammerExceededCapacity(_)));
+        assert_eq!(pool.len(), 3);
+    }
+
+    #[test]
     fn slots_are_released_when_a_cursor_advance_discards_transactions() {
         let mut pool = TwoDNoncePool::new(PriceBumpConfig::default())
             .with_limits(SidecarLimits { max_account_slots: 2, ..SidecarLimits::unlimited() });
@@ -4829,6 +5048,58 @@ mod tests {
             pool.highest_consecutive_from(&lane, 2).map(|transaction| *transaction.hash()),
             Some(head_hash)
         );
+    }
+
+    #[test]
+    fn fee_drop_recheck_index_tracks_eligible_protocol_lanes() {
+        let signer = signer();
+        let protocol_lane = (signer.address(), U256::ZERO);
+        let channel_lane = (signer.address(), U256::from(1));
+        let mut pool = protocol_lane_pool();
+
+        let queued_protocol = valid_pool_transaction(signed_1559(&signer, 1, 1_000));
+        let queued_protocol_hash = *queued_protocol.hash();
+        pool.insert_validated(queued_protocol, 0).unwrap();
+        let queued_channel =
+            valid_pool_transaction(signed_channel_tx(&signer, U256::from(1), 1, 1_000));
+        pool.insert_validated(queued_channel, 0).unwrap();
+        pool.insert_validated(
+            valid_pool_transaction(signed_nonce_free_tx(&signer, 10_000, 0, 1_000)),
+            0,
+        )
+        .unwrap();
+        assert!(
+            pool.lanes_awaiting_base_fee_recheck().next().is_none(),
+            "a queued-only lane without a flagged standard predecessor is not indexed"
+        );
+        pool.set_fee_drop_recheck_eligible(&protocol_lane, true);
+        assert_eq!(pool.lanes_awaiting_base_fee_recheck().collect::<Vec<_>>(), vec![protocol_lane]);
+        assert!(!pool.lanes_awaiting_base_fee_recheck().any(|lane| lane == channel_lane));
+        pool.set_fee_drop_recheck_eligible(&protocol_lane, false);
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+        pool.set_fee_drop_recheck_eligible(&protocol_lane, true);
+
+        // Filling the gap makes the lane pending, so it leaves the index.
+        let head = valid_pool_transaction(signed_1559(&signer, 0, 1_000));
+        let head_hash = *head.hash();
+        pool.insert_validated(head, 0).unwrap();
+        assert!(pool.queued_transactions_iter().all(|tx| *tx.hash() != queued_protocol_hash));
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+
+        // Removing the pending head restores the queued-only lane and its entry.
+        pool.remove_transactions(&[head_hash]);
+        assert_eq!(pool.lanes_awaiting_base_fee_recheck().collect::<Vec<_>>(), vec![protocol_lane]);
+
+        // A cursor ahead of state is tracked by its own index instead.
+        let cursor = LaneCursor { state_nonce: 0, next_nonce: 1, run_bid: None };
+        pool.set_lane_cursor(protocol_lane, cursor);
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+        assert_eq!(*pool.lanes_ahead_of_state(), HashMap::from_iter([(protocol_lane, 0)]));
+
+        // An emptied lane leaves both indexes.
+        pool.remove_transactions(&[queued_protocol_hash]);
+        assert!(pool.lanes_awaiting_base_fee_recheck().next().is_none());
+        assert!(pool.lanes_ahead_of_state().is_empty());
     }
 
     #[test]

@@ -23,6 +23,13 @@ pub trait SafeHeadListener: Send + Sync + std::fmt::Debug {
 
     /// Truncates entries to reflect a safe head reset (reorg handling).
     async fn safe_head_reset(&self, reset_safe_head: L2BlockInfo) -> Result<(), SafeDBError>;
+
+    /// Returns the highest recorded `(L1, L2 safe head)` entry, or [`SafeDBError::NotFound`] if
+    /// empty (or [`SafeDBError::Disabled`] when safe head tracking is disabled).
+    async fn last_entry(&self) -> Result<SafeHeadResponse, SafeDBError>;
+
+    /// Deletes all recorded safe head entries.
+    async fn clear(&self) -> Result<(), SafeDBError>;
 }
 
 /// Read interface called by the RPC layer to query historical safe heads.

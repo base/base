@@ -10,6 +10,7 @@ use std::{
 use alloy_primitives::{Address, B256, utils::parse_ether};
 use alloy_rpc_types_engine::{ExecutionPayloadV1, PayloadStatusEnum};
 use alloy_transport::TransportErrorKind;
+use async_trait::async_trait;
 use base_common_consensus::BaseTxEnvelope;
 use base_common_genesis::{BaseUpgradeConfig, ChainGenesis, RollupConfig, UpgradeConfig};
 use base_common_rpc_types_engine::{
@@ -17,24 +18,30 @@ use base_common_rpc_types_engine::{
 };
 use base_consensus_derive::{BuilderError, PipelineErrorKind, test_utils::TestAttributesBuilder};
 use base_consensus_engine::{
-    BuildTaskError, EngineBuildError, InsertTaskError, SealTaskError, SynchronizeTaskError,
+    BuildTaskError, EngineBuildError, EngineState, InsertTaskError, SealTaskError,
+    SynchronizeTaskError,
 };
 use base_consensus_rpc::SequencerAdminAPIError;
 use base_protocol::{AttributesWithParent, BlockInfo, L2BlockInfo};
-use jsonrpsee::core::ClientError;
+use jsonrpsee::{core::ClientError, types::ErrorObject};
+use mockall::Sequence;
 use rstest::rstest;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    BuildOutcome, ConductorError, L1OriginSelectorError, NodeActor, NodeOperatingMode, ResetReason,
+    BuildOutcome, Conductor, ConductorError, EngineActorRequest, L1OriginSelectorError, NodeActor,
+    NodeOperatingMode, QueuedSequencerEngineClient, QueuedUnsafePayloadGossipClient, ResetReason,
     ScheduledTicker, SealState, SealStepError, SealStepOutcome, SequencerActor,
     SequencerActorError, SequencerAdminQuery, SequencerConfig, ShadowFunding,
-    UnsafePayloadGossipClientError, UnsealedPayloadHandle,
+    UnsealedPayloadHandle,
     actors::{
         MockConductor, MockOriginSelector, MockSequencerEngineClient,
         MockUnsafePayloadGossipClient,
         engine::EngineClientError,
-        sequencer::{PayloadSealer, tests::test_util::test_actor},
+        sequencer::{
+            PayloadSealer,
+            tests::test_util::{test_actor, test_actor_with_clients, test_actor_with_conductor},
+        },
     },
 };
 
@@ -179,14 +186,23 @@ async fn test_on_time_or_late_insert_starts_child_build_immediately(#[case] seco
         Ok(Default::default())
     });
     client.expect_get_sealed_payload().times(1).return_once(|_, _| Ok(dummy_envelope()));
-    client.expect_insert_unsafe_payload().times(1).return_once(move |_| Ok(inserted_head));
 
     let mut origin_selector = MockOriginSelector::new();
     origin_selector.expect_next_l1_origin().times(2).returning(|_| Ok(BlockInfo::default()));
 
     let mut gossip = MockUnsafePayloadGossipClient::new();
 
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+    let mut sequence = Sequence::new();
+    gossip
+        .expect_schedule_execution_payload_gossip()
+        .times(1)
+        .in_sequence(&mut sequence)
+        .return_once(|_| Ok(()));
+    client
+        .expect_insert_unsafe_payload()
+        .times(1)
+        .in_sequence(&mut sequence)
+        .return_once(move |_| Ok(inserted_head));
 
     let rollup_config = Arc::new(base_common_genesis::RollupConfig {
         block_time,
@@ -214,7 +230,7 @@ async fn test_on_time_or_late_insert_starts_child_build_immediately(#[case] seco
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let cancellation_token = actor.cancellation_token.clone();
     let actor_task = tokio::spawn(actor.start(()));
@@ -357,7 +373,7 @@ async fn test_early_insert_defers_child_build_until_parent_timestamp() {
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let cancellation_token = actor.cancellation_token.clone();
     let actor_task = tokio::spawn(actor.start(()));
@@ -445,7 +461,7 @@ async fn schedule_delay_only_paces_isolated_seal_and_child_build(#[case] mode: N
     actor.builder.origin_selector = origin_selector;
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
     // Tokio time is paused but SystemTime is not; leave slack for a busy test runner.
     actor.schedule_delay = SystemTime::now()
         .duration_since(
@@ -559,7 +575,7 @@ async fn test_stop_discards_queued_parent_and_restart_builds_immediately_on_fres
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let cancellation_token = actor.cancellation_token.clone();
     let actor_task = tokio::spawn(actor.start(()));
@@ -719,6 +735,45 @@ async fn test_conductor_managed_sequencer_rejects_start_on_mismatched_head() {
     actor_task.await.unwrap().unwrap();
 }
 
+#[rstest]
+#[case::retry(false)]
+#[case::cancel_during_wait(true)]
+#[tokio::test(start_paused = true)]
+async fn temporary_startup_reset_waits_one_block_before_retrying(#[case] cancel: bool) {
+    let mut actor = test_actor();
+    actor.rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    let token = actor.cancellation_token.clone();
+    let mut client = MockSequencerEngineClient::new();
+    client
+        .expect_reset_engine_forkchoice()
+        .with(mockall::predicate::eq(ResetReason::SequencerStartup))
+        .once()
+        .return_once(|_| Err(EngineClientError::TemporaryResetForkchoiceError("503".into())));
+    if !cancel {
+        client
+            .expect_reset_engine_forkchoice()
+            .with(mockall::predicate::eq(ResetReason::SequencerStartup))
+            .once()
+            .return_once(|_| Err(EngineClientError::ResetForkchoiceError("unsafe reset".into())));
+    }
+    actor.engine_client = Arc::new(client);
+    let start = tokio::time::Instant::now();
+    let task = tokio::spawn(actor.start(()));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!task.is_finished());
+    if cancel {
+        token.cancel();
+        task.await.unwrap().unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    } else {
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(SequencerActorError::EngineError(EngineClientError::ResetForkchoiceError(_)))
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+}
+
 /// Without a conductor, a sequencer started without `--sequencer.stopped` builds right away.
 #[tokio::test(start_paused = true)]
 async fn test_sequencer_without_conductor_boots_active() {
@@ -815,7 +870,7 @@ async fn test_child_build_start_error_rebuilds_on_unsafe_head_unless_critical(
     actor.builder.rollup_config = Arc::clone(&rollup_config);
     actor.engine_client = engine_client;
     actor.rollup_config = rollup_config;
-    actor.unsafe_payload_gossip_client = gossip;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
 
     let result = tokio::spawn(actor.start(())).await.unwrap();
 
@@ -879,7 +934,7 @@ async fn test_abandoned_seal_is_dropped_and_rebuilds_on_unsafe_head(#[case] acti
     let engine_client = Arc::new(client);
 
     let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
-    sealer.state = SealState::Gossiped;
+    sealer.state = SealState::Committed;
     actor.sealer = Some(sealer);
     actor.is_active = active;
     actor.pending_stop = (!active).then_some(stop_tx);
@@ -943,7 +998,7 @@ async fn test_seal_insert_invalid_forkchoice_resets_engine_before_stop_response(
 
     let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
     let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
-    sealer.state = SealState::Gossiped;
+    sealer.state = SealState::Committed;
     actor.sealer = Some(sealer);
     actor.is_active = false;
     actor.pending_stop = Some(stop_tx);
@@ -1053,7 +1108,7 @@ async fn test_conductor_committed_seal_insert_is_not_dropped(#[case] error: Inse
 
     let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
     let mut sealer = PayloadSealer::new(envelope_on(sealed_parent));
-    sealer.state = SealState::Gossiped;
+    sealer.state = SealState::Committed;
     actor.conductor = Some(MockConductor::new());
     actor.engine_client = Arc::new(client);
     actor.builder.rollup_config = Arc::clone(&rollup_config);
@@ -1343,6 +1398,58 @@ async fn test_orphaned_l1_origin_resets_once_without_starting_block_build() {
     assert!(matches!(actor.builder.build(None).await.unwrap(), crate::BuildOutcome::Deferred));
 }
 
+/// The selector keeps an orphaned origin as `current`, so a transiently failed orphan reset
+/// must be retried before the next build instead of building on that origin. Once the head's
+/// origin changes, such as after an admin takeover, the stale reset is dropped instead.
+#[rstest]
+#[case::same_head(false)]
+#[case::head_changed(true)]
+#[tokio::test]
+async fn deferred_orphan_reset_is_retried_before_building(#[case] head_changed: bool) {
+    let first = L2BlockInfo::default();
+    let mut second = first;
+    if head_changed {
+        second.l1_origin.hash = B256::with_last_byte(9);
+    }
+    let mut heads = [first, second].into_iter();
+    let mut client = MockSequencerEngineClient::new();
+    client.expect_get_unsafe_head().times(2).returning(move || Ok(heads.next().unwrap()));
+    let mut responses =
+        [Err(EngineClientError::TemporaryResetForkchoiceError("503".into())), Ok(())].into_iter();
+    client
+        .expect_reset_engine_forkchoice()
+        .with(mockall::predicate::eq(ResetReason::L1OriginOrphaned))
+        .times(if head_changed { 1 } else { 2 })
+        .returning(move |_| responses.next().unwrap());
+    client.expect_start_build_block().times(0);
+
+    let mut origin_selector = MockOriginSelector::new();
+    origin_selector.expect_next_l1_origin().times(1).return_once(|_| {
+        Err(L1OriginSelectorError::NextL1OriginOrphaned {
+            current: B256::with_last_byte(1),
+            next: B256::with_last_byte(2),
+        })
+    });
+    if head_changed {
+        origin_selector
+            .expect_next_l1_origin()
+            .times(1)
+            .return_once(|_| Err(L1OriginSelectorError::NotEnoughData(BlockInfo::default())));
+    }
+
+    let mut actor = test_actor();
+    actor.builder.origin_selector = origin_selector;
+    actor.builder.engine_client = Arc::new(client);
+
+    assert!(matches!(actor.builder.build(None).await.unwrap(), BuildOutcome::RetryL1OriginReset));
+    let outcome = actor.builder.build(None).await.unwrap();
+    if head_changed {
+        assert!(matches!(outcome, crate::BuildOutcome::AwaitingL1Origin), "{outcome:?}");
+    } else {
+        assert!(matches!(outcome, crate::BuildOutcome::Deferred), "{outcome:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_orphaned_l1_origin_propagates_engine_reset_failure() {
     let unsafe_head = L2BlockInfo::default();
@@ -1556,14 +1663,11 @@ async fn test_private_sealer_only_inserts() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(0);
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(0);
-
     let mut engine = MockSequencerEngineClient::new();
     engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(L2BlockInfo::default()));
 
     let mut sealer = PayloadSealer::new_private(envelope, "shadow");
-    let result = sealer.step(&Some(conductor), &gossip, &engine).await;
+    let result = sealer.step(&Some(conductor), &engine).await;
 
     assert_eq!(result.unwrap(), SealStepOutcome::Inserted(L2BlockInfo::default()));
     assert_eq!(sealer.state, SealState::Private);
@@ -1576,9 +1680,6 @@ async fn test_private_sealer_insert_failure_stays_private() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(0);
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(0);
-
     let mut engine = MockSequencerEngineClient::new();
     engine
         .expect_insert_unsafe_payload()
@@ -1586,7 +1687,7 @@ async fn test_private_sealer_insert_failure_stays_private() {
         .return_once(|_| Err(EngineClientError::RequestError("channel closed".to_string())));
 
     let mut sealer = PayloadSealer::new_private(envelope, "shadow");
-    let result = sealer.step(&Some(conductor), &gossip, &engine).await;
+    let result = sealer.step(&Some(conductor), &engine).await;
 
     assert!(matches!(result.unwrap_err(), SealStepError::Insert(_)));
     assert_eq!(sealer.state, SealState::Private);
@@ -1596,9 +1697,6 @@ async fn test_private_sealer_insert_failure_stays_private() {
 async fn test_sealer_full_pipeline_no_conductor() {
     let envelope = dummy_envelope();
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
-
     let mut engine = MockSequencerEngineClient::new();
     engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(L2BlockInfo::default()));
 
@@ -1607,15 +1705,11 @@ async fn test_sealer_full_pipeline_no_conductor() {
 
     assert_eq!(sealer.state, SealState::Sealed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
+    let result = sealer.step(&conductor, &engine).await;
+    assert_eq!(result.unwrap(), SealStepOutcome::Committed);
     assert_eq!(sealer.state, SealState::Committed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
-    assert_eq!(sealer.state, SealState::Gossiped);
-
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert_eq!(result.unwrap(), SealStepOutcome::Inserted(L2BlockInfo::default()));
 }
 
@@ -1626,24 +1720,17 @@ async fn test_sealer_full_pipeline_with_conductor() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(1).return_once(|_| Ok(()));
 
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
-
     let mut engine = MockSequencerEngineClient::new();
     engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(L2BlockInfo::default()));
 
     let conductor = Some(conductor);
     let mut sealer = PayloadSealer::new(envelope);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
+    let result = sealer.step(&conductor, &engine).await;
+    assert_eq!(result.unwrap(), SealStepOutcome::Committed);
     assert_eq!(sealer.state, SealState::Committed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert_eq!(result.unwrap(), SealStepOutcome::Pending);
-    assert_eq!(sealer.state, SealState::Gossiped);
-
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert_eq!(result.unwrap(), SealStepOutcome::Inserted(L2BlockInfo::default()));
 }
 
@@ -1654,46 +1741,20 @@ async fn test_sealer_conductor_failure_stays_sealed() {
     let mut conductor = MockConductor::new();
     conductor.expect_commit_unsafe_payload().times(1).return_once(|_| Err(conductor_rpc_error()));
 
-    let gossip = MockUnsafePayloadGossipClient::new();
     let engine = MockSequencerEngineClient::new();
 
     let conductor = Some(conductor);
     let mut sealer = PayloadSealer::new(envelope);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), SealStepError::Conductor(_)));
     assert_eq!(sealer.state, SealState::Sealed);
 }
 
 #[tokio::test]
-async fn test_sealer_gossip_failure_stays_committed() {
+async fn test_sealer_insert_failure_stays_committed() {
     let envelope = dummy_envelope();
-
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| {
-        Err(UnsafePayloadGossipClientError::RequestError("channel closed".to_string()))
-    });
-
-    let engine = MockSequencerEngineClient::new();
-    let conductor: Option<MockConductor> = None;
-    let mut sealer = PayloadSealer::new(envelope);
-
-    let _ = sealer.step(&conductor, &gossip, &engine).await.unwrap();
-    assert_eq!(sealer.state, SealState::Committed);
-
-    let result = sealer.step(&conductor, &gossip, &engine).await;
-    assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), SealStepError::Gossip(_)));
-    assert_eq!(sealer.state, SealState::Committed);
-}
-
-#[tokio::test]
-async fn test_sealer_insert_failure_stays_gossiped() {
-    let envelope = dummy_envelope();
-
-    let mut gossip = MockUnsafePayloadGossipClient::new();
-    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
 
     let mut engine = MockSequencerEngineClient::new();
     engine
@@ -1704,14 +1765,497 @@ async fn test_sealer_insert_failure_stays_gossiped() {
     let conductor: Option<MockConductor> = None;
     let mut sealer = PayloadSealer::new(envelope);
 
-    let _ = sealer.step(&conductor, &gossip, &engine).await.unwrap();
-    let _ = sealer.step(&conductor, &gossip, &engine).await.unwrap();
-    assert_eq!(sealer.state, SealState::Gossiped);
+    let _ = sealer.step(&conductor, &engine).await.unwrap();
+    assert_eq!(sealer.state, SealState::Committed);
 
-    let result = sealer.step(&conductor, &gossip, &engine).await;
+    let result = sealer.step(&conductor, &engine).await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), SealStepError::Insert(_)));
-    assert_eq!(sealer.state, SealState::Gossiped);
+    assert_eq!(sealer.state, SealState::Committed);
+}
+
+#[rstest]
+#[case::drain_after_insert(false, false)]
+#[case::drain_while_inserting(true, false)]
+#[case::shutdown(false, true)]
+#[tokio::test(start_paused = true)]
+async fn test_full_gossip_queue_does_not_block_insert_or_stop(
+    #[case] drain_before_ack: bool,
+    #[case] shut_down: bool,
+) {
+    let (gossip_tx, mut gossip_rx) = mpsc::channel(1);
+    let mut previous = dummy_envelope();
+    let BaseExecutionPayload::V1(payload) = &mut previous.execution_payload else {
+        unreachable!("fixture is V1");
+    };
+    payload.block_number = 0;
+    gossip_tx.try_send(previous).unwrap();
+
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    let (stop_tx, stop_rx) = oneshot::channel();
+    admin_tx.try_send(SequencerAdminQuery::StopSequencer(stop_tx)).unwrap();
+    let (engine_tx, mut engine_rx) = mpsc::channel(1);
+    let (head_tx, head_rx) = watch::channel(head_at(0));
+    let (_state_tx, state_rx) = watch::channel(EngineState::default());
+    let engine = QueuedSequencerEngineClient::new(engine_tx, head_rx, state_rx);
+
+    let mut actor = test_actor_with_clients(
+        engine,
+        QueuedUnsafePayloadGossipClient::new(gossip_tx),
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.admin_api_rx = admin_rx;
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+
+    let Some(EngineActorRequest::ResetRequest(reset)) = engine_rx.recv().await else {
+        panic!("expected initial reset request");
+    };
+    reset.result_tx.send(Ok(())).await.unwrap();
+    let Some(EngineActorRequest::ProcessLocalUnsafeL2BlockRequest(insert)) =
+        tokio::time::timeout(Duration::from_secs(1), engine_rx.recv()).await.unwrap()
+    else {
+        panic!("expected local insertion before draining the gossip queue");
+    };
+    assert_eq!(insert.envelope.execution_payload.block_number(), 1);
+    let (active_tx, active_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::SequencerActive(active_tx)).await.unwrap();
+    assert!(!active_rx.await.unwrap().unwrap());
+    let (conductor_tx, conductor_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::ConductorEnabled(conductor_tx)).await.unwrap();
+    assert!(!conductor_rx.await.unwrap().unwrap());
+    let (recovery_tx, recovery_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::RecoveryMode(recovery_tx)).await.unwrap();
+    assert!(!recovery_rx.await.unwrap().unwrap());
+    let drain = async |gossip_rx: &mut mpsc::Receiver<BaseExecutionPayloadEnvelope>| {
+        assert_eq!(gossip_rx.recv().await.unwrap().execution_payload.block_number(), 0);
+        let handed_off =
+            tokio::time::timeout(Duration::from_secs(1), gossip_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(handed_off.execution_payload.block_number(), 1);
+    };
+    if drain_before_ack {
+        drain(&mut gossip_rx).await;
+    }
+
+    let inserted_head = head_at_with_hash(1, B256::with_last_byte(1));
+    head_tx.send(inserted_head).unwrap();
+    insert.result_tx.unwrap().send(Ok(inserted_head)).await.expect("original insert still pending");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), stop_rx).await.unwrap().unwrap().unwrap(),
+        inserted_head.hash()
+    );
+    assert!(matches!(engine_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+    if !shut_down && !drain_before_ack {
+        drain(&mut gossip_rx).await;
+    }
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
+    if shut_down {
+        assert_eq!(gossip_rx.recv().await.unwrap().execution_payload.block_number(), 0);
+    }
+    assert!(gossip_rx.recv().await.is_none(), "unexpected send after shutdown");
+}
+
+/// A seal the engine can never insert is abandoned. Its handoff, still waiting behind a full
+/// gossip queue, is dropped with it instead of being published once the queue has room.
+#[tokio::test(start_paused = true)]
+async fn test_uninsertable_seal_drops_undelivered_gossip_handoff() {
+    let sealed_parent = head_at_with_hash(10, B256::with_last_byte(10));
+    let reorged_head = head_at_with_hash(8, B256::with_last_byte(8));
+
+    let (gossip_tx, mut gossip_rx) = mpsc::channel(1);
+    let mut previous = dummy_envelope();
+    let BaseExecutionPayload::V1(payload) = &mut previous.execution_payload else {
+        unreachable!("fixture is V1");
+    };
+    payload.block_number = 0;
+    gossip_tx.try_send(previous).unwrap();
+
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    engine.expect_insert_unsafe_payload().times(1).return_once(|_| {
+        Err(EngineClientError::InsertError(InsertTaskError::ForkchoiceUpdateDidNotApply))
+    });
+    engine.expect_get_unsafe_head().times(2).returning(move || Ok(reorged_head));
+
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let mut actor = test_actor_with_clients(
+        engine,
+        QueuedUnsafePayloadGossipClient::new(gossip_tx),
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.admin_api_rx = admin_rx;
+    // Without a conductor the first step commits and queues the handoff behind the full queue.
+    actor.sealer = Some(PayloadSealer::new(envelope_on(sealed_parent)));
+    actor.is_active = false;
+    actor.pending_stop = Some(stop_tx);
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+
+    // The stop resolves on the unsafe head once the rejected seal is abandoned.
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), stop_rx).await.unwrap().unwrap().unwrap(),
+        reorged_head.block_info.hash
+    );
+
+    // The actor polls a pending handoff before admin queries, so the answered query proves it
+    // ran with room in the queue and still published nothing.
+    assert_eq!(gossip_rx.recv().await.unwrap().execution_payload.block_number(), 0);
+    let (active_tx, active_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::SequencerActive(active_tx)).await.unwrap();
+    assert!(!active_rx.await.unwrap().unwrap());
+    assert!(matches!(gossip_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
+    assert!(gossip_rx.recv().await.is_none(), "rejected payload was published");
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_closed_gossip_queue_reports_failure_after_insert() {
+    let (gossip_tx, gossip_rx) = mpsc::channel(1);
+    drop(gossip_rx);
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    engine.expect_insert_unsafe_payload().times(1).return_once(|_| Ok(head_at(1)));
+
+    let mut actor = test_actor_with_clients(
+        engine,
+        QueuedUnsafePayloadGossipClient::new(gossip_tx),
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+
+    let result = tokio::time::timeout(Duration::from_secs(1), actor.start(())).await.unwrap();
+    assert!(matches!(result, Err(SequencerActorError::PayloadGossip(_))));
+}
+
+const SEAL_RETRY_WINDOW: Duration = Duration::from_secs(1);
+const MAX_SEAL_ATTEMPTS_PER_WINDOW: usize = 25;
+const SPINNING_SEAL_ATTEMPTS: usize = 1_000;
+
+#[derive(Debug, Clone, Copy)]
+enum FailingSealStep {
+    Commit(fn() -> ConductorError),
+    Insert,
+}
+
+fn failing_seal_actor(step: FailingSealStep, attempts: Arc<AtomicUsize>) -> TestSequencerActor {
+    let mut actor = test_actor();
+    let cancellation_token = actor.cancellation_token.clone();
+    let record_attempt = move || {
+        if attempts.fetch_add(1, Ordering::Relaxed) >= SPINNING_SEAL_ATTEMPTS {
+            cancellation_token.cancel();
+        }
+    };
+
+    let mut engine = MockSequencerEngineClient::new();
+    // Starting through the admin API during boot replaces the initial reset.
+    engine.expect_reset_engine_forkchoice().times(..=1).returning(|_| Ok(()));
+    engine.expect_prepare_sequencer_start().returning(|_| Ok(()));
+    engine.expect_get_unsafe_head().returning(|| Ok(head_at_with_hash(1, B256::with_last_byte(1))));
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    match step {
+        FailingSealStep::Commit(error) => {
+            let mut conductor = MockConductor::new();
+            conductor.expect_commit_unsafe_payload().returning(move |_| {
+                record_attempt();
+                Err(error())
+            });
+            actor.conductor = Some(conductor);
+        }
+        FailingSealStep::Insert => {
+            gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+            engine.expect_insert_unsafe_payload().returning(move |_| {
+                record_attempt();
+                Err(EngineClientError::RequestError("channel closed".to_string()))
+            });
+        }
+    }
+
+    let engine = Arc::new(engine);
+    let rollup_config = Arc::new(RollupConfig { block_time: 2, ..Default::default() });
+    actor.builder.engine_client = Arc::clone(&engine);
+    actor.builder.rollup_config = Arc::clone(&rollup_config);
+    actor.engine_client = engine;
+    actor.rollup_config = rollup_config;
+    actor.unsafe_payload_gossip_client = Arc::new(gossip);
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    actor
+}
+
+#[rstest]
+#[case::commit(FailingSealStep::Commit(conductor_rpc_error))]
+#[case::insert(FailingSealStep::Insert)]
+#[tokio::test(start_paused = true)]
+async fn test_failed_seal_step_retries_are_paced(#[case] step: FailingSealStep) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let actor = failing_seal_actor(step, Arc::clone(&attempts));
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+
+    let attempts = attempts.load(Ordering::Relaxed);
+    assert!(attempts > 1, "failed seal step was not retried");
+    assert!(attempts <= MAX_SEAL_ATTEMPTS_PER_WINDOW, "{attempts} seal attempts in the window");
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+#[rstest]
+#[case::not_leader(FailingSealStep::Commit(|| ConductorError::NotLeader), true)]
+#[case::rpc_rejected(
+    FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::Call(ErrorObject::owned(
+        -32000,
+        "node is not the leader",
+        None::<()>,
+    )))),
+    true
+)]
+#[case::binary_rejected(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        body: String::new(),
+    }),
+    true
+)]
+#[case::rpc_leadership_lost(
+    FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::Call(ErrorObject::owned(
+        -32000,
+        "leadership lost while committing log",
+        None::<()>,
+    )))),
+    false
+)]
+#[case::binary_not_leader(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        body: "node is not the leader".to_string(),
+    }),
+    true
+)]
+#[case::binary_unavailable(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        body: String::new(),
+    }),
+    false
+)]
+#[case::binary_rate_limited(
+    FailingSealStep::Commit(|| ConductorError::BinaryRejected {
+        status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+        body: String::new(),
+    }),
+    false
+)]
+#[case::commit_timed_out(FailingSealStep::Commit(|| ConductorError::Rpc(ClientError::RequestTimeout)), false)]
+#[case::committed_not_inserted(FailingSealStep::Insert, false)]
+#[tokio::test(start_paused = true)]
+async fn test_stop_drops_only_uncommitted_failing_seal(
+    #[case] step: FailingSealStep,
+    #[case] dropped: bool,
+) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (admin_api_tx, admin_api_rx) = mpsc::channel(4);
+    let mut actor = failing_seal_actor(step, Arc::clone(&attempts));
+    actor.admin_api_rx = admin_api_rx;
+    let cancellation_token = actor.cancellation_token.clone();
+    let actor_task = tokio::spawn(actor.start(()));
+
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_api_tx.send(SequencerAdminQuery::StopSequencer(stop_tx)).await.unwrap();
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    let attempts_after_stop = attempts.load(Ordering::Relaxed);
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    let later_attempts = attempts.load(Ordering::Relaxed);
+
+    if dropped {
+        assert_eq!(stop_rx.try_recv().unwrap().unwrap(), B256::with_last_byte(1));
+        assert_eq!(later_attempts, attempts_after_stop, "dropped seal was retried");
+    } else {
+        assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(later_attempts > attempts_after_stop, "committed seal was not retried");
+    }
+    cancellation_token.cancel();
+    actor_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_stop_during_commit_backoff_waits_for_fresh_refusal() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mut actor = failing_seal_actor(
+        FailingSealStep::Commit(|| ConductorError::NotLeader),
+        Arc::clone(&attempts),
+    );
+    // A conductor-backed sequencer boots stopped, so start it through the admin API first.
+    actor.conductor.as_mut().unwrap().expect_leader().times(1).return_once(|| Ok(true));
+    let (admin_tx, admin_rx) = mpsc::channel(2);
+    actor.admin_api_rx = admin_rx;
+    let (start_tx, start_rx) = oneshot::channel();
+    admin_tx
+        .try_send(SequencerAdminQuery::StartSequencer(B256::with_last_byte(1), start_tx))
+        .unwrap();
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+    start_rx.await.unwrap().unwrap();
+
+    // The first refusal has happened while active, but its retry deadline has not elapsed.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::StopSequencer(stop_tx)).await.unwrap();
+    let (active_tx, active_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::SequencerActive(active_tx)).await.unwrap();
+    assert!(!active_rx.await.unwrap().unwrap());
+    assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+    assert_eq!(
+        tokio::time::timeout(SEAL_RETRY_WINDOW, stop_rx).await.unwrap().unwrap().unwrap(),
+        B256::with_last_byte(1)
+    );
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// A commit future that can be dropped while pending. `MockConductor` only scripts ready results.
+#[derive(Debug)]
+struct PendingCommitConductor(Option<mpsc::Sender<oneshot::Sender<()>>>);
+
+#[async_trait]
+impl Conductor for PendingCommitConductor {
+    async fn leader(&self) -> Result<bool, ConductorError> {
+        unreachable!()
+    }
+
+    async fn active(&self) -> Result<bool, ConductorError> {
+        unreachable!()
+    }
+
+    async fn commit_unsafe_payload(
+        &self,
+        _: &BaseExecutionPayloadEnvelope,
+    ) -> Result<(), ConductorError> {
+        let Some(started) = &self.0 else {
+            return std::future::pending().await;
+        };
+        let (ack_tx, ack_rx) = oneshot::channel();
+        started.send(ack_tx).await.expect("test is waiting for a commit");
+        ack_rx.await.expect("original commit should be acknowledged");
+        Ok(())
+    }
+
+    async fn override_leader(&self) -> Result<(), ConductorError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_status_read_preserves_commit_ack_for_pending_stop() {
+    let inserted_head = head_at_with_hash(1, B256::with_last_byte(1));
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    engine.expect_insert_unsafe_payload().times(1).return_once(move |_| Ok(inserted_head));
+    engine.expect_get_unsafe_head().times(1).return_once(move || Ok(inserted_head));
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+    let (commit_tx, mut commit_rx) = mpsc::channel(1);
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_tx.try_send(SequencerAdminQuery::StopSequencer(stop_tx)).unwrap();
+    let mut actor = test_actor_with_conductor(
+        engine,
+        gossip,
+        RollupConfig { block_time: 2, ..Default::default() },
+        Some(PendingCommitConductor(Some(commit_tx))),
+    );
+    actor.admin_api_rx = admin_rx;
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+    let ack = tokio::time::timeout(SEAL_RETRY_WINDOW, commit_rx.recv()).await.unwrap().unwrap();
+    let (enabled_tx, enabled_rx) = oneshot::channel();
+    admin_tx.send(SequencerAdminQuery::ConductorEnabled(enabled_tx)).await.unwrap();
+    assert!(enabled_rx.await.unwrap().unwrap());
+    assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    ack.send(()).expect("status read must leave the original commit pending");
+    assert_eq!(
+        tokio::time::timeout(SEAL_RETRY_WINDOW, stop_rx).await.unwrap().unwrap().unwrap(),
+        inserted_head.hash()
+    );
+    assert!(matches!(commit_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[rstest]
+#[case::timeout(false)]
+#[case::interrupted(true)]
+#[tokio::test(start_paused = true)]
+async fn test_stop_waits_for_commit_ack_after_an_uncertain_attempt(#[case] interrupted: bool) {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let inserted_head = head_at_with_hash(1, B256::with_last_byte(2));
+    let mut engine = MockSequencerEngineClient::new();
+    engine.expect_reset_engine_forkchoice().times(1).return_once(|_| Ok(()));
+    let resolved = Arc::new(AtomicBool::new(false));
+    let inserted = Arc::clone(&resolved);
+    engine.expect_insert_unsafe_payload().times(1).return_once(move |_| {
+        inserted.store(true, Ordering::Relaxed);
+        Ok(inserted_head)
+    });
+    let head_resolved = Arc::clone(&resolved);
+    engine.expect_get_unsafe_head().returning(move || {
+        Ok(if head_resolved.load(Ordering::Relaxed) { inserted_head } else { head_at(0) })
+    });
+    let mut gossip = MockUnsafePayloadGossipClient::new();
+    gossip.expect_schedule_execution_payload_gossip().times(1).return_once(|_| Ok(()));
+    let mut actor = test_actor_with_clients(
+        engine,
+        gossip,
+        RollupConfig { block_time: 2, ..Default::default() },
+    );
+    actor.sealer = Some(PayloadSealer::new(dummy_envelope()));
+    if interrupted {
+        let conductor = Some(PendingCommitConductor(None));
+        let step = actor.sealer.as_mut().unwrap().step(&conductor, actor.engine_client.as_ref());
+        tokio::pin!(step);
+        assert!(futures::poll!(step).is_pending());
+    }
+    let (allow_commit_tx, allow_commit_rx) = watch::channel(false);
+    let mut conductor = MockConductor::new();
+    let conductor_attempts = Arc::clone(&attempts);
+    conductor.expect_commit_unsafe_payload().returning(move |_| {
+        match conductor_attempts.fetch_add(1, Ordering::Relaxed) {
+            0 if !interrupted => Err(ConductorError::Rpc(ClientError::RequestTimeout)),
+            _ if *allow_commit_rx.borrow() => Ok(()),
+            _ => Err(ConductorError::NotLeader),
+        }
+    });
+    actor.conductor = Some(conductor);
+    let (admin_tx, admin_rx) = mpsc::channel(1);
+    actor.admin_api_rx = admin_rx;
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    admin_tx.try_send(SequencerAdminQuery::StopSequencer(stop_tx)).unwrap();
+    let cancellation = actor.cancellation_token.clone();
+    let task = tokio::spawn(actor.start(()));
+
+    tokio::time::sleep(SEAL_RETRY_WINDOW).await;
+    assert!(attempts.load(Ordering::Relaxed) >= if interrupted { 1 } else { 2 });
+    assert!(matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+
+    allow_commit_tx.send(true).unwrap();
+    assert_eq!(
+        tokio::time::timeout(SEAL_RETRY_WINDOW, stop_rx).await.unwrap().unwrap().unwrap(),
+        inserted_head.hash()
+    );
+    cancellation.cancel();
+    task.await.unwrap().unwrap();
 }
 
 /// A [`SequencerActor`] instantiated over the test mocks.

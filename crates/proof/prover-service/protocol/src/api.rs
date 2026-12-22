@@ -4,11 +4,11 @@ use jsonrpsee::proc_macros::rpc;
 
 use crate::{
     AbandonProofRequest, AbandonProofResponse, CancelProofRequest, DeleteProofRequest,
-    DeleteProofsByTeeSignerRequest, GetNextProofRequest, GetNextProofResponse, GetProofRequest,
-    GetProofResponse, GetProofSessionRequest, GetProofSessionResponse, HeartbeatRequest,
-    HeartbeatResponse, ListProofsRequest, ListProofsResponse, ProveBlockRangeRequest,
-    ProveBlockRangeResponse, RecordProofSessionRequest, RecordProofSessionResponse,
-    WorkerSubmitProofRequest, WorkerSubmitProofResponse,
+    DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest, GetNextProofRequest,
+    GetNextProofResponse, GetProofRequest, GetProofResponse, GetProofSessionRequest,
+    GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse, ListProofsRequest,
+    ListProofsResponse, ProveBlockRangeRequest, ProveBlockRangeResponse, RecordProofSessionRequest,
+    RecordProofSessionResponse, WorkerSubmitProofRequest, WorkerSubmitProofResponse,
 };
 
 #[cfg_attr(
@@ -61,6 +61,13 @@ pub trait ProverRequesterApi {
     async fn delete_proofs_by_tee_signer(
         &self,
         request: DeleteProofsByTeeSignerRequest,
+    ) -> jsonrpsee::core::RpcResult<u64>;
+
+    /// Delete completed, unclaimed queued, and expired-lock TEE proof requests whose L1 origin is stale.
+    #[method(name = "deleteStaleTeeProofs")]
+    async fn delete_stale_tee_proofs(
+        &self,
+        request: DeleteStaleTeeProofsRequest,
     ) -> jsonrpsee::core::RpcResult<u64>;
 
     /// List submitted proof requests.

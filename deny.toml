@@ -184,12 +184,16 @@ skip = [
     # wasm-streams version mismatch from transitive deps
     "wasm-streams",
 
-    # libp2p dependency chain version mismatch
-    "hickory-proto",
-    "hickory-resolver",
-    "unsigned-varint",
+    # libp2p 0.57 dependency chain version mismatch
+    "curve25519-dalek",
+    "ed25519",
+    "ed25519-dalek",
+    "fiat-crypto",
+    "hkdf",
     "if-addrs",
-    "yamux",
+    "multiaddr",
+    "pkcs8",
+    "send_wrapper",
 
     # spin version mismatch: base-protocol uses 0.9.x, buddy_system_allocator uses 0.10.x
     "spin",

@@ -1,12 +1,13 @@
 //! In-process prover-service JSON-RPC server backed by a Postgres testcontainer.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, num::NonZeroU32, time::Duration};
 
 use base_prover_service::{ProverServiceServer, ServerConfig, WorkerApiConfig, WorkerQueueConfig};
 use base_prover_service_db::{DatabaseConfig, ProofRequestRepo};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
 use eyre::{Result, WrapErr};
 use jsonrpsee::server::{Server, ServerHandle};
+use sqlx::postgres::PgSslMode;
 use testcontainers::{ContainerAsync, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
 use tracing::info;
@@ -17,6 +18,8 @@ const MAX_PROOF_RETRIES: i32 = 3;
 /// Dry-run SP1 execute can outlive the production 300s default lock.
 const DEFAULT_LOCK_DURATION_SECONDS: u32 = 1800;
 const MAX_LOCK_DURATION_SECONDS: u32 = 3600;
+const TEST_DB_MAX_CONNECTIONS: NonZeroU32 = NonZeroU32::new(5).unwrap();
+const TEST_DB_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// In-process prover-service requester and worker JSON-RPC on one listen address.
 pub struct InProcessProverService {
@@ -43,16 +46,18 @@ impl InProcessProverService {
             .get_host_port_ipv4(5432)
             .await
             .wrap_err("failed to map prover-service Postgres port")?;
-        let database_url =
-            format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable");
-
         let db_config = DatabaseConfig {
-            url: database_url,
-            max_connections: 5,
-            connection_timeout: Duration::from_secs(5),
+            host: "127.0.0.1".to_string(),
+            port,
+            database: "postgres".to_string(),
+            username: "postgres".to_string(),
+            password: "postgres".to_string(),
+            ssl_mode: PgSslMode::Disable,
+            max_connections: TEST_DB_MAX_CONNECTIONS,
+            connection_timeout: TEST_DB_CONNECTION_TIMEOUT,
         };
         let pool = db_config.init_pool().await.map_err(|error| {
-            eyre::eyre!("failed to connect to prover-service Postgres: {error}")
+            eyre::eyre!("failed to connect to prover-service Postgres: {error:#}")
         })?;
         sqlx::migrate!("../../crates/proof/prover-service/db/migrations")
             .run(&pool)

@@ -277,6 +277,7 @@ impl<E: SequencerEngineBackend> L2Sequencer<E> {
             origin_selector,
             recovery_mode: RecoveryModeGuard::new(false),
             rollup_config: Arc::clone(&self.rollup_config),
+            pending_l1_origin_reset: None,
         };
 
         let (admin_api_tx, admin_api_rx) = mpsc::channel(8);
@@ -294,7 +295,7 @@ impl<E: SequencerEngineBackend> L2Sequencer<E> {
             rollup_config: self.actor_rollup_config(),
             seal_offset: base_protocol::DEFAULT_SEAL_OFFSET,
             schedule_delay: Duration::ZERO,
-            unsafe_payload_gossip_client: ActionUnsafePayloadGossipClient,
+            unsafe_payload_gossip_client: Arc::new(ActionUnsafePayloadGossipClient),
             sealer: None,
             pending_stop: None,
             payload_ready: None,

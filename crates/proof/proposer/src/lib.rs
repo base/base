@@ -33,25 +33,30 @@ mod proof_recovery;
 pub use proof_recovery::{ProofRecovery, ProofRecoveryCache, ProofRecoveryConfig};
 
 mod proof_collector;
-pub use proof_collector::{CollectorOutcome, CollectorTick, ProofCollector, SubmitOutcome};
+pub use proof_collector::{
+    CollectorOutcome, CollectorTick, PollOutcome, ProofCollector, SubmitOutcome,
+};
 
 mod proof_dispatcher;
-pub use proof_dispatcher::ProofDispatcher;
+pub use proof_dispatcher::{DispatcherCursor, ProofDispatcher};
 
 mod proof_submitter;
-pub use proof_submitter::{ProofSubmitter, SubmitAction};
+pub use proof_submitter::{ProofSubmitter, SubmitAction, SubmitSuccess};
 
 mod driver;
-pub use driver::{DriverConfig, PipelineHandle, ProposerDriverControl, RecoveredState};
+pub use driver::{
+    DriverConfig, DriverControlError, PipelineHandle, PipelineSession, ProposerDriverControl,
+    RecoveredState,
+};
 
 mod pipeline;
-pub use pipeline::{ProvingPipeline, RecoverySnapshot};
+pub use pipeline::{PipelinePanic, ProvingPipeline, RecoverySnapshot};
 
 mod error;
 pub use error::ProposerError;
 
 mod admin;
-pub use admin::ProposerAdminApiServerImpl;
+pub use admin::{BoundAdminServer, ProposerAdminApiServerImpl};
 
 mod metrics;
 pub use metrics::Metrics;

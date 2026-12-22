@@ -6,7 +6,7 @@
 #[path = "../../../txpool/benches/support/pool.rs"]
 mod pool;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
@@ -135,7 +135,7 @@ impl Pool {
         let parent = B256::from(U256::from(block - 1));
         let build = self
             .pool
-            .begin_dormancy_build(parent, block, Some(&TransitionState::default()))
+            .begin_dormancy_build(parent, block, Some(&TransitionState::default()), Duration::MAX)
             .expect("exclusive benchmark build");
         let best = self.pool.best_transactions_with_attributes_and_parking(
             BestTransactionsAttributes::new(0, None),

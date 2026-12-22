@@ -38,6 +38,9 @@ pub enum CryptoError {
     /// Failed to parse hex string.
     #[error("failed to parse hex string: {0}")]
     HexParse(String),
+    /// Failed to derive a valid ECDSA private key from entropy.
+    #[error("failed to derive valid secp256k1 key after {0} attempts")]
+    KeyGenerationExhausted(usize),
 }
 
 /// Errors that can occur during proposal operations.

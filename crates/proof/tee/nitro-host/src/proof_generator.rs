@@ -574,6 +574,7 @@ mod tests {
             status,
             request: ProofRequest { session_id, request },
             attempt: 1,
+            retry_count: 0,
             lock_id,
             worker_id,
             lock_expires_at: None,

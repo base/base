@@ -14,6 +14,8 @@ base_metrics::define_metrics! {
     derivation_l1_origin: counter,
     #[describe("Critical errors in the derivation pipeline")]
     derivation_critical_errors: counter,
+    #[describe("Pending pipeline reset retry attempts")]
+    derivation_pending_reset_attempts: gauge,
     #[describe("Advisory follow-mode L1 origin check failures by reason")]
     #[label(name = "reason", default = ["unavailable", "fetch_failed", "not_canonical"])]
     follow_l1_origin_check_failures_total: counter,
@@ -132,6 +134,8 @@ base_metrics::define_metrics! {
     sequencer_start_rejected_total: counter,
     #[describe("Deferred stop_sequencer responses due to in-flight seal pipeline")]
     sequencer_stop_deferred_total: counter,
+    #[describe("Sealed payloads dropped after stop_sequencer because the conductor refused the commit")]
+    sequencer_stop_dropped_seals_total: counter,
     #[describe("Blocks sequenced in recovery mode")]
     sequencer_recovery_mode_blocks_total: counter,
     #[describe("Empty blocks produced due to sequencer drift threshold")]
