@@ -89,6 +89,12 @@ pub struct PayloadSealer {
     /// Read by the actor on completion to record
     /// [`crate::Metrics::sequencer_seal_pipeline_duration`].
     pub started_at: Instant,
+    /// What prompted the seal and the sequencer overhead its block accrued before this pipeline
+    /// started (build start, ticker wakeup delays, and `getPayload`). Completed with
+    /// `started_at.elapsed()` when the engine acknowledges inserting this exact payload, to record
+    /// [`crate::Metrics::sequencer_block_overhead_seconds`]. `None` when the sealer was not
+    /// fetched from a build handle.
+    pub block_overhead: Option<(SealTrigger, Duration)>,
     /// Delay applied after the most recent consecutive failure; zero after a success.
     pub retry_delay: Duration,
     /// Earliest instant the next step may run after a failure.
@@ -118,6 +124,7 @@ impl PayloadSealer {
             commit_outcome_unknown: false,
             seal_span,
             started_at: Instant::now(),
+            block_overhead: None,
             retry_delay: Duration::ZERO,
             retry_at: None,
         }
@@ -144,6 +151,7 @@ impl PayloadSealer {
             commit_outcome_unknown: false,
             seal_span,
             started_at: Instant::now(),
+            block_overhead: None,
             retry_delay: Duration::ZERO,
             retry_at: None,
         }

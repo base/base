@@ -7,7 +7,7 @@
 
 use std::{
     sync::Arc,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use alloy_primitives::B256;
@@ -25,6 +25,7 @@ use crate::{
             error::SequencerActorError,
             l1_origin::{L1OriginSelectorError, OriginSelector},
             recovery::RecoveryModeGuard,
+            seal::SealTrigger,
             shadow_funding::ShadowFunding,
         },
     },
@@ -56,14 +57,22 @@ pub struct UnsealedPayloadHandle {
     /// Wall-clock time the build was requested from the engine. A Denim build reads the
     /// transaction pool once, after this request.
     pub build_requested_at: SystemTime,
-    /// Wall-clock time `start_build_block` acknowledged the build and returned `payload_id`.
-    pub build_acknowledged_at: SystemTime,
+    /// Sequencer time spent on this block so far, excluding the engine's block execution: the
+    /// build start (L1 origin selection, attributes, and the build request until the engine
+    /// returned `payload_id`), plus the actor's ticker wakeup delays.
+    pub overhead: Duration,
 }
 
 impl UnsealedPayloadHandle {
     /// Returns the number of the block represented by this payload.
     pub const fn block_number(&self) -> u64 {
         self.attributes_with_parent.parent().block_info.number.saturating_add(1)
+    }
+
+    /// Returns what prompts sealing this payload now: its frozen-payload hint, or else the seal
+    /// deadline.
+    pub const fn seal_trigger(&self) -> SealTrigger {
+        if self.frozen { SealTrigger::ReadyHint } else { SealTrigger::Deadline }
     }
 }
 
@@ -114,6 +123,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
         parent: L2BlockInfo,
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<BuildOutcome<UnsealedPayloadHandle>, SequencerActorError> {
+        let build_start = Instant::now();
         let l1_origin = match self.get_next_payload_l1_origin(parent).await? {
             BuildOutcome::Ready(l1_origin) => l1_origin,
             BuildOutcome::Deferred => return Ok(BuildOutcome::Deferred),
@@ -164,7 +174,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
             attributes_with_parent,
             frozen: false,
             build_requested_at,
-            build_acknowledged_at: SystemTime::now(),
+            overhead: build_start.elapsed(),
         }))
     }
 

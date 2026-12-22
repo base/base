@@ -126,7 +126,7 @@ base_metrics::define_metrics! {
     sequencer_ticker_drift_seconds: histogram,
     #[describe("Wall-clock duration of the full seal pipeline (conductor commit → gossip → engine insert), measured from PayloadSealer construction (after the EL seal response) until step() returns Ok(true). Excludes the EL build idle wait and the EL seal request.")]
     sequencer_seal_pipeline_duration: histogram,
-    #[describe("Joint per-block non-execution/non-state-root sequencing overhead in seconds (build start offset + FCU start + getPayload + seal pipeline)")]
+    #[describe("Joint per-block sequencer overhead in seconds, recorded when the engine inserts the sealed payload: ticker wakeup delays + build start (L1 origin, attributes, FCU start) + getPayload + seal pipeline. Only trigger=ready_hint excludes block execution and state root; on trigger=deadline, getPayload also waits for the engine to finish them.")]
     #[label(name = "trigger", default = ["ready_hint", "deadline"])]
     sequencer_block_overhead_seconds: histogram,
     #[describe("Seal errors by fatality")]
