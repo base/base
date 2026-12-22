@@ -165,7 +165,8 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     failures: Option<mpsc::Receiver<(TxHash, InsertRejectionClass)>>,
     /// Optional wakeup signaled by the forwarder whenever it frees queue slots.
     capacity_notify: Option<Arc<Notify>>,
-    /// Highest nonce of each sequence added to the current lanes since the last full read.
+    /// Highest nonce of each sequence added to the current lanes since the last full read, or
+    /// for a keyed sequence, found already sent by that read.
     queued: HashMap<BestTransactionLane, u64>,
     /// Min-heap of scheduled resend deadlines (`(due, hash)`) so resends fire without 100ms full
     /// pool walks.
@@ -411,6 +412,13 @@ where
             txs_read += 1;
             if self.recently_sent.was_recently_sent_at(tx.hash(), started) {
                 txs_ignored += 1;
+                // A keyed predecessor cannot be looked up later, so record it now; otherwise its
+                // announced successor would force another full read.
+                if let Some(sequence) = BestTransactionLane::for_transaction(&tx)
+                    && sequence.nonce_key != U256::ZERO
+                {
+                    self.queued.insert(sequence, tx.nonce());
+                }
                 continue;
             }
 
@@ -826,8 +834,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
-    use alloy_primitives::{Address, B256, Signature, TxKind, U256};
-    use base_common_consensus::{BaseTransactionSigned, TxDeposit};
+    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
+    use base_common_consensus::{
+        BasePooledTransaction as ConsensusPooledTransaction, BaseTransactionSigned, TxBase,
+        TxBaseSigned, TxDeposit,
+    };
     use base_execution_txpool::{BasePooledTransaction, ValidityOperator, ValidityPredicate};
     use reth_transaction_pool::{
         TransactionOrigin, identifier::TransactionId, noop::NoopTransactionPool,
@@ -885,6 +896,38 @@ mod tests {
         .into_signed(Signature::test_signature())
         .into();
         let transaction = BasePooledTransaction::new(Recovered::new_unchecked(signed, sender), 128);
+        Arc::new(ValidPoolTransaction {
+            transaction_id: TransactionId::new(0u64.into(), nonce),
+            transaction,
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        })
+    }
+
+    /// A Base transaction from one sender in nonce lane 1.
+    fn keyed(nonce: u64) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
+        let tx = TxBase {
+            chain_id: 1,
+            sender: None,
+            nonce_key: U256::ONE,
+            nonce_sequence: nonce,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 1,
+            gas_limit: 21_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: None,
+        };
+        let signed = TxBaseSigned::new(tx, Bytes::from(vec![0; 65]), Bytes::new());
+        let transaction = BasePooledTransaction::from_pooled(Recovered::new_unchecked(
+            ConsensusPooledTransaction::Base(signed),
+            Address::repeat_byte(0xd1),
+        ));
         Arc::new(ValidPoolTransaction {
             transaction_id: TransactionId::new(0u64.into(), nonce),
             transaction,
@@ -1632,6 +1675,30 @@ mod tests {
 
         cancel.cancel();
         time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_announced_keyed_successor_of_a_sent_transaction_needs_no_full_read() {
+        let (first, second) = (keyed(0), keyed(1));
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        let read = Arc::clone(&first);
+        pool.expect_best_transactions()
+            .returning(move || Box::new(vec![Arc::clone(&read)].into_iter()));
+        let announced = Arc::clone(&second);
+        pool.expect_get().returning(move |_| Some(Arc::clone(&announced)));
+        let (sender, mut queue) = mpsc::channel(4);
+        let mut reader = paced_reader(pool, sender, CancellationToken::new());
+        let mut lanes = reader.take_snapshot().unwrap();
+        assert_eq!(reader.fill_queue(&mut lanes), Some(1));
+
+        let mut lanes = reader.take_snapshot().unwrap();
+        reader.push_announced(&mut lanes, &mut vec![*second.hash()]);
+
+        assert!(!reader.needs_full_read);
+        assert_eq!(reader.fill_queue(&mut lanes), Some(1));
+        assert_eq!(queue.try_recv().unwrap().tx_hash, *first.hash());
+        assert_eq!(queue.try_recv().unwrap().tx_hash, *second.hash());
     }
 
     #[test]
