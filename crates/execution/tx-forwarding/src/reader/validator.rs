@@ -6,17 +6,17 @@ use std::{
 use alloy_primitives::B256;
 use base_execution_txpool::InsertRejectionClass;
 
-/// Maximum capacity-discard probes before parking a validity transaction or capping a standard
-/// transaction at [`STANDARD_SLOW_RETRY`].
+/// Maximum capacity-discard probes before falling back to [`SLOW_RETRY`].
 const MAX_DISCARD_RETRIES: u8 = 2;
 
-/// Maximum head-skew retries before parking a validity transaction or capping a standard
-/// transaction at [`STANDARD_SLOW_RETRY`].
+/// Maximum head-skew retries before falling back to [`SLOW_RETRY`].
 const MAX_HEAD_SKEW_RETRIES: u8 = 3;
 
-/// Slow retry floor for standard transactions whose bounded probes were exhausted, keeping
-/// standard nonce chains self-healing without hammering a full sequencer pool.
-const STANDARD_SLOW_RETRY: Duration = Duration::from_secs(30);
+/// Retry interval for rejections that can still clear, once any faster probes are exhausted. Keeps
+/// nonce chains self-healing without hammering a full sequencer pool, and leaves a validity
+/// transaction, which lives at most 60 seconds, another attempt before it expires.
+const SLOW_RETRY: Duration = Duration::from_secs(30);
+
 /// One transaction accepted by a destination's queue.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -32,8 +32,6 @@ struct Entry {
     discard_retries: u8,
     /// Number of head-skew rejections observed for this hash on this destination.
     head_skew_retries: u8,
-    /// Whether this entry is terminally suppressed or parked until expiry.
-    suppressed: bool,
 }
 
 /// Per-destination deduplication and rejection-backoff tracker.
@@ -50,16 +48,16 @@ struct Entry {
 ///
 /// Rejection feedback from the forwarder classifies why a destination rejected a transaction:
 /// - [`InsertRejectionClass::AlreadyImported`]: delivered; keep current schedule.
-/// - [`InsertRejectionClass::PermanentInvalid`] / [`InsertRejectionClass::ReplacementUnderpriced`]:
-///   suppressed for `validity_hold` on validity transactions (a fee-bumped replacement has a new
-///   hash and forwards immediately), or capped at `STANDARD_SLOW_RETRY` (30s) for standard
-///   transactions so reorged nonce chains self-heal.
+/// - [`InsertRejectionClass::PermanentInvalid`]: held for `validity_hold` on validity transactions,
+///   or retried every `SLOW_RETRY` (30s) for standard transactions so reorged nonce chains
+///   self-heal.
+/// - [`InsertRejectionClass::ReplacementUnderpriced`]: retried every `SLOW_RETRY`, since the
+///   transaction it failed to replace can leave the pool. A fee-bumped replacement has a new hash
+///   and forwards immediately.
 /// - [`InsertRejectionClass::DiscardedOnInsert`]: bounded exponential backoff (`max(2*resend_after, 2s)`
-///   doubling per probe, capped at `STANDARD_SLOW_RETRY`), then parked for validity transactions or
-///   held at the slow heartbeat for standard transactions.
+///   doubling per probe, capped at `SLOW_RETRY`), then every `SLOW_RETRY`.
 /// - [`InsertRejectionClass::HeadDependentInvalid`]: fast bounded backoff (500ms -> 2s -> 8s) for
-///   head skew, then parked for validity transactions or capped at the slow heartbeat for standard
-///   transactions.
+///   head skew, then every `SLOW_RETRY`.
 /// - [`InsertRejectionClass::Transient`]: released back onto the standard `resend_after` schedule.
 pub(super) struct RecentlySent {
     seen: HashMap<B256, Entry>,
@@ -85,12 +83,7 @@ impl RecentlySent {
     pub(super) fn was_recently_sent_at(&mut self, hash: &B256, now: Instant) -> bool {
         self.seen.get_mut(hash).is_some_and(|entry| {
             entry.looked_up = now;
-            if now >= entry.due {
-                entry.suppressed = false;
-                false
-            } else {
-                true
-            }
+            now < entry.due
         })
     }
 
@@ -127,7 +120,6 @@ impl RecentlySent {
                 is_validity,
                 discard_retries,
                 head_skew_retries,
-                suppressed: false,
             },
         );
     }
@@ -141,61 +133,33 @@ impl RecentlySent {
     /// Updates a transaction's resend schedule according to the destination's typed rejection class.
     pub(super) fn mark_rejected(&mut self, hash: &B256, class: InsertRejectionClass, now: Instant) {
         let Some(entry) = self.seen.get_mut(hash) else { return };
-        match class {
-            InsertRejectionClass::AlreadyImported => {}
+        let slow_retry = SLOW_RETRY.max(self.resend_after);
+        entry.due = match class {
+            InsertRejectionClass::AlreadyImported => return,
+            InsertRejectionClass::PermanentInvalid if entry.is_validity => now + self.validity_hold,
             InsertRejectionClass::PermanentInvalid
-            | InsertRejectionClass::ReplacementUnderpriced => {
-                if entry.is_validity {
-                    entry.suppressed = true;
-                    entry.due = now + self.validity_hold;
-                } else {
-                    entry.suppressed = false;
-                    entry.due = now + STANDARD_SLOW_RETRY.max(self.resend_after);
-                }
-            }
+            | InsertRejectionClass::ReplacementUnderpriced => now + slow_retry,
             InsertRejectionClass::DiscardedOnInsert => {
                 entry.discard_retries = entry.discard_retries.saturating_add(1);
                 if entry.discard_retries > MAX_DISCARD_RETRIES {
-                    if entry.is_validity {
-                        entry.suppressed = true;
-                        entry.due = now + self.validity_hold;
-                    } else {
-                        entry.suppressed = false;
-                        entry.due = now + STANDARD_SLOW_RETRY.max(self.resend_after);
-                    }
+                    now + slow_retry
                 } else {
                     let base = self.resend_after.saturating_mul(2).max(Duration::from_secs(2));
                     let shift = u32::from(entry.discard_retries - 1);
-                    let cap = STANDARD_SLOW_RETRY.max(self.resend_after);
-                    let delay =
-                        base.saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX)).min(cap);
-                    entry.suppressed = false;
-                    entry.due = now + delay;
+                    now + base.saturating_mul(1 << shift).min(slow_retry)
                 }
             }
             InsertRejectionClass::HeadDependentInvalid => {
                 entry.head_skew_retries = entry.head_skew_retries.saturating_add(1);
                 if entry.head_skew_retries > MAX_HEAD_SKEW_RETRIES {
-                    if entry.is_validity {
-                        entry.suppressed = true;
-                        entry.due = now + self.validity_hold;
-                    } else {
-                        entry.suppressed = false;
-                        entry.due = now + STANDARD_SLOW_RETRY.max(self.resend_after);
-                    }
+                    now + slow_retry
                 } else {
-                    let shift = 2u32.saturating_mul(u32::from(entry.head_skew_retries - 1));
-                    let delay = Duration::from_millis(500)
-                        .saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX));
-                    entry.suppressed = false;
-                    entry.due = now + delay;
+                    let shift = 2 * u32::from(entry.head_skew_retries - 1);
+                    now + Duration::from_millis(500).saturating_mul(1 << shift)
                 }
             }
-            InsertRejectionClass::Transient => {
-                entry.suppressed = false;
-                entry.due = entry.sent + self.resend_after;
-            }
-        }
+            InsertRejectionClass::Transient => entry.sent + self.resend_after,
+        };
     }
 
     /// Returns the current cache size.
@@ -389,106 +353,82 @@ mod tests {
         assert!(tracker.is_empty());
     }
 
+    /// Every rejection that can still clear retries a validity transaction as often as a standard
+    /// one: after its bounded probes, every `SLOW_RETRY`.
     #[test]
-    fn validity_discard_backs_off_then_parks_while_standard_keeps_slow_heartbeat() {
-        let mut tracker = RecentlySent::new(Duration::from_millis(200), HOLD);
-        let validity = B256::random();
-        let standard = B256::random();
-        let t0 = Instant::now();
-
-        tracker.mark_sent_at(validity, true, t0);
-        tracker.mark_sent_at(standard, false, t0);
-
-        // Probe 1 -> +2s, Probe 2 -> +4s, Probe 3 -> validity parks, standard caps at 30s.
-        tracker.mark_rejected(&validity, InsertRejectionClass::DiscardedOnInsert, t0);
-        assert_eq!(tracker.resend_due(&validity), Some(t0 + Duration::from_secs(2)));
-        tracker.mark_rejected(&validity, InsertRejectionClass::DiscardedOnInsert, t0);
-        assert_eq!(tracker.resend_due(&validity), Some(t0 + Duration::from_secs(4)));
-        tracker.mark_rejected(&validity, InsertRejectionClass::DiscardedOnInsert, t0);
-        for _ in 0..=MAX_DISCARD_RETRIES {
-            tracker.mark_rejected(&standard, InsertRejectionClass::DiscardedOnInsert, t0);
+    fn recoverable_rejections_fall_back_to_the_slow_retry_for_every_transaction() {
+        const RESEND_AFTER: Duration = Duration::from_millis(200);
+        let secs = Duration::from_secs;
+        for (class, probes) in [
+            (InsertRejectionClass::ReplacementUnderpriced, vec![]),
+            (InsertRejectionClass::DiscardedOnInsert, vec![secs(2), secs(4)]),
+            (
+                InsertRejectionClass::HeadDependentInvalid,
+                vec![Duration::from_millis(500), secs(2), secs(8)],
+            ),
+        ] {
+            for is_validity in [false, true] {
+                let mut tracker = RecentlySent::new(RESEND_AFTER, HOLD);
+                let hash = B256::random();
+                let mut now = Instant::now();
+                for delay in probes.iter().copied().chain([SLOW_RETRY, SLOW_RETRY]) {
+                    tracker.mark_sent_at(hash, is_validity, now);
+                    tracker.mark_rejected(&hash, class, now);
+                    let due = now + delay;
+                    assert!(
+                        tracker.was_recently_sent_at(&hash, due - Duration::from_millis(1)),
+                        "{class:?} (validity: {is_validity}) is due before {delay:?}"
+                    );
+                    assert!(
+                        !tracker.was_recently_sent_at(&hash, due),
+                        "{class:?} (validity: {is_validity}) is still held after {delay:?}"
+                    );
+                    now = due;
+                }
+            }
         }
+    }
 
-        assert!(
-            tracker.was_recently_sent_at(&validity, t0 + Duration::from_secs(30)),
-            "validity tx is parked after bounded discard probes"
-        );
-        assert!(tracker.was_recently_sent_at(&standard, t0 + Duration::from_secs(29)));
-        assert!(
-            !tracker.was_recently_sent_at(&standard, t0 + Duration::from_secs(31)),
-            "standard tx keeps slow heartbeat so nonce chains self-heal"
-        );
-
-        // With default 4s resend_after, probes stay inside validity's 60s TTL and <= 30s heartbeat.
-        let mut default_tracker = RecentlySent::new(Duration::from_secs(4), HOLD);
-        let default_tx = B256::random();
-        default_tracker.mark_sent_at(default_tx, false, t0);
-        default_tracker.mark_rejected(&default_tx, InsertRejectionClass::DiscardedOnInsert, t0);
-        assert_eq!(default_tracker.resend_due(&default_tx), Some(t0 + Duration::from_secs(8)));
-        default_tracker.mark_rejected(&default_tx, InsertRejectionClass::DiscardedOnInsert, t0);
-        assert_eq!(default_tracker.resend_due(&default_tx), Some(t0 + Duration::from_secs(16)));
-        default_tracker.mark_rejected(&default_tx, InsertRejectionClass::DiscardedOnInsert, t0);
-        assert_eq!(default_tracker.resend_due(&default_tx), Some(t0 + STANDARD_SLOW_RETRY));
+    /// With the default 4s window, discard probes stay at or below the slow retry interval.
+    #[test]
+    fn discard_probes_scale_with_the_resend_window() {
+        let mut tracker = RecentlySent::new(Duration::from_secs(4), HOLD);
+        let hash = B256::random();
+        let t0 = Instant::now();
+        tracker.mark_sent_at(hash, false, t0);
+        for delay in [Duration::from_secs(8), Duration::from_secs(16), SLOW_RETRY] {
+            tracker.mark_rejected(&hash, InsertRejectionClass::DiscardedOnInsert, t0);
+            assert_eq!(tracker.resend_due(&hash), Some(t0 + delay));
+        }
     }
 
     #[test]
-    fn permanent_and_underpriced_suppress_only_that_hash() {
+    fn a_permanent_rejection_holds_only_that_validity_hash() {
         let mut tracker = RecentlySent::new(WINDOW, HOLD);
-        let original = B256::random();
-        let replacement = B256::random();
+        let (validity, standard, replacement) = (B256::random(), B256::random(), B256::random());
         let t0 = Instant::now();
+        for (hash, is_validity) in [(validity, true), (standard, false)] {
+            tracker.mark_sent_at(hash, is_validity, t0);
+            tracker.mark_rejected(&hash, InsertRejectionClass::PermanentInvalid, t0);
+        }
 
-        tracker.mark_sent_at(original, true, t0);
-        tracker.mark_rejected(&original, InsertRejectionClass::ReplacementUnderpriced, t0);
-
-        assert!(tracker.was_recently_sent_at(&original, t0 + Duration::from_secs(30)));
+        assert!(tracker.was_recently_sent_at(&validity, t0 + HOLD - Duration::from_millis(1)));
+        assert!(!tracker.was_recently_sent_at(&validity, t0 + HOLD));
         assert!(
-            !tracker.was_recently_sent_at(&original, t0 + HOLD),
-            "suppression is bounded by validity_hold even while the entry remains tracked"
+            !tracker.was_recently_sent_at(&standard, t0 + SLOW_RETRY),
+            "a standard transaction keeps retrying so reorged nonce chains self-heal"
         );
         assert!(
             !tracker.was_recently_sent_at(&replacement, t0),
-            "fee-bumped replacement has a new hash and forwards immediately"
-        );
-
-        let standard = B256::random();
-        tracker.mark_sent_at(standard, false, t0);
-        tracker.mark_rejected(&standard, InsertRejectionClass::PermanentInvalid, t0);
-        assert!(tracker.was_recently_sent_at(&standard, t0 + Duration::from_secs(29)));
-        assert!(
-            !tracker.was_recently_sent_at(&standard, t0 + Duration::from_secs(31)),
-            "standard permanent rejection keeps slow heartbeat so reorged nonce chains self-heal"
+            "a fee-bumped replacement has a new hash and forwards immediately"
         );
     }
 
     #[test]
-    fn head_skew_backs_off_fast_then_parks_validity() {
-        let mut tracker = RecentlySent::new(WINDOW, HOLD);
-        let hash = B256::random();
-        let t0 = Instant::now();
-
-        tracker.mark_sent_at(hash, true, t0);
-        tracker.mark_rejected(&hash, InsertRejectionClass::HeadDependentInvalid, t0);
-        assert_eq!(tracker.resend_due(&hash), Some(t0 + Duration::from_millis(500)));
-        tracker.mark_rejected(&hash, InsertRejectionClass::HeadDependentInvalid, t0);
-        assert_eq!(tracker.resend_due(&hash), Some(t0 + Duration::from_secs(2)));
-        tracker.mark_rejected(&hash, InsertRejectionClass::HeadDependentInvalid, t0);
-        assert_eq!(tracker.resend_due(&hash), Some(t0 + Duration::from_secs(8)));
-        tracker.mark_rejected(&hash, InsertRejectionClass::HeadDependentInvalid, t0);
-        assert!(tracker.was_recently_sent_at(&hash, t0 + Duration::from_secs(30)));
-    }
-
-    #[test]
-    fn standard_underpriced_keeps_slow_heartbeat_and_retries_survive_backpressure_prune() {
+    fn retry_counters_survive_a_backpressure_prune() {
         let mut tracker = RecentlySent::new(Duration::from_millis(200), HOLD);
-        let standard = B256::random();
         let validity = B256::random();
         let t0 = Instant::now();
-
-        tracker.mark_sent_at(standard, false, t0);
-        tracker.mark_rejected(&standard, InsertRejectionClass::ReplacementUnderpriced, t0);
-        assert!(tracker.was_recently_sent_at(&standard, t0 + Duration::from_secs(29)));
-        assert!(!tracker.was_recently_sent_at(&standard, t0 + Duration::from_secs(31)));
 
         // Backed-off validity retries survive pruning past `due + resend_after`, and head-skew
         // retries do not consume the discard probe budget.

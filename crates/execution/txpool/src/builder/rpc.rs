@@ -660,7 +660,8 @@ pub fn is_already_imported_rejection(error: &ErrorObjectOwned) -> bool {
 pub enum InsertRejectionClass {
     /// Destination pool already holds the transaction (equivalent to delivered).
     AlreadyImported,
-    /// Same-nonce replacement did not meet the required fee bump (terminal for this hash).
+    /// Same-nonce replacement did not meet the required fee bump. It can succeed once the
+    /// transaction it failed to replace leaves the pool.
     ReplacementUnderpriced,
     /// Destination pool rejected the transaction due to capacity or fee floor.
     DiscardedOnInsert,
@@ -728,12 +729,9 @@ impl InsertRejectionClass {
                 match source.to_string().as_str() {
                     "payer Base transaction payment limit reached" => Self::DiscardedOnInsert,
                     "payer cannot fund another Base transaction" => Self::HeadDependentInvalid,
-                    // The readmission guard refuses a remembered hash until the transaction's
-                    // last includable block, so resending the same payload cannot succeed.
-                    "validity transaction resubmission refused"
-                    | "validity transaction resubmission requires a sender signature" => {
-                        Self::PermanentInvalid
-                    }
+                    // Includes the readmission guard's refusals: the hash covers neither the
+                    // predicates nor their signature, so the sender can make the same hash
+                    // admissible by resubmitting it with signed predicates.
                     _ => Self::Transient,
                 }
             }
@@ -836,7 +834,6 @@ impl InsertRejectionClass {
         if msg.contains("below chain minimum")
             || msg.contains("fee cap below minimum")
             || msg.contains("nonce too low")
-            || msg.contains("validity transaction resubmission")
             || msg.contains("require a block-number predicate with an upper bound")
         {
             return Self::PermanentInvalid;
@@ -1717,19 +1714,19 @@ mod tests {
     }
 
     #[test]
-    fn validity_readmission_and_expiry_rejections_have_bounded_retry_classes() {
+    fn validity_readmission_and_expiry_rejections_stay_retryable() {
         for (kind, expected) in [
             (
                 PoolErrorKind::Other(Box::new(std::io::Error::other(
                     "validity transaction resubmission refused",
                 ))),
-                InsertRejectionClass::PermanentInvalid,
+                InsertRejectionClass::Transient,
             ),
             (
                 PoolErrorKind::Other(Box::new(std::io::Error::other(
                     "validity transaction resubmission requires a sender signature",
                 ))),
-                InsertRejectionClass::PermanentInvalid,
+                InsertRejectionClass::Transient,
             ),
             (
                 PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::other(

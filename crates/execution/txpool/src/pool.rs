@@ -15440,7 +15440,7 @@ mod tests {
         assert!(error.to_string().contains("resubmission refused"), "{error:?}");
         assert_eq!(
             crate::InsertRejectionClass::from_pool_error(&error),
-            crate::InsertRejectionClass::PermanentInvalid
+            crate::InsertRejectionClass::Transient
         );
 
         let predicates = expiry_predicates();
@@ -15452,7 +15452,7 @@ mod tests {
         assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
         assert_eq!(
             crate::InsertRejectionClass::from_pool_error(&error),
-            crate::InsertRejectionClass::PermanentInvalid
+            crate::InsertRejectionClass::Transient
         );
         assert_gone(pool, hash);
 
