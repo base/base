@@ -5232,13 +5232,22 @@ mod tests {
         let stitched = handle.finish_and_stitch(follower.stats(), gas_divergence, &job_cancel);
         assert!(!runtime.is_breaker_open());
         assert!(!stitched.strict_prefix);
-        let outcome = follower_builder.finish(&follower_provider, None).expect("finish");
+        let state_root = take_state_root(
+            &follower_ctx,
+            follower_builder.evm_mut().db_mut(),
+            Some(state_root_handle()),
+        );
+        let outcome = follower_builder.finish(&follower_provider, state_root).expect("finish");
         let follower_hashes: Vec<_> =
             outcome.block.body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
         let direct_hashes: Vec<_> =
             direct_payload.block().body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
         assert_eq!(follower_hashes, direct_hashes);
         assert_eq!(outcome.block.header().gas_used(), direct_payload.block().header().gas_used());
+        assert_eq!(
+            outcome.block.header().receipts_root(),
+            direct_payload.block().header().receipts_root()
+        );
         assert_eq!(
             outcome.block.header().state_root(),
             direct_payload.block().header().state_root()
