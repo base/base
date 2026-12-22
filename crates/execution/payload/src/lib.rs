@@ -7,6 +7,14 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub use base_execution_lookahead::{
+    DEFAULT_BREAKER_COOLOFF_BUILDS, DEFAULT_BREAKER_FAILURES,
+    DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS, DEFAULT_DEADLINE_MIN_GAS_LIMIT,
+    DEFAULT_LOOKAHEAD_DEADLINE_MS, DEFAULT_MAX_DROPS_PER_BUILD, DEFAULT_MAX_STUCK_WORKERS,
+    DEFAULT_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS, LookaheadConfig, LookaheadConfigError,
+    LookaheadMode,
+};
+
 extern crate alloc;
 
 mod affordability;
@@ -45,13 +53,6 @@ pub use lookahead_follower::{
     LookaheadFollowerStats, LookaheadFollowerStop,
 };
 mod lookahead_build;
-pub use base_execution_lookahead::{
-    DEFAULT_BREAKER_COOLOFF_BUILDS, DEFAULT_BREAKER_FAILURES,
-    DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS, DEFAULT_DEADLINE_MIN_GAS_LIMIT,
-    DEFAULT_LOOKAHEAD_DEADLINE_MS, DEFAULT_MAX_DROPS_PER_BUILD, DEFAULT_MAX_STUCK_WORKERS,
-    DEFAULT_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS, LookaheadConfig, LookaheadConfigError,
-    LookaheadMode,
-};
 pub use lookahead_build::{
     LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot, LookaheadPathDecision,
     LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput, LookaheadStitchOutcome,

@@ -17,10 +17,10 @@ use alloy_evm::{
 use alloy_primitives::{Address, TxHash};
 use base_execution_lookahead::{
     LookaheadBlockBuilder, LookaheadBreaker, LookaheadBreakerDecision, LookaheadBreakerPermit,
-    LookaheadBuildPath, LookaheadConfig, LookaheadConsumer, LookaheadDrop, LookaheadExecutor,
-    LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadPolicy, LookaheadProgress,
-    LookaheadStopHandle, LookaheadStopToken, LookaheadTruncationCause, LookaheadTxMeta,
-    LookaheadWorkerFailure, LookaheadWorkerHandle,
+    LookaheadBuildPath, LookaheadConfig, LookaheadConfigError, LookaheadConsumer, LookaheadDrop,
+    LookaheadExecutor, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadPolicy,
+    LookaheadProgress, LookaheadStopHandle, LookaheadStopToken, LookaheadTruncationCause,
+    LookaheadTxMeta, LookaheadWorkerFailure, LookaheadWorkerHandle,
 };
 use base_execution_txpool::{BasePooledTx, DormancyBuild, ValidityClock};
 use crossbeam_channel::Receiver;
@@ -65,19 +65,23 @@ pub struct LookaheadRuntime {
 
 impl LookaheadRuntime {
     /// Creates a new lookahead runtime and spawns its scout worker threads.
-    pub fn new(config: LookaheadConfig) -> Self {
+    ///
+    /// Every construction path goes through this check, so an invalid or unsupported
+    /// configuration never reaches a build.
+    pub fn new(config: LookaheadConfig) -> Result<Self, LookaheadConfigError> {
+        config.validate()?;
         let executor = Arc::new(LookaheadExecutor::new(config.max_stuck_workers));
         let breaker = Mutex::new(LookaheadBreaker::new(
             config.breaker_failures,
             config.breaker_cooloff_builds,
         ));
-        Self {
+        Ok(Self {
             config,
             executor,
             breaker,
             metrics: LookaheadMetrics,
             pending: Mutex::new(Vec::new()),
-        }
+        })
     }
 
     /// Returns the immutable lookahead configuration.
@@ -889,8 +893,39 @@ mod tests {
     }
 
     #[test]
+    fn runtime_rejects_invalid_and_unsupported_configs() {
+        let observe =
+            LookaheadConfig { mode: LookaheadMode::Observe, ..LookaheadConfig::default() };
+        for (config, expected) in [
+            (
+                LookaheadConfig { mode: LookaheadMode::Enforce, ..observe },
+                LookaheadConfigError::EnforceUnsupported,
+            ),
+            (
+                LookaheadConfig { deadline_check_interval_steps: 0, ..observe },
+                LookaheadConfigError::ZeroDeadlineCheckIntervalSteps,
+            ),
+            (
+                LookaheadConfig { queue_capacity: 0, ..observe },
+                LookaheadConfigError::ZeroQueueCapacity,
+            ),
+            (
+                LookaheadConfig { breaker_failures: 0, ..observe },
+                LookaheadConfigError::ZeroBreakerFailures,
+            ),
+            (
+                LookaheadConfig { max_stuck_workers: 0, ..observe },
+                LookaheadConfigError::ZeroMaxStuckWorkers,
+            ),
+        ] {
+            assert_eq!(LookaheadRuntime::new(config).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn runtime_returns_direct_when_mode_is_off() {
-        let runtime = LookaheadRuntime::new(LookaheadConfig::default());
+        let runtime =
+            LookaheadRuntime::new(LookaheadConfig::default()).expect("valid lookahead config");
         assert!(!runtime.is_enabled());
         assert_eq!(runtime.decide_path().path, LookaheadBuildPath::Direct);
         assert!(!runtime.is_breaker_open());
@@ -906,7 +941,7 @@ mod tests {
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = LookaheadRuntime::new(config);
+        let runtime = LookaheadRuntime::new(config).expect("valid lookahead config");
         let d1 = runtime.decide_path();
         assert_eq!(d1.path, LookaheadBuildPath::Lookahead);
 
@@ -926,7 +961,7 @@ mod tests {
             deadline: Duration::from_millis(50),
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let scout_cancel = CancelOnDrop::default();
         let job_cancel = CancelOnDrop::default();
@@ -1007,7 +1042,7 @@ mod tests {
             breaker_failures: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let epoch = runtime.decide_path().epoch;
         let worker = runtime
@@ -1049,7 +1084,7 @@ mod tests {
                 breaker_failures: 1,
                 ..LookaheadConfig::default()
             };
-            let runtime = Arc::new(LookaheadRuntime::new(config));
+            let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
             let (stop_handle, _stop_token) = LookaheadStopHandle::new();
             let epoch = runtime.decide_path().epoch;
             let worker = runtime.try_spawn(move || Err(err)).ok().expect("spawn failing scout");
@@ -1096,7 +1131,7 @@ mod tests {
             deadline: Duration::from_secs(5),
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
         let epoch = runtime.decide_path().epoch;
@@ -1150,7 +1185,7 @@ mod tests {
             breaker_failures: 1,
             ..LookaheadConfig::default()
         };
-        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let runtime = Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"));
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let epoch = runtime.decide_path().epoch;
         let worker = runtime
@@ -1196,10 +1231,13 @@ mod tests {
 
     #[test]
     fn dormancy_taken_after_stitch_is_counted_once_when_worker_exits() {
-        let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig {
-            mode: LookaheadMode::Observe,
-            ..LookaheadConfig::default()
-        }));
+        let runtime = Arc::new(
+            LookaheadRuntime::new(LookaheadConfig {
+                mode: LookaheadMode::Observe,
+                ..LookaheadConfig::default()
+            })
+            .expect("valid lookahead config"),
+        );
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
         let started = Arc::new(AtomicBool::new(false));

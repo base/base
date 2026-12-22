@@ -5227,12 +5227,15 @@ mod tests {
     }
 
     fn observe_runtime() -> Arc<LookaheadRuntime> {
-        Arc::new(LookaheadRuntime::new(LookaheadConfig {
-            mode: LookaheadMode::Observe,
-            deadline: Duration::from_secs(5),
-            breaker_failures: 1,
-            ..LookaheadConfig::default()
-        }))
+        Arc::new(
+            LookaheadRuntime::new(LookaheadConfig {
+                mode: LookaheadMode::Observe,
+                deadline: Duration::from_secs(5),
+                breaker_failures: 1,
+                ..LookaheadConfig::default()
+            })
+            .expect("valid lookahead config"),
+        )
     }
 
     fn observe_config(runtime: &Arc<LookaheadRuntime>) -> BaseBuilderConfig {
