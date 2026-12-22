@@ -6033,7 +6033,7 @@ mod tests {
     ) -> Vec<TxHash> {
         match outcome {
             BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => {
-                payload.block().body().transactions().map(|tx| *tx.tx_hash()).collect()
+                payload.block().body().transactions().map(|tx| tx.tx_hash()).collect()
             }
             other => panic!("expected built payload, got {other:?}"),
         }
