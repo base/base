@@ -106,6 +106,7 @@ fn handle_with_parent(number: u64, hash: B256) -> UnsealedPayloadHandle {
         frozen: false,
         build_requested_at: SystemTime::now(),
         overhead: Duration::ZERO,
+        built_at: tokio::time::Instant::now(),
     }
 }
 
@@ -1542,6 +1543,7 @@ async fn test_seal_payload_success_returns_sealer() {
         frozen: false,
         build_requested_at: SystemTime::now(),
         overhead: Duration::ZERO,
+        built_at: tokio::time::Instant::now(),
     };
     let sealer = actor.seal_payload(&handle).await;
 
@@ -1567,6 +1569,7 @@ async fn test_shadow_seal_payload_returns_private_sealer() {
         frozen: false,
         build_requested_at: SystemTime::now(),
         overhead: Duration::ZERO,
+        built_at: tokio::time::Instant::now(),
     };
     let sealer = actor.seal_payload(&handle).await.unwrap();
 
@@ -1592,6 +1595,7 @@ async fn isolated_private_sealing_is_not_capped_by_shadow_cycle_limit() {
         frozen: false,
         build_requested_at: SystemTime::now(),
         overhead: Duration::ZERO,
+        built_at: tokio::time::Instant::now(),
     };
 
     for _ in 0..private_block_count {
@@ -1617,6 +1621,7 @@ async fn test_seal_payload_failure_propagates() {
         frozen: false,
         build_requested_at: SystemTime::now(),
         overhead: Duration::ZERO,
+        built_at: tokio::time::Instant::now(),
     };
     let result = actor.seal_payload(&handle).await;
 

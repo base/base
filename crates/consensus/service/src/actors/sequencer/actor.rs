@@ -733,7 +733,7 @@ where
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<(), SequencerActorError> {
         let mut handle = pipeline.next_payload_to_seal.take().expect("caller checked Some");
-        handle.overhead += wake_delay;
+        handle.overhead += wake_delay.min(handle.built_at.elapsed());
         let handle_block_number = handle.block_number();
         let payload_id = handle.payload_id;
         let trigger = handle.seal_trigger();
@@ -1677,6 +1677,37 @@ mod tests {
         );
     }
 
+    /// Shadow reconciliation holds the seal tick back past its deadline, then stores an eagerly
+    /// built payload without rescheduling it. Only the wait since that payload was built is its own.
+    #[tokio::test(start_paused = true)]
+    async fn eager_build_is_not_charged_for_a_tick_held_back_before_it() {
+        let mut actor = test_actor();
+        let (_, mut pipeline) = ready_build();
+        let mut payload = pipeline.next_payload_to_seal.take().unwrap();
+        let parent = *payload.attributes_with_parent.parent();
+        let (sealer, _, _) = valid_sealer();
+        let mut engine = MockSequencerEngineClient::new();
+        engine.expect_get_unsafe_head().returning(move || Ok(parent));
+        engine.expect_get_sealed_payload().times(1).return_once(move |_, _| Ok(sealer.envelope));
+        actor.engine_client = Arc::new(engine);
+        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
+        ticker.reset_immediately();
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        payload.built_at = tokio::time::Instant::now();
+        actor.apply_eager_build_outcome(BuildOutcome::Ready(payload), &mut pipeline, &mut ticker);
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let wake_delay = ticker.tick().await;
+        assert!(wake_delay >= Duration::from_secs(10));
+        actor.handle_build_tick(&mut pipeline, &mut ticker, wake_delay, None).await.unwrap();
+
+        let (_, overhead) = actor.sealer.unwrap().block_overhead.unwrap();
+        assert!(
+            (Duration::from_millis(100)..Duration::from_secs(5)).contains(&overhead),
+            "block overhead {overhead:?}"
+        );
+    }
+
     /// Returns every recorded build start offset, in seconds.
     #[cfg(feature = "metrics")]
     fn build_start_offsets(metrics: &[RecordedMetric]) -> Vec<f64> {
@@ -1887,6 +1918,7 @@ mod tests {
             frozen: false,
             build_requested_at: SystemTime::now(),
             overhead: Duration::ZERO,
+            built_at: tokio::time::Instant::now(),
         };
         (ready, BuildPipelineState { next_payload_to_seal: Some(handle), ..Default::default() })
     }

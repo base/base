@@ -61,6 +61,9 @@ pub struct UnsealedPayloadHandle {
     /// build start (L1 origin selection, attributes, and the build request until the engine
     /// returned `payload_id`), plus the actor's ticker wakeup delays.
     pub overhead: Duration,
+    /// When the engine returned `payload_id`. Bounds the seal tick's wakeup delay charged to
+    /// `overhead`, since an eagerly built payload can inherit a tick that was already due.
+    pub built_at: tokio::time::Instant,
 }
 
 impl UnsealedPayloadHandle {
@@ -175,6 +178,7 @@ impl<A: AttributesBuilder, O: OriginSelector, E: SequencerEngineClient> PayloadB
             frozen: false,
             build_requested_at,
             overhead: build_start.elapsed(),
+            built_at: tokio::time::Instant::now(),
         }))
     }
 
