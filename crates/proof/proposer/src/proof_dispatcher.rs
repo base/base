@@ -466,11 +466,11 @@ impl ProofDispatcher {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, num::NonZeroU64, sync::atomic::AtomicBool};
+    use std::{collections::HashMap, num::NonZeroU64, sync::atomic::AtomicBool, time::Duration};
 
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, Bytes, U256};
     use async_trait::async_trait;
-    use base_proof_contracts::ContractError;
+    use base_proof_contracts::{ContractError, DisputeGameFactoryClient, GameAtIndex};
     use base_prover_service_client::ProverServiceClientError;
     use base_prover_service_protocol::{
         DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest, GetProofResponse,
@@ -492,6 +492,24 @@ mod tests {
     };
 
     const PROPOSER: Address = Address::repeat_byte(0x17);
+
+    mockall::mock! {
+        Factory {}
+
+        #[async_trait]
+        impl DisputeGameFactoryClient for Factory {
+            async fn game_count(&self) -> Result<u64, ContractError>;
+            async fn game_at_index(&self, index: u64) -> Result<GameAtIndex, ContractError>;
+            async fn init_bonds(&self, game_type: u32) -> Result<U256, ContractError>;
+            async fn game_impls(&self, game_type: u32) -> Result<Address, ContractError>;
+            async fn games(
+                &self,
+                game_type: u32,
+                root_claim: B256,
+                extra_data: Bytes,
+            ) -> Result<Address, ContractError>;
+        }
+    }
 
     mockall::mock! {
         Requester {}
@@ -1189,16 +1207,25 @@ mod tests {
     async fn tick_replans_when_saturated_and_interval_grows_past_dispatched_window() {
         let requester = Arc::new(MockProofRequester::default());
         let sync_status = test_sync_status(1000, B256::ZERO);
-        let interval = Arc::new(AtomicU64::new(100));
-        let interval_reader = Arc::clone(&interval);
+        let impl_v1 = Address::repeat_byte(0xA1);
+        let impl_v2 = Address::repeat_byte(0xA2);
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let upgraded_reader = Arc::clone(&upgraded);
+        let mut factory = MockFactory::new();
+        factory.expect_game_impls().returning(move |_| {
+            Ok(if upgraded_reader.load(Ordering::Acquire) { impl_v2 } else { impl_v1 })
+        });
         let mut verifier = base_proof_contracts::MockAggregateVerifierClient::new();
-        verifier.expect_read_intervals_for_starting_block().returning(move |_, _| {
-            let current = interval_reader.load(Ordering::Acquire);
+        verifier.expect_read_intervals_for_starting_block().returning(move |addr, _| {
+            let current = if addr == impl_v2 { 400 } else { 100 };
             Ok((current, current))
         });
-        let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
-            Arc::new(crate::test_utils::MockDisputeGameFactory::default());
-        let intervals = Arc::new(IntervalResolver::new(Arc::new(verifier), factory, 0));
+        let intervals = Arc::new(IntervalResolver::with_impl_cache_ttl(
+            Arc::new(verifier),
+            Arc::new(factory),
+            0,
+            Duration::ZERO,
+        ));
         let dispatcher = ProofDispatcher::new(
             Arc::<MockProofRequester>::clone(&requester),
             Arc::new(MockL1::new(sync_status.finalized_l1.number)),
@@ -1228,7 +1255,7 @@ mod tests {
         // A live gameImpls upgrade grows the interval to 400 (> 2 * 100), so the collector's next
         // target (500) lands above dispatched_through (300). The saturated dispatcher must replan
         // from confirmed (100) and dispatch 500 and 900.
-        interval.store(400, Ordering::Release);
+        upgraded.store(true, Ordering::Release);
         dispatcher.tick(&mut current, &confirmed_100, &sync_status, &dispatched_through).await;
         assert_eq!(current.l2_block_number(), 900);
         assert_eq!(current.in_flight(), 2);
@@ -1257,16 +1284,24 @@ mod tests {
         let sync_status = test_sync_status(1000, B256::ZERO);
         let fail_intervals = Arc::new(AtomicBool::new(false));
         let fail_reader = Arc::clone(&fail_intervals);
-        let mut verifier = base_proof_contracts::MockAggregateVerifierClient::new();
-        verifier.expect_read_intervals_for_starting_block().returning(move |_, _| {
+        let failed_rechecks = Arc::new(AtomicU64::new(0));
+        let failed_rechecks_writer = Arc::clone(&failed_rechecks);
+        let mut factory = MockFactory::new();
+        factory.expect_game_impls().returning(move |_| {
             if fail_reader.load(Ordering::Acquire) {
+                failed_rechecks_writer.fetch_add(1, Ordering::Release);
                 return Err(ContractError::Validation("simulated interval RPC failure".into()));
             }
-            Ok((100, 100))
+            Ok(crate::test_utils::TEST_IMPL_ADDRESS)
         });
-        let factory: Arc<dyn base_proof_contracts::DisputeGameFactoryClient> =
-            Arc::new(crate::test_utils::MockDisputeGameFactory::default());
-        let intervals = Arc::new(IntervalResolver::new(Arc::new(verifier), factory, 0));
+        let mut verifier = base_proof_contracts::MockAggregateVerifierClient::new();
+        verifier.expect_read_intervals_for_starting_block().returning(|_, _| Ok((100, 100)));
+        let intervals = Arc::new(IntervalResolver::with_impl_cache_ttl(
+            Arc::new(verifier),
+            Arc::new(factory),
+            0,
+            Duration::ZERO,
+        ));
         let dispatcher = ProofDispatcher::new(
             Arc::<MockProofRequester>::clone(&requester),
             Arc::new(MockL1::new(sync_status.finalized_l1.number)),
@@ -1294,6 +1329,7 @@ mod tests {
         // resetting and dispatching additional proofs.
         fail_intervals.store(true, Ordering::Release);
         dispatcher.tick(&mut current, &confirmed_100, &sync_status, &dispatched_through).await;
+        assert_eq!(failed_rechecks.load(Ordering::Acquire), 1);
         assert_eq!(requester.requests.lock().unwrap().len(), 2);
         assert_eq!(current.l2_block_number(), 300);
         assert_eq!(current.in_flight(), 2);
