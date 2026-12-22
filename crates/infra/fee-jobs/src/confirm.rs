@@ -1,9 +1,9 @@
-use std::{collections::HashSet, ops::RangeInclusive, time::Duration};
+use std::{collections::HashSet, num::NonZeroUsize, ops::RangeInclusive, time::Duration};
 
 use alloy_network::TxSigner;
 use alloy_primitives::{Address, B256};
 use alloy_provider::Provider;
-use alloy_rpc_types_eth::Filter;
+use alloy_rpc_types_eth::{BlockNumberOrTag, Filter};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolEvent};
 use base_common_consensus::Predeploys;
@@ -13,34 +13,97 @@ use base_withdrawer::{
     Withdrawer, WithdrawerConfig, WithdrawerError,
 };
 use eyre::{WrapErr, ensure};
+use futures::stream::{self, StreamExt};
 use tokio::time::{Instant, timeout_at};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{ConfirmArgs, CrossDomainMessenger, FeeDisburser, StandardBridge};
 
-/// Inclusive L2 log-query ranges.
-#[derive(Debug)]
-pub struct ConfirmWindow;
+/// Inclusive L2 block window resolved from header timestamps and split into log-query chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmWindow {
+    /// First inclusive L2 block at or after `target_timestamp`.
+    pub start: u64,
+    /// Inclusive L2 head block pinned for the scan.
+    pub end: u64,
+    /// Inclusive Unix target timestamp (`head_timestamp - ceil(lookback)`).
+    pub target_timestamp: u64,
+    /// Unix timestamp of the pinned L2 head block.
+    pub head_timestamp: u64,
+}
 
 impl ConfirmWindow {
-    /// Rounds the duration up to blocks, clamps at genesis, and splits into inclusive chunks.
-    pub fn ranges(
-        current: u64,
+    /// Resolves the earliest L2 block whose header timestamp is at least
+    /// `head_timestamp - ceil(lookback)` by bracketing backward from `head_number` and
+    /// binary-searching the bracket, clamping at genesis.
+    pub async fn resolve<F, Fut>(
+        head_number: u64,
+        head_timestamp: u64,
         lookback: Duration,
-        block_time: Duration,
-        chunk: u64,
-    ) -> eyre::Result<Vec<RangeInclusive<u64>>> {
+        mut block_timestamp: F,
+    ) -> eyre::Result<Self>
+    where
+        F: FnMut(u64) -> Fut,
+        Fut: Future<Output = eyre::Result<u64>>,
+    {
         ensure!(!lookback.is_zero(), "lookback must be positive");
-        ensure!(!block_time.is_zero(), "L2 block time must be positive");
-        let blocks =
-            u64::try_from(lookback.as_nanos().div_ceil(block_time.as_nanos())).unwrap_or(u64::MAX);
-        eyre::ensure!(chunk > 0, "number of blocks per query must be positive");
-        let mut start = current.saturating_sub(blocks);
+        let lookback_secs =
+            lookback.as_secs().saturating_add(u64::from(lookback.subsec_nanos() > 0));
+        let target_timestamp = head_timestamp.saturating_sub(lookback_secs);
+        let start = if head_number == 0 || target_timestamp == 0 {
+            0
+        } else {
+            let mut hi = head_number;
+            let mut hi_ts = head_timestamp;
+            let mut lo = 0u64;
+            let mut step = 1u64;
+            while hi > 0 {
+                let probe = hi.saturating_sub(step);
+                let probe_ts = block_timestamp(probe).await?;
+                if probe_ts < target_timestamp {
+                    lo = probe + 1;
+                    break;
+                }
+                let step_blocks = hi - probe;
+                let step_secs = hi_ts.saturating_sub(probe_ts);
+                let remaining_secs = probe_ts - target_timestamp;
+                hi = probe;
+                hi_ts = probe_ts;
+                step = step.saturating_mul(2);
+                if step_secs > 0 && remaining_secs < step_secs.saturating_mul(2) {
+                    let est = u128::from(remaining_secs)
+                        .saturating_mul(u128::from(step_blocks))
+                        .div_ceil(u128::from(step_secs));
+                    let buffered = est.saturating_add(est / 8).saturating_add(1);
+                    if let Ok(clamped) = u64::try_from(buffered) {
+                        step = step.min(clamped);
+                    }
+                }
+            }
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if block_timestamp(mid).await? < target_timestamp {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        Ok(Self { start, end: head_number, target_timestamp, head_timestamp })
+    }
+
+    /// Splits `[self.start, self.end]` into inclusive chunks of at most `chunk` blocks without
+    /// gaps or overlaps.
+    pub fn chunks(&self, chunk: u64) -> eyre::Result<Vec<RangeInclusive<u64>>> {
+        ensure!(chunk > 0, "number of blocks per query must be positive");
+        ensure!(self.start <= self.end, "window start {} exceeds end {}", self.start, self.end);
+        let mut start = self.start;
         let mut ranges = Vec::new();
         loop {
-            let end = start.saturating_add(chunk - 1).min(current);
+            let end = start.saturating_add(chunk - 1).min(self.end);
             ranges.push(start..=end);
-            if end == current {
+            if end == self.end {
                 return Ok(ranges);
             }
             start = end + 1;
@@ -143,6 +206,9 @@ pub struct ConfirmJob {
 }
 
 impl ConfirmJob {
+    /// Default bound on concurrent L2 `eth_getLogs` requests.
+    pub const DEFAULT_LOG_QUERY_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
     /// Validates the command and constructs a custom fault-proof withdrawer configuration.
     pub fn config(&self) -> eyre::Result<WithdrawerConfig> {
         ensure!(
@@ -158,7 +224,6 @@ impl ConfirmJob {
             "contract addresses must not be zero"
         );
         ensure!(!self.args.lookback.is_zero(), "lookback must be positive");
-        ensure!(!self.args.l2_block_time.is_zero(), "L2 block time must be positive");
         ensure!(self.args.num_blocks_per_query > 0, "number of blocks per query must be positive");
         ensure!(!self.args.withdrawal_timeout.is_zero(), "withdrawal timeout must be positive");
         let signer: PrivateKeySigner = self.args.job_runner_key.0.parse().map_err(|_| {
@@ -189,33 +254,83 @@ impl ConfirmJob {
         Ok(config)
     }
 
-    /// Queries disbursal transactions in block/log order, deduplicating repeated hashes.
+    /// Resolves the lookback window from L2 block timestamps and scans `FeesDisbursed` logs with
+    /// bounded concurrency, deduplicating transaction hashes in canonical block/log order.
     pub async fn disbursals(&self, rpc: &WithdrawalRpc) -> eyre::Result<Vec<B256>> {
-        let current = rpc.l2.get_block_number().await.map_err(WithdrawerError::from)?;
-        let ranges = ConfirmWindow::ranges(
-            current,
+        if self.args.l2_block_time.is_some() {
+            warn!(
+                "--l2-block-time / FEE_JOBS_CONFIRM_L2_BLOCK_TIME is deprecated and ignored; lookback window is resolved from L2 block timestamps"
+            );
+        }
+        let head = rpc
+            .l2
+            .get_block_by_number(BlockNumberOrTag::Safe)
+            .await
+            .map_err(WithdrawerError::from)
+            .wrap_err("failed to fetch safe L2 block header")?
+            .ok_or(WithdrawerError::MissingBlock)
+            .wrap_err("safe L2 block header is unavailable")?;
+        let window = ConfirmWindow::resolve(
+            head.header.number,
+            head.header.timestamp,
             self.args.lookback,
-            self.args.l2_block_time,
-            self.args.num_blocks_per_query,
-        )?;
+            |number| async move {
+                let block = rpc
+                    .l2
+                    .get_block_by_number(BlockNumberOrTag::Number(number))
+                    .await
+                    .map_err(WithdrawerError::from)
+                    .wrap_err_with(|| format!("failed to fetch L2 block {number} header"))?
+                    .ok_or(WithdrawerError::MissingBlock)
+                    .wrap_err_with(|| format!("L2 block {number} header is unavailable"))?;
+                ensure!(
+                    block.header.number == number,
+                    "L2 RPC returned block {} when resolving block {}",
+                    block.header.number,
+                    number,
+                );
+                Ok(block.header.timestamp)
+            },
+        )
+        .await?;
+        let ranges = window.chunks(self.args.num_blocks_per_query)?;
+        info!(
+            start = window.start,
+            end = window.end,
+            target_timestamp = window.target_timestamp,
+            head_timestamp = window.head_timestamp,
+            chunks = ranges.len(),
+            concurrency = self.args.log_query_concurrency.get(),
+            "scanning fee disbursals"
+        );
+        let address = self.args.l2_fee_disburser_address;
+        let mut chunks = stream::iter(ranges)
+            .map(|range| async move {
+                let (start, end) = (*range.start(), *range.end());
+                debug!(start, end, "querying fee disbursals");
+                let filter = Filter::new()
+                    .address(address)
+                    .event_signature(FeeDisburser::FeesDisbursed::SIGNATURE_HASH)
+                    .from_block(start)
+                    .to_block(end);
+                rpc.l2.get_logs(&filter).await.map_err(WithdrawerError::from).wrap_err_with(|| {
+                    format!("failed to query fee disbursals in blocks {start}..={end}")
+                })
+            })
+            .buffer_unordered(self.args.log_query_concurrency.get());
+        let mut logs = Vec::new();
+        while let Some(chunk_logs) = chunks.next().await {
+            logs.extend(chunk_logs?);
+        }
+        logs.sort_by_key(|log| (log.block_number, log.log_index));
         let mut transactions = Vec::new();
         let mut seen = HashSet::new();
-        for range in ranges {
-            info!(start = %range.start(), end = %range.end(), "querying fee disbursals");
-            let filter = Filter::new()
-                .address(self.args.l2_fee_disburser_address)
-                .event_signature(FeeDisburser::FeesDisbursed::SIGNATURE_HASH)
-                .from_block(*range.start())
-                .to_block(*range.end());
-            let mut logs = rpc.l2.get_logs(&filter).await.map_err(WithdrawerError::from)?;
-            logs.sort_by_key(|log| (log.block_number, log.log_index));
-            for log in logs {
-                let hash = log
-                    .transaction_hash
-                    .ok_or_else(|| eyre::eyre!("fee disbursal log has no transaction hash"))?;
-                if seen.insert(hash) {
-                    transactions.push(hash);
-                }
+        for log in logs {
+            let hash = log
+                .transaction_hash
+                .ok_or_else(|| eyre::eyre!("fee disbursal log has no transaction hash"))?;
+            if seen.insert(hash) {
+                transactions.push(hash);
             }
         }
         info!(count = transactions.len(), ?transactions, "found fee disbursal transactions");
@@ -469,7 +584,11 @@ mod tests {
     };
     use rstest::rstest;
     use serde_json::{Value, json};
-    use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
+    use tokio::{
+        net::TcpListener,
+        sync::{Barrier, Notify},
+        task::JoinHandle,
+    };
     use tracing::instrument::WithSubscriber;
     use url::Url;
 
@@ -535,8 +654,9 @@ mod tests {
                 l2_fee_disburser_address: Address::repeat_byte(4),
                 job_runner_key: Secret("01".repeat(32)),
                 lookback: Duration::from_secs(18),
-                l2_block_time: Duration::from_secs(2),
+                l2_block_time: None,
                 num_blocks_per_query: 4,
+                log_query_concurrency: ConfirmJob::DEFAULT_LOG_QUERY_CONCURRENCY,
                 dry_run: true,
                 withdrawal_timeout: Duration::from_secs(10),
             },
@@ -760,6 +880,20 @@ mod tests {
             "logIndex":format!("0x{index:x}"), "transactionIndex":"0x0", "transactionHash":transaction})
     }
 
+    fn block_header_json(number: u64, timestamp: u64) -> Value {
+        let mut block = Block::<Transaction>::default();
+        block.header.inner.number = number;
+        block.header.inner.timestamp = timestamp;
+        json!({"result": block})
+    }
+
+    fn parse_block_tag(tag: &Value, safe: u64) -> u64 {
+        match tag.as_str().unwrap() {
+            "safe" => safe,
+            hex => u64::from_str_radix(hex.strip_prefix("0x").unwrap(), 16).unwrap(),
+        }
+    }
+
     #[tokio::test]
     async fn scans_inclusive_chunks_and_deduplicates_in_block_log_order() {
         let queries = Arc::new(Mutex::new(Vec::new()));
@@ -768,7 +902,11 @@ mod tests {
         let b = B256::repeat_byte(2);
         let c = B256::repeat_byte(3);
         let server = Server::new(move |request| match request["method"].as_str().unwrap() {
-            "eth_blockNumber" => json!({"result":"0x64"}),
+            "eth_getBlockByNumber" => {
+                assert_eq!(request["params"][1], json!(false));
+                let number = parse_block_tag(&request["params"][0], 100);
+                block_header_json(number, 1000 + number * 2)
+            }
             "eth_getLogs" => {
                 let filter = request["params"][0].clone();
                 let response = match filter["fromBlock"].as_str().unwrap() {
@@ -787,18 +925,202 @@ mod tests {
         let rpc = WithdrawalRpc::new(&job.config().unwrap()).unwrap();
         assert_eq!(job.disbursals(&rpc).await.unwrap(), vec![a, c, b]);
         let queries = queries.lock().unwrap();
-        let ranges: Vec<_> =
-            queries.iter().map(|q| (q["fromBlock"].clone(), q["toBlock"].clone())).collect();
-        assert_eq!(
-            ranges,
-            vec![
-                (json!("0x5b"), json!("0x5e")),
-                (json!("0x5f"), json!("0x62")),
-                (json!("0x63"), json!("0x64"))
-            ]
-        );
+        let mut ranges: Vec<_> = queries
+            .iter()
+            .map(|q| {
+                (
+                    u64::from_str_radix(
+                        q["fromBlock"].as_str().unwrap().strip_prefix("0x").unwrap(),
+                        16,
+                    )
+                    .unwrap(),
+                    u64::from_str_radix(
+                        q["toBlock"].as_str().unwrap().strip_prefix("0x").unwrap(),
+                        16,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, vec![(91, 94), (95, 98), (99, 100)]);
         assert_eq!(queries[0]["address"], json!(job.args.l2_fee_disburser_address));
         assert_eq!(queries[0]["topics"], json!([FeeDisburser::FeesDisbursed::SIGNATURE_HASH]));
+    }
+
+    #[tokio::test]
+    async fn scans_log_chunks_concurrently_without_head_of_line_blocking_and_preserves_order() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let both_in_flight = Arc::new(Barrier::new(2));
+        let first_can_finish = Arc::new(Notify::new());
+        let c_in_flight = Arc::clone(&in_flight);
+        let c_max = Arc::clone(&max_in_flight);
+        let c_barrier = Arc::clone(&both_in_flight);
+        let c_finish = Arc::clone(&first_can_finish);
+        let a = B256::repeat_byte(0x0a);
+        let b = B256::repeat_byte(0x0b);
+        let c = B256::repeat_byte(0x0c);
+        let server = Server::new_async(move |request| {
+            let in_flight = Arc::clone(&c_in_flight);
+            let max_in_flight = Arc::clone(&c_max);
+            let both_in_flight = Arc::clone(&c_barrier);
+            let first_can_finish = Arc::clone(&c_finish);
+            async move {
+                match request["method"].as_str().unwrap() {
+                    "eth_getBlockByNumber" => {
+                        let number = parse_block_tag(&request["params"][0], 20);
+                        block_header_json(number, 1000 + number)
+                    }
+                    "eth_getLogs" => {
+                        let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(current, Ordering::SeqCst);
+                        let from = request["params"][0]["fromBlock"].as_str().unwrap().to_owned();
+                        if from == "0x5" {
+                            // Hold chunk 0 until chunk 3 (`0x11`) completes; with ordered
+                            // buffering, chunk 3 could never start while chunk 0 is blocked.
+                            both_in_flight.wait().await;
+                            first_can_finish.notified().await;
+                        } else if from == "0x9" {
+                            both_in_flight.wait().await;
+                        }
+                        let response = match from.as_str() {
+                            "0x5" => vec![fee_log(5, 0, a)],
+                            "0x9" => vec![fee_log(10, 0, b), fee_log(11, 0, a)],
+                            "0xd" => vec![],
+                            "0x11" => vec![fee_log(20, 0, c)],
+                            other => panic!("unexpected chunk start {other}"),
+                        };
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        if from == "0x11" {
+                            first_can_finish.notify_one();
+                        }
+                        json!({"result": response})
+                    }
+                    other => panic!("unexpected RPC method {other}"),
+                }
+            }
+        })
+        .await;
+        let mut job = job(&server.url);
+        job.args.lookback = Duration::from_secs(15);
+        job.args.num_blocks_per_query = 4;
+        job.args.log_query_concurrency = NonZeroUsize::new(2).unwrap();
+        let rpc = WithdrawalRpc::new(&job.config().unwrap()).unwrap();
+        assert_eq!(job.disbursals(&rpc).await.unwrap(), vec![a, b, c]);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn disbursals_fails_fast_on_concurrent_log_query_errors_with_range_context() {
+        let server = Server::new_async(move |request| async move {
+            match request["method"].as_str().unwrap() {
+                "eth_getBlockByNumber" => {
+                    let number = parse_block_tag(&request["params"][0], 20);
+                    block_header_json(number, 1000 + number)
+                }
+                "eth_getLogs" => {
+                    let from = request["params"][0]["fromBlock"].as_str().unwrap();
+                    if from == "0x5" {
+                        pending::<Value>().await
+                    } else if from == "0x9" {
+                        json!({"error": {"code": -32602, "message": "query range too wide"}})
+                    } else {
+                        json!({"result": []})
+                    }
+                }
+                other => panic!("unexpected RPC method {other}"),
+            }
+        })
+        .await;
+        let mut job = job(&server.url);
+        job.args.lookback = Duration::from_secs(15);
+        job.args.num_blocks_per_query = 4;
+        job.args.log_query_concurrency = NonZeroUsize::new(2).unwrap();
+        let rpc = WithdrawalRpc::new(&job.config().unwrap()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), job.disbursals(&rpc))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WithdrawerError>(),
+            Some(WithdrawerError::Request(_))
+        ));
+        assert!(error.to_string().contains("9..=12"), "{error:#}");
+    }
+
+    #[rstest]
+    #[case::missing_safe(true, "safe")]
+    #[case::missing_probe(false, "99")]
+    #[tokio::test]
+    async fn disbursals_fails_when_l2_block_header_is_missing(
+        #[case] missing_safe: bool,
+        #[case] expected_context: &str,
+    ) {
+        let server = Server::new(move |request| match request["method"].as_str().unwrap() {
+            "eth_getBlockByNumber" => {
+                if request["params"][0] == json!("safe") {
+                    if missing_safe {
+                        json!({"result": null})
+                    } else {
+                        block_header_json(100, 1200)
+                    }
+                } else {
+                    json!({"result": null})
+                }
+            }
+            other => panic!("unexpected RPC method {other}"),
+        })
+        .await;
+        let job = job(&server.url);
+        let rpc = WithdrawalRpc::new(&job.config().unwrap()).unwrap();
+        let error = job.disbursals(&rpc).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WithdrawerError>(),
+            Some(WithdrawerError::MissingBlock)
+        ));
+        assert!(error.to_string().contains(expected_context), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn disbursals_rejects_mismatched_l2_block_header_number() {
+        let server = Server::new(move |request| match request["method"].as_str().unwrap() {
+            "eth_getBlockByNumber" => block_header_json(100, 1200),
+            other => panic!("unexpected RPC method {other}"),
+        })
+        .await;
+        let job = job(&server.url);
+        let rpc = WithdrawalRpc::new(&job.config().unwrap()).unwrap();
+        let error = job.disbursals(&rpc).await.unwrap_err();
+        assert!(
+            error.to_string().contains("returned block 100 when resolving block 99"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn disbursals_warns_and_ignores_deprecated_l2_block_time() {
+        let server = Server::new(move |request| match request["method"].as_str().unwrap() {
+            "eth_getBlockByNumber" => {
+                let number = parse_block_tag(&request["params"][0], 100);
+                block_header_json(number, 1000 + number * 2)
+            }
+            "eth_getLogs" => json!({"result": []}),
+            other => panic!("unexpected RPC method {other}"),
+        })
+        .await;
+        let mut job = job(&server.url);
+        job.args.l2_block_time = Some(Duration::from_secs(999));
+        let rpc = WithdrawalRpc::new(&job.config().unwrap()).unwrap();
+        let capture = LogCapture(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber =
+            tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let transactions = job.disbursals(&rpc).with_subscriber(subscriber).await.unwrap();
+        assert!(transactions.is_empty());
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("--l2-block-time"), "{logs}");
+        assert!(logs.contains("deprecated"), "{logs}");
     }
 
     #[tokio::test]
@@ -839,7 +1161,10 @@ mod tests {
         let visited = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&visited);
         let server = Server::new(move |request| match request["method"].as_str().unwrap() {
-            "eth_blockNumber" => json!({"result":"0x64"}),
+            "eth_getBlockByNumber" => {
+                let number = parse_block_tag(&request["params"][0], 100);
+                block_header_json(number, 1000 + number * 2)
+            }
             "eth_getLogs" => json!({"result":[fee_log(100, 0, B256::repeat_byte(1)), fee_log(100, 1, B256::repeat_byte(2)), fee_log(100, 2, B256::repeat_byte(3))]}),
             "eth_getTransactionReceipt" if request["params"][0] == json!(B256::repeat_byte(1)) => json!({"result":null}),
             "eth_getTransactionReceipt" if request["params"][0] == json!(B256::repeat_byte(3)) => json!({"result":unrelated}),
@@ -1393,48 +1718,213 @@ mod tests {
         assert!(error.to_string().contains("zero address"), "{error:#}");
     }
 
+    #[tokio::test]
+    async fn resolves_window_across_legacy_denim_fork_boundary_and_pruned_history() {
+        const DAY: u64 = 24 * 60 * 60;
+        let lookback = Duration::from_secs(21 * DAY);
+
+        // 1. Legacy 2s cadence: 21 days = 907,200 blocks.
+        let calls = AtomicUsize::new(0);
+        let legacy = ConfirmWindow::resolve(1_000_000, 1_700_000_000 + 2_000_000, lookback, |n| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(1_700_000_000 + n * 2))
+        })
+        .await
+        .unwrap();
+        assert_eq!(legacy.start, 92_800);
+        assert_eq!(legacy.end, 1_000_000);
+        assert!(calls.load(Ordering::Relaxed) <= 42);
+
+        // 2. Denim 200ms cadence (5 blocks share each whole-second timestamp):
+        //    21 days = 9,072,000 blocks, landing on the first block of target_timestamp.
+        let calls = AtomicUsize::new(0);
+        let head = 12_160_000u64;
+        let denim = ConfirmWindow::resolve(head, 1_700_000_000 + head / 5, lookback, |n| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(1_700_000_000 + n / 5))
+        })
+        .await
+        .unwrap();
+        assert_eq!(denim.start, 3_088_000);
+        assert_eq!(denim.end, head);
+        assert!(calls.load(Ordering::Relaxed) <= 50);
+
+        // 3. Hardfork transition (2s before block 10_000_000, 200ms after):
+        //    5 Denim days after fork (block 12_160_000) with 21d lookback spans 5 Denim days
+        //    (2_160_000 blocks) plus 16 legacy 2s days (691_200 blocks) = start at 9_308_800.
+        let fork_block = 10_000_000u64;
+        let fork_ts = 1_793_901_600u64;
+        let ts_across_fork = |n: u64| {
+            if n <= fork_block {
+                fork_ts - (fork_block - n) * 2
+            } else {
+                fork_ts + (n - fork_block) / 5
+            }
+        };
+        let calls = AtomicUsize::new(0);
+        let fork_head = fork_block + 5 * DAY * 5;
+        let fork_window =
+            ConfirmWindow::resolve(fork_head, ts_across_fork(fork_head), lookback, |n| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                ready(Ok(ts_across_fork(n)))
+            })
+            .await
+            .unwrap();
+        assert_eq!(fork_window.start, fork_block - 16 * DAY / 2);
+        assert_eq!(fork_window.end, fork_head);
+        assert!(calls.load(Ordering::Relaxed) <= 46);
+
+        // 4. Pruned-history RPC on a mainnet-scale chain (50M head, 25-day retention):
+        //    rate-clamped backward bracketing stays close to the 21-day window without overshooting
+        //    to 2x lookback (38.8 days) or probing ancient history.
+        let mainnet_head = 50_000_000u64;
+        let pruned_before = mainnet_head - 25 * DAY * 5;
+        let pruned =
+            ConfirmWindow::resolve(mainnet_head, 1_700_000_000 + mainnet_head / 5, lookback, |n| {
+                if n < pruned_before {
+                    ready(Err(eyre::eyre!("block {n} pruned")))
+                } else {
+                    ready(Ok(1_700_000_000 + n / 5))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(pruned.start, mainnet_head - 21 * DAY * 5);
+        assert_eq!(pruned.end, mainnet_head);
+
+        // 5. Large sequencer timestamp gap right before head still finishes in O(log n) probes.
+        let pause_head = 10_000_000u64;
+        let pause_gap = 10 * DAY;
+        let pause_ts = |n: u64| {
+            let base = 1_700_000_000 + n / 5;
+            if n == pause_head { base + pause_gap } else { base }
+        };
+        let calls = AtomicUsize::new(0);
+        let paused = ConfirmWindow::resolve(pause_head, pause_ts(pause_head), lookback, |n| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(pause_ts(n)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(paused.start, pause_head - 11 * DAY * 5);
+        assert_eq!(paused.end, pause_head);
+        assert!(calls.load(Ordering::Relaxed) <= 50);
+    }
+
+    #[tokio::test]
+    async fn resolve_rounds_subsecond_clamps_genesis_and_handles_u64_max() {
+        // Subsecond lookback rounds up to 1s.
+        let subsecond =
+            ConfirmWindow::resolve(100, 1_100, Duration::from_millis(1), |n| ready(Ok(1_000 + n)))
+                .await
+                .unwrap();
+        assert_eq!(subsecond.start, 99);
+        assert_eq!(subsecond.target_timestamp, 1_099);
+
+        // Target timestamp saturating to 0 makes zero header lookups.
+        let zero_target_calls = AtomicUsize::new(0);
+        let zero_target = ConfirmWindow::resolve(500, 10, Duration::MAX, |_| {
+            zero_target_calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(0))
+        })
+        .await
+        .unwrap();
+        assert_eq!(zero_target.start, 0);
+        assert_eq!(zero_target_calls.load(Ordering::Relaxed), 0);
+
+        // Head at genesis makes zero header lookups.
+        let genesis_calls = AtomicUsize::new(0);
+        let at_genesis = ConfirmWindow::resolve(0, 1_000, Duration::from_secs(5), |_| {
+            genesis_calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(0))
+        })
+        .await
+        .unwrap();
+        assert_eq!(at_genesis.start, 0);
+        assert_eq!(genesis_calls.load(Ordering::Relaxed), 0);
+
+        // Chain younger than lookback clamps to genesis block 0.
+        let young = ConfirmWindow::resolve(50, 1_700_000_010, Duration::from_secs(3600), |n| {
+            ready(Ok(1_700_000_000 + n / 5))
+        })
+        .await
+        .unwrap();
+        assert_eq!(young.start, 0);
+
+        // u64::MAX head never overflows and stays local to the lookback window.
+        let calls = AtomicUsize::new(0);
+        let max_head = ConfirmWindow::resolve(u64::MAX, u64::MAX, Duration::from_secs(10), |n| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(n))
+        })
+        .await
+        .unwrap();
+        assert_eq!(max_head.start, u64::MAX - 10);
+        assert_eq!(
+            max_head.chunks(10).unwrap(),
+            vec![(u64::MAX - 10)..=(u64::MAX - 1), u64::MAX..=u64::MAX]
+        );
+        assert!(calls.load(Ordering::Relaxed) <= 10);
+
+        // Zero lookback is rejected.
+        assert!(ConfirmWindow::resolve(10, 100, Duration::ZERO, |_| ready(Ok(0))).await.is_err());
+    }
+
     #[rstest]
-    #[case::protocol_window(1_000_000, Duration::from_secs(21 * 24 * 60 * 60), Duration::from_secs(2), 1_000_000, vec![92_800..=1_000_000])]
-    #[case::round_up(100, Duration::from_secs(5), Duration::from_secs(2), 3, vec![97..=99, 100..=100])]
-    #[case::subsecond(100, Duration::from_millis(5), Duration::from_millis(2), 3, vec![97..=99, 100..=100])]
-    #[case::genesis_clamp(5, Duration::from_secs(20), Duration::from_secs(2), 4, vec![0..=3, 4..=5])]
-    #[case::at_genesis(0, Duration::from_secs(5), Duration::from_secs(2), 4, vec![0..=0])]
-    #[case::maximum_duration(5, Duration::MAX, Duration::from_nanos(1), 4, vec![0..=3, 4..=5])]
-    #[case::maximum_head(u64::MAX, Duration::from_secs(1), Duration::from_secs(2), 10, vec![u64::MAX - 1..=u64::MAX])]
-    fn duration_window_rounds_up_clamps_and_chunks(
-        #[case] current: u64,
-        #[case] lookback: Duration,
-        #[case] block_time: Duration,
+    #[case::exact_chunks(91, 100, 4, vec![91..=94, 95..=98, 99..=100])]
+    #[case::single_block(0, 0, 4, vec![0..=0])]
+    #[case::maximum_end(u64::MAX - 1, u64::MAX, 10, vec![(u64::MAX - 1)..=u64::MAX])]
+    fn chunks_split_inclusive_window(
+        #[case] start: u64,
+        #[case] end: u64,
         #[case] chunk: u64,
         #[case] expected: Vec<RangeInclusive<u64>>,
     ) {
-        let ranges = ConfirmWindow::ranges(current, lookback, block_time, chunk);
-        assert_eq!(ranges.as_ref().ok(), Some(&expected), "{ranges:?}");
-    }
-
-    #[rstest]
-    #[case::zero_lookback(Duration::ZERO, Duration::from_secs(2), 3000)]
-    #[case::zero_block_time(Duration::from_secs(5), Duration::ZERO, 3000)]
-    #[case::zero_chunk(Duration::from_secs(5), Duration::from_secs(2), 0)]
-    fn rejects_zero_window_inputs(
-        #[case] lookback: Duration,
-        #[case] block_time: Duration,
-        #[case] chunk: u64,
-    ) {
-        assert!(ConfirmWindow::ranges(100, lookback, block_time, chunk).is_err());
+        let window = ConfirmWindow { start, end, target_timestamp: 0, head_timestamp: 0 };
+        assert_eq!(window.chunks(chunk).unwrap(), expected);
     }
 
     #[test]
-    fn default_window_needs_303_log_queries() {
-        let ranges = ConfirmWindow::ranges(
-            2_000_000,
-            Duration::from_secs(21 * 24 * 60 * 60),
-            Duration::from_secs(2),
-            3000,
-        )
-        .unwrap();
-        assert_eq!(ranges.len(), 303);
-        assert_eq!(ranges.first().unwrap().start(), &(2_000_000 - 907_200));
-        assert_eq!(ranges.last().unwrap().end(), &2_000_000);
+    fn chunks_reject_zero_chunk_and_inverted_window() {
+        let window = ConfirmWindow { start: 10, end: 20, target_timestamp: 0, head_timestamp: 0 };
+        assert!(window.chunks(0).is_err());
+        let inverted = ConfirmWindow { start: 21, end: 20, target_timestamp: 0, head_timestamp: 0 };
+        assert!(inverted.chunks(4).is_err());
+    }
+
+    #[tokio::test]
+    async fn shipped_cli_defaults_retain_denim_disbursal_after_slow_finalization_delay() {
+        let crate::FeeCommand::Confirm(args) = <crate::Cli as clap::Parser>::try_parse_from([
+            "fee-jobs",
+            "confirm",
+            "--l1-rpc-url",
+            "https://l1.example",
+            "--l2-rpc-url",
+            "https://l2.example",
+            "--l1-optimism-portal-address",
+            "0x1111111111111111111111111111111111111111",
+            "--l2-fee-disburser-address",
+            "0x4444444444444444444444444444444444444444",
+            "--job-runner-key",
+            &"01".repeat(32),
+        ])
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        let disbursal_block = 10_000_000u64;
+        let five_denim_days_blocks = 5 * 24 * 60 * 60 * 5;
+        let head = disbursal_block + five_denim_days_blocks;
+        let block_ts = |n: u64| 1_793_901_600 + n / 5;
+        let window =
+            ConfirmWindow::resolve(head, block_ts(head), args.lookback, |n| ready(Ok(block_ts(n))))
+                .await
+                .unwrap();
+        let ranges = window.chunks(args.num_blocks_per_query).unwrap();
+        assert_eq!(window.start, head - 9_072_000);
+        assert_eq!(window.end, head);
+        assert_eq!(ranges.len(), 3025);
+        assert!(ranges.iter().any(|range| range.contains(&disbursal_block)));
     }
 }

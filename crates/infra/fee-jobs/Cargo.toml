@@ -16,6 +16,7 @@ eyre.workspace = true
 humantime.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 alloy-network.workspace = true
 alloy-provider.workspace = true
 base-cli-utils.workspace = true

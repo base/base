@@ -73,17 +73,23 @@ base-protocol.workspace = true
 base-common-evm.workspace = true
 base-common-genesis.workspace = true
 base-consensus-engine.workspace = true
+base-common-precompiles.workspace = true
 base-consensus-providers.workspace = true
 base-node-runner = { path = ".", features = ["test-utils"] }
 rstest.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
+alloy-sol-types.workspace = true
 tokio-tungstenite.workspace = true
 criterion = { workspace = true, features = ["async_tokio", "html_reports"] }
 
 [[bench]]
 name = "fcu_unsafe"
 harness = false
+
+[[test]]
+name = "rpc_native_access_list"
+required-features = ["test-utils"]
 
 [features]
 test-utils = [

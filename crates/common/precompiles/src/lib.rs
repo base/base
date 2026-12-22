@@ -66,11 +66,14 @@ pub use observer::{EndGuard, NoopPrecompileCallObserver, PrecompileCallObserver}
 mod beryl_metrics;
 pub use beryl_metrics::BerylPrecompileMetricsObserver;
 
+mod calldata_gas;
+pub use calldata_gas::{CALLDATA_WORD_GAS, CalldataGas};
+
 mod metrics;
 pub use metrics::{
-    CALLDATA_WORD_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric, PrecompileCallOutcome,
-    PrecompileCallRecorder, PrecompileCallStatus, PrecompileCallTimer, PrecompileErrorClassifier,
-    PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
+    PRECOMPILE_CALL_BASE_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric,
+    PrecompileCallOutcome, PrecompileCallRecorder, PrecompileCallStatus, PrecompileCallTimer,
+    PrecompileErrorClassifier, PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
 };
 
 mod b20_asset;

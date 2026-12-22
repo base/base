@@ -9,15 +9,15 @@ use futures::future::OptionFuture;
 use libp2p::TransportError;
 use tokio::sync::watch;
 
-use crate::actors::network::handler::NetworkHandler;
+use crate::actors::network::handler::{NetworkDiscovery, NetworkHandler};
 
 /// A network driver. This is the driver that is used to start the network.
 #[derive(Debug)]
 pub struct NetworkDriver {
     /// The gossip driver.
     pub gossip: GossipDriver<ConnectionGater>,
-    /// The discovery driver.
-    pub discovery: Discv5Driver,
+    /// The discovery driver, or `None` when discovery is disabled.
+    pub discovery: Option<Discv5Driver>,
     /// The unsafe block signer sender.
     pub unsafe_block_signer_sender: watch::Sender<Address>,
     /// A block signer. This is optional and should be set if the node is configured to sign blocks
@@ -42,10 +42,15 @@ impl NetworkDriver {
     /// Starts the network.
     pub async fn start(mut self) -> Result<NetworkHandler, NetworkDriverError> {
         let gossip_listen_addr = self.gossip.start().await?;
-        self.discovery.advertise_gossip_tcp_port(&gossip_listen_addr)?;
+        if let Some(discovery) = &self.discovery {
+            discovery.advertise_gossip_tcp_port(&gossip_listen_addr)?;
+        }
 
-        // Start the discovery service.
-        let (handler, enr_receiver) = self.discovery.start();
+        // Start the discovery service if enabled.
+        let discovery = self.discovery.map(|disc| {
+            let (handler, enr_receiver) = disc.start();
+            NetworkDiscovery { handler, enr_receiver }
+        });
 
         // We are checking the peer scores every [`PEER_SCORE_INSPECT_FREQUENCY`] seconds.
         let peer_score_inspector = tokio::time::interval(PEER_SCORE_INSPECT_FREQUENCY);
@@ -69,8 +74,7 @@ impl NetworkDriver {
 
         Ok(NetworkHandler {
             gossip: self.gossip,
-            discovery: handler,
-            enr_receiver,
+            discovery,
             unsafe_block_signer_sender: self.unsafe_block_signer_sender,
             peer_score_inspector,
             gater_pruner,

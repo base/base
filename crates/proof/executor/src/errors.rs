@@ -7,6 +7,7 @@
 use alloc::string::String;
 
 use alloy_evm::block::BlockExecutionError;
+use alloy_primitives::Address;
 use base_common_consensus::EIP1559ParamError;
 use base_proof_mpt::TrieNodeError;
 use revm::context::DBErrorMarker;
@@ -209,6 +210,13 @@ pub enum TrieDBError {
     /// account data must be provided via witnesses or proofs.
     #[error("Missing account info for bundle account.")]
     MissingAccountInfo,
+    /// An existing account was modified without its storage trie being cached.
+    ///
+    /// [`crate::TrieDB::state_root`] requires every existing account in the changeset to have
+    /// been loaded with `Database::basic` since the last seal. Substituting an empty storage
+    /// root would silently compute a wrong state root.
+    #[error("Missing storage root for existing account {0}.")]
+    MissingStorageRoot(Address),
     /// Trie node operation failed due to invalid node data or proof.
     ///
     /// This error wraps [`TrieNodeError`] variants that occur during individual

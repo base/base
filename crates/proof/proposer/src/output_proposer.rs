@@ -90,6 +90,10 @@ impl OutputProposer for DryRunProposer {
 pub const GAME_CREATION_GAS_ESTIMATE_MARGIN_PERCENT: u64 = 20;
 
 /// Submits output proposals to L1 via the [`TxManager`].
+///
+/// Callers resolve the factory's current `initBonds` value during pre-send
+/// validation and pass it to [`OutputProposer::propose_output`] so every read-only
+/// contract call shares the same cancellation boundary.
 pub struct ProposalSubmitter<T> {
     tx_manager: T,
     factory_address: Address,

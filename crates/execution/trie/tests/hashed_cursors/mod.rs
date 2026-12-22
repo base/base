@@ -35,7 +35,6 @@ fn storage_exact<S: BaseProofsStore>(
 /// Test store and retrieve single account
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_store_and_retrieve_single_account<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -62,7 +61,6 @@ fn test_store_and_retrieve_single_account<S: BaseProofsStore + BaseProofsInitial
 /// Test account cursor navigation
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_account_cursor_navigation<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -157,7 +155,6 @@ fn test_rocksdb_account_cursor_uses_creation_snapshot() -> Result<(), BaseProofs
 /// Test account block versioning
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_account_block_versioning<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -190,7 +187,6 @@ fn test_account_block_versioning<S: BaseProofsStore + BaseProofsInitialStateStor
 /// Test store and retrieve storage
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_store_and_retrieve_storage<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -222,7 +218,6 @@ fn test_store_and_retrieve_storage<S: BaseProofsStore + BaseProofsInitialStateSt
 /// Test storage cursor navigation
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_storage_cursor_navigation<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -256,7 +251,6 @@ fn test_storage_cursor_navigation<S: BaseProofsStore + BaseProofsInitialStateSto
 /// Test storage account isolation
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_storage_account_isolation<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -293,7 +287,6 @@ fn test_storage_account_isolation<S: BaseProofsStore + BaseProofsInitialStateSto
 /// Test storage block versioning
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_storage_block_versioning<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -322,7 +315,6 @@ fn test_storage_block_versioning<S: BaseProofsStore + BaseProofsInitialStateStor
 /// Test storage zero value deletion
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_storage_zero_value_deletion<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -363,7 +355,6 @@ fn test_storage_zero_value_deletion<S: BaseProofsStore + BaseProofsInitialStateS
 /// Test that zero values are skipped during iteration
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_storage_cursor_skips_zero_values<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -412,7 +403,6 @@ fn test_storage_cursor_skips_zero_values<S: BaseProofsStore + BaseProofsInitialS
 /// Test empty cursors
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_empty_cursors<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -434,7 +424,6 @@ fn test_empty_cursors<S: BaseProofsStore + BaseProofsInitialStateStore>(
 /// Test cursor boundary conditions
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_cursor_boundary_conditions<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -465,7 +454,6 @@ fn test_cursor_boundary_conditions<S: BaseProofsStore + BaseProofsInitialStateSt
 /// Test large batch operations
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_large_batch_operations<S: BaseProofsStore + BaseProofsInitialStateStore>(
@@ -501,7 +489,6 @@ fn test_large_batch_operations<S: BaseProofsStore + BaseProofsInitialStateStore>
 
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_exact_account_reads_do_not_return_lower_bound_neighbor<
@@ -529,7 +516,6 @@ fn test_exact_account_reads_do_not_return_lower_bound_neighbor<
 
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_exact_storage_reads_do_not_return_lower_bound_neighbor<
@@ -556,7 +542,6 @@ fn test_exact_storage_reads_do_not_return_lower_bound_neighbor<
 
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_exact_reads_hide_deleted_account_and_zero_storage<
@@ -717,7 +702,6 @@ fn test_rocksdb_exact_lookup_returns_none_when_versions_are_above_bound()
 /// that made range-cursor seeks walk dead history.
 #[rstest]
 #[case::in_memory(InMemoryProofsStorage::new())]
-#[case::mdbx(create_mdbx_proofs_storage())]
 #[case::rocksdb(create_rocksdb_proofs_storage())]
 #[serial]
 fn test_point_lookups_match_exact_seek_semantics<

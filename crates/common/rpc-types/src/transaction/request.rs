@@ -108,7 +108,10 @@ pub struct TxBaseRequestFields {
         deserialize_with = "TxBasePayerSerde::deserialize"
     )]
     pub payer: Option<Address>,
-    /// Raw payer authentication blob, used when a `payer` is declared.
+    /// Raw payer authentication blob for a declared `payer`. Without a `payer`
+    /// it must be absent or empty: a non-empty blob is rejected as
+    /// `INVALID_PARAMS`, as pool admission rejects a self-paid transaction
+    /// carrying one.
     ///
     /// For a named payer this is `K1_AUTHENTICATOR(20) || sig`, and absent
     /// defaults to a representative secp256k1 payer authorization. A supplied

@@ -582,7 +582,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{BaseProofsStorageResult, BaseProofsStore, MdbxProofsStorage};
+    use crate::{BaseProofsStorageResult, BaseProofsStore, RocksdbProofsStorage};
 
     macro_rules! proof_storage_init_tests {
         ($mod_name:ident, $storage:ident) => {
@@ -1494,22 +1494,21 @@ mod tests {
         };
     }
 
-    proof_storage_init_tests!(mdbx_tests, MdbxProofsStorage);
     proof_storage_init_tests!(rocksdb_tests, RocksdbProofsStorage);
 
-    /// MDBX store that fails every per-address storage write once its write budget runs out,
+    /// Store that fails every per-address storage write once its write budget runs out,
     /// simulating a process crash partway through an init batch.
     ///
     /// Hand-rolled because it delegates to a real backend and must keep the trait's default
     /// `store_*_bulk` loops, which `automock` would replace.
     #[derive(Debug)]
     struct CrashingStore {
-        inner: Arc<MdbxProofsStorage>,
+        inner: Arc<RocksdbProofsStorage>,
         writes_left: AtomicUsize,
     }
 
     impl CrashingStore {
-        fn new(inner: &Arc<MdbxProofsStorage>, writes: usize) -> Self {
+        fn new(inner: &Arc<RocksdbProofsStorage>, writes: usize) -> Self {
             Self { inner: Arc::clone(inner), writes_left: AtomicUsize::new(writes) }
         }
 
@@ -1605,7 +1604,7 @@ mod tests {
         }
 
         let dir = TempDir::new().unwrap();
-        let store = Arc::new(MdbxProofsStorage::new(dir.path()).expect("env"));
+        let store = Arc::new(RocksdbProofsStorage::new(dir.path()).expect("env"));
         let (best_number, best_hash) = (100, B256::repeat_byte(0x42));
         let mut crashes = 0;
         while InitializationJob::new(

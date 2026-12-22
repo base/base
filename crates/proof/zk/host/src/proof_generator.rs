@@ -25,8 +25,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::{
-    ProofSessionHandle, ProofSubmitterRequest, ZkProofRequestKind, ZkProver, ZkProverError,
-    ZkSessionState,
+    ProofJobAttempt, ProofSessionHandle, ProofSubmitterRequest, ZkProofRequestKind, ZkProver,
+    ZkProverError, ZkSessionState,
 };
 
 /// Minimum delay between backend session polls.
@@ -44,6 +44,8 @@ pub const DEFAULT_PROOF_GENERATOR_HEARTBEAT_FAILURE_DRAIN_TIMEOUT: Duration =
 pub struct ProofGeneratorRequest {
     /// Common worker claim metadata.
     pub claim: ClaimedProofJobMetadata,
+    /// Prover-service job attempt the claim belongs to.
+    pub job_attempt: ProofJobAttempt,
     /// Server-issued claim lease expiry from the claim / latest heartbeat.
     pub lock_expires_at: Option<DateTime<Utc>>,
     /// Concrete ZK proof request.
@@ -55,6 +57,7 @@ impl TryFrom<ProofJob> for ProofGeneratorRequest {
 
     fn try_from(job: ProofJob) -> Result<Self, Self::Error> {
         let claim = ClaimedProofJobMetadata::from_job(&job)?;
+        let job_attempt = ProofJobAttempt::from(&job);
         let lock_expires_at = job.lock_expires_at;
 
         let request = match job.request.request {
@@ -67,7 +70,7 @@ impl TryFrom<ProofJob> for ProofGeneratorRequest {
             }
         };
 
-        Ok(Self { claim, lock_expires_at, request })
+        Ok(Self { claim, job_attempt, lock_expires_at, request })
     }
 }
 
@@ -194,7 +197,8 @@ where
                     error,
                     ProofGeneratorError::Generate {
                         source: ZkProverError::BackendSessionFailed { .. }
-                            | ZkProverError::BackendSessionNotFound { .. },
+                            | ZkProverError::BackendSessionNotFound { .. }
+                            | ZkProverError::BackendDownloadFailed { .. },
                         ..
                     }
                 ) {
@@ -286,7 +290,7 @@ where
                 &handle,
                 SessionType::Stark,
                 prover,
-                prover.submit(range_request, &request.claim.session_id),
+                prover.submit(range_request, &request.claim.session_id, &request.job_attempt),
             )
             .await?;
 
@@ -303,6 +307,7 @@ where
                         prover.submit_next(
                             proof_request,
                             &request.claim.session_id,
+                            &request.job_attempt,
                             &range_session_id,
                         ),
                     )
@@ -685,4 +690,289 @@ pub enum ProofGeneratorError {
         #[source]
         source: ProofSubmitterError,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use alloy_primitives::Address;
+    use base_prover_service_protocol::{
+        AbandonProofResponse, GetNextProofRequest, GetNextProofResponse, GetProofSessionRequest,
+        GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse, ProofJobStatus, ProofRequest,
+        ProofRequestKind, RecordProofSessionRequest, RecordProofSessionResponse,
+        SnarkPlonkProofRequest, WorkerSubmitProofResponse, ZkProofRequest, ZkVm,
+    };
+
+    use super::*;
+    use crate::prover::MockZkProver;
+
+    const RANGE_BACKEND_SESSION_ID: &str = "range-session";
+
+    mockall::mock! {
+        #[derive(Debug)]
+        Worker {}
+
+        impl Clone for Worker {
+            fn clone(&self) -> Self;
+        }
+
+        #[async_trait]
+        impl ProverWorkerProvider for Worker {
+            async fn get_next_proof(
+                &self,
+                request: GetNextProofRequest,
+            ) -> Result<GetNextProofResponse, ProverServiceClientError>;
+            async fn heartbeat(
+                &self,
+                request: HeartbeatRequest,
+            ) -> Result<HeartbeatResponse, ProverServiceClientError>;
+            async fn abandon_proof(
+                &self,
+                request: AbandonProofRequest,
+            ) -> Result<AbandonProofResponse, ProverServiceClientError>;
+            async fn submit_proof(
+                &self,
+                request: WorkerSubmitProofRequest,
+            ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError>;
+            async fn get_proof_session(
+                &self,
+                request: GetProofSessionRequest,
+            ) -> Result<GetProofSessionResponse, ProverServiceClientError>;
+            async fn record_proof_session(
+                &self,
+                request: RecordProofSessionRequest,
+            ) -> Result<RecordProofSessionResponse, ProverServiceClientError>;
+        }
+    }
+
+    fn claimed_job(created_at: DateTime<Utc>, retry_count: u32) -> ProofJob {
+        claimed_job_with_kind(
+            created_at,
+            retry_count,
+            ProofRequestKind::Compressed(zk_proof_request()),
+        )
+    }
+
+    fn claimed_plonk_job(created_at: DateTime<Utc>, retry_count: u32) -> ProofJob {
+        claimed_job_with_kind(
+            created_at,
+            retry_count,
+            ProofRequestKind::SnarkPlonk(SnarkPlonkProofRequest {
+                proof: zk_proof_request(),
+                prover_address: Address::ZERO,
+            }),
+        )
+    }
+
+    fn zk_proof_request() -> ZkProofRequest {
+        ZkProofRequest {
+            start_block_number: 10,
+            number_of_blocks_to_prove: 2,
+            sequence_window: None,
+            l1_head: None,
+            schedule_l2_block_number: None,
+            intermediate_block_interval: NonZeroU64::MIN,
+            zk_vm: ZkVm::Sp1,
+            zk_backend: ZkBackend::Cluster,
+        }
+    }
+
+    fn claimed_job_with_kind(
+        created_at: DateTime<Utc>,
+        retry_count: u32,
+        request: ProofRequestKind,
+    ) -> ProofJob {
+        ProofJob {
+            session_id: "session-1".to_owned(),
+            status: ProofJobStatus::Claimed,
+            request: ProofRequest { session_id: "session-1".to_owned(), request },
+            attempt: 3,
+            retry_count,
+            lock_id: Some("lock-1".to_owned()),
+            worker_id: Some("worker-1".to_owned()),
+            lock_expires_at: None,
+            created_at,
+            updated_at: created_at,
+            completed_at: None,
+            error_message: None,
+        }
+    }
+
+    fn worker_with_running_range_session() -> MockWorker {
+        let mut worker = MockWorker::new();
+        worker.expect_clone().returning(|| {
+            let mut handle_client = MockWorker::new();
+            handle_client.expect_get_proof_session().returning(|request| {
+                let session = match request.session_type {
+                    SessionType::Stark => Some(BackendSession {
+                        backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                        state: BackendSessionState::Running,
+                    }),
+                    SessionType::Snark => None,
+                };
+                Ok(GetProofSessionResponse { session })
+            });
+            handle_client
+        });
+        worker
+    }
+
+    #[test]
+    fn request_carries_the_claimed_job_attempt() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let request = ProofGeneratorRequest::try_from(claimed_job(created_at, 2))
+            .expect("claimed zk job should convert");
+
+        assert_eq!(request.job_attempt, ProofJobAttempt { created_at, retry_count: 2 });
+    }
+
+    #[tokio::test]
+    async fn completed_session_download_failure_abandons_the_job() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let mut worker = worker_with_running_range_session();
+        worker.expect_abandon_proof().times(1).returning(move |request| {
+            assert_eq!(request.session_id, "session-1");
+            assert!(
+                request.error_message.contains("proof artifact missing"),
+                "abandon error should preserve download cause: {}",
+                request.error_message
+            );
+            Ok(AbandonProofResponse { job: claimed_job(created_at, 0) })
+        });
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().returning(|_, _| {
+            Err(ZkProverError::BackendDownloadFailed {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                source: "proof artifact missing".into(),
+            })
+        });
+
+        let generator = ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        );
+
+        let error = generator
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("download failure should fail generation");
+
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::BackendDownloadFailed { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == RANGE_BACKEND_SESSION_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn plonk_range_download_failure_abandons_the_job() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let mut worker = worker_with_running_range_session();
+        worker.expect_abandon_proof().times(1).returning(move |request| {
+            assert_eq!(request.session_id, "session-1");
+            assert!(
+                request.error_message.contains("range artifact missing"),
+                "abandon error should preserve download cause: {}",
+                request.error_message
+            );
+            Ok(AbandonProofResponse { job: claimed_plonk_job(created_at, 0) })
+        });
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_submit_next().returning(|_, _, _, _| {
+            Err(ZkProverError::BackendDownloadFailed {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                source: "range artifact missing".into(),
+            })
+        });
+
+        let generator = ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        );
+
+        let error = generator
+            .generate_and_submit(claimed_plonk_job(created_at, 0))
+            .await
+            .expect_err("range download failure during submit_next should fail generation");
+
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::BackendDownloadFailed { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == RANGE_BACKEND_SESSION_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn generic_backend_error_on_download_does_not_abandon_the_job() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let mut worker = worker_with_running_range_session();
+        worker.expect_abandon_proof().times(0);
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover
+            .expect_download()
+            .returning(|_, _| Err(ZkProverError::Backend("transient cluster lookup error".into())));
+
+        let generator = ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        );
+
+        let error = generator
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("generic backend download error should fail generation");
+
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate { source: ZkProverError::Backend(_), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn generic_backend_error_on_plonk_submit_next_does_not_abandon_the_job() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let mut worker = worker_with_running_range_session();
+        worker.expect_abandon_proof().times(0);
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_submit_next().returning(|_, _, _, _| {
+            Err(ZkProverError::Backend("transient cluster lookup error".into()))
+        });
+
+        let generator = ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        );
+
+        let error = generator
+            .generate_and_submit(claimed_plonk_job(created_at, 0))
+            .await
+            .expect_err("generic backend submit_next error should fail generation");
+
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate { source: ZkProverError::Backend(_), .. }
+        ));
+    }
 }
