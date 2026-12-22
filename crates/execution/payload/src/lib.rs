@@ -46,10 +46,9 @@ pub use lookahead_follower::{
 };
 mod lookahead_build;
 pub use lookahead_build::{
-    DEFAULT_UNBOUNDED_SCOUT_WAIT, LookaheadBuildHandle, LookaheadConsiderations,
-    LookaheadCurrentSlot, LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError,
-    LookaheadScoutOutput, LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts,
-    SlotRecordingTransactions,
+    LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot, LookaheadPathDecision,
+    LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput, LookaheadStitchOutcome,
+    ScoutBlockBuilder, ScoutSummaryParts, SlotRecordingTransactions,
 };
 mod lookahead_outcome;
 pub use lookahead_outcome::{

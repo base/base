@@ -39,9 +39,6 @@ use crate::{
     PendingScoutOutcome, ScoutDormancy, ScoutPoll, ScoutRun,
 };
 
-/// Upper bound used when waiting for a scout summary in observe mode with a zero deadline.
-pub const DEFAULT_UNBOUNDED_SCOUT_WAIT: Duration = Duration::from_secs(2);
-
 /// Result of [`LookaheadRuntime::decide_path`], pairing the chosen path with the circuit-breaker
 /// admission epoch to pass back when reporting the build's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
