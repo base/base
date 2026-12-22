@@ -6,7 +6,10 @@ use base_execution_txpool::{BasePooledTx, NoExtensions, ValidatedTransactionExte
 use futures::{StreamExt, future::join_all, stream::FuturesUnordered};
 use reth_tasks::TaskExecutor;
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use url::Url;
@@ -98,6 +101,7 @@ impl TxForwardingService {
 
             let (sender, receiver) = mpsc::channel(reader_config.channel_capacity);
             let (report, failures) = mpsc::channel(FAILURE_REPORT_CAPACITY);
+            let capacity_notify = Arc::new(Notify::new());
             // `E` is named explicitly: nothing else in this expression pins the queue's item type,
             // since both ends are generic over it.
             let mut reader = DestinationReader::<P, E>::new(
@@ -107,14 +111,16 @@ impl TxForwardingService {
                 reader_cancel.child_token(),
                 builder_url.clone(),
             )
-            .with_failure_reports(failures);
+            .with_failure_reports(failures)
+            .with_capacity_notify(Arc::clone(&capacity_notify));
             let forwarder = DestinationForwarder::new(
                 builder_url.clone(),
                 client,
                 receiver,
                 Arc::clone(&forwarder_config),
             )
-            .with_failure_reports(report);
+            .with_failure_reports(report)
+            .with_capacity_notify(capacity_notify);
 
             reader_tasks.push(executor.spawn_blocking_task(Box::pin(async move {
                 reader.run().await;

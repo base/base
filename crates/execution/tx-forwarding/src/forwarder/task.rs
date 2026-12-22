@@ -18,7 +18,10 @@ use jsonrpsee::{
     types::{ErrorObject, ErrorObjectOwned},
 };
 use serde_json::{Map, json, value::RawValue};
-use tokio::{sync::mpsc, time};
+use tokio::{
+    sync::{Notify, mpsc},
+    time,
+};
 use tracing::{debug, error, info, trace};
 
 use super::{
@@ -179,6 +182,8 @@ pub(crate) struct DestinationForwarder<R> {
     buffer_limit: usize,
     /// Where to report hashes whose forward failed or was rejected, so the reader updates backoff.
     failures: Option<mpsc::Sender<(TxHash, InsertRejectionClass)>>,
+    /// Optional wakeup handle signaled whenever items are drained from `receiver`.
+    capacity_notify: Option<Arc<Notify>>,
 }
 
 impl<R: ForwardRequest> DestinationForwarder<R> {
@@ -203,6 +208,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
             buffer,
             buffer_limit,
             failures: None,
+            capacity_notify: None,
         }
     }
 
@@ -220,6 +226,13 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         if let (Some(failures), Some(tx_hash)) = (&self.failures, tx_hash) {
             let _ = failures.try_send((tx_hash, class));
         }
+    }
+
+    /// Signals `notify` whenever the forwarder drains requests from its queue so a producer
+    /// waiting for capacity can wake immediately instead of polling on a timer.
+    pub(crate) fn with_capacity_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.capacity_notify = Some(notify);
+        self
     }
 
     /// Runs the forwarder loop until the destination queue closes.
@@ -275,9 +288,13 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     /// Returns `true` when the queue is closed and all of its remaining requests are buffered.
     fn fill_buffer_from_queue(&mut self) -> bool {
         let mut closed = false;
+        let mut drained = false;
         while self.buffer.len() < self.buffer_limit {
             match self.receiver.try_recv() {
-                Ok(request) => self.buffer.push(request),
+                Ok(request) => {
+                    self.buffer.push(request);
+                    drained = true;
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     closed = true;
@@ -285,8 +302,17 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                 }
             }
         }
+        if drained && let Some(notify) = &self.capacity_notify {
+            notify.notify_one();
+        }
         self.update_pending_metrics();
         closed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_queue_once(&mut self) -> bool {
+        self.buffer.clear();
+        self.fill_buffer_from_queue()
     }
 
     /// Returns `true` if the channel is closed and the forwarder should shut down.
@@ -294,6 +320,9 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
         match request {
             Some(request) => {
                 self.buffer.push(request);
+                if let Some(notify) = &self.capacity_notify {
+                    notify.notify_one();
+                }
                 self.update_pending_metrics();
                 false
             }

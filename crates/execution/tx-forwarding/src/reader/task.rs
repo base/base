@@ -14,7 +14,10 @@ use reth_transaction_pool::{
     BlockInfo, PoolTransaction, Priority, TransactionListenerKind, TransactionOrdering,
     TransactionPool, ValidPoolTransaction,
 };
-use tokio::{sync::mpsc, time};
+use tokio::{
+    sync::{Notify, mpsc},
+    time,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, trace};
 use url::Url;
@@ -136,6 +139,8 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     recently_sent: RecentlySent,
     /// Rejections and transport failures reported by this destination's forwarder.
     failures: Option<mpsc::Receiver<(TxHash, InsertRejectionClass)>>,
+    /// Optional wakeup signaled by the forwarder whenever it frees queue slots.
+    capacity_notify: Option<Arc<Notify>>,
     /// Highest nonce of each sequence added to the current lanes since the last full read.
     queued: HashMap<BestTransactionLane, u64>,
     /// See [`Self::FULL_READ_INTERVAL`]; a field so tests can pin it.
@@ -196,6 +201,7 @@ where
             config,
             recently_sent,
             failures: None,
+            capacity_notify: None,
             queued: HashMap::new(),
             full_read_interval: Self::FULL_READ_INTERVAL,
             lane_mix,
@@ -213,6 +219,13 @@ where
         failures: mpsc::Receiver<(TxHash, InsertRejectionClass)>,
     ) -> Self {
         self.failures = Some(failures);
+        self
+    }
+
+    /// Wakes [`Self::wait_for_capacity`] via `notify` when the forwarder drains the queue instead
+    /// of sleeping for [`Self::CAPACITY_POLL_INTERVAL`].
+    pub(crate) fn with_capacity_notify(mut self, notify: Arc<Notify>) -> Self {
+        self.capacity_notify = Some(notify);
         self
     }
 
@@ -531,7 +544,32 @@ where
             if self.sender.capacity() >= wanted {
                 return true;
             }
-            time::sleep(Self::CAPACITY_POLL_INTERVAL).await;
+            if let Some(notify) = &self.capacity_notify {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                // Re-check after registering the waiter so a drain racing registration cannot be
+                // missed.
+                if self.cancel.is_cancelled() || self.sender.is_closed() {
+                    return false;
+                }
+                if self.sender.capacity() >= wanted {
+                    return true;
+                }
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return false,
+                    () = self.sender.closed() => return false,
+                    () = notified => {}
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => return false,
+                    () = self.sender.closed() => return false,
+                    () = time::sleep(Self::CAPACITY_POLL_INTERVAL) => {}
+                }
+            }
         }
     }
 
@@ -1163,5 +1201,64 @@ mod tests {
             .await
             .expect("reader exits well before the gap or another snapshot ends")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_capacity_wakes_immediately_on_notify() {
+        use futures::FutureExt;
+
+        let notify = Arc::new(Notify::new());
+        let cfg = ReaderConfig {
+            resend_after: Duration::from_secs(4),
+            validity_hold: Duration::from_secs(60),
+            channel_capacity: 2,
+            poll_interval: ReaderConfig::POLL_INTERVAL,
+            fifo_percent: 20,
+        };
+        let (sender, receiver) = mpsc::channel(2);
+        let reader: DestinationReader<MockReaderPool> = DestinationReader::new(
+            MockReaderPool::new(),
+            cfg,
+            sender.clone(),
+            CancellationToken::new(),
+            "http://builder.test".parse().unwrap(),
+        )
+        .with_capacity_notify(Arc::clone(&notify));
+        let url: url::Url = "http://127.0.0.1:1".parse().unwrap();
+        let config = Arc::new(crate::forwarder::ForwarderConfig {
+            max_batch_size: 2,
+            max_rps: 0,
+            max_retries: 0,
+            retry_backoff: Duration::from_millis(1),
+            request_timeout: Duration::from_secs(1),
+            max_request_size: 1024 * 1024,
+            batched_insert: true,
+            zstd: false,
+        });
+        let client = config.client(&url).unwrap();
+        let mut forwarder =
+            crate::forwarder::DestinationForwarder::new(url, client, receiver, config)
+                .with_capacity_notify(notify);
+
+        let tx = transaction(0);
+        for _ in 0..20 {
+            sender.try_send(DestinationReader::<MockReaderPool>::to_wire(&tx)).unwrap();
+            sender.try_send(DestinationReader::<MockReaderPool>::to_wire(&tx)).unwrap();
+
+            let wait_fut = reader.wait_for_capacity();
+            tokio::pin!(wait_fut);
+            assert!(
+                wait_fut.as_mut().now_or_never().is_none(),
+                "must wait while destination queue is full"
+            );
+
+            // Real forwarder drain signals `Notify`; next poll resolves immediately with no timer.
+            assert!(!forwarder.drain_queue_once());
+            assert_eq!(
+                wait_fut.now_or_never(),
+                Some(true),
+                "forwarder drain must wake wait_for_capacity immediately without polling sleep"
+            );
+        }
     }
 }
