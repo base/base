@@ -48,6 +48,10 @@ pub trait WitnessData: Sized {
     }
 }
 
+// Long-range witnesses exceed 2 GiB, which 32-bit rkyv relative pointers cannot address; archiving
+// one would panic. The host and guest must also agree on pointer width to decode each other's bytes.
+const _: () = assert!(size_of::<rkyv::primitive::FixedIsize>() == size_of::<i64>());
+
 /// Default [`WitnessData`] backed by rkyv serialization.
 #[derive(Clone, Debug, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct DefaultWitnessData {

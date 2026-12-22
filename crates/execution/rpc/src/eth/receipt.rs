@@ -80,16 +80,19 @@ where
         &self,
         inputs: Vec<ConvertReceiptInput<'_, N>>,
     ) -> Result<Vec<Self::RpcReceipt>, Self::Error> {
-        let Some(block_number) = inputs.first().map(|r| r.meta.block_number) else {
+        let Some(block_hash) = inputs.first().map(|r| r.meta.block_hash) else {
             return Ok(Vec::new());
         };
 
+        // Look the block up by the hash the receipt metadata was read from, not by number: a
+        // reorg between the metadata read and this lookup would otherwise pair the receipt with
+        // another block's L1 fee context. A reorged-out block yields `HeaderNotFound`.
         let block = self
             .provider
-            .block_by_number(block_number)?
-            .ok_or(EthApiError::HeaderNotFound(block_number.into()))?;
+            .block_by_hash(block_hash)?
+            .ok_or(EthApiError::HeaderNotFound(block_hash.into()))?;
 
-        self.convert_receipts_with_block(inputs, &SealedBlock::new_unhashed(block))
+        self.convert_receipts_with_block(inputs, &SealedBlock::new_unchecked(block, block_hash))
     }
 
     fn convert_receipts_with_block(
@@ -210,13 +213,18 @@ impl ReceiptFieldsBuilder {
                 .saturating_to(),
         );
 
-        self.l1_data_gas = Some(
-            l1_block_info
-                .l1_data_gas(chain_spec, timestamp, &raw_tx)
-                .map_err(|_| BaseEthApiError::L1BlockGasError)?
-                .saturating_add(l1_block_info.l1_fee_overhead.unwrap_or_default())
-                .saturating_to(),
-        );
+        // Deposit transactions are never posted to L1, so they consume no L1 data gas.
+        self.l1_data_gas = if tx.is_deposit() {
+            Some(0)
+        } else {
+            Some(
+                l1_block_info
+                    .l1_data_gas(chain_spec, timestamp, &raw_tx)
+                    .map_err(|_| BaseEthApiError::L1BlockGasError)?
+                    .saturating_add(l1_block_info.l1_fee_overhead.unwrap_or_default())
+                    .saturating_to(),
+            )
+        };
 
         // Before Ecotone the deposit carries the Bedrock fee scalar, which receipts report as
         // `l1FeeScalar`; `l1BaseFeeScalar` is an Ecotone field and stays unset before it.
@@ -426,10 +434,10 @@ impl BaseReceiptBuilder {
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{
-        Block, BlockBody, Eip658Value, Sealed, TxEip7702, transaction::TransactionMeta,
+        Block, BlockBody, Eip658Value, Header, Sealed, TxEip7702, transaction::TransactionMeta,
     };
     use alloy_eips::eip2718::Decodable2718;
-    use alloy_primitives::{Address, Bytes, Signature, TxKind, U256, hex};
+    use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256, hex};
     use base_common_chains::ChainConfig;
     use base_common_consensus::{
         BasePrimitives, BaseTransactionSigned, BaseTxEnvelope, BaseTypedTransaction, Call,
@@ -437,6 +445,7 @@ mod tests {
     };
     use base_execution_chainspec::BaseChainSpec;
     use reth_primitives_traits::Recovered;
+    use reth_provider::test_utils::MockEthProvider;
 
     use super::*;
 
@@ -454,6 +463,13 @@ mod tests {
     /// <https://optimistic.etherscan.io/tx/0x1059e8004daff32caa1f1b1ef97fe3a07a8cf40508f5b835b66d9420d87c4a4a>
     const TX_1_OP_MAINNET_BLOCK_124665056: [u8; 1176] = hex!(
         "02f904940a8303fba78401d6d2798401db2b6d830493e0943e6f4f7866654c18f536170780344aa8772950b680b904246a761202000000000000000000000000087000a300de7200382b55d40045000000e5d60e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000014000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003a0000000000000000000000000000000000000000000000000000000000000022482ad56cb0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000120000000000000000000000000dc6ff44d5d932cbd77b52e5612ba0529dc6226f1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000044095ea7b300000000000000000000000021c4928109acb0659a88ae5329b5374a3024694c0000000000000000000000000000000000000000000000049b9ca9a6943400000000000000000000000000000000000000000000000000000000000000000000000000000000000021c4928109acb0659a88ae5329b5374a3024694c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000600000000000000000000000000000000000000000000000000000000000000024b6b55f250000000000000000000000000000000000000000000000049b9ca9a694340000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000415ec214a3950bea839a7e6fbb0ba1540ac2076acd50820e2d5ef83d0902cdffb24a47aff7de5190290769c4f0a9c6fabf63012986a0d590b1b571547a8c7050ea1b00000000000000000000000000000000000000000000000000000000000000c080a06db770e6e25a617fe9652f0958bd9bd6e49281a53036906386ed39ec48eadf63a07f47cf51a4a40b4494cf26efc686709a9b03939e20ee27e59682f5faa536667e"
+    );
+
+    /// Base mainnet L1 info deposit transaction.
+    ///
+    /// <https://basescan.org/tx/0x510fd4c47d78ba9f97c91b0f2ace954d5384c169c9545a77a373cf3ef8254e6e>
+    const TX_SET_L1_BLOCK_BASE_MAINNET: [u8; 251] = hex!(
+        "7ef8f8a0389e292420bcbf9330741f72074e39562a09ff5a00fd22e4e9eee7e34b81bca494deaddeaddeaddeaddeaddeaddeaddeaddead00019442000000000000000000000000000000000000158080830f424080b8a4440a5e20000008dd00101c120000000000000004000000006721035b00000000014189960000000000000000000000000000000000000000000000000000000349b4dcdc000000000000000000000000000000000000000000000000000000004ef9325cc5991ce750960f636ca2ffbb6e209bb3ba91412f21dd78c14ff154d1930f1f9a0000000000000000000000005050f69a9786f081509234f1a7f4684b5e5b76c9"
     );
 
     /// Timestamp of Base mainnet block 124665056.
@@ -596,11 +612,8 @@ mod tests {
     // <https://github.com/paradigmxyz/reth/issues/12177>
     #[test]
     fn base_receipt_gas_fields() {
-        // https://basescan.org/tx/0x510fd4c47d78ba9f97c91b0f2ace954d5384c169c9545a77a373cf3ef8254e6e
-        let system = hex!(
-            "7ef8f8a0389e292420bcbf9330741f72074e39562a09ff5a00fd22e4e9eee7e34b81bca494deaddeaddeaddeaddeaddeaddeaddeaddead00019442000000000000000000000000000000000000158080830f424080b8a4440a5e20000008dd00101c120000000000000004000000006721035b00000000014189960000000000000000000000000000000000000000000000000000000349b4dcdc000000000000000000000000000000000000000000000000000000004ef9325cc5991ce750960f636ca2ffbb6e209bb3ba91412f21dd78c14ff154d1930f1f9a0000000000000000000000005050f69a9786f081509234f1a7f4684b5e5b76c9"
-        );
-        let tx_0 = BaseTransactionSigned::decode_2718(&mut &system[..]).unwrap();
+        let tx_0 = BaseTransactionSigned::decode_2718(&mut TX_SET_L1_BLOCK_BASE_MAINNET.as_slice())
+            .unwrap();
 
         let block: alloy_consensus::Block<BaseTransactionSigned> = Block {
             body: BlockBody { transactions: vec![tx_0], ..Default::default() },
@@ -632,6 +645,28 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn deposit_receipt_reports_zero_l1_gas_used() {
+        let deposit_tx =
+            BaseTransactionSigned::decode_2718(&mut TX_SET_L1_BLOCK_BASE_MAINNET.as_slice())
+                .unwrap();
+
+        let block: alloy_consensus::Block<BaseTransactionSigned> = Block {
+            body: BlockBody { transactions: vec![deposit_tx.clone()], ..Default::default() },
+            ..Default::default()
+        };
+        let mut l1_block_info =
+            base_execution_evm::extract_l1_info(&block.body).expect("should extract l1 info");
+
+        let receipt_meta = ReceiptFieldsBuilder::new(1730216981)
+            .l1_block_info(&BaseChainSpec::mainnet(), &deposit_tx, &mut l1_block_info)
+            .expect("should parse revm l1 info")
+            .build();
+
+        assert_eq!(receipt_meta.l1_block_info.l1_gas_used, Some(0));
+        assert_eq!(receipt_meta.l1_block_info.l1_fee, Some(0));
     }
 
     #[test]
@@ -817,5 +852,68 @@ mod tests {
                 status: true
             })
         ));
+    }
+
+    #[test]
+    fn convert_receipts_uses_fee_context_of_receipt_block_hash() {
+        const BLOCK_NUMBER: u64 = 124665056;
+        let receipt_block_hash = B256::with_last_byte(0xaa);
+        let reorged_block_hash = B256::with_last_byte(0xbb);
+
+        let tx =
+            BaseTransactionSigned::decode_2718(&mut TX_1_OP_MAINNET_BLOCK_124665056.as_slice())
+                .unwrap();
+        let block_with_l1_info = |l1_info_tx: &[u8]| Block {
+            header: Header {
+                number: BLOCK_NUMBER,
+                timestamp: BLOCK_124665056_TIMESTAMP,
+                ..Default::default()
+            },
+            body: BlockBody {
+                transactions: vec![
+                    BaseTransactionSigned::decode_2718(&mut &l1_info_tx[..]).unwrap(),
+                    tx.clone(),
+                ],
+                ..Default::default()
+            },
+        };
+        let input = || ConvertReceiptInput::<BasePrimitives> {
+            tx: Recovered::new_unchecked(&tx, Address::default()),
+            receipt: BaseReceipt::Eip1559(Receipt {
+                status: Eip658Value::Eip658(true),
+                cumulative_gas_used: 100,
+                logs: vec![],
+            }),
+            gas_used: 100,
+            next_log_index: 0,
+            meta: TransactionMeta {
+                block_hash: receipt_block_hash,
+                block_number: BLOCK_NUMBER,
+                timestamp: BLOCK_124665056_TIMESTAMP,
+                ..Default::default()
+            },
+        };
+
+        let provider =
+            MockEthProvider::<BasePrimitives>::new().with_chain_spec(BaseChainSpec::mainnet());
+        let converter = BaseReceiptConverter::new(provider, BaseTimeCache::default());
+
+        // A different block now occupies the receipt's height: its fee context must not be used.
+        converter
+            .provider
+            .add_block(reorged_block_hash, block_with_l1_info(&TX_SET_L1_BLOCK_BASE_MAINNET));
+        let err = converter.convert_receipts(vec![input()]).unwrap_err();
+        assert!(matches!(err, BaseEthApiError::Eth(EthApiError::HeaderNotFound(_))));
+
+        converter.provider.add_block(
+            receipt_block_hash,
+            block_with_l1_info(&TX_SET_L1_BLOCK_OP_MAINNET_BLOCK_124665056),
+        );
+        let receipts = converter.convert_receipts(vec![input()]).unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(
+            receipts[0].l1_block_info,
+            TX_META_TX_1_OP_MAINNET_BLOCK_124665056.l1_block_info
+        );
     }
 }

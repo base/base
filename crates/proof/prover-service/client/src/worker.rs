@@ -520,6 +520,7 @@ mod tests {
             session_id,
             status,
             attempt: 2,
+            retry_count: 0,
             lock_id,
             worker_id,
             lock_expires_at: Some(Utc::now()),

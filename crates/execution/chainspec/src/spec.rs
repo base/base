@@ -399,6 +399,28 @@ impl BaseChainSpec {
         hardforks
     }
 
+    /// Returns true if runtime upgrade overrides leave every hardfork's activity at `timestamp`
+    /// unchanged from the startup schedule.
+    ///
+    /// When this holds, lookups against the startup schedule match those against
+    /// [`Self::runtime_hardforks`] at `timestamp`, without materializing the runtime schedule.
+    pub fn runtime_overrides_preserve_activity_at(&self, timestamp: u64) -> bool {
+        let chain_id = self.chain().id();
+        BaseUpgrade::EXECUTION_VARIANTS.iter().all(|&upgrade| {
+            let Some(activation) = RuntimeUpgradeRegistry::activation(chain_id, upgrade) else {
+                return true;
+            };
+            let active = match activation {
+                UpgradeActivation::Never => false,
+                UpgradeActivation::Timestamp(activation) => timestamp >= activation,
+            };
+            self.inner.hardforks.is_fork_active_at_timestamp(upgrade, timestamp) == active
+                && upgrade.execution_hardfork().is_none_or(|fork| {
+                    self.inner.hardforks.is_fork_active_at_timestamp(fork, timestamp) == active
+                })
+        })
+    }
+
     /// Returns the inner chain spec with runtime hardfork overrides materialized.
     pub fn runtime_chain_spec(&self) -> ChainSpec {
         let mut inner = self.inner.clone();
@@ -646,12 +668,52 @@ impl EthChainSpec for BaseChainSpec {
         self.inner.chain()
     }
 
+    /// Resolves base fee params against the runtime-aware hardfork schedule.
+    ///
+    /// Unlike going through [`Self::runtime_chain_spec`], this never deep-clones the chain spec
+    /// (including the genesis alloc), so per-header fee lookups such as `eth_feeHistory` stay
+    /// cheap. When runtime overrides leave every fork's activity at `timestamp` unchanged, the
+    /// startup schedule gives the same answer without allocating.
     fn base_fee_params_at_timestamp(&self, timestamp: u64) -> BaseFeeParams {
-        self.runtime_chain_spec().base_fee_params_at_timestamp(timestamp)
+        if self.runtime_overrides_preserve_activity_at(timestamp) {
+            return self.inner.base_fee_params_at_timestamp(timestamp);
+        }
+
+        // `ForkBaseFeeParams` keeps its fork schedule private, so evaluate it on a fee-only spec
+        // that carries the runtime hardforks but not the genesis.
+        ChainSpec {
+            chain: self.inner.chain,
+            genesis: Genesis::default(),
+            genesis_header: SealedHeader::new(Header::default(), B256::ZERO),
+            paris_block_and_final_difficulty: None,
+            hardforks: self.runtime_hardforks(),
+            deposit_contract: None,
+            base_fee_params: self.inner.base_fee_params.clone(),
+            prune_delete_limit: self.inner.prune_delete_limit,
+            blob_params: Default::default(),
+        }
+        .base_fee_params_at_timestamp(timestamp)
     }
 
+    /// Resolves blob params against the runtime-aware hardfork schedule.
+    ///
+    /// Mirrors the [`ChainSpec`] implementation on `self` instead of going through
+    /// [`Self::runtime_chain_spec`], so it never deep-clones the chain spec.
     fn blob_params_at_timestamp(&self, timestamp: u64) -> Option<BlobParams> {
-        self.runtime_chain_spec().blob_params_at_timestamp(timestamp)
+        let blob_params = &self.inner.blob_params;
+        if let Some(params) = blob_params.active_scheduled_params_at_timestamp(timestamp) {
+            return Some(*params);
+        }
+
+        if self.is_osaka_active_at_timestamp(timestamp) {
+            Some(blob_params.osaka)
+        } else if self.is_prague_active_at_timestamp(timestamp) {
+            Some(blob_params.prague)
+        } else if self.is_cancun_active_at_timestamp(timestamp) {
+            Some(blob_params.cancun)
+        } else {
+            None
+        }
     }
 
     fn deposit_contract(&self) -> Option<&DepositContract> {
@@ -704,7 +766,7 @@ impl EthChainSpec for BaseChainSpec {
         ) {
             decode_holocene_base_fee(self, parent, target_timestamp).ok()
         } else {
-            self.runtime_chain_spec().next_block_base_fee(parent, target_timestamp)
+            parent.next_block_base_fee(self.base_fee_params_at_timestamp(target_timestamp))
         }
     }
 }
@@ -771,7 +833,7 @@ mod tests {
     use core::str::FromStr;
 
     use alloy_chains::Chain;
-    use alloy_consensus::proofs::storage_root_unhashed;
+    use alloy_consensus::{Header, proofs::storage_root_unhashed};
     use alloy_genesis::{ChainConfig as AlloyChainConfig, Genesis};
     use alloy_hardforks::Hardfork;
     use alloy_primitives::{Address, B256, U256, address, b256};
@@ -1106,6 +1168,55 @@ mod tests {
             runtime_chain_spec.next_block_base_fee(parent, timestamp)
         );
         assert_ne!(spec.next_block_base_fee(parent, timestamp), static_next_base_fee);
+
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+    }
+
+    /// Compatibility guard, also passes with the old cloning implementation.
+    #[test]
+    fn pre_holocene_next_block_base_fee_has_literal_canyon_outputs() {
+        let chain_id = 9_117_001;
+        RuntimeUpgradeRegistry::clear_chain(chain_id);
+        let mut config = ChainConfig::mainnet().clone();
+        config.chain_id = chain_id;
+        config.beryl_timestamp = None;
+        config.cobalt_timestamp = None;
+        let spec = BaseChainSpec::try_from(&config).unwrap();
+        let canyon = 1_000;
+        RuntimeUpgradeRegistry::set_activation_timestamp(chain_id, BaseUpgrade::Canyon, canyon);
+        // A busy pre-Holocene parent, so the base fee moves by the fork's denominator.
+        let parent = Header {
+            timestamp: canyon - 2,
+            gas_limit: 30_000_000,
+            gas_used: 25_000_000,
+            base_fee_per_gas: Some(1_000_000_000),
+            ..Default::default()
+        };
+
+        // Before the override the startup schedule still applies; from it, the runtime one does.
+        assert!(
+            spec.runtime_overrides_preserve_activity_at(canyon - 1),
+            "startup activity before Canyon"
+        );
+        assert!(!spec.runtime_overrides_preserve_activity_at(canyon), "runtime activity at Canyon");
+        // Target = 30,000,000 / 6 = 5,000,000. Excess = 20,000,000.
+        // Increase = 1,000,000,000 * 20,000,000 / 5,000,000 / denominator.
+        // Denominators 50 and 250 give increases 80,000,000 and 16,000,000.
+        for (timestamp, denominator, next_fee) in
+            [(999, 50, 1_080_000_000), (1000, 250, 1_016_000_000), (1001, 250, 1_016_000_000)]
+        {
+            let params = spec.base_fee_params_at_timestamp(timestamp);
+            assert_eq!(
+                params.max_change_denominator, denominator,
+                "Canyon denominator at {timestamp}"
+            );
+            assert_eq!(params.elasticity_multiplier, 6, "mainnet elasticity at {timestamp}");
+            assert_eq!(
+                spec.next_block_base_fee(&parent, timestamp),
+                Some(next_fee),
+                "literal next fee at {timestamp}"
+            );
+        }
 
         RuntimeUpgradeRegistry::clear_chain(chain_id);
     }

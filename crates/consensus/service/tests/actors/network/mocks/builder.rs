@@ -29,6 +29,7 @@ pub(crate) struct TestNetworkBuilder {
     custom_keypair: Option<Keypair>,
     connection_limits_config: Option<ConnectionLimitsConfig>,
     trusted_peers: Vec<Multiaddr>,
+    no_discovery: bool,
 }
 
 impl TestNetworkBuilder {
@@ -45,6 +46,7 @@ impl TestNetworkBuilder {
             custom_keypair: None,
             connection_limits_config: None,
             trusted_peers: Vec::new(),
+            no_discovery: false,
         }
     }
 
@@ -61,6 +63,17 @@ impl TestNetworkBuilder {
     pub(crate) fn with_trusted_peers(mut self, trusted_peers: Vec<Multiaddr>) -> Self {
         self.trusted_peers = trusted_peers;
         self
+    }
+
+    /// Disables Discv5 discovery for the next network built.
+    pub(crate) const fn with_no_discovery(mut self, no_discovery: bool) -> Self {
+        self.no_discovery = no_discovery;
+        self
+    }
+
+    /// Returns the configured unsafe block signer address.
+    pub(crate) const fn unsafe_block_signer(&self) -> Address {
+        self.unsafe_block_signer
     }
 
     /// Sets a sequencer keypair for the network.
@@ -128,6 +141,7 @@ impl TestNetworkBuilder {
             builder = builder.with_connection_limits_config(connection_limits_config);
         }
         builder = builder.with_trusted_peers(std::mem::take(&mut self.trusted_peers));
+        builder = builder.with_no_discovery(std::mem::take(&mut self.no_discovery));
 
         let (blocks_tx, blocks_rx) = mpsc::channel(1024);
         let (inbound_data, actor) = NetworkActor::new(

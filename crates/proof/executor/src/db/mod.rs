@@ -3,7 +3,7 @@
 
 use alloc::{string::ToString, vec::Vec};
 
-use alloy_consensus::{EMPTY_ROOT_HASH, Header, Sealed};
+use alloy_consensus::{EMPTY_ROOT_HASH, Header, Sealable, Sealed};
 use alloy_primitives::{Address, B256, U256, keccak256};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_trie::{Nibbles, TrieAccount};
@@ -30,6 +30,14 @@ pub use traits::{NoopTrieDBProvider, TrieDBProvider};
 /// The [`TrieDB`] is intended to be wrapped by a [`State`], which is then used by [`revm`] to
 /// capture state transitions during block execution.
 ///
+/// One [`TrieDB`] can execute consecutive blocks. Once [`TrieDB::state_root`] seals a block and
+/// [`TrieDB::set_parent_block_header`] moves to it, the next block reads the nodes that earlier
+/// blocks wrote from memory instead of fetching them again. Nodes a block wrote are not in the
+/// parent state, so fetching them would add a copy of every rewritten path to the witness for
+/// each block. Sealing drops the fetched nodes on the paths the block read, bounding memory by
+/// the nodes written in the range: the witness already holds them, so fetching them again adds
+/// nothing to it.
+///
 /// [`State`]: revm::database::State
 #[derive(Debug, Clone)]
 pub struct TrieDB<F, H>
@@ -41,8 +49,16 @@ where
     root_node: TrieNode,
     /// Storage roots of accounts within the trie.
     storage_roots: HashMap<Address, TrieNode>,
+    /// Accounts and hashed addresses read from the state trie since the last seal.
+    read_accounts: Vec<(Address, B256)>,
+    /// Accounts and hashed slot keys read from storage tries since the last seal.
+    read_slots: Vec<(Address, B256)>,
     /// The parent block hash of the current block.
     parent_block_header: Sealed<Header>,
+    /// Ancestors of the parent block header fetched by [`Database::block_hash`], ordered from the
+    /// parent's parent backwards. Bounded by [`BLOCK_HASH_HISTORY`] and cleared whenever the
+    /// parent block header changes.
+    ancestors: Vec<Sealed<Header>>,
     /// The [`TrieDBProvider`]
     pub fetcher: F,
     /// The [`TrieHinter`]
@@ -59,7 +75,10 @@ where
         Self {
             root_node: TrieNode::new_blinded(parent_block_header.state_root),
             storage_roots: Default::default(),
+            read_accounts: Vec::new(),
+            read_slots: Vec::new(),
             parent_block_header,
+            ancestors: Vec::new(),
             fetcher,
             hinter,
         }
@@ -82,9 +101,24 @@ where
     /// - `parent_block_header`: The parent block header of the current block.
     pub fn set_parent_block_header(&mut self, parent_block_header: Sealed<Header>) {
         self.parent_block_header = parent_block_header;
+        self.ancestors.clear();
+    }
+
+    /// Resets the trie back to the current parent block header's state root, clearing any
+    /// in-memory nodes, cached storage tries, read tracking, and ancestor headers.
+    pub(crate) fn reset(&mut self) {
+        self.root_node = TrieNode::new_blinded(self.parent_block_header.state_root);
+        self.storage_roots.clear();
+        self.read_accounts.clear();
+        self.read_slots.clear();
+        self.ancestors.clear();
     }
 
     /// Applies a [`BundleState`] changeset to the [`TrieNode`] and recomputes the state root hash.
+    ///
+    /// Every existing account in `bundle` must have been loaded with [`Database::basic`] since the
+    /// last call, as revm does, so that its storage trie is cached. Otherwise this returns
+    /// [`TrieDBError::MissingStorageRoot`].
     ///
     /// ## Takes
     /// - `bundle`: The [`BundleState`] changeset to apply to the trie DB.
@@ -99,7 +133,8 @@ where
         self.update_accounts(bundle)?;
 
         // Recompute the root hash of the trie.
-        let root = self.root_node.blind();
+        let root = self.root_node.seal();
+        self.prune_reads();
 
         debug!(
             target: "client_executor",
@@ -130,7 +165,9 @@ where
             .map_err(|e| TrieDBError::Provider(e.to_string()))?;
 
         // Fetch the account from the trie.
-        let hashed_address_nibbles = Nibbles::unpack(keccak256(address.as_slice()));
+        let hashed_address = keccak256(address.as_slice());
+        self.read_accounts.push((*address, hashed_address));
+        let hashed_address_nibbles = Nibbles::unpack(hashed_address);
         let Some(trie_account_rlp) = self.root_node.open(&hashed_address_nibbles, &self.fetcher)?
         else {
             return Ok(None);
@@ -166,17 +203,22 @@ where
             // Compute the path to the account in the trie.
             let account_path = Nibbles::unpack(hashed_address.as_slice());
 
-            // If the account was destroyed, delete it from the trie and wipe its storage.
-            // For DestroyedChanged accounts the account was re-created after destruction, so
-            // fall through to re-insert the new state rather than skipping it.
+            // If the account was destroyed, always wipe its cached storage trie. Only delete the
+            // account leaf when it is gone at end of block; for DestroyedChanged accounts, fall
+            // through to overwrite the leaf in place so we never collapse a 2-child branch and
+            // unblind an untouched sibling that the execution witness omits.
             let maybe_account_info = bundle_account.account_info();
             if bundle_account.was_destroyed() {
-                match self.root_node.delete(&account_path, &self.fetcher) {
-                    Ok(()) | Err(TrieNodeError::KeyNotFound) => {}
-                    Err(e) => return Err(e.into()),
-                }
                 self.storage_roots.remove(address);
                 if maybe_account_info.is_none() {
+                    // An account absent from the parent state has no leaf to delete. Deleting
+                    // anyway would unblind its path, so the next seal would keep it in memory.
+                    if bundle_account.original_info.is_some() {
+                        match self.root_node.delete(&account_path, &self.fetcher) {
+                            Ok(()) | Err(TrieNodeError::KeyNotFound) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                     continue;
                 }
             }
@@ -189,6 +231,14 @@ where
                 code_hash: account_info.code_hash,
                 ..Default::default()
             };
+
+            // An existing account that was not destroyed must have its storage trie cached.
+            if bundle_account.original_info.is_some()
+                && !bundle_account.was_destroyed()
+                && !self.storage_roots.contains_key(address)
+            {
+                return Err(TrieDBError::MissingStorageRoot(*address));
+            }
 
             // Update the account's storage root
             let acc_storage_root = self
@@ -210,7 +260,7 @@ where
             })?;
 
             // Recompute the account storage root.
-            let root = acc_storage_root.blind();
+            let root = acc_storage_root.seal();
             trie_account.storage_root = root;
 
             // RLP encode the trie account for insertion.
@@ -222,6 +272,27 @@ where
         }
 
         Ok(())
+    }
+
+    /// Drops the fetched trie nodes on the paths read since the last seal, then the cached storage
+    /// tries of the accounts read that keep no node in memory.
+    ///
+    /// Dropping a cached storage trie relies on [`Database::basic`] caching it again before revm
+    /// reads or writes the account's storage in a later block.
+    fn prune_reads(&mut self) {
+        for (_, hashed_address) in &self.read_accounts {
+            self.root_node.prune_fetched(&Nibbles::unpack(hashed_address));
+        }
+        for (address, hashed_slot_key) in self.read_slots.drain(..) {
+            if let Some(storage_root) = self.storage_roots.get_mut(&address) {
+                storage_root.prune_fetched(&Nibbles::unpack(hashed_slot_key));
+            }
+        }
+        for (address, _) in self.read_accounts.drain(..) {
+            if self.storage_roots.get(&address).is_some_and(TrieNode::is_unopened) {
+                self.storage_roots.remove(&address);
+            }
+        }
     }
 
     /// Modifies a storage slot of an account in the Merkle Patricia Trie.
@@ -270,8 +341,16 @@ where
             return Ok(None);
         };
 
-        // Insert the account's storage root into the cache.
-        self.storage_roots.insert(address, TrieNode::new_blinded(trie_account.storage_root));
+        // Cache the account's storage root, keeping a storage trie cached by an earlier block when
+        // it still commits to that root. Re-blinding it would fetch the nodes that block wrote
+        // from the oracle again, adding a copy of every rewritten path to the witness per block.
+        if self
+            .storage_roots
+            .get(&address)
+            .is_none_or(|storage_root| storage_root.blind() != trie_account.storage_root)
+        {
+            self.storage_roots.insert(address, TrieNode::new_blinded(trie_account.storage_root));
+        }
 
         // Return a partial DB account. The storage and code are not loaded out-right, and are
         // loaded optimistically in the `Database` + `DatabaseRef` trait implementations.
@@ -308,6 +387,7 @@ where
             Some(storage_root) => {
                 // Fetch the storage slot from the trie.
                 let hashed_slot_key = keccak256(index.to_be_bytes::<32>().as_slice());
+                self.read_slots.push((address, hashed_slot_key));
                 match storage_root.open(&Nibbles::unpack(hashed_slot_key), &self.fetcher)? {
                     Some(slot_value) => {
                         // Decode the storage slot value.
@@ -325,36 +405,63 @@ where
     }
 
     fn block_hash(&mut self, block_number: u64) -> Result<B256, Self::Error> {
-        // Copy the current header
-        let mut header = self.parent_block_header.inner().clone();
+        let parent_number = self.parent_block_header.number;
 
         // Check if the block number is in range. If not, we can fail early.
-        if block_number > header.number
-            || header.number.saturating_sub(block_number) > BLOCK_HASH_HISTORY
-        {
+        if block_number > parent_number || parent_number - block_number > BLOCK_HASH_HISTORY {
             return Ok(B256::default());
         }
 
-        // Walk back the block headers to the desired block number.
-        while header.number > block_number {
-            header = self
-                .fetcher
-                .header_by_hash(header.parent_hash)
-                .map_err(|e| TrieDBError::Provider(e.to_string()))?;
+        // Resolves the hash from a header on the walk once the walk has reached the target. The
+        // target's hash is never taken from its child's parent hash: the target header itself is
+        // always fetched, so the witness carries the same preimages older proof programs read.
+        let resolve =
+            |header: &Sealed<Header>| (header.number <= block_number).then(|| header.hash());
+
+        // Reuse the ancestors walked by earlier lookups before fetching any new ones.
+        if let Some(hash) =
+            core::iter::once(&self.parent_block_header).chain(&self.ancestors).find_map(resolve)
+        {
+            return Ok(hash);
         }
 
-        Ok(header.hash_slow())
+        // Continue the walk from the deepest known ancestor, remembering each fetched header.
+        let mut parent_hash =
+            self.ancestors.last().unwrap_or(&self.parent_block_header).parent_hash;
+        loop {
+            let header = self
+                .fetcher
+                .header_by_hash(parent_hash)
+                .map_err(|e| TrieDBError::Provider(e.to_string()))?
+                .seal_slow();
+            let resolved = resolve(&header);
+            parent_hash = header.parent_hash;
+            if self.ancestors.len() < BLOCK_HASH_HISTORY as usize {
+                self.ancestors.push(header);
+            }
+            if let Some(hash) = resolved {
+                return Ok(hash);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::Sealable;
-    use alloy_primitives::{U256, b256};
-    use base_proof_mpt::NoopTrieHinter;
+    use alloc::{
+        collections::{BTreeMap, BTreeSet},
+        format,
+        string::String,
+    };
+    use core::cell::{Cell, RefCell};
+
+    use alloy_primitives::{Bytes, U256, b256};
+    use alloy_trie::KECCAK_EMPTY;
+    use base_proof_mpt::{NoopTrieHinter, NoopTrieProvider, TrieProvider};
     use revm::database::{AccountStatus, BundleAccount, states::StorageSlot as RvmStorageSlot};
 
     use super::*;
+    use crate::PreimageProvider;
 
     fn new_test_db() -> TrieDB<NoopTrieDBProvider, NoopTrieHinter> {
         TrieDB::new(Header::default().seal_slow(), NoopTrieDBProvider, NoopTrieHinter)
@@ -396,6 +503,143 @@ mod tests {
             block_hash,
             b256!("78dec18c6d7da925bbe773c315653cdc70f6444ed6c1de9ac30bdb36cff74c3b")
         );
+    }
+
+    /// Serves headers from an in-memory chain and records the hash of every `header_by_hash` call.
+    #[derive(Debug, Default)]
+    struct CountingHeaderProvider {
+        headers: HashMap<B256, Header>,
+        header_fetches: Cell<usize>,
+        fetched_hashes: RefCell<Vec<B256>>,
+        fail_fetches: Cell<bool>,
+    }
+
+    impl TrieProvider for CountingHeaderProvider {
+        type Error = String;
+
+        fn trie_node_by_hash(&self, _key: B256) -> Result<TrieNode, Self::Error> {
+            Ok(TrieNode::Empty)
+        }
+    }
+
+    impl TrieDBProvider for CountingHeaderProvider {
+        fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, Self::Error> {
+            Ok(Bytes::default())
+        }
+
+        fn header_by_hash(&self, hash: B256) -> Result<Header, Self::Error> {
+            self.header_fetches.set(self.header_fetches.get() + 1);
+            self.fetched_hashes.borrow_mut().push(hash);
+            if self.fail_fetches.get() {
+                return Err("header unavailable".to_string());
+            }
+            self.headers.get(&hash).cloned().ok_or_else(|| "unknown header".to_string())
+        }
+    }
+
+    /// Builds a linked chain of headers numbered `0..=tip`, tagged with `salt` so that chains
+    /// built with different salts have different hashes. Returns the headers indexed by number.
+    fn build_chain(tip: u64, salt: u64) -> Vec<Sealed<Header>> {
+        let mut chain: Vec<Sealed<Header>> = Vec::new();
+        for number in 0..=tip {
+            let parent_hash = chain.last().map(|parent| parent.hash()).unwrap_or_default();
+            chain.push(
+                Header { number, parent_hash, timestamp: salt, ..Default::default() }.seal_slow(),
+            );
+        }
+        chain
+    }
+
+    fn chain_db(chain: &[Sealed<Header>]) -> TrieDB<CountingHeaderProvider, NoopTrieHinter> {
+        let provider = CountingHeaderProvider {
+            headers: chain.iter().map(|h| (h.hash(), h.inner().clone())).collect(),
+            ..Default::default()
+        };
+        TrieDB::new(chain.last().unwrap().clone(), provider, NoopTrieHinter)
+    }
+
+    #[test]
+    fn test_block_hash_fetches_each_ancestor_at_most_once() {
+        let tip = BLOCK_HASH_HISTORY + 44;
+        let chain = build_chain(tip, 0);
+        let depths: Vec<u64> = (1..=BLOCK_HASH_HISTORY).collect();
+        let descending = depths.clone();
+        let ascending: Vec<u64> = depths.iter().rev().copied().collect();
+        // 97 is coprime with 256, so this visits every depth exactly once in a scrambled order.
+        let scrambled: Vec<u64> =
+            (0..BLOCK_HASH_HISTORY).map(|i| (i * 97) % BLOCK_HASH_HISTORY + 1).collect();
+
+        for order in [descending, ascending, scrambled] {
+            let mut db = chain_db(&chain);
+            for depth in order {
+                let number = tip - depth;
+                assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
+            }
+            // Each of the 256 ancestors in range is fetched at most once, whatever the order.
+            assert!(
+                db.fetcher.header_fetches.get() <= BLOCK_HASH_HISTORY as usize,
+                "header fetches: {}",
+                db.fetcher.header_fetches.get()
+            );
+        }
+    }
+
+    #[test]
+    fn test_block_hash_fetches_target_header() {
+        let tip = BLOCK_HASH_HISTORY + 44;
+        let chain = build_chain(tip, 4);
+
+        // A lookup of block n must read header n itself, so the witness carries the same
+        // preimages that older proof programs read when they replay it.
+        let mut db = chain_db(&chain);
+        let target = tip - 1;
+        assert_eq!(db.block_hash(target).unwrap(), chain[target as usize].hash());
+        assert_eq!(*db.fetcher.fetched_hashes.borrow(), [chain[target as usize].hash()]);
+
+        // A full sweep of the history reads exactly the 256 ancestor headers.
+        let mut db = chain_db(&chain);
+        for number in tip - BLOCK_HASH_HISTORY..tip {
+            assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
+        }
+        let fetched: BTreeSet<B256> = db.fetcher.fetched_hashes.borrow().iter().copied().collect();
+        let expected: BTreeSet<B256> = chain[(tip - BLOCK_HASH_HISTORY) as usize..tip as usize]
+            .iter()
+            .map(|h| h.hash())
+            .collect();
+        assert_eq!(fetched, expected);
+    }
+
+    #[test]
+    fn test_block_hash_follows_new_parent_header() {
+        let tip = 40;
+        let first = build_chain(tip, 1);
+        let second = build_chain(tip, 2);
+        let mut db = chain_db(&first);
+        db.fetcher.headers.extend(second.iter().map(|h| (h.hash(), h.inner().clone())));
+        for number in 0..tip {
+            assert_eq!(db.block_hash(number).unwrap(), first[number as usize].hash());
+        }
+
+        db.set_parent_block_header(second.last().unwrap().clone());
+        for number in 0..=tip {
+            assert_eq!(db.block_hash(number).unwrap(), second[number as usize].hash());
+        }
+    }
+
+    #[test]
+    fn test_block_hash_fetch_error_is_returned_and_retried() {
+        let tip = 20;
+        let chain = build_chain(tip, 3);
+        let mut db = chain_db(&chain);
+        assert_eq!(db.block_hash(tip - 3).unwrap(), chain[tip as usize - 3].hash());
+
+        db.fetcher.fail_fetches.set(true);
+        assert!(matches!(db.block_hash(5), Err(TrieDBError::Provider(_))));
+
+        db.fetcher.fail_fetches.set(false);
+        for number in 0..tip {
+            assert_eq!(db.block_hash(number).unwrap(), chain[number as usize].hash());
+        }
     }
 
     fn bundle_with_account(address: Address, account: BundleAccount) -> BundleState {
@@ -569,5 +813,440 @@ mod tests {
                 .unwrap();
             assert_eq!(root, EMPTY_ROOT_HASH, "fresh {status:?} account must not appear in trie");
         }
+    }
+
+    // Sealing an account created and destroyed within the block must not open the state trie, or
+    // the opened nodes would stay in memory for the rest of the range.
+    #[test]
+    fn test_destroyed_new_account_leaves_state_trie_unopened() {
+        let accounts = (1..=8u8)
+            .map(|i| (Address::repeat_byte(i), (u64::from(i), BTreeMap::new())))
+            .collect::<BTreeMap<_, _>>();
+        let mut provider = PreimageProvider::default();
+        let parent_root = build_state(&accounts, &mut provider);
+        let parent = Header { state_root: parent_root, ..Default::default() }.seal_slow();
+        let mut db = TrieDB::new(parent, provider, NoopTrieHinter);
+
+        let bundle = bundle_with_account(
+            Address::repeat_byte(0x42),
+            BundleAccount::new(None, None, Default::default(), AccountStatus::Destroyed),
+        );
+        assert_eq!(db.state_root(&bundle).unwrap(), parent_root);
+        assert!(db.root_node.is_unopened());
+    }
+
+    fn storage_leaves(slots: &BTreeMap<U256, U256>) -> BTreeMap<B256, Vec<u8>> {
+        slots
+            .iter()
+            .map(|(slot, value)| (keccak256(slot.to_be_bytes::<32>()), alloy_rlp::encode(value)))
+            .collect()
+    }
+
+    /// Computes the state root of `accounts` from scratch, adding its nodes to `provider`.
+    fn build_state(
+        accounts: &BTreeMap<Address, (u64, BTreeMap<U256, U256>)>,
+        provider: &mut PreimageProvider,
+    ) -> B256 {
+        let mut leaves = BTreeMap::new();
+        for (address, (balance, slots)) in accounts {
+            let account = TrieAccount {
+                nonce: 1,
+                balance: U256::from(*balance),
+                storage_root: provider.add_trie(&storage_leaves(slots)),
+                code_hash: KECCAK_EMPTY,
+            };
+            leaves.insert(keccak256(address), alloy_rlp::encode(account));
+        }
+        provider.add_trie(&leaves)
+    }
+
+    // Reading every account and slot before sealing must not change the state root: it must equal
+    // the root of the post-state built from scratch.
+    #[test]
+    fn test_state_root_after_reads_matches_post_state_from_scratch() {
+        let mut accounts = (1..=40u8)
+            .map(|i| {
+                let slots = (0..12u64).map(|s| (U256::from(s), U256::from(s * 1000 + 1))).collect();
+                (Address::repeat_byte(i), (u64::from(i) * 10, slots))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut provider = PreimageProvider::default();
+        let parent_root = build_state(&accounts, &mut provider);
+        let parent = Header { state_root: parent_root, ..Default::default() }.seal_slow();
+        let mut db = TrieDB::new(parent, provider, NoopTrieHinter);
+
+        for (address, (_, slots)) in &accounts {
+            db.basic(*address).unwrap().unwrap();
+            for slot in slots.keys() {
+                db.storage(*address, *slot).unwrap();
+            }
+        }
+        assert_eq!(db.state_root(&BundleState::default()).unwrap(), parent_root);
+
+        // Balance-only change (storage read only), one slot updated, one slot cleared, and one
+        // account destroyed. As revm does, each changed account is loaded after the last seal.
+        for i in [3, 9, 20] {
+            db.basic(Address::repeat_byte(i)).unwrap().unwrap();
+        }
+        let info = |balance: u64| AccountInfo {
+            balance: U256::from(balance),
+            nonce: 1,
+            code_hash: KECCAK_EMPTY,
+            ..Default::default()
+        };
+        let mut state = revm::primitives::HashMap::default();
+        state.insert(
+            Address::repeat_byte(3),
+            BundleAccount::new(
+                Some(info(30)),
+                Some(info(31)),
+                Default::default(),
+                AccountStatus::Changed,
+            ),
+        );
+        let mut storage = revm::primitives::HashMap::default();
+        storage.insert(U256::from(4), RvmStorageSlot::new_changed(U256::from(4001), U256::from(7)));
+        storage.insert(U256::from(5), RvmStorageSlot::new_changed(U256::from(5001), U256::ZERO));
+        state.insert(
+            Address::repeat_byte(9),
+            BundleAccount::new(Some(info(90)), Some(info(90)), storage, AccountStatus::Changed),
+        );
+        state.insert(
+            Address::repeat_byte(20),
+            BundleAccount::new(Some(info(200)), None, Default::default(), AccountStatus::Destroyed),
+        );
+        let root = db.state_root(&BundleState { state, ..Default::default() }).unwrap();
+
+        accounts.get_mut(&Address::repeat_byte(3)).unwrap().0 = 31;
+        let slots = &mut accounts.get_mut(&Address::repeat_byte(9)).unwrap().1;
+        slots.insert(U256::from(4), U256::from(7));
+        slots.remove(&U256::from(5));
+        accounts.remove(&Address::repeat_byte(20));
+        assert_eq!(root, build_state(&accounts, &mut PreimageProvider::default()));
+    }
+
+    #[test]
+    fn test_state_root_rejects_existing_account_without_cached_storage() {
+        let address = Address::repeat_byte(1);
+        let accounts = BTreeMap::from([(address, (10, BTreeMap::from([(U256::ONE, U256::ONE)])))]);
+        let mut provider = PreimageProvider::default();
+        let parent_root = build_state(&accounts, &mut provider);
+        let parent = Header { state_root: parent_root, ..Default::default() }.seal_slow();
+        let mut db = TrieDB::new(parent, provider, NoopTrieHinter);
+
+        let info = AccountInfo { balance: U256::from(11), ..Default::default() };
+        let mut state = revm::primitives::HashMap::default();
+        state.insert(
+            address,
+            BundleAccount::new(
+                Some(AccountInfo { balance: U256::from(10), ..Default::default() }),
+                Some(info),
+                Default::default(),
+                AccountStatus::Changed,
+            ),
+        );
+        let bundle = BundleState { state, ..Default::default() };
+        assert!(matches!(
+            db.state_root(&bundle),
+            Err(TrieDBError::MissingStorageRoot(missing)) if missing == address
+        ));
+    }
+
+    /// Serves the nodes of a [`PreimageProvider`], recording the commitment of every node fetched.
+    /// Hand-rolled because the tests compare the recorded commitments across blocks, which
+    /// `mockall` expectations cannot express concisely.
+    #[derive(Debug, Default)]
+    struct RecordingProvider {
+        preimages: PreimageProvider,
+        fetched: RefCell<Vec<B256>>,
+    }
+
+    impl RecordingProvider {
+        /// Returns the set of commitments fetched since the last call.
+        fn take_fetched(&self) -> BTreeSet<B256> {
+            self.fetched.take().into_iter().collect()
+        }
+    }
+
+    impl TrieProvider for RecordingProvider {
+        type Error = String;
+
+        fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
+            self.fetched.borrow_mut().push(key);
+            self.preimages.trie_node_by_hash(key)
+        }
+    }
+
+    impl TrieDBProvider for RecordingProvider {
+        fn bytecode_by_hash(&self, code_hash: B256) -> Result<Bytes, Self::Error> {
+            self.preimages.bytecode_by_hash(code_hash)
+        }
+
+        fn header_by_hash(&self, hash: B256) -> Result<Header, Self::Error> {
+            self.preimages.header_by_hash(hash)
+        }
+    }
+
+    /// Reads every account and slot of `accounts` through `db`, checking the values read.
+    fn read_state<F: TrieDBProvider>(
+        db: &mut TrieDB<F, NoopTrieHinter>,
+        accounts: &BTreeMap<Address, (u64, BTreeMap<U256, U256>)>,
+    ) {
+        for (address, (balance, slots)) in accounts {
+            assert_eq!(db.basic(*address).unwrap().unwrap().balance, U256::from(*balance));
+            for (slot, value) in slots {
+                assert_eq!(db.storage(*address, *slot).unwrap(), *value, "{address} slot {slot}");
+            }
+        }
+    }
+
+    /// Seals `bundle` as the block after `parent`, moving `db` and `parent` to the sealed block.
+    fn seal_next_block<F: TrieDBProvider>(
+        db: &mut TrieDB<F, NoopTrieHinter>,
+        parent: &mut Sealed<Header>,
+        bundle: &BundleState,
+    ) -> B256 {
+        let root = db.state_root(bundle).unwrap();
+        *parent = Header {
+            number: parent.number + 1,
+            parent_hash: parent.hash(),
+            state_root: root,
+            ..Default::default()
+        }
+        .seal_slow();
+        db.set_parent_block_header(parent.clone());
+        root
+    }
+
+    fn account_info(balance: u64) -> AccountInfo {
+        AccountInfo {
+            balance: U256::from(balance),
+            nonce: 1,
+            code_hash: KECCAK_EMPTY,
+            ..Default::default()
+        }
+    }
+
+    // The nodes fetched for a block's reads are already in the witness, so sealing the block drops
+    // them and the next block fetches them again, adding nothing to the witness. The nodes the
+    // block wrote stay in memory: the provider holds only the parent state, so fetching one fails.
+    #[test]
+    fn test_seal_drops_nodes_fetched_for_reads() {
+        let writer = Address::repeat_byte(7);
+        let slot = U256::from(3);
+        // Values differ between accounts, so no two storage tries share a node.
+        let mut accounts = (1..=40u8)
+            .map(|i| {
+                let slots = (0..16u64)
+                    .map(|s| (U256::from(s), U256::from(u64::from(i) * 1000 + s)))
+                    .collect();
+                (Address::repeat_byte(i), (u64::from(i), slots))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut preimages = PreimageProvider::default();
+        let mut parent =
+            Header { state_root: build_state(&accounts, &mut preimages), ..Default::default() }
+                .seal_slow();
+
+        // The parent nodes on the written paths, which the write replaces.
+        let mut written_paths = TrieDB::new(
+            parent.clone(),
+            RecordingProvider { preimages: preimages.clone(), ..Default::default() },
+            NoopTrieHinter,
+        );
+        written_paths.basic(writer).unwrap().unwrap();
+        written_paths.storage(writer, slot).unwrap();
+        let replaced = written_paths.fetcher.take_fetched();
+
+        let mut db = TrieDB::new(
+            parent.clone(),
+            RecordingProvider { preimages, ..Default::default() },
+            NoopTrieHinter,
+        );
+        read_state(&mut db, &accounts);
+        let first_block_fetched = db.fetcher.take_fetched();
+
+        let mut storage = revm::primitives::HashMap::default();
+        storage
+            .insert(slot, RvmStorageSlot::new_changed(accounts[&writer].1[&slot], U256::from(1)));
+        let info = account_info(accounts[&writer].0);
+        let bundle = bundle_with_account(
+            writer,
+            BundleAccount::new(Some(info.clone()), Some(info), storage, AccountStatus::Changed),
+        );
+        let root = seal_next_block(&mut db, &mut parent, &bundle);
+        accounts.get_mut(&writer).unwrap().1.insert(slot, U256::from(1));
+        assert_eq!(root, build_state(&accounts, &mut PreimageProvider::default()));
+        assert_eq!(db.storage_roots().keys().collect::<Vec<_>>(), [&writer]);
+
+        read_state(&mut db, &accounts);
+        assert_eq!(db.fetcher.take_fetched(), &first_block_fetched - &replaced);
+        assert_eq!(db.state_root(&BundleState::default()).unwrap(), root);
+    }
+
+    // An account written in one block and destroyed in the next is gone from every later block
+    // executed by the same TrieDB.
+    #[test]
+    fn test_consecutive_blocks_write_then_destroy_account() {
+        let destroyed = Address::repeat_byte(5);
+        let slot = U256::from(1);
+        let mut accounts = (1..=8u8)
+            .map(|i| {
+                let slots = (0..4u64)
+                    .map(|s| (U256::from(s), U256::from(u64::from(i) * 100 + s + 1)))
+                    .collect();
+                (Address::repeat_byte(i), (u64::from(i), slots))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut provider = PreimageProvider::default();
+        let mut parent =
+            Header { state_root: build_state(&accounts, &mut provider), ..Default::default() }
+                .seal_slow();
+        let mut db = TrieDB::new(parent.clone(), provider, NoopTrieHinter);
+        let info = account_info(accounts[&destroyed].0);
+
+        db.basic(destroyed).unwrap().unwrap();
+        let previous = db.storage(destroyed, slot).unwrap();
+        let mut storage = revm::primitives::HashMap::default();
+        storage.insert(slot, RvmStorageSlot::new_changed(previous, U256::from(42)));
+        let bundle = bundle_with_account(
+            destroyed,
+            BundleAccount::new(
+                Some(info.clone()),
+                Some(info.clone()),
+                storage,
+                AccountStatus::Changed,
+            ),
+        );
+        let root = seal_next_block(&mut db, &mut parent, &bundle);
+        accounts.get_mut(&destroyed).unwrap().1.insert(slot, U256::from(42));
+        assert_eq!(root, build_state(&accounts, &mut PreimageProvider::default()));
+
+        db.basic(destroyed).unwrap().unwrap();
+        assert_eq!(db.storage(destroyed, slot).unwrap(), U256::from(42));
+        let bundle = bundle_with_account(
+            destroyed,
+            BundleAccount::new(Some(info), None, Default::default(), AccountStatus::Destroyed),
+        );
+        let root = seal_next_block(&mut db, &mut parent, &bundle);
+        accounts.remove(&destroyed);
+        assert_eq!(root, build_state(&accounts, &mut PreimageProvider::default()));
+
+        assert_eq!(db.basic(destroyed).unwrap(), None);
+        assert_eq!(db.storage(destroyed, slot).unwrap(), U256::ZERO);
+        assert_eq!(seal_next_block(&mut db, &mut parent, &BundleState::default()), root);
+    }
+
+    // A DestroyedChanged account on a 2-child branch must commit with only the nodes on its own
+    // path (what a block execution witness holds). Deleting its leaf before re-inserting it
+    // collapses the branch and tries to unblind the untouched sibling leaf.
+    #[test]
+    fn test_destroyed_changed_account_needs_no_sibling_node() {
+        struct PathOnlyWitnessProvider {
+            nodes: BTreeMap<B256, Bytes>,
+            requested: RefCell<Vec<B256>>,
+        }
+
+        impl TrieProvider for PathOnlyWitnessProvider {
+            type Error = String;
+
+            fn trie_node_by_hash(&self, key: B256) -> Result<TrieNode, Self::Error> {
+                self.requested.borrow_mut().push(key);
+                let preimage =
+                    self.nodes.get(&key).ok_or_else(|| format!("missing preimage for {key}"))?;
+                TrieNode::decode(&mut preimage.as_ref()).map_err(|e| format!("{e}"))
+            }
+        }
+
+        impl TrieDBProvider for PathOnlyWitnessProvider {
+            fn bytecode_by_hash(&self, _code_hash: B256) -> Result<Bytes, Self::Error> {
+                Ok(Bytes::default())
+            }
+
+            fn header_by_hash(&self, _hash: B256) -> Result<Header, Self::Error> {
+                Ok(Header::default())
+            }
+        }
+
+        fn account_rlp(balance: u64, storage_root: B256) -> Bytes {
+            let account =
+                TrieAccount { balance: U256::from(balance), storage_root, ..Default::default() };
+            let mut buf = Vec::new();
+            account.encode(&mut buf);
+            buf.into()
+        }
+
+        fn record_node(node: &TrieNode, out: &mut BTreeMap<B256, Bytes>) -> B256 {
+            let mut buf = Vec::new();
+            node.encode(&mut buf);
+            let hash = keccak256(&buf);
+            out.insert(hash, buf.into());
+            hash
+        }
+
+        let recreated = Address::repeat_byte(0x0a);
+        let sibling = Address::repeat_byte(0x0b);
+        let recreated_path = Nibbles::unpack(keccak256(recreated));
+        let sibling_path = Nibbles::unpack(keccak256(sibling));
+
+        let old_storage_root =
+            b256!("1111111111111111111111111111111111111111111111111111111111111111");
+        let mut parent_trie = TrieNode::Empty;
+        parent_trie
+            .insert(&recreated_path, account_rlp(1, old_storage_root), &NoopTrieProvider)
+            .unwrap();
+        parent_trie
+            .insert(&sibling_path, account_rlp(5, EMPTY_ROOT_HASH), &NoopTrieProvider)
+            .unwrap();
+        let parent_root = parent_trie.blind();
+
+        let TrieNode::Branch(branch) = &parent_trie else {
+            panic!("expected root branch for 2 accounts with distinct first nibbles");
+        };
+        let recreated_nibble = (keccak256(recreated)[0] >> 4) as usize;
+        let sibling_nibble = (keccak256(sibling)[0] >> 4) as usize;
+        assert_ne!(recreated_nibble, sibling_nibble);
+        let sibling_hash = branch.child(sibling_nibble).unwrap().blind();
+
+        // Witness holds only nodes on the recreated account's path (root branch + recreated leaf);
+        // the untouched sibling leaf is omitted, matching debug_executePayload.
+        let mut witness_nodes = BTreeMap::new();
+        record_node(&parent_trie, &mut witness_nodes);
+        record_node(branch.child(recreated_nibble).unwrap(), &mut witness_nodes);
+        assert!(!witness_nodes.contains_key(&sibling_hash));
+
+        let mut expected_trie = TrieNode::Empty;
+        expected_trie
+            .insert(&recreated_path, account_rlp(2, EMPTY_ROOT_HASH), &NoopTrieProvider)
+            .unwrap();
+        expected_trie
+            .insert(&sibling_path, account_rlp(5, EMPTY_ROOT_HASH), &NoopTrieProvider)
+            .unwrap();
+        let expected_root = expected_trie.blind();
+
+        let mut db = TrieDB::new(
+            Header { state_root: parent_root, ..Default::default() }.seal_slow(),
+            PathOnlyWitnessProvider { nodes: witness_nodes, requested: RefCell::new(Vec::new()) },
+            NoopTrieHinter,
+        );
+        // Populate `db.storage_roots` with the pre-destruction storage root, matching real execution.
+        assert!(db.basic(recreated).unwrap().is_some());
+        let bundle = bundle_with_account(
+            recreated,
+            BundleAccount::new(
+                Some(AccountInfo { balance: U256::from(1u64), ..Default::default() }),
+                Some(AccountInfo { balance: U256::from(2u64), ..Default::default() }),
+                Default::default(),
+                AccountStatus::DestroyedChanged,
+            ),
+        );
+
+        let root = db
+            .state_root(&bundle)
+            .expect("committing DestroyedChanged account must not require sibling node");
+        assert_eq!(root, expected_root);
+        let requested = db.fetcher.requested.borrow();
+        assert!(!requested.contains(&sibling_hash));
+        assert!(!requested.contains(&old_storage_root));
     }
 }

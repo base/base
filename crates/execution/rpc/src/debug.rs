@@ -50,6 +50,9 @@ pub struct ProofsSyncStatus {
     earliest: Option<u64>,
     /// The latest block number for which proofs are available.
     latest: Option<u64>,
+    /// The stored hash at `latest`, read together with its height.
+    #[serde(rename = "latestHash", default)]
+    latest_hash: Option<B256>,
 }
 
 #[cfg_attr(not(test), rpc(server, namespace = "debug"))]
@@ -58,6 +61,17 @@ pub trait DebugApiOverride<Attributes> {
     /// Executes a payload and returns the execution witness.
     #[method(name = "executePayload")]
     async fn execute_payload(
+        &self,
+        parent_block_hash: B256,
+        attributes: Attributes,
+    ) -> RpcResult<ExecutionWitness>;
+
+    /// Executes a payload and returns the execution witness without contract bytecode.
+    ///
+    /// Bytecode is the bulk of a witness, so callers use this when the full witness exceeds the
+    /// RPC response limit and fetch each bytecode on demand instead.
+    #[method(name = "executePayloadWithoutCodes")]
+    async fn execute_payload_without_codes(
         &self,
         parent_block_hash: B256,
         attributes: Attributes,
@@ -222,7 +236,7 @@ where
                     .await
                     .map_err(PayloadBuilderError::other)?;
 
-                let builder = Builder::new(|_, _, _| {
+                let builder = Builder::new(|_, _| {
                     NoopPayloadTransactions::<BasePooledTransaction>::default()
                 });
 
@@ -238,6 +252,16 @@ where
                 .map_err(|err| internal_rpc_err(err.to_string()))
         })
         .await
+    }
+
+    async fn execute_payload_without_codes(
+        &self,
+        parent_block_hash: B256,
+        attributes: Attrs::RpcPayloadAttributes,
+    ) -> RpcResult<ExecutionWitness> {
+        let mut witness = self.execute_payload(parent_block_hash, attributes).await?;
+        witness.codes.clear();
+        Ok(witness)
     }
 
     async fn execution_witness(&self, block_id: BlockNumberOrTag) -> RpcResult<ExecutionWitness> {
@@ -298,6 +322,7 @@ where
         Ok(ProofsSyncStatus {
             earliest: earliest.map(|(block_number, _)| block_number),
             latest: latest.map(|(block_number, _)| block_number),
+            latest_hash: latest.map(|(_, hash)| hash),
         })
     }
 }

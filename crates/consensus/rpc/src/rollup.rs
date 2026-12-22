@@ -108,22 +108,28 @@ impl<EngineRpcClient_: EngineRpcClient + 'static> RollupNodeApiServer
 
         info!(target: "rpc", request_id, rpc_method = RPC_METHOD, block = ?block_num, "Started rollup RPC request");
 
-        let ((l2_block_info, output_root, l2_sync_status), l1_sync_status) = tokio::try_join!(
-            self.engine_client.output_at_block(block_num).instrument(span.clone()),
-            self.l1_state().instrument(span.clone())
-        )
-        .map_err(|error| {
-            warn!(
-                target: "rpc",
-                request_id,
-                rpc_method = RPC_METHOD,
-                block = ?block_num,
-                elapsed_ms = request_started_at.elapsed().as_millis() as u64,
-                error = ?error,
-                "Rollup RPC request failed"
-            );
-            error
-        })?;
+        // Read the L1 state first, matching `optimism_syncStatus` (#5678): derivation publishes
+        // `current_l1` only once the engine safe head covers every L2 block derived before it, so
+        // safe heads read afterwards never lag `current_l1`.
+        let output_query = async {
+            let l1_sync_status = self.l1_state().await?;
+            let (l2_block_info, output_root, l2_sync_status) =
+                self.engine_client.output_at_block(block_num).await?;
+            RpcResult::Ok(((l2_block_info, output_root, l2_sync_status), l1_sync_status))
+        };
+        let ((l2_block_info, output_root, l2_sync_status), l1_sync_status) =
+            output_query.instrument(span).await.map_err(|error| {
+                warn!(
+                    target: "rpc",
+                    request_id,
+                    rpc_method = RPC_METHOD,
+                    block = ?block_num,
+                    elapsed_ms = request_started_at.elapsed().as_millis() as u64,
+                    error = ?error,
+                    "Rollup RPC request failed"
+                );
+                error
+            })?;
 
         let sync_status = Self::sync_status_from_actor_queries(l1_sync_status, l2_sync_status);
 
@@ -302,5 +308,47 @@ mod tests {
 
         let rpc = RollupRpc::new(engine, l1_watcher_sender, Arc::new(DisabledSafeDB));
         rpc.sync_status().await.unwrap();
+    }
+
+    /// `optimism_outputAtBlock` reads the engine state only once the L1 watcher has answered, so
+    /// the safe heads in its embedded `SyncStatus` include every block derived from L1 blocks
+    /// before `current_l1`.
+    #[tokio::test]
+    async fn output_at_block_reads_the_engine_state_after_the_l1_state() {
+        let l1_state_answered = Arc::new(AtomicBool::new(false));
+
+        let mut engine = MockEngine::new();
+        let answered = Arc::clone(&l1_state_answered);
+        engine.expect_output_at_block().returning(move |_| {
+            assert!(
+                answered.load(Ordering::SeqCst),
+                "the engine output_at_block was read before the L1 state"
+            );
+            Ok((
+                L2BlockInfo::default(),
+                OutputRoot::from_parts(Default::default(), Default::default(), Default::default()),
+                EngineState::default(),
+            ))
+        });
+
+        let (l1_watcher_sender, mut l1_watcher) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let Some(L1WatcherQueries::L1State(reply)) = l1_watcher.recv().await else {
+                panic!("expected an L1 state query");
+            };
+            l1_state_answered.store(true, Ordering::SeqCst);
+            reply
+                .send(L1State {
+                    current_l1: None,
+                    current_l1_finalized: None,
+                    head_l1: None,
+                    safe_l1: None,
+                    finalized_l1: None,
+                })
+                .unwrap();
+        });
+
+        let rpc = RollupRpc::new(engine, l1_watcher_sender, Arc::new(DisabledSafeDB));
+        rpc.output_at_block(BlockNumberOrTag::Latest).await.unwrap();
     }
 }

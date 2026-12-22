@@ -37,8 +37,10 @@ pub struct ChallengerConfig {
     pub signing: SignerConfig,
     /// Transaction manager configuration (fee limits, confirmations, timeouts).
     pub tx_manager: TxManagerConfig,
-    /// Number of recent factory games scanned by bond discovery.
-    pub bond_discovery_lookback_games: u64,
+    /// Value of the deprecated, ignored `--bond-discovery-lookback-games` flag, if set.
+    pub bond_discovery_lookback_games: Option<u64>,
+    /// How far back, by game creation time, bond discovery scans the factory.
+    pub bond_discovery_lookback_duration: Duration,
     /// How often a full rescan of the bond lookback window is performed.
     pub bond_discovery_interval: Duration,
     /// Addresses to claim bonds on behalf of.
@@ -76,14 +78,13 @@ impl ChallengerConfig {
             (challenger.zk_request_timeout, "zk-request-timeout must be greater than 0"),
             (challenger.max_proof_duration, "max-proof-duration must be greater than 0"),
             (challenger.bond_discovery_interval, "bond-discovery-interval must be greater than 0"),
+            (
+                challenger.bond_discovery_lookback_duration,
+                "bond-discovery-lookback-duration must be greater than 0",
+            ),
         ] {
             ensure!(!duration.is_zero(), message);
         }
-
-        ensure!(
-            challenger.bond_discovery_lookback_games != 0,
-            "bond-discovery-lookback-games must be greater than 0"
-        );
 
         ensure!(health.port != 0, "health.port must be greater than 0");
 
@@ -108,6 +109,7 @@ impl ChallengerConfig {
             tx_manager: TxManagerConfig::try_from(challenger.tx_manager)
                 .wrap_err("invalid tx manager config")?,
             bond_discovery_lookback_games: challenger.bond_discovery_lookback_games,
+            bond_discovery_lookback_duration: challenger.bond_discovery_lookback_duration,
             bond_discovery_interval: challenger.bond_discovery_interval,
             bond_claim_addresses: challenger.bond_claim_addresses,
             health_addr: health.socket_addr(),
@@ -126,23 +128,31 @@ mod tests {
     type InvalidConfigCase = (fn(&mut Cli), &'static str);
 
     fn minimal_cli() -> Cli {
-        Cli::try_parse_from([
-            "challenger",
-            "--l1-eth-rpc",
-            "http://localhost:8545",
-            "--l2-eth-rpc",
-            "http://localhost:9545",
-            "--dispute-game-factory-addr",
-            "0x1234567890123456789012345678901234567890",
-            "--anchor-state-registry-addr",
-            "0x2234567890123456789012345678901234567890",
-            "--game-type",
-            "1",
-            "--zk-rpc-url",
-            "http://localhost:5000",
-            "--private-key",
-            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
-        ])
+        cli_with(&[])
+    }
+
+    fn cli_with(extra_args: &[&str]) -> Cli {
+        Cli::try_parse_from(
+            [
+                "challenger",
+                "--l1-eth-rpc",
+                "http://localhost:8545",
+                "--l2-eth-rpc",
+                "http://localhost:9545",
+                "--dispute-game-factory-addr",
+                "0x1234567890123456789012345678901234567890",
+                "--anchor-state-registry-addr",
+                "0x2234567890123456789012345678901234567890",
+                "--game-type",
+                "1",
+                "--zk-rpc-url",
+                "http://localhost:5000",
+                "--private-key",
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            ]
+            .iter()
+            .chain(extra_args),
+        )
         .unwrap()
     }
 
@@ -154,7 +164,27 @@ mod tests {
         assert_eq!(config.game_type, 1);
         assert_eq!(config.metrics.port, 0);
         assert!(matches!(config.signing, SignerConfig::Local { .. }));
-        assert_eq!(config.tx_manager, TxManagerConfig::default());
+        assert_eq!(
+            config.tx_manager,
+            TxManagerConfig { tx_send_timeout: Duration::from_secs(600), ..Default::default() }
+        );
+    }
+
+    #[test]
+    fn test_bond_discovery_lookback_flags() {
+        let config = ChallengerConfig::from_cli(minimal_cli()).unwrap();
+        assert_eq!(config.bond_discovery_lookback_duration, Duration::from_secs(30 * 24 * 60 * 60));
+        assert_eq!(config.bond_discovery_lookback_games, None);
+
+        let cli = cli_with(&[
+            "--bond-discovery-lookback-duration",
+            "7days",
+            "--bond-discovery-lookback-games",
+            "5",
+        ]);
+        let config = ChallengerConfig::from_cli(cli).unwrap();
+        assert_eq!(config.bond_discovery_lookback_duration, Duration::from_secs(7 * 24 * 60 * 60));
+        assert_eq!(config.bond_discovery_lookback_games, Some(5));
     }
 
     #[test]
@@ -169,8 +199,8 @@ mod tests {
                 "zk-request-timeout must be greater than 0",
             ),
             (
-                |cli| cli.challenger.bond_discovery_lookback_games = 0,
-                "bond-discovery-lookback-games must be greater than 0",
+                |cli| cli.challenger.bond_discovery_lookback_duration = Duration::ZERO,
+                "bond-discovery-lookback-duration must be greater than 0",
             ),
             (
                 |cli| cli.challenger.bond_discovery_interval = Duration::ZERO,
