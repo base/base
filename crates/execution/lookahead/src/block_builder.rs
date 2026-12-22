@@ -106,8 +106,7 @@ pub struct LookaheadBlockBuilder<B, P, T> {
     inner: B,
     policy: P,
     consumers: Vec<Arc<dyn LookaheadConsumer>>,
-    feed: Option<LookaheadFeed<T>>,
-    stop_token: Option<LookaheadStopToken>,
+    feed: Option<(LookaheadFeed<T>, LookaheadStopToken)>,
     progress: Arc<LookaheadProgress>,
     mode: LookaheadMode,
     max_drops_per_build: usize,
@@ -129,7 +128,7 @@ where
         inner: B,
         policy: P,
         consumers: Vec<Arc<dyn LookaheadConsumer>>,
-        feed: Option<LookaheadFeed<T>>,
+        feed: Option<(LookaheadFeed<T>, LookaheadStopToken)>,
         progress: Arc<LookaheadProgress>,
         config: &LookaheadConfig,
     ) -> Self {
@@ -141,7 +140,6 @@ where
             consumers,
             feed,
             progress,
-            stop_token: None,
             mode: config.mode,
             max_drops_per_build: config.max_drops_per_build,
             wants_storage_slot_stats,
@@ -153,10 +151,16 @@ where
         }
     }
 
-    /// Attaches a cooperative stop token checked when sending to a full bounded feed.
+    /// Sets cumulative gas and DA byte baselines from pre-pool transactions executed before the
+    /// first pool candidate (for example, sequencer transactions).
     #[must_use]
-    pub fn with_stop_token(mut self, stop_token: LookaheadStopToken) -> Self {
-        self.stop_token = Some(stop_token);
+    pub const fn with_initial_totals(
+        mut self,
+        cumulative_gas_used: u64,
+        cumulative_da_bytes: u64,
+    ) -> Self {
+        self.cumulative_gas_used = cumulative_gas_used;
+        self.cumulative_da_bytes = cumulative_da_bytes;
         self
     }
 
@@ -178,12 +182,13 @@ where
         X: ExecutorTx<B::Executor>,
         F: FnOnce(&<B::Executor as BlockExecutor>::Result) -> CommitChanges,
     {
-        let _progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
         let mut limits = self.policy.before_execute(meta.tx_hash, meta.sender, meta.gas_limit);
         if !self.mode.is_enforce() {
             limits.interruptible = false;
         }
 
+        // Progress tracks EVM execution only, never feed delivery or consumer callbacks.
+        let progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
         let interrupted_handle = {
             let inspector = self.inner.evm_mut().components_mut().1;
             inspector.arm(limits);
@@ -216,7 +221,7 @@ where
             let gas_used = result_and_state.result.tx_gas_used();
             let log_count = result_and_state.result.logs().len() as u64;
             let access_stats =
-                collect_access_stats(&result_and_state.state, wants_storage_slot_stats);
+                Self::collect_access_stats(&result_and_state.state, wants_storage_slot_stats);
 
             let mut candidate = LookaheadResult {
                 tx_hash: meta.tx_hash,
@@ -258,6 +263,7 @@ where
         });
 
         self.inner.evm_mut().components_mut().1.disarm();
+        drop(progress_guard);
 
         let outcome = exec_result?;
         let total_duration = tx_start.elapsed();
@@ -283,18 +289,14 @@ where
                 let next_gas = self.cumulative_gas_used.saturating_add(gas_output.tx_gas_used());
                 let next_da = self.cumulative_da_bytes.saturating_add(meta.da_bytes);
 
-                if let (Some(feed), Some(tx_item)) = (&self.feed, feed_tx) {
+                if let (Some((feed, stop_token)), Some(tx_item)) = (&self.feed, feed_tx) {
                     let item = AcceptedTx {
                         tx: tx_item,
                         position: next_position,
                         cumulative_gas_used: next_gas,
                         cumulative_da_bytes: next_da,
                     };
-                    let failed = match &self.stop_token {
-                        Some(token) => feed.send_accepted_with_stop(item, token).is_err(),
-                        None => feed.send_accepted(item).is_err(),
-                    };
-                    if failed {
+                    if feed.send_accepted_with_stop(item, stop_token).is_err() {
                         return Err(BlockExecutionError::msg("lookahead feed closed or stopped"));
                     }
                 }
@@ -307,7 +309,11 @@ where
             (None, None) => LookaheadExecOutcome::RejectedByCommitCondition,
         };
 
-        if let Some(mut result) = captured_result {
+        // Only notify consumers for committed or policy-dropped candidates; LookaheadDisposition
+        // has no separate variant for inner commit-condition rejections.
+        if !matches!(exec_outcome, LookaheadExecOutcome::RejectedByCommitCondition)
+            && let Some(mut result) = captured_result
+        {
             result.total_duration = total_duration;
             if let LookaheadExecOutcome::Committed(gas_output) = exec_outcome {
                 result.cumulative_gas_used = self.cumulative_gas_used;
@@ -370,34 +376,34 @@ where
     pub fn into_inner(self) -> B {
         self.inner
     }
-}
 
-fn collect_access_stats(
-    state: &revm::state::EvmState,
-    wants_storage_slot_stats: bool,
-) -> LookaheadAccessStats {
-    let accounts_touched = state.len() as u64;
-    if !wants_storage_slot_stats {
-        return LookaheadAccessStats {
+    fn collect_access_stats(
+        state: &revm::state::EvmState,
+        wants_storage_slot_stats: bool,
+    ) -> LookaheadAccessStats {
+        let accounts_touched = state.len() as u64;
+        if !wants_storage_slot_stats {
+            return LookaheadAccessStats {
+                accounts_touched,
+                storage_slots_read: None,
+                storage_slots_written: None,
+            };
+        }
+
+        let mut slots_read = 0u64;
+        let mut slots_written = 0u64;
+        for account in state.values() {
+            slots_read = slots_read.saturating_add(account.storage.len() as u64);
+            slots_written = slots_written.saturating_add(
+                account.storage.values().filter(|slot| slot.is_changed()).count() as u64,
+            );
+        }
+
+        LookaheadAccessStats {
             accounts_touched,
-            storage_slots_read: None,
-            storage_slots_written: None,
-        };
-    }
-
-    let mut slots_read = 0u64;
-    let mut slots_written = 0u64;
-    for account in state.values() {
-        slots_read = slots_read.saturating_add(account.storage.len() as u64);
-        slots_written = slots_written.saturating_add(
-            account.storage.values().filter(|slot| slot.is_changed()).count() as u64,
-        );
-    }
-
-    LookaheadAccessStats {
-        accounts_touched,
-        storage_slots_read: Some(slots_read),
-        storage_slots_written: Some(slots_written),
+            storage_slots_read: Some(slots_read),
+            storage_slots_written: Some(slots_written),
+        }
     }
 }
 
@@ -430,7 +436,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{AcceptAllPolicy, DeadlinePolicy, LookaheadChannel};
+    use crate::{AcceptAllPolicy, DeadlinePolicy, LookaheadChannel, LookaheadStopHandle};
 
     const SENDER: Address = address!("0000000000000000000000000000000000000010");
     const TARGET: Address = address!("0000000000000000000000000000000000000020");
@@ -457,6 +463,7 @@ mod tests {
         }
     }
 
+    // Thin BlockBuilder adapter over EthBlockExecutor (not a mockable trait).
     struct TestBlockBuilder {
         executor: EthBlockExecutor<
             'static,
@@ -518,12 +525,17 @@ mod tests {
     #[derive(Debug, Default)]
     struct RecordingConsumer {
         seen: Mutex<Vec<LookaheadResult>>,
+        progress_at_callback: Option<Arc<LookaheadProgress>>,
+        saw_in_flight_at_callback: Mutex<bool>,
         want_slots: bool,
     }
 
     impl LookaheadConsumer for RecordingConsumer {
         fn on_result(&self, result: &LookaheadResult) {
             self.seen.lock().unwrap().push(result.clone());
+            if let Some(progress) = &self.progress_at_callback {
+                *self.saw_in_flight_at_callback.lock().unwrap() = progress.current().is_some();
+            }
         }
 
         fn wants_storage_slot_stats(&self) -> bool {
@@ -609,7 +621,7 @@ mod tests {
             inner,
             policy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some(feed),
+            Some((feed, LookaheadStopHandle::new().token())),
             Arc::clone(&progress),
             &config,
         );
@@ -667,7 +679,7 @@ mod tests {
             inner,
             AcceptAllPolicy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some(feed),
+            Some((feed, LookaheadStopHandle::new().token())),
             Arc::clone(&progress),
             &config,
         );
@@ -718,7 +730,7 @@ mod tests {
             inner,
             policy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some(feed),
+            Some((feed, LookaheadStopHandle::new().token())),
             progress,
             &config,
         );
@@ -738,5 +750,119 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].interrupted);
         assert_eq!(seen[0].disposition, LookaheadDisposition::Accepted);
+    }
+
+    #[test]
+    fn rejected_commit_condition_does_not_notify_consumer_as_accepted() {
+        let inner = make_builder(&STORE_ONCE);
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_secs(5),
+            ..LookaheadConfig::default()
+        };
+        let consumer = Arc::new(RecordingConsumer::default());
+        let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
+        let progress = Arc::new(LookaheadProgress::new());
+        let stop = LookaheadStopHandle::new();
+
+        let mut adapter = LookaheadBlockBuilder::new(
+            inner,
+            AcceptAllPolicy,
+            vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
+            Some((feed, stop.token())),
+            progress,
+            &config,
+        );
+
+        let (tx, meta) = make_tx(0, 100_000);
+        let outcome = adapter
+            .execute_candidate(tx, meta, Some(1), |_| CommitChanges::No)
+            .expect("execution completes");
+
+        assert_eq!(outcome, LookaheadExecOutcome::RejectedByCommitCondition);
+        assert_eq!(adapter.accepted_count(), 0);
+        assert!(rx.is_empty());
+        assert!(consumer.seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn initial_totals_offset_reported_gas_and_da_and_clear_progress_before_callback() {
+        let inner = make_builder(&STORE_ONCE);
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_secs(5),
+            ..LookaheadConfig::default()
+        };
+        let progress = Arc::new(LookaheadProgress::new());
+        let consumer = Arc::new(RecordingConsumer {
+            progress_at_callback: Some(Arc::clone(&progress)),
+            ..Default::default()
+        });
+        let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
+        let stop = LookaheadStopHandle::new();
+
+        let mut adapter = LookaheadBlockBuilder::new(
+            inner,
+            AcceptAllPolicy,
+            vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
+            Some((feed, stop.token())),
+            progress,
+            &config,
+        )
+        .with_initial_totals(50_000, 200);
+
+        let (tx, meta) = make_tx(0, 100_000);
+        let outcome = adapter
+            .execute_candidate(tx, meta, Some(7), |_| CommitChanges::Yes)
+            .expect("execution completes");
+
+        let LookaheadExecOutcome::Committed(gas_output) = outcome else {
+            panic!("expected committed, got {outcome:?}");
+        };
+        let expected_gas = 50_000 + gas_output.tx_gas_used();
+        assert_eq!(adapter.cumulative_gas_used(), expected_gas);
+        assert_eq!(adapter.cumulative_da_bytes(), 320);
+        let item = rx.try_recv().expect("forwarded");
+        assert_eq!(item.cumulative_gas_used, expected_gas);
+        assert_eq!(item.cumulative_da_bytes, 320);
+        assert!(!*consumer.saw_in_flight_at_callback.lock().unwrap());
+        let seen = consumer.seen.lock().unwrap();
+        assert_eq!(seen[0].cumulative_gas_used, expected_gas);
+        assert_eq!(seen[0].cumulative_da_bytes, 320);
+    }
+
+    #[test]
+    fn full_feed_aborts_when_stop_token_fires() {
+        let inner = make_builder(&STORE_ONCE);
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_secs(5),
+            ..LookaheadConfig::default()
+        };
+        let (feed, _rx) = LookaheadChannel::bounded::<u64>(1);
+        let stop = LookaheadStopHandle::new();
+        feed.send_accepted(AcceptedTx {
+            tx: 0,
+            position: 0,
+            cumulative_gas_used: 21_000,
+            cumulative_da_bytes: 100,
+        })
+        .expect("fill channel");
+        stop.stop();
+
+        let mut adapter = LookaheadBlockBuilder::new(
+            inner,
+            AcceptAllPolicy,
+            Vec::new(),
+            Some((feed, stop.token())),
+            Arc::new(LookaheadProgress::new()),
+            &config,
+        );
+
+        let (tx, meta) = make_tx(0, 100_000);
+        let err = adapter
+            .execute_candidate(tx, meta, Some(1), |_| CommitChanges::Yes)
+            .expect_err("stop token aborts full-feed send");
+        assert!(err.to_string().contains("closed or stopped"));
     }
 }
