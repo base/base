@@ -2471,7 +2471,7 @@ mod tests {
 
     use alloy_consensus::{
         BlockHeader, Header, Sealed, SignableTransaction, Transaction, TxEip1559,
-        transaction::{Recovered, TxHashRef},
+        transaction::Recovered,
     };
     use alloy_eips::eip2718::Encodable2718;
     use alloy_evm::Evm;
@@ -2520,8 +2520,8 @@ mod tests {
     use super::{BasePayloadBuilderCtx, BuildRole, Builder, ExecutionInfo};
     use crate::{
         BasePayloadBuilderAttributes, LookaheadBuildHandle, LookaheadCurrentSlot,
-        LookaheadFollowerStop, LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput,
-        MeteringProvider, NoopMeteringProvider, ParkablePayloadTransactions,
+        LookaheadFollower, LookaheadFollowerStop, LookaheadRuntime, LookaheadScoutError,
+        LookaheadScoutOutput, MeteringProvider, NoopMeteringProvider, ParkablePayloadTransactions,
         ResourceMeteringConfig, ResourceMeteringDimension, ResourceMeteringOperation,
         ResourceMeteringSchedule, ScoutBlockBuilder, SharedMeteringProvider,
         SlotRecordingTransactions, config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
