@@ -159,7 +159,12 @@ impl LookaheadExecutor {
         }
     }
 
-    /// Dispatches `job` on an idle worker slot, or returns `Err(job)` if all slots are busy/stuck.
+    /// Dispatches `job` on an idle worker slot, or returns `Err(job)` if all slots are busy or if
+    /// `stuck_workers()` has reached the dispatch admission cap (`max_stuck_workers`).
+    ///
+    /// Because `max_stuck_workers` is enforced at dispatch time only, jobs that were already
+    /// dispatched concurrently before the cap was reached can all later be marked stuck (up to
+    /// `total_workers() == 1 + max_stuck_workers`).
     pub fn try_spawn<R, F>(&self, job: F) -> Result<LookaheadWorkerHandle<R>, F>
     where
         R: Send + 'static,
@@ -200,6 +205,9 @@ impl LookaheadExecutor {
 
     /// Marks an unfinished worker handle as abandoned/stuck until its job returns.
     ///
+    /// Always transitions a still-running job to stuck even if `stuck_workers()` already meets
+    /// `max_stuck_workers`, so the count truthfully reflects every abandoned thread.
+    ///
     /// Returns `true` if the worker was still running and transitioned to stuck.
     pub fn mark_stuck<R>(&self, handle: &LookaheadWorkerHandle<R>) -> bool {
         if !Arc::ptr_eq(&handle.pool, &self.inner) {
@@ -218,6 +226,9 @@ impl LookaheadExecutor {
     }
 
     /// Returns the number of workers currently marked stuck and still executing.
+    ///
+    /// Can briefly exceed `max_stuck_workers` (up to `total_workers()`) if multiple already-active
+    /// concurrent jobs are marked stuck before exiting.
     pub fn stuck_workers(&self) -> usize {
         self.inner.stuck_workers.load(Ordering::Acquire)
     }
@@ -232,12 +243,12 @@ impl LookaheadExecutor {
         self.senders.len()
     }
 
-    /// Returns the configured stuck-worker cap.
+    /// Returns the configured dispatch admission cap on stuck workers.
     pub const fn max_stuck_workers(&self) -> usize {
         self.max_stuck_workers
     }
 
-    /// Returns `true` when stuck workers have reached the configured cap.
+    /// Returns `true` when stuck workers have reached or exceeded the dispatch admission cap.
     pub fn is_at_stuck_cap(&self) -> bool {
         let stuck = self.stuck_workers();
         stuck > 0 && stuck >= self.max_stuck_workers
@@ -323,6 +334,66 @@ mod tests {
         assert_eq!(executor.stuck_workers(), 0);
         assert!(!executor.is_at_stuck_cap());
         let handle_c = executor.try_spawn(|| 3u64).ok().expect("slot reclaimed after stuck exited");
+        assert_eq!(handle_c.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(3)));
+    }
+
+    #[test]
+    fn marks_both_active_jobs_stuck_beyond_dispatch_cap_and_reclaims_both() {
+        let executor = LookaheadExecutor::new(1);
+        assert_eq!(executor.total_workers(), 2);
+
+        let release_a = Arc::new(AtomicBool::new(false));
+        let release_b = Arc::new(AtomicBool::new(false));
+        let release_a_job = Arc::clone(&release_a);
+        let release_b_job = Arc::clone(&release_b);
+
+        let handle_a = executor
+            .try_spawn(move || {
+                while !release_a_job.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                1u64
+            })
+            .ok()
+            .expect("first slot available");
+        let handle_b = executor
+            .try_spawn(move || {
+                while !release_b_job.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                2u64
+            })
+            .ok()
+            .expect("second slot available");
+
+        assert!(executor.mark_stuck(&handle_a));
+        assert_eq!(executor.stuck_workers(), 1);
+        assert!(executor.is_at_stuck_cap());
+        // Second already-active job is still counted truthfully so no stuck thread is hidden.
+        assert!(executor.mark_stuck(&handle_b));
+        assert_eq!(executor.stuck_workers(), 2);
+        assert!(executor.is_at_stuck_cap());
+        assert!(executor.try_spawn(|| 3u64).is_err());
+
+        release_a.store(true, Ordering::Release);
+        assert_eq!(handle_a.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(1)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while executor.stuck_workers() > 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(executor.stuck_workers(), 1);
+        assert!(executor.is_at_stuck_cap());
+        assert!(executor.try_spawn(|| 3u64).is_err());
+
+        release_b.store(true, Ordering::Release);
+        assert_eq!(handle_b.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(2)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while executor.stuck_workers() > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(executor.stuck_workers(), 0);
+        assert!(!executor.is_at_stuck_cap());
+        let handle_c = executor.try_spawn(|| 3u64).ok().expect("both stuck slots reclaimed");
         assert_eq!(handle_c.recv_summary_timeout(Duration::from_secs(2)), Ok(Ok(3)));
     }
 
