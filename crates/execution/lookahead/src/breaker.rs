@@ -313,8 +313,9 @@ mod tests {
         // Next success pushes the oldest failure out of the 4-build window.
         breaker.record_success(p.epoch);
         assert_eq!(breaker.window_failures(), 1);
+        // Pushing a failure drops the second original failure, leaving 1 failure in the window.
         assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
-        assert_eq!(breaker.window_failures(), 2);
+        assert_eq!(breaker.window_failures(), 1);
         assert!(!breaker.is_open());
     }
 
