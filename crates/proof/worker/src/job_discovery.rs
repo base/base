@@ -386,10 +386,10 @@ where
             return Ok(JobDiscoveryPollOutcome::Empty);
         };
 
-        if !self.proof_generator.ready_to_claim(&self.config.worker_id).await {
+        let Some(reservation) = self.proof_generator.reserve_claim().await else {
             drop(permit);
             return Ok(JobDiscoveryPollOutcome::Empty);
-        }
+        };
 
         let proof_type_offset = self.claim_offset.fetch_add(1, Ordering::Relaxed);
         for request in self.config.get_next_proof_requests_starting_at(proof_type_offset) {
@@ -410,7 +410,7 @@ where
             };
 
             if let Some(job) = response.job {
-                let task = self.proof_generator_task(job, permit);
+                let task = self.proof_generator_task(job, permit, reservation);
                 return Ok(JobDiscoveryPollOutcome::Claimed { task });
             }
         }
@@ -429,6 +429,7 @@ where
         &self,
         job: ProofJob,
         permit: OwnedSemaphorePermit,
+        reservation: Generator::ClaimReservation,
     ) -> JobDiscoveryTask {
         let session_id = job.session_id.clone();
         let proof_generator = Arc::clone(&self.proof_generator);
@@ -438,7 +439,7 @@ where
             // Keep this permit until generation hands off to the submitter. This prevents the
             // worker from over-claiming jobs that would only wait behind the proof backend.
             let _permit = permit;
-            if let Err(error) = proof_generator.handle_claimed_job(job).await {
+            if let Err(error) = proof_generator.handle_claimed_job(job, reservation).await {
                 warn!(
                     session_id = %session_id,
                     worker_kind = worker_kind,
@@ -502,12 +503,17 @@ mod tests {
     #[async_trait]
     impl ClaimedProofJobHandler for MockGenerator {
         type Error = std::convert::Infallible;
+        type ClaimReservation = ();
 
-        async fn ready_to_claim(&self, _worker_id: &str) -> bool {
-            self.can_claim
+        async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+            self.can_claim.then_some(())
         }
 
-        async fn handle_claimed_job(&self, job: ProofJob) -> Result<(), Self::Error> {
+        async fn handle_claimed_job(
+            &self,
+            job: ProofJob,
+            (): Self::ClaimReservation,
+        ) -> Result<(), Self::Error> {
             self.generated
                 .lock()
                 .expect("generated jobs lock should not be poisoned")
@@ -726,5 +732,75 @@ mod tests {
             *generated.lock().expect("generated jobs lock should not be poisoned"),
             Vec::<String>::new()
         );
+    }
+
+    struct PermitBackedGenerator {
+        capacity: Arc<Semaphore>,
+        generated: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ClaimedProofJobHandler for PermitBackedGenerator {
+        type Error = std::convert::Infallible;
+        type ClaimReservation = OwnedSemaphorePermit;
+
+        async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+            Arc::clone(&self.capacity).try_acquire_owned().ok()
+        }
+
+        async fn handle_claimed_job(
+            &self,
+            job: ProofJob,
+            _reservation: Self::ClaimReservation,
+        ) -> Result<(), Self::Error> {
+            self.generated
+                .lock()
+                .expect("generated jobs lock should not be poisoned")
+                .push(job.session_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_once_holds_reservation_across_back_to_back_claims_and_releases_on_empty() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let generator = Arc::new(PermitBackedGenerator {
+            capacity: Arc::clone(&capacity),
+            generated: Arc::new(Mutex::new(Vec::new())),
+        });
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
+        let discovery = JobDiscovery::new(
+            client.clone(),
+            Arc::clone(&generator),
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster])
+                .with_max_concurrent_jobs(2),
+        );
+
+        // First claim acquires the only backend reservation and transfers it into the unpolled task.
+        let first = discovery.claim_once().await.expect("first claim should succeed");
+        let JobDiscoveryPollOutcome::Claimed { task } = first else {
+            panic!("expected first claim to succeed");
+        };
+        assert_eq!(capacity.available_permits(), 0);
+
+        // A back-to-back claim before the spawned task runs must observe zero backend capacity
+        // and return Empty without contacting the prover service.
+        let second = discovery.claim_once().await.expect("second claim should succeed");
+        assert!(matches!(second, JobDiscoveryPollOutcome::Empty));
+        assert_eq!(client.get_next_requests().len(), 1);
+
+        // Once the task completes, the reservation is released and a subsequent empty poll also
+        // releases the reservation it briefly held across get_next_proof.
+        timeout(Duration::from_secs(1), task).await.expect("task should finish");
+        assert_eq!(capacity.available_permits(), 1);
+
+        let empty_discovery = JobDiscovery::new(
+            MockDiscoveryClient::new(None, vec![]),
+            generator,
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster]),
+        );
+        let third = empty_discovery.claim_once().await.expect("empty claim should succeed");
+        assert!(matches!(third, JobDiscoveryPollOutcome::Empty));
+        assert_eq!(capacity.available_permits(), 1);
     }
 }
