@@ -54,7 +54,8 @@ pub trait ParkablePayloadTransactions:
     fn discard_parked(&mut self, transaction_hash: TxHash) -> bool;
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy and returns
-    /// whether it offered any. The default keeps no dormancy index and wakes nothing.
+    /// whether it woke any, including those it does not offer because the iterator may already
+    /// hold them. The default keeps no dormancy index and wakes nothing.
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }

@@ -1862,7 +1862,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 None
             };
             before_place(self)?;
-            return Ok(self.place_nonce_free(replay_id, transaction, replaced));
+            let outcome = self.place_nonce_free(replay_id, transaction, replaced);
+            self.queue_for_classification(outcome.outcome.hash);
+            return Ok(outcome);
         }
 
         let sender = transaction.sender();
@@ -1927,7 +1929,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             authority_ids: replaced.authority_ids.clone(),
         };
         let outcome = if let Some(replay_id) = restored.transaction.base_tx_replay_id() {
-            self.place_nonce_free(replay_id, restored, inserted)
+            let restored_hash = *restored.hash();
+            let outcome = self.place_nonce_free(replay_id, restored, inserted);
+            self.queue_for_classification(restored_hash);
+            outcome
         } else {
             let lane_id = (restored.sender(), self.lane_key(&restored.transaction)?);
             self.place_in_lane(lane_id, restored, cursor, inserted)
@@ -1955,6 +1960,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         self.usage.add(&transaction);
         if let Some(existing) = &replaced {
             self.hashes.remove(existing.hash());
+            self.dormancy.queue.swap_remove(existing.hash());
             self.usage.remove(existing);
             self.dormancy.remove(*existing.hash());
         }
@@ -2005,6 +2011,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if let Some(replaced) = &replaced {
             let replaced_hash = *replaced.hash();
             self.hashes.remove(&replaced_hash);
+            self.dormancy.queue.swap_remove(&replaced_hash);
             self.usage.remove(replaced);
         }
 
@@ -2026,6 +2033,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         transaction.transaction.set_coinbase_tip_backed(self.usage.tip_backed(&lane_id.0));
         self.refresh_lane_indexes(lane_id);
         self.refresh_tip_backing(lane_id.0);
+        self.queue_for_classification(*transaction.hash());
         InsertOutcome {
             outcome: AddedTransactionOutcome { hash, state },
             replaced,
@@ -2097,6 +2105,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         let stale = lane.set_next_nonce(cursor.next_nonce);
         for transaction in stale.into_values() {
             self.hashes.remove(transaction.hash());
+            self.dormancy.queue.swap_remove(transaction.hash());
             self.usage.remove(&transaction);
             update.discarded.push(transaction);
         }
@@ -2493,6 +2502,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 base_fee,
             );
         }
+        self.dormancy.owner_snapshot_taken.store(true, std::sync::atomic::Ordering::Relaxed);
         BestTwoDTransactions::new(
             self.ready_lanes.iter().filter_map(|id| Some((*id, self.lanes.get(id)?))),
             self.ready_nonce_free.iter().filter_map(|replay_id| self.nonce_free.get(replay_id)),
@@ -2521,7 +2531,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         let on_tip = self.dormancy.tip.is_some_and(|tip| tip.hash == parent);
         match pre_selection.filter(|_| on_tip) {
-            Some(transitions) => self.wake_at_build_start(block_number, transitions, clock),
+            Some(transitions) => {
+                self.dormancy.fence.get_mut().record_transitions(transitions);
+                self.wake_at_build_start(block_number, transitions, clock);
+            }
             None => self.discard_dormancy(),
         }
         self.dormancy.builds += 1;
@@ -2588,7 +2601,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if self.dormancy.owner != Some(build) {
             return;
         }
-        self.dormancy.owner = None;
+        self.dormancy.end_build();
         if self.dormancy.tip.is_none() {
             self.discard_dormancy();
         } else if !self.dormancy.is_empty() {
@@ -2605,16 +2618,91 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
         self.dormancy.tip = Some(BlockNumHash::new(self.dormancy.height, block_hash));
         for (hash, predicate) in parked {
-            let Some(slot) = self.dormant_slot(hash, &predicate) else { continue };
-            self.dormancy.park(hash, slot, predicate);
-            // Dormancy changes whether a lane is ready and none of its other
-            // indexes, so the lane is not re-indexed.
-            match slot {
-                DormantSlot::Lane(lane_id) => self.ready_lanes.swap_remove(&lane_id),
-                DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.swap_remove(&replay_id),
-            };
+            self.make_dormant(hash, predicate, self.dormancy.height);
         }
         ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+    }
+
+    /// Makes `hash` dormant under `predicate`, which fails for block `block`,
+    /// when [`Self::dormant_slot`] finds a slot for it.
+    fn make_dormant(&mut self, hash: TxHash, predicate: ValidityPredicate, block: u64) {
+        let Some(slot) = self.dormant_slot(hash, &predicate) else { return };
+        self.dormancy.park(hash, slot, predicate, block);
+        self.dormancy.queue.swap_remove(&hash);
+        // Dormancy changes whether a lane is ready and none of its other
+        // indexes, so the lane is not re-indexed.
+        match slot {
+            DormantSlot::Lane(lane_id) => self.ready_lanes.swap_remove(&lane_id),
+            DormantSlot::NonceFree(replay_id) => self.ready_nonce_free.swap_remove(&replay_id),
+        };
+    }
+
+    /// Pops at most `budget` queued hashes to classify against the state of
+    /// canonical block `canonical`, leaving the rest queued. `None` unless
+    /// `canonical` is the tip and something is queued. Only pooled
+    /// transactions that are not dormant and could be are returned; the rest
+    /// are dropped but still count against `budget`, so one call stays
+    /// bounded even when most of the queue no longer qualifies.
+    pub(crate) fn take_classification(
+        &mut self,
+        canonical: BlockNumHash,
+        budget: usize,
+    ) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
+        if self.dormancy.tip != Some(canonical) || self.dormancy.queue.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for _ in 0..budget {
+            let Some(hash) = self.dormancy.queue.pop() else { break };
+            if let Some(transaction) = self.hashes.get(&hash).filter(|transaction| {
+                !self.dormancy.is_dormant(transaction.hash()) && self.slot_of(transaction).is_some()
+            }) {
+                candidates.push(Arc::clone(transaction));
+            }
+        }
+        Some(candidates)
+    }
+
+    /// The tip to classify the queue against, while anything is queued.
+    pub(crate) fn classification_tip(&self) -> Option<BlockNumHash> {
+        self.dormancy.tip.filter(|_| !self.dormancy.queue.is_empty())
+    }
+
+    /// Makes each of `dormant`, which a classification taken at `tip` found
+    /// failing its predicate for the block after it, dormant, unless the tip
+    /// changed since or the owning build wrote the location it reads.
+    pub(crate) fn install_classification(
+        &mut self,
+        tip: BlockNumHash,
+        dormant: Vec<(TxHash, ValidityPredicate)>,
+    ) {
+        if self.dormancy.tip != Some(tip) {
+            return;
+        }
+        let dormant_before = self.dormancy.len();
+        let after_snapshot = *self.dormancy.owner_snapshot_taken.get_mut();
+        for (hash, predicate) in dormant {
+            if self.dormancy.fence.get_mut().voids(&predicate) {
+                continue;
+            }
+            self.make_dormant(hash, predicate, tip.number.saturating_add(1));
+            if after_snapshot && self.dormancy.is_dormant(&hash) {
+                self.dormancy.classified_mid_build.insert(hash);
+            }
+        }
+        let installed = self.dormancy.len().saturating_sub(dormant_before);
+        ValidityPoolMetrics::record_dormancy_classified(installed, after_snapshot);
+        ValidityPoolMetrics::dormant_transactions().set(self.dormancy.len() as f64);
+    }
+
+    /// Queues newly admitted `hash` for classification while the index has
+    /// a tip and `hash` could be dormant.
+    fn queue_for_classification(&mut self, hash: TxHash) {
+        if self.dormancy.tip.is_some()
+            && self.hashes.get(&hash).is_some_and(|transaction| self.slot_of(transaction).is_some())
+        {
+            self.dormancy.queue.insert(hash);
+        }
     }
 
     /// Where `hash` would be dormant blocked on `predicate`: a pooled
@@ -2626,18 +2714,24 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         if !transaction.transaction.validity_conditions().contains(predicate) {
             return None;
         }
+        self.slot_of(transaction)
+    }
+
+    /// Where `transaction` could be dormant: as a nonce-free transaction or
+    /// the root of a lane anchored at canonical state.
+    fn slot_of(&self, transaction: &ValidPoolTransaction<T>) -> Option<DormantSlot> {
         if let Some(replay_id) = transaction.transaction.base_tx_replay_id() {
             return Some(DormantSlot::NonceFree(replay_id));
         }
         let lane_id = (transaction.sender(), self.lane_key(&transaction.transaction)?);
         let root = self.lanes.get(&lane_id)?.anchored_root()?;
-        (*root.hash() == hash).then_some(DormantSlot::Lane(lane_id))
+        (root.hash() == transaction.hash()).then_some(DormantSlot::Lane(lane_id))
     }
 
     /// Discards the dormancy index when build `build` ends without sealing.
     pub(crate) fn abandon_build(&mut self, build: u64) {
         if self.dormancy.owner == Some(build) {
-            self.dormancy.owner = None;
+            self.dormancy.end_build();
             self.discard_dormancy();
         }
     }
@@ -2671,8 +2765,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         ValidityPoolMetrics::dormant_transactions().set(0.0);
     }
 
-    /// The dormant transactions a commit that wrote `state` may satisfy.
-    pub(crate) fn dormant_affected_by(&self, state: &EvmState) -> Vec<TxHash> {
+    /// Records in the fence what a commit of build `build`, which owns the
+    /// index, wrote as `state`, and returns the dormant transactions it may
+    /// satisfy.
+    pub(crate) fn observe_commit(&self, build: u64, state: &EvmState) -> Vec<TxHash> {
+        if self.dormancy.owner != Some(build) {
+            return Vec::new();
+        }
+        if self.dormancy.tip.is_some() {
+            self.dormancy.fence.lock().record_state(state);
+        }
         if self.dormancy.is_empty() {
             return Vec::new();
         }
@@ -2680,28 +2782,37 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Wakes `hashes`, which a commit of build `build` may satisfy, a batch
-    /// at a time until `budget` has passed since `start`, returning those
-    /// that were dormant. The first batch always runs. The rest stay dormant
-    /// until a later wake or the build's seal. Wakes nothing unless `build`
-    /// owns the index.
+    /// at a time until `budget` has passed since `start`. Returns whether any
+    /// was dormant, and those of them left out of the build's snapshot, which
+    /// it has yet to be offered. The first batch always
+    /// runs. The rest stay dormant until a later wake or the build's seal.
+    /// Wakes nothing unless `build` owns the index.
     pub(crate) fn wake_for_commit(
         &mut self,
         build: u64,
         hashes: &[TxHash],
         start: Instant,
         budget: Duration,
-    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+    ) -> (bool, Vec<Arc<ValidPoolTransaction<T>>>) {
+        let mut woke = false;
+        let mut to_offer = Vec::new();
         if self.dormancy.owner != Some(build) {
-            return Vec::new();
+            return (woke, to_offer);
         }
-        let mut woken = Vec::new();
         for batch in hashes.chunks(WAKE_BATCH) {
-            woken.extend(batch.iter().filter_map(|hash| self.wake(*hash)));
+            for hash in batch {
+                let maybe_in_snapshot = self.dormancy.classified_mid_build.contains(hash);
+                let Some(transaction) = self.wake(*hash) else { continue };
+                woke = true;
+                if !maybe_in_snapshot {
+                    to_offer.push(transaction);
+                }
+            }
             if start.elapsed() >= budget {
                 break;
             }
         }
-        woken
+        (woke, to_offer)
     }
 
     /// The rest of the pending run `root` heads in `lane_id`, or `None` when
@@ -2747,6 +2858,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             let transaction = self.nonce_free.remove(&replay_id)?;
             self.ready_nonce_free.swap_remove(&replay_id);
             self.dormancy.remove(hash);
+            self.dormancy.queue.swap_remove(&hash);
             self.hashes.remove(&hash);
             self.usage.remove(&transaction);
             self.refresh_nonce_free_candidate(replay_id);
@@ -2763,6 +2875,7 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
             self.lanes.remove(&lane_id);
         }
         self.hashes.remove(&hash);
+        self.dormancy.queue.swap_remove(&hash);
         self.usage.remove(&transaction);
         self.refresh_lane_indexes(lane_id);
         self.refresh_tip_backing(lane_id.0);
@@ -5233,6 +5346,294 @@ mod tests {
                     .map(|(address, balance)| (usage.balance_epoch, address, balance)),
             );
             assert!(usage.recent_balances.len() <= 2 * RECENT_BALANCE_BATCHES);
+        }
+    }
+
+    mod classification {
+        use revm::state::{Account, EvmStorageSlot};
+        use rstest::rstest;
+
+        use super::*;
+        use crate::DORMANCY_FENCE_CAPACITY;
+
+        const CONTRACT: Address = Address::repeat_byte(0xc0);
+        const SLOT: U256 = U256::from_limbs([1, 0, 0, 0]);
+
+        /// Fails until `CONTRACT`'s `SLOT` holds one.
+        fn slot_is_one() -> ValidityPredicate {
+            ValidityPredicate::Storage {
+                address: CONTRACT,
+                slot: SLOT,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::from(1),
+            }
+        }
+
+        /// A validity clock no test spends.
+        fn unlimited_clock() -> ValidityClock {
+            ValidityClock::new(Duration::MAX)
+        }
+
+        /// A pool whose dormancy tip is block 1.
+        fn pool_with_tip() -> (TwoDNoncePool<BasePooledTransaction>, BlockNumHash) {
+            let mut pool = TwoDNoncePool::new(PriceBumpConfig::default());
+            let tip = BlockNumHash::new(1, B256::repeat_byte(1));
+            let build = pool.begin_build(B256::ZERO, tip.number, None, &unlimited_clock()).unwrap();
+            pool.seal_build(build, tip.hash, &BundleState::default(), Vec::new());
+            (pool, tip)
+        }
+
+        /// Admits a nonce-free transaction of `signer` gated on `slot_is_one`.
+        fn admit(
+            pool: &mut TwoDNoncePool<BasePooledTransaction>,
+            signer: &PrivateKeySigner,
+            max_fee_per_gas: u128,
+        ) -> TxHash {
+            let transaction = signed_nonce_free_tx(signer, 10_000, 0, max_fee_per_gas)
+                .with_validity_predicates(vec![slot_is_one()]);
+            let transaction = valid_pool_transaction(transaction);
+            let hash = *transaction.hash();
+            pool.insert_validated(transaction, 0).unwrap();
+            hash
+        }
+
+        /// A commit that changed every slot in `slots` of `CONTRACT`.
+        fn slots_written(slots: impl IntoIterator<Item = U256>) -> EvmState {
+            let mut account = Account::default();
+            account.storage = slots
+                .into_iter()
+                .map(|slot| {
+                    (
+                        slot,
+                        EvmStorageSlot::new_changed(U256::ZERO, U256::from(1), Default::default()),
+                    )
+                })
+                .collect();
+            account.mark_touch();
+            EvmState::from_iter([(CONTRACT, account)])
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Meanwhile {
+            Nothing,
+            NewTip,
+            Discard,
+            WriteToTheReadLocation,
+            FenceOverflow,
+        }
+
+        #[rstest]
+        #[case::nothing(Meanwhile::Nothing, true)]
+        #[case::new_tip(Meanwhile::NewTip, false)]
+        #[case::discard(Meanwhile::Discard, false)]
+        #[case::write_to_the_read_location(Meanwhile::WriteToTheReadLocation, false)]
+        #[case::fence_overflow(Meanwhile::FenceOverflow, false)]
+        fn what_happens_between_evaluation_and_install_decides_a_classification(
+            #[case] meanwhile: Meanwhile,
+            #[case] dormant: bool,
+        ) {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            let taken = pool.take_classification(tip, usize::MAX).unwrap();
+            assert_eq!(hashes(&taken), vec![hash]);
+
+            let no_writes = TransitionState::default();
+            match meanwhile {
+                Meanwhile::Nothing => {}
+                Meanwhile::NewTip => {
+                    let build = pool
+                        .begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock())
+                        .unwrap();
+                    pool.seal_build(
+                        build,
+                        B256::repeat_byte(2),
+                        &BundleState::default(),
+                        Vec::new(),
+                    );
+                }
+                Meanwhile::Discard => {
+                    pool.observe_canonical(BlockNumHash::new(1, B256::repeat_byte(9)), false);
+                }
+                Meanwhile::WriteToTheReadLocation => {
+                    let build = pool
+                        .begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock())
+                        .unwrap();
+                    pool.observe_commit(build, &slots_written([SLOT]));
+                }
+                Meanwhile::FenceOverflow => {
+                    let build = pool
+                        .begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock())
+                        .unwrap();
+                    let other_slots = (2..).take(DORMANCY_FENCE_CAPACITY + 1).map(U256::from);
+                    pool.observe_commit(build, &slots_written(other_slots));
+                }
+            }
+            pool.install_classification(tip, vec![(hash, slot_is_one())]);
+            assert_eq!(pool.dormancy.is_dormant(&hash), dormant);
+        }
+
+        /// A transaction taken before the owning build's snapshot but classified after it may be
+        /// in that snapshot, so the build's commit wakes it without returning it.
+        #[rstest]
+        #[case::before_the_snapshot(false)]
+        #[case::after_the_snapshot(true)]
+        fn a_commit_returns_only_what_was_classified_before_the_snapshot(
+            #[case] after_the_snapshot: bool,
+        ) {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            pool.take_classification(tip, usize::MAX).unwrap();
+            let no_writes = TransitionState::default();
+            let build =
+                pool.begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock()).unwrap();
+            if after_the_snapshot {
+                let _ = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true);
+            }
+            pool.install_classification(tip, vec![(hash, slot_is_one())]);
+
+            let (woke, to_offer) =
+                pool.wake_for_commit(build, &[hash], Instant::now(), Duration::MAX);
+            assert!(woke);
+            let expected = if after_the_snapshot { Vec::new() } else { vec![hash] };
+            assert_eq!(hashes(&to_offer), expected);
+            assert!(!pool.dormancy.is_dormant(&hash));
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        enum Departure {
+            Wake,
+            Removal,
+            Replacement,
+        }
+
+        /// What a build tracks of the transactions classified after its snapshot does not grow
+        /// as they come and go, and one classified again is still not offered a second time.
+        #[rstest]
+        #[case::wake(Departure::Wake)]
+        #[case::removal(Departure::Removal)]
+        #[case::replacement(Departure::Replacement)]
+        fn a_departed_mid_build_classification_is_forgotten_until_classified_again(
+            #[case] departure: Departure,
+        ) {
+            let (mut pool, tip) = pool_with_tip();
+            let no_writes = TransitionState::default();
+            let build =
+                pool.begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock()).unwrap();
+            let signer = signer();
+            let hash = admit(&mut pool, &signer, 1_000);
+            let _ = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true);
+            pool.install_classification(tip, vec![(hash, slot_is_one())]);
+            assert_eq!(pool.dormancy.classified_mid_build.len(), 1);
+
+            match departure {
+                Departure::Wake => {
+                    pool.wake_for_commit(build, &[hash], Instant::now(), Duration::MAX);
+                    assert!(pool.dormancy.classified_mid_build.is_empty());
+                    pool.remove_transactions(&[hash]);
+                }
+                Departure::Removal => {
+                    pool.remove_transactions(&[hash]);
+                }
+                Departure::Replacement => {
+                    let replacement = admit(&mut pool, &signer, 2_000);
+                    assert!(pool.dormancy.classified_mid_build.is_empty());
+                    pool.remove_transactions(&[replacement]);
+                }
+            }
+            assert!(pool.dormancy.classified_mid_build.is_empty());
+
+            assert_eq!(admit(&mut pool, &signer, 1_000), hash);
+            pool.install_classification(tip, vec![(hash, slot_is_one())]);
+            let (woke, to_offer) =
+                pool.wake_for_commit(build, &[hash], Instant::now(), Duration::MAX);
+            assert!(woke && to_offer.is_empty());
+        }
+
+        #[test]
+        fn a_pass_takes_at_most_its_budget_and_leaves_the_rest_queued() {
+            let (mut pool, tip) = pool_with_tip();
+            let mut admitted: Vec<_> = (0..3).map(|_| admit(&mut pool, &signer(), 1_000)).collect();
+
+            let first = hashes(&pool.take_classification(tip, 2).unwrap());
+            let second = hashes(&pool.take_classification(tip, 2).unwrap());
+            assert_eq!((first.len(), second.len()), (2, 1));
+            let mut taken = [first, second].concat();
+            taken.sort();
+            admitted.sort();
+            assert_eq!(taken, admitted);
+        }
+
+        #[test]
+        fn a_rolled_back_replacement_requeues_the_transaction_it_replaced() {
+            let (mut pool, _) = pool_with_tip();
+            let signer = signer();
+            let original = admit(&mut pool, &signer, 1_000);
+            let transaction = signed_nonce_free_tx(&signer, 10_000, 0, 2_000)
+                .with_validity_predicates(vec![slot_is_one()]);
+            let outcome = pool.insert_validated(valid_pool_transaction(transaction), 0).unwrap();
+
+            pool.roll_back_insert(&outcome, LaneCursor::at(0));
+
+            assert_eq!(pool.dormancy.queue.iter().copied().collect::<Vec<_>>(), vec![original]);
+        }
+
+        #[rstest]
+        #[case::removal(false)]
+        #[case::replacement(true)]
+        fn a_transaction_leaving_the_pool_leaves_the_queue(#[case] replace: bool) {
+            let (mut pool, _) = pool_with_tip();
+            let signer = signer();
+            let queued = admit(&mut pool, &signer, 1_000);
+            if replace {
+                let replacement = admit(&mut pool, &signer, 2_000);
+                assert_eq!(
+                    pool.dormancy.queue.iter().copied().collect::<Vec<_>>(),
+                    vec![replacement]
+                );
+            } else {
+                pool.remove_transactions(&[queued]);
+                assert!(pool.dormancy.queue.is_empty());
+            }
+        }
+
+        #[test]
+        fn a_transaction_a_sealed_build_parks_leaves_the_queue() {
+            let (mut pool, tip) = pool_with_tip();
+            let parked = admit(&mut pool, &signer(), 1_000);
+            let no_writes = TransitionState::default();
+
+            let build =
+                pool.begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock()).unwrap();
+            pool.seal_build(
+                build,
+                B256::repeat_byte(2),
+                &BundleState::default(),
+                vec![(parked, slot_is_one())],
+            );
+
+            assert!(pool.dormancy.is_dormant(&parked));
+            assert!(pool.dormancy.queue.is_empty());
+        }
+
+        /// A queued lane root left behind a gap, as a reorg leaves it, can no longer be dormant;
+        /// a take drops it, counting it against the take's budget so one take stays bounded.
+        #[test]
+        fn a_take_drops_queued_transactions_that_can_no_longer_be_dormant() {
+            let (mut pool, tip) = pool_with_tip();
+            let eligible = admit(&mut pool, &signer(), 1_000);
+            let signer = signer();
+            let root = signed_channel_tx(&signer, U256::from(1), 1, 1_000)
+                .with_validity_predicates(vec![slot_is_one()]);
+            pool.insert_validated(valid_pool_transaction(root), 1).unwrap();
+            pool.set_lane_cursor((signer.address(), U256::from(1)), LaneCursor::at(0));
+
+            let take = |pool: &mut TwoDNoncePool<_>| {
+                pool.take_classification(tip, 1).map(|taken| hashes(&taken))
+            };
+            assert_eq!(take(&mut pool), Some(vec![]));
+            assert_eq!(take(&mut pool), Some(vec![eligible]));
+            assert_eq!(take(&mut pool), None);
         }
     }
 }

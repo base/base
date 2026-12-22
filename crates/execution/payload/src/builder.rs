@@ -1925,8 +1925,9 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
-        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityClock,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+        BasePooledTransaction, BasePooledTx, DormancyBuild, ParkedBestTransactions,
+        TimestampOrdering, UnixMillis, ValidityClock, ValidityOperator, ValidityPredicate,
+        WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
@@ -1954,9 +1955,9 @@ mod tests {
     use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
     use crate::{
         BasePayloadBuilderAttributes, MeteringProvider, NoopMeteringProvider,
-        ParkablePayloadTransactions, ResourceMeteringConfig, ResourceMeteringDimension,
-        ResourceMeteringOperation, ResourceMeteringSchedule, SharedMeteringProvider,
-        config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
+        ParkableBestPayloadTransactions, ParkablePayloadTransactions, ResourceMeteringConfig,
+        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
+        SharedMeteringProvider, config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
@@ -3317,6 +3318,49 @@ mod tests {
         let included = payload.block().body().transactions.iter().map(|tx| tx.tx_hash());
         let expected =
             if evaluated { vec![*plain.hash(), *matching.hash()] } else { vec![*plain.hash()] };
+        assert_eq!(included.collect::<Vec<_>>(), expected);
+    }
+
+    /// Waking only transactions the snapshot may already hold offers nothing new, but its time is
+    /// charged like any other wake: with a 1 ns budget it defers the validity transaction behind
+    /// the commit.
+    #[rstest::rstest]
+    #[case::woke_nothing(false)]
+    #[case::woke_without_offering(true)]
+    fn native_builder_charges_wakes_that_offer_nothing(#[case] woke: bool) {
+        let sender = Address::repeat_byte(0x61);
+        let plain = pool_transaction_from(sender, 0, U256::ONE);
+        let matching = pool_transaction_from(sender, 1, U256::ONE).with_validity_predicates(vec![
+            ValidityPredicate::BlockNumber { op: ValidityOperator::Equal, value: U256::ONE },
+        ]);
+        let (matching_hash, plain_hash) = (*matching.hash(), *plain.hash());
+        let provider = funded_provider(&[sender]);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.predicate_eval_hard_cutoff = Duration::from_nanos(1);
+        let mut best =
+            ParkedBestTransactions::new(std::iter::empty(), TimestampOrdering::default(), 0)
+                .with_dormancy_wake(Some(Box::new(move |_, _| (woke, Vec::new()))));
+        best.inject(pooled_candidate(plain), vec![pooled_candidate(matching)]);
+
+        let outcome =
+            Builder::new(move |_, _| ParkableBestPayloadTransactions::new(Box::new(best)))
+                .with_dormancy(|_, _, _, cutoff| {
+                    Some(DormancyBuild::new(1, ValidityClock::new(cutoff), |_| {}))
+                })
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    ctx,
+                )
+                .expect("payload must build");
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included = payload.block().body().transactions.iter().map(|tx| *tx.tx_hash());
+        let expected = if woke { vec![plain_hash] } else { vec![plain_hash, matching_hash] };
         assert_eq!(included.collect::<Vec<_>>(), expected);
     }
 

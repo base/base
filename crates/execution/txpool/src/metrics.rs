@@ -117,6 +117,9 @@ base_metrics::define_metrics! {
     dormancy_settle_seconds: histogram,
     #[describe("Dormant transactions a seal woke because its block may have satisfied them; not recorded for a seal that found the dormancy index empty")]
     dormancy_settle_wakes: histogram,
+    #[describe("Validity transactions a classification pass made dormant, labeled by whether the owning build had taken its snapshot, which then still offers them")]
+    #[label(name = "snapshot", default = ["before", "after"])]
+    dormancy_classified: counter,
 }
 
 impl ValidityPoolMetrics {
@@ -145,6 +148,15 @@ impl ValidityPoolMetrics {
     pub fn record_cross_store_replacement(into_validity: bool) {
         Self::cross_store_replaced(if into_validity { "into_validity" } else { "out_of_validity" })
             .increment(1);
+    }
+
+    /// Records `count` transactions one classification install made dormant,
+    /// `after_snapshot` when the owning build had already taken its snapshot.
+    pub fn record_dormancy_classified(count: usize, after_snapshot: bool) {
+        if count > 0 {
+            Self::dormancy_classified(if after_snapshot { "after" } else { "before" })
+                .increment(count as u64);
+        }
     }
 
     /// Publishes the validity pool's current occupancy.
