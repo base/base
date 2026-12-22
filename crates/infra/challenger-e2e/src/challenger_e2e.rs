@@ -633,8 +633,7 @@ impl ChallengerE2e {
         progress.start(Phase::Bonds);
         match Self::won_game(&verifier, challenger.address(), &games).await? {
             Some(game) => {
-                Self::run_bonds(&config, &fork_url, &provider, &verifier, &challenger, game)
-                    .await?;
+                Self::run_bonds(&config, &provider, &verifier, &challenger, game).await?;
                 progress.pass();
                 asserted.push(Phase::Bonds);
             }
@@ -678,7 +677,6 @@ impl ChallengerE2e {
     /// or when the parent becomes resolvable.
     async fn run_bonds(
         config: &Config,
-        fork_url: &Url,
         provider: &RootProvider,
         verifier: &AggregateVerifierContractClient,
         challenger: &PrivateKeySigner,
@@ -772,9 +770,10 @@ impl ChallengerE2e {
 
         progress::step(Phase::Bonds, 3, 4, "ending the DelayedWETH delay early");
         let weth_address = verifier.delayed_weth(game).await?;
-        let weth = DelayedWETHContractClient::new(weth_address, fork_url.clone())?;
-        let delay = weth.delay().await?;
-        let unlocked_at = weth.withdrawal_timestamp(game, challenger.address()).await?;
+        let weth = DelayedWETHContractClient::new(provider.clone());
+        let delay = weth.delay(weth_address).await?;
+        let unlocked_at =
+            weth.withdrawal_timestamp(weth_address, game, challenger.address()).await?;
         let slot = BondStorage::find_withdrawal_slot(
             provider,
             weth_address,
@@ -792,7 +791,7 @@ impl ChallengerE2e {
         )
         .await?;
         ensure!(
-            weth.withdrawal_timestamp(game, challenger.address()).await? == started,
+            weth.withdrawal_timestamp(weth_address, game, challenger.address()).await? == started,
             "patched the DelayedWETH withdrawal of game {game} to start at {started}, but it does \
              not read back"
         );

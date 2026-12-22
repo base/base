@@ -21,7 +21,7 @@ use base_challenger::{
 };
 use base_proof_contracts::{
     AggregateVerifierClient, DisputeGameFactoryClient, DisputeKind, GameStatus,
-    decode_dispute_calldata, invalid_proof_selector,
+    MockDelayedWETHClient, decode_dispute_calldata, invalid_proof_selector,
 };
 use base_proof_primitives::Proposal;
 use base_proof_rpc::L1Provider;
@@ -1791,7 +1791,6 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     driver.bond_manager = Some(BondManager::new(
         BondManagerConfig {
             claim_addresses: vec![claim_addr],
-            l1_rpc_url: "http://localhost:8545".parse().unwrap(),
             // Covers the fixed creation timestamps of the mock factory's games.
             lookback_duration: Duration::MAX,
             discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -1799,6 +1798,7 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
             anchor_state_registry: Address::ZERO,
         },
         bond_factory,
+        Arc::new(MockDelayedWETHClient::new()),
         l2 as Arc<dyn base_proof_rpc::L2Provider>,
         TokioRuntime::new(),
     ));
