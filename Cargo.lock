@@ -4580,6 +4580,7 @@ dependencies = [
  "reth-basic-payload-builder",
  "reth-chainspec",
  "reth-engine-tree",
+ "reth-eth-wire-types",
  "reth-ethereum-forks",
  "reth-evm",
  "reth-execution-cache",
