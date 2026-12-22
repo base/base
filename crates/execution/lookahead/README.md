@@ -30,12 +30,12 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--builder.lookahead-mode` | `off` | Operating mode (`off`, `observe`, `enforce`). |
-| `--builder.lookahead-deadline-ms` | `50` | Per-transaction execution deadline in milliseconds (`0` disables deadline checks). |
+| `--builder.lookahead-deadline-ms` | `50` | Per-transaction execution deadline in milliseconds (`0` disables deadline checks and the stuck-scout timeout, so a build follows the scout until it finishes or the payload is sealed). |
 | `--builder.lookahead-deadline-check-interval-steps` | `64` | Interpreter steps between deadline clock checks (must be `>= 1`). |
-| `--builder.lookahead-deadline-min-gas-limit` | `0` | Minimum gas limit for arming the interrupting inspector (`0` arms all candidates). |
-| `--builder.lookahead-stuck-grace-ms` | `10` | Grace period past the deadline before treating a scout as stuck. |
+| `--builder.lookahead-deadline-min-gas-limit` | `0` | Minimum gas limit for interrupting execution at the deadline (`0` covers all candidates). `enforce` only. |
+| `--builder.lookahead-stuck-grace-ms` | `10` | Grace period past the deadline before treating a scout as stuck. No effect when the deadline is `0`. |
 | `--builder.lookahead-max-stuck-workers` | `2` | Cap on abandoned workers before builds omit pool transactions (must be `>= 1`; pool holds `max_stuck_workers + 1` total slots). |
-| `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting (must be `>= 1` in `enforce` mode). |
+| `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting. `enforce` only (must be `>= 1`). |
 | `--builder.lookahead-queue-capacity` | `32` | Bounded channel capacity between scout and follower (must be `>= 1`). |
 | `--builder.lookahead-breaker-failures` | `3` | Breaker-eligible failures (`panic`, `setup`, `execution`, `disconnected`, `divergence`) within the rolling window (`100` builds) that open the circuit breaker (must be `>= 1`). |
 | `--builder.lookahead-breaker-cooloff-builds` | `1500` | Direct-mode builds to wait before allowing a half-open probe build. |
@@ -43,11 +43,12 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 ## Failure and Fallback Policy
 
 - Only worker `panic`, `setup`, `execution`, `disconnected`, and follower `divergence` failures count toward the circuit breaker (tracked in a rolling window of `DEFAULT_BREAKER_WINDOW_BUILDS`, default 100). When open, builds fall back to direct mode until the cooloff window expires.
+- Sealing never waits for the scout. A run that is still returning when its build finishes is accounted for later, so a late failure still reaches the circuit breaker and a late deadline drop is still evicted.
 - Stalls, stuck workers, and deadline drops do **not** open the circuit breaker and do **not** fall back to direct mode. When no worker slot is free, builds record `no_worker` / `stuck_cap` and build a no-pool payload (sequencer transactions and deposits only; neither is bounded by lookahead deadlines).
 
 ## Metrics (`base_builder_lookahead_*`)
 
-- Counters: `deadline_would_drop_total`, `deadline_drops_total{reason}`, `builds_total{path}`, `truncated_builds_total{cause}`, `stalls_total`, `divergences_total{cause}`, `worker_failures_total{kind}`, `dormancy_discards_total`.
+- Counters: `deadline_would_drop_total`, `deadline_drops_total{reason}`, `builds_total{path}`, `truncated_builds_total{cause}`, `stalls_total`, `divergences_total{cause}`, `worker_failures_total{kind}`, `dormancy_discards_total`, `dormancy_held_builds_total`.
 - Histograms: `tx_duration_seconds{disposition}`, `tx_gas_per_second`, `deadline_overshoot_seconds`, `fill_ratio`, `scout_duration_seconds`, `follower_wait_seconds`, `lag_seconds`.
 - Gauges: `stuck_workers`, `breaker_open`.
 
