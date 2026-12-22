@@ -343,4 +343,43 @@ mod tests {
             CrlErrorKind::HostNotAllowed
         );
     }
+
+    #[tokio::test]
+    async fn new_builds_https_enforcing_client_and_rejects_disallowed_url() {
+        let client = CrlClient::new(Duration::from_secs(5), 4).unwrap();
+        assert!(client.enforce_https);
+        let disallowed = Url::parse("http://example.com/crl/test.crl").unwrap();
+        let err = client.fetch_bytes(&disallowed).await.unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::HostNotAllowed);
+    }
+
+    #[tokio::test]
+    async fn fetch_bytes_with_enforce_https_upgrades_http_cdp_to_tls_on_the_wire() {
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            header
+        });
+
+        let http_client = CrlClient::client_builder(Duration::from_secs(5))
+            .https_only(true)
+            .no_proxy()
+            .resolve(ROOT_CRL_HOST, addr)
+            .build()
+            .unwrap();
+        let client =
+            CrlClient { http_client, semaphore: Arc::new(Semaphore::new(1)), enforce_https: true };
+        let http_cdp = Url::parse(crate::test_utils::INTER1_EXPECTED_CRL_URL).unwrap();
+        assert_eq!(http_cdp.scheme(), "http");
+
+        let err = client.fetch_bytes(&http_cdp).await.unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Fetch);
+        // TLS record layer: ContentType::Handshake (0x16), legacy major version 0x03 (not HTTP "GE").
+        assert_eq!(server.await.unwrap(), [0x16, 0x03]);
+    }
 }
