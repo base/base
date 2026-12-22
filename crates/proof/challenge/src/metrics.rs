@@ -11,6 +11,12 @@ base_metrics::define_metrics! {
     games_scanned_total: counter,
 
     #[describe(
+        "Total newly observed post-anchor non-resolved factory games skipped by the scanner because their game type is not in the configured allowlist"
+    )]
+    #[label(name = "game_type")]
+    unconfigured_games_skipped_total: counter,
+
+    #[describe(
         "Latest factory index scanned by the game scanner; absent until the first scan completes"
     )]
     #[no_zero]
