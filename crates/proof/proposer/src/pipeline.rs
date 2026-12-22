@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 
 use crate::{
     Metrics,
-    driver::{DriverConfig, RecoveredState},
+    driver::{DriverConfig, ProposerReadiness, RecoveredState},
     output_proposer::ProposalOutcome,
     proof_collector::{CollectorOutcome, ProofCollector},
     proof_dispatcher::{DispatcherCursor, ProofDispatcher},
@@ -83,6 +83,7 @@ where
     proof_dispatcher: ProofDispatcher,
     proof_recovery: Arc<ProofRecovery>,
     proof_collector: ProofCollector<R>,
+    readiness: ProposerReadiness,
 }
 
 impl<R> std::fmt::Debug for ProvingPipeline<R>
@@ -104,8 +105,14 @@ where
         proof_dispatcher: ProofDispatcher,
         proof_recovery: Arc<ProofRecovery>,
         proof_collector: ProofCollector<R>,
+        readiness: ProposerReadiness,
     ) -> Self {
-        Self { config, proof_dispatcher, proof_recovery, proof_collector }
+        Self { config, proof_dispatcher, proof_recovery, proof_collector, readiness }
+    }
+
+    /// Returns the shared live readiness handle for this pipeline.
+    pub const fn readiness(&self) -> &ProposerReadiness {
+        &self.readiness
     }
 
     async fn run_isolated<Fut>(
@@ -139,6 +146,9 @@ where
     /// service to trigger shutdown and close `SimpleTxManager`) while letting
     /// any in-flight L1 transaction in `collector_loop` drain cleanly. Panics
     /// never restart the session; `run` returns `Err` once all loops exit.
+    ///
+    /// Callers (typically [`crate::PipelineHandle`]) mark [`ProposerReadiness`] running
+    /// before starting `run` and stopped when cancelling.
     pub async fn run(
         &self,
         cancel: CancellationToken,
@@ -264,6 +274,7 @@ where
                 return;
             };
             if let Some((recovered, sync_status)) = snapshot {
+                self.readiness.record_recovery_success();
                 let finalized_head = sync_status.finalized_l2.number;
                 Metrics::safe_head().set(finalized_head as f64);
                 Metrics::finalized_head().set(finalized_head as f64);
@@ -273,6 +284,8 @@ where
                 if tx.send(Some(RecoverySnapshot { seq, recovered, sync_status })).is_err() {
                     return;
                 }
+            } else {
+                self.readiness.record_recovery_failure();
             }
 
             if session_cancel
@@ -537,6 +550,7 @@ mod tests {
 
     use std::{
         collections::HashMap,
+        net::{Ipv4Addr, SocketAddr},
         num::NonZeroUsize,
         sync::{
             Arc, Mutex,
@@ -547,6 +561,7 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes, U256};
     use async_trait::async_trait;
+    use base_health::HealthServer;
     use base_optimism_rpc::OutputAtBlock;
     use base_proof_contracts::{
         AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
@@ -576,8 +591,8 @@ mod tests {
         test_utils::{
             BlockingOutputProposer, MockAggregateVerifier, MockAnchorStateRegistry,
             MockDisputeGameFactory, MockL1, MockL2, MockOutputProposer, MockProofRequester,
-            MockRollupClient, TEST_IMPL_ADDRESS, test_anchor_root, test_fixed_interval_resolver,
-            test_l1_block_ref, test_proof_request, test_sync_status,
+            MockRollupClient, SteppedRollupClient, TEST_IMPL_ADDRESS, test_anchor_root,
+            test_fixed_interval_resolver, test_l1_block_ref, test_proof_request, test_sync_status,
         },
     };
 
@@ -991,7 +1006,13 @@ mod tests {
             intervals,
             config.proposer_address,
         );
-        ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector)
+        ProvingPipeline::new(
+            config,
+            proof_dispatcher,
+            proof_recovery,
+            proof_collector,
+            ProposerReadiness::new(),
+        )
     }
 
     /// Running pipeline fixture with handles to mutate onchain/prover state in flight.
@@ -1924,8 +1945,13 @@ mod tests {
             intervals,
             config.proposer_address,
         );
-        let pipeline =
-            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        let pipeline = ProvingPipeline::new(
+            config,
+            proof_dispatcher,
+            proof_recovery,
+            proof_collector,
+            ProposerReadiness::new(),
+        );
 
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
@@ -1956,5 +1982,100 @@ mod tests {
             "aged targets are re-dispatched once with the fresh finalized L1 head while fresh \
              target 400 is reused"
         );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_loop_flips_readyz_on_consecutive_failures_and_recovers() {
+        let (rollup, mut entered_rx, outcome_tx) = SteppedRollupClient::new(0);
+        let pipeline = build_pipeline(
+            DriverConfig { poll_interval: Duration::from_millis(1), ..Default::default() },
+            Arc::new(MockProofRequester::default()),
+            Arc::new(rollup),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockDisputeGameFactory::default()),
+            Arc::new(MockOutputProposer::default()),
+        );
+        let readiness = pipeline.readiness().clone();
+
+        let health_cancel = CancellationToken::new();
+        let health_server = HealthServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind health server");
+        let health_addr = health_server.local_addr();
+        let health_handle =
+            tokio::spawn(health_server.serve(readiness.ready_flag(), health_cancel.clone()));
+
+        let http_status = |path: &'static str| async move {
+            reqwest::get(format!("http://{health_addr}{path}")).await.unwrap().status().as_u16()
+        };
+
+        readiness.mark_running();
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let pipeline_handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        // Wait for tick 1 to enter sync_status; not yet ready.
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 503);
+        assert_eq!(http_status("/healthz").await, 200);
+
+        // Tick 1 succeeds -> /readyz becomes 200.
+        outcome_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 200);
+
+        // Consecutive failures 1 and 2 keep /readyz at 200.
+        outcome_tx.send(false).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 200);
+
+        outcome_tx.send(false).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 200);
+
+        // 3rd consecutive failure flips /readyz to 503 while /healthz stays 200.
+        outcome_tx.send(false).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 503);
+        assert_eq!(http_status("/healthz").await, 200);
+
+        // First healthy tick restores /readyz to 200.
+        outcome_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 6))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 200);
+
+        // Once marked stopped, a healthy tick does not flip /readyz back to 200.
+        readiness.mark_stopped();
+        assert_eq!(http_status("/readyz").await, 503);
+        outcome_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 503);
+
+        cancel.cancel();
+        pipeline_handle.await.unwrap().expect("pipeline should exit cleanly");
+        health_cancel.cancel();
+        health_handle.await.unwrap().unwrap();
     }
 }

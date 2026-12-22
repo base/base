@@ -36,7 +36,7 @@ use metrics_util::{
     MetricKind,
     debugging::{DebugValue, DebuggingRecorder},
 };
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 
 use crate::{
     error::ProposerError,
@@ -186,6 +186,57 @@ impl RollupProvider for PanicOnDemandRollup {
             panic!("{}", self.panic_message);
         }
         self.inner.sync_status().await
+    }
+
+    async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.output_at_block(block_number).await
+    }
+
+    async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.fresh_output_at_block(block_number).await
+    }
+}
+
+/// Rollup provider fake whose `sync_status` is stepped one tick at a time via a channel.
+///
+/// Hand-rolled instead of `mockall::automock` because readiness tests script per-tick
+/// success/failure outcomes and inspect `/readyz` between ticks while the pipeline is
+/// in flight.
+#[derive(Debug)]
+pub struct SteppedRollupClient {
+    inner: MockRollupClient,
+    entered_tx: watch::Sender<usize>,
+    outcome_rx: AsyncMutex<mpsc::UnboundedReceiver<bool>>,
+}
+
+impl SteppedRollupClient {
+    /// Creates a stepped rollup fake reporting `finalized_head` on healthy ticks.
+    pub fn new(finalized_head: u64) -> (Self, watch::Receiver<usize>, mpsc::UnboundedSender<bool>) {
+        let (entered_tx, entered_rx) = watch::channel(0);
+        let (outcome_tx, outcome_rx) = mpsc::unbounded_channel();
+        let client = Self {
+            inner: MockRollupClient {
+                sync_status: test_sync_status(finalized_head, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            entered_tx,
+            outcome_rx: AsyncMutex::new(outcome_rx),
+        };
+        (client, entered_rx, outcome_tx)
+    }
+}
+
+#[async_trait]
+impl RollupProvider for SteppedRollupClient {
+    async fn sync_status(&self) -> RpcResult<SyncStatus> {
+        self.entered_tx.send_modify(|n| *n += 1);
+        let succeed = self.outcome_rx.lock().await.recv().await.unwrap_or(false);
+        if succeed {
+            self.inner.sync_status().await
+        } else {
+            Err(RpcError::Connection("simulated recovery failure".into()))
+        }
     }
 
     async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {

@@ -119,9 +119,4 @@ impl Metrics {
 
     /// Label value for a failed proof status response.
     pub const PROOF_STATUS_FAILED: &str = "failed";
-
-    /// Records that the proposer service has started by setting the `up` gauge to 1.
-    pub fn record_startup() {
-        Self::up().set(1.0);
-    }
 }

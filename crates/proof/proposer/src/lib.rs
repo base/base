@@ -46,7 +46,7 @@ pub use proof_submitter::{ProofSubmitter, SubmitAction, SubmitSuccess};
 mod driver;
 pub use driver::{
     DriverConfig, DriverControlError, PipelineHandle, PipelineSession, ProposerDriverControl,
-    RecoveredState,
+    ProposerReadiness, ReadinessState, RecoveredState,
 };
 
 mod pipeline;

@@ -8,7 +8,10 @@
 use std::{
     num::NonZeroUsize,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,9 +23,12 @@ use futures::FutureExt;
 use thiserror::Error;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
-use crate::pipeline::{PipelinePanic, ProvingPipeline};
+use crate::{
+    Metrics,
+    pipeline::{PipelinePanic, ProvingPipeline},
+};
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -88,6 +94,163 @@ pub struct RecoveredState {
     pub output_root: B256,
     /// L2 block number of the claim.
     pub l2_block_number: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Readiness tracking
+// ---------------------------------------------------------------------------
+
+/// Snapshot of the internal readiness state tracked by [`ProposerReadiness`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReadinessState {
+    /// Whether the proving pipeline is currently running (started and not stopped or stopping).
+    pub running: bool,
+    /// Whether at least one recovery tick has succeeded in the current run.
+    pub recovered: bool,
+    /// Whether the proposer has entered a terminal halted state.
+    pub halted: bool,
+    /// Number of consecutive failed recovery ticks since the last healthy tick or start.
+    pub consecutive_recovery_failures: u32,
+}
+
+/// Shared live readiness handle backing `/readyz`.
+///
+/// Wraps the [`AtomicBool`] read by [`base_health::HealthServer`] and reconciles
+/// pipeline start/stop transitions, consecutive recovery failures, and terminal
+/// halts under one lock so `/readyz` never flips back to `200 OK` while stopped
+/// or halted.
+#[derive(Debug, Clone)]
+pub struct ProposerReadiness {
+    ready: Arc<AtomicBool>,
+    state: Arc<Mutex<ReadinessState>>,
+}
+
+impl Default for ProposerReadiness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProposerReadiness {
+    /// Number of consecutive failed recovery ticks before `/readyz` flips to `503`.
+    pub const RECOVERY_FAILURE_THRESHOLD: u32 = 3;
+
+    /// Creates a new readiness handle in the initial not-ready state.
+    pub fn new() -> Self {
+        Self {
+            ready: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(ReadinessState::default())),
+        }
+    }
+
+    /// Returns the shared [`AtomicBool`] read by [`base_health::HealthServer`] for `/readyz`.
+    pub fn ready_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ready)
+    }
+
+    /// Returns whether `/readyz` currently reports ready (`200 OK`).
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether the proposer has entered a terminal halted state.
+    pub fn is_halted(&self) -> bool {
+        self.state().halted
+    }
+
+    /// Returns a snapshot of the current readiness state.
+    pub fn state(&self) -> ReadinessState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Marks the proving pipeline as running.
+    ///
+    /// Resets per-run recovery tracking while leaving `/readyz` unready (`503`)
+    /// until the first healthy recovery tick succeeds.
+    pub fn mark_running(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = true;
+        state.recovered = false;
+        state.consecutive_recovery_failures = 0;
+        self.sync_ready(&state);
+    }
+
+    /// Marks the proving pipeline as stopped and immediately flips `/readyz` to `503`.
+    pub fn mark_stopped(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running = false;
+        state.recovered = false;
+        state.consecutive_recovery_failures = 0;
+        self.sync_ready(&state);
+    }
+
+    /// Marks the proposer as terminally halted and immediately flips `/readyz` to `503`.
+    ///
+    /// Subsequent recovery ticks and starts do not restore readiness once halted.
+    pub fn mark_halted(&self) {
+        let transitioned_unready = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.halted = true;
+            let (prev, next) = self.sync_ready(&state);
+            prev && !next
+        };
+        if transitioned_unready {
+            warn!("Proposer readiness probe marked unready due to terminal halt");
+        }
+    }
+
+    /// Records a healthy recovery tick.
+    ///
+    /// Clears consecutive recovery failures and flips `/readyz` to `200 OK` if the
+    /// pipeline is running and not halted. Ignored while stopped.
+    pub fn record_recovery_success(&self) {
+        let transitioned_ready = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.running {
+                return;
+            }
+            state.recovered = true;
+            state.consecutive_recovery_failures = 0;
+            let (prev, next) = self.sync_ready(&state);
+            !prev && next
+        };
+        if transitioned_ready {
+            info!("Proposer readiness probe is now ready");
+        }
+    }
+
+    /// Records a failed recovery tick.
+    ///
+    /// Flips `/readyz` to `503` once consecutive failures reach
+    /// [`Self::RECOVERY_FAILURE_THRESHOLD`]. Ignored while stopped.
+    pub fn record_recovery_failure(&self) {
+        let transitioned_unready = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.running {
+                return;
+            }
+            state.consecutive_recovery_failures =
+                state.consecutive_recovery_failures.saturating_add(1);
+            let (prev, next) = self.sync_ready(&state);
+            (prev && !next).then_some(state.consecutive_recovery_failures)
+        };
+        if let Some(consecutive_failures) = transitioned_unready {
+            warn!(
+                consecutive_failures,
+                threshold = Self::RECOVERY_FAILURE_THRESHOLD,
+                "Proposer readiness probe marked unready after consecutive recovery failures"
+            );
+        }
+    }
+
+    fn sync_ready(&self, state: &ReadinessState) -> (bool, bool) {
+        let next = state.running
+            && !state.halted
+            && state.recovered
+            && state.consecutive_recovery_failures < Self::RECOVERY_FAILURE_THRESHOLD;
+        let prev = self.ready.swap(next, Ordering::SeqCst);
+        (prev, next)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +392,8 @@ where
             let global_cancel = self.global_cancel.clone();
             let panic_reason = Arc::clone(&self.panic_reason);
             let done_guard = done.clone().drop_guard();
+            pipeline.readiness().mark_running();
+            Metrics::up().set(1.0);
             let handle = tokio::spawn(async move {
                 let _done_guard = done_guard;
                 match AssertUnwindSafe(pipeline.run(run_cancel, global_cancel.clone()))
@@ -244,6 +409,8 @@ where
                         Self::record_panic(&panic_reason, &global_cancel, panic);
                     }
                 }
+                pipeline.readiness().mark_stopped();
+                Metrics::up().set(0.0);
             });
 
             guard.1 = Some(PipelineSession { id, cancel, done, stopping: false, task: handle });
@@ -271,6 +438,8 @@ where
             let first_stop = !session.stopping;
             session.stopping = true;
             session.cancel.cancel();
+            self.pipeline.readiness().mark_stopped();
+            Metrics::up().set(0.0);
             if first_stop && !session.done.is_cancelled() {
                 info!("stopping proving pipeline, waiting for in-flight work to settle");
             }
@@ -309,11 +478,18 @@ where
 mod tests {
     use std::{
         collections::HashMap,
+        net::{Ipv4Addr, SocketAddr},
         sync::{Arc, atomic::Ordering},
         time::Duration,
     };
 
     use alloy_primitives::B256;
+    use base_health::HealthServer;
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -322,8 +498,8 @@ mod tests {
         test_utils::{
             BlockingOutputProposer, MockAggregateVerifier, MockAnchorStateRegistry,
             MockDisputeGameFactory, MockL1, MockL2, MockOutputProposer, MockProofRequester,
-            MockRollupClient, PanicOnDemandRollup, test_anchor_root, test_fixed_interval_resolver,
-            test_proof_request, test_sync_status,
+            MockRollupClient, PanicOnDemandRollup, SteppedRollupClient, test_anchor_root,
+            test_fixed_interval_resolver, test_proof_request, test_sync_status,
         },
     };
 
@@ -383,8 +559,13 @@ mod tests {
             intervals,
             config.proposer_address,
         );
-        let pipeline =
-            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        let pipeline = ProvingPipeline::new(
+            config,
+            proof_dispatcher,
+            proof_recovery,
+            proof_collector,
+            ProposerReadiness::new(),
+        );
         PipelineHandle::new(pipeline, global_cancel)
     }
 
@@ -733,5 +914,282 @@ mod tests {
         assert_eq!(err_two, expected_panic);
         assert!(!handle.is_running());
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "metrics")]
+    fn recorded_up_gauge(recorder: &DebuggingRecorder) -> Option<f64> {
+        recorder.snapshotter().snapshot().into_vec().into_iter().find_map(|(ck, _, _, v)| {
+            (ck.kind() == MetricKind::Gauge && ck.key().name() == "base_proposer.up")
+                .then(|| match v {
+                    DebugValue::Gauge(g) => Some(g.into_inner()),
+                    _ => None,
+                })
+                .flatten()
+        })
+    }
+
+    #[test]
+    fn test_readiness_state_transitions() {
+        let readiness = ProposerReadiness::new();
+        assert!(!readiness.is_ready());
+        assert!(!readiness.is_halted());
+
+        // Recovery events while stopped never mark ready.
+        readiness.record_recovery_success();
+        assert!(!readiness.is_ready());
+
+        // Starting keeps /readyz unready until the first healthy recovery tick.
+        readiness.mark_running();
+        assert!(!readiness.is_ready());
+        readiness.record_recovery_success();
+        assert!(readiness.is_ready());
+
+        // Fewer than threshold consecutive failures keep readiness healthy; a success resets.
+        readiness.record_recovery_failure();
+        readiness.record_recovery_failure();
+        assert!(readiness.is_ready());
+        readiness.record_recovery_success();
+        assert_eq!(readiness.state().consecutive_recovery_failures, 0);
+
+        // Threshold consecutive failures flip unready; next healthy tick restores ready.
+        for _ in 0..ProposerReadiness::RECOVERY_FAILURE_THRESHOLD - 1 {
+            readiness.record_recovery_failure();
+            assert!(readiness.is_ready());
+        }
+        readiness.record_recovery_failure();
+        assert!(!readiness.is_ready());
+        readiness.record_recovery_success();
+        assert!(readiness.is_ready());
+
+        // Stopping immediately clears readiness and blocks late recovery ticks.
+        readiness.mark_stopped();
+        assert!(!readiness.is_ready());
+        readiness.record_recovery_success();
+        assert!(!readiness.is_ready());
+
+        // Terminal halt immediately clears readiness and resists subsequent ticks and starts.
+        readiness.mark_running();
+        readiness.record_recovery_success();
+        assert!(readiness.is_ready());
+        readiness.mark_halted();
+        assert!(readiness.is_halted());
+        assert!(!readiness.is_ready());
+        readiness.record_recovery_success();
+        assert!(!readiness.is_ready());
+        readiness.mark_running();
+        readiness.record_recovery_success();
+        assert!(!readiness.is_ready());
+    }
+
+    #[tokio::test]
+    async fn test_pipeline_handle_admin_stop_and_start_live_readiness() {
+        let (rollup, mut entered_rx, outcome_tx) = SteppedRollupClient::new(200);
+        let cancel = CancellationToken::new();
+        let handle = build_pipeline_handle(
+            cancel.clone(),
+            Arc::new(rollup),
+            Arc::new(MockOutputProposer::default()),
+            Arc::new(MockProofRequester::default()),
+            Duration::from_millis(1),
+            512,
+        );
+
+        let health_server = HealthServer::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind health server");
+        let health_addr = health_server.local_addr();
+        let health_handle = tokio::spawn(
+            health_server.serve(handle.pipeline.readiness().ready_flag(), cancel.clone()),
+        );
+
+        let http_status = |path: &'static str| async move {
+            reqwest::get(format!("http://{health_addr}{path}")).await.unwrap().status().as_u16()
+        };
+
+        // Initially alive (/healthz=200) and not ready (/readyz=503).
+        assert_eq!(http_status("/healthz").await, 200);
+        assert_eq!(http_status("/readyz").await, 503);
+
+        // Starting keeps /readyz at 503 until the first healthy recovery tick succeeds.
+        handle.start_proposer().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 1))
+            .await
+            .expect("first recovery tick should start")
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 503);
+
+        outcome_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 2))
+            .await
+            .expect("second recovery tick should start after first succeeded")
+            .unwrap();
+        assert_eq!(http_status("/readyz").await, 200);
+        assert_eq!(http_status("/healthz").await, 200);
+
+        // admin_stopProposer flips /readyz to 503 while /healthz stays 200.
+        handle.stop_proposer().await.unwrap();
+        assert_eq!(http_status("/readyz").await, 503);
+        assert_eq!(http_status("/healthz").await, 200);
+
+        // admin_startProposer leaves /readyz at 503 until a healthy recovery tick completes.
+        let calls_before_restart = *entered_rx.borrow();
+        handle.start_proposer().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            entered_rx.wait_for(|&n| n > calls_before_restart),
+        )
+        .await
+        .expect("restarted recovery tick should start")
+        .unwrap();
+        assert_eq!(http_status("/readyz").await, 503);
+
+        outcome_tx.send(true).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            entered_rx.wait_for(|&n| n >= calls_before_restart + 2),
+        )
+        .await
+        .expect("second tick after restart should start")
+        .unwrap();
+        assert_eq!(http_status("/readyz").await, 200);
+
+        handle.stop_proposer().await.unwrap();
+        cancel.cancel();
+        health_handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_pipeline_handle_stop_proposer_flips_unready_immediately_while_draining() {
+        let (handle, proposer) = blocking_pipeline_handle().await;
+
+        let entered = proposer.entered.notified();
+        handle.start_proposer().await.unwrap();
+        entered.await;
+        assert!(handle.pipeline.readiness().is_ready());
+
+        let stop_task = tokio::spawn({
+            let handle = Arc::clone(&handle);
+            async move { handle.stop_proposer().await }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!stop_task.is_finished(), "stop_proposer should still be draining in-flight tx");
+        assert!(
+            !handle.pipeline.readiness().is_ready(),
+            "readiness must flip to 503 immediately on admin_stopProposer before tx finishes"
+        );
+
+        proposer.release.notify_one();
+        stop_task.await.unwrap().unwrap();
+        assert!(!handle.pipeline.readiness().is_ready());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn test_pipeline_handle_admin_stop_and_start_updates_up_metric() {
+        // Each phase uses a fresh `DebuggingRecorder` because `DebuggingRecorder::snapshot()`
+        // swaps gauges to 0.0 on read; taking a single snapshot per phase ensures `0.0`
+        // proves `stop_proposer` actually cleared the `1.0` written by `start_proposer`.
+
+        // 1. `start_proposer` sets `up = 1.0` immediately while `/readyz` waits for recovery.
+        let start_recorder = DebuggingRecorder::new();
+        ::metrics::with_local_recorder(&start_recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let (rollup, mut entered_rx, outcome_tx) = SteppedRollupClient::new(200);
+                let handle = build_pipeline_handle(
+                    CancellationToken::new(),
+                    Arc::new(rollup),
+                    Arc::new(MockOutputProposer::default()),
+                    Arc::new(MockProofRequester::default()),
+                    Duration::from_millis(1),
+                    512,
+                );
+
+                handle.start_proposer().await.unwrap();
+                tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 1))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(!handle.pipeline.readiness().is_ready());
+                assert_eq!(recorded_up_gauge(&start_recorder), Some(1.0));
+
+                outcome_tx.send(true).unwrap();
+                tokio::time::timeout(Duration::from_secs(2), entered_rx.wait_for(|&n| n >= 2))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(handle.pipeline.readiness().is_ready());
+                handle.stop_proposer().await.unwrap();
+            });
+        });
+
+        // 2. `stop_proposer` immediately clears both `/readyz` and `up` to 0.0 while draining.
+        let stop_recorder = DebuggingRecorder::new();
+        ::metrics::with_local_recorder(&stop_recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let (handle, proposer) = blocking_pipeline_handle().await;
+                let entered = proposer.entered.notified();
+                handle.start_proposer().await.unwrap();
+                entered.await;
+                assert!(handle.pipeline.readiness().is_ready());
+
+                let stop_task = tokio::spawn({
+                    let handle = Arc::clone(&handle);
+                    async move { handle.stop_proposer().await }
+                });
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert!(!stop_task.is_finished(), "stop_proposer should still be draining");
+                assert!(!handle.pipeline.readiness().is_ready());
+                assert_eq!(recorded_up_gauge(&stop_recorder), Some(0.0));
+
+                proposer.release.notify_one();
+                stop_task.await.unwrap().unwrap();
+            });
+        });
+
+        // 3. `start_proposer` after `stop_proposer` sets `up = 1.0` immediately and restores
+        //    `/readyz` on the first healthy recovery tick.
+        let restart_recorder = DebuggingRecorder::new();
+        ::metrics::with_local_recorder(&restart_recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let (rollup, mut entered_rx, outcome_tx) = SteppedRollupClient::new(200);
+                let handle = build_pipeline_handle(
+                    CancellationToken::new(),
+                    Arc::new(rollup),
+                    Arc::new(MockOutputProposer::default()),
+                    Arc::new(MockProofRequester::default()),
+                    Duration::from_millis(1),
+                    512,
+                );
+
+                handle.start_proposer().await.unwrap();
+                handle.stop_proposer().await.unwrap();
+
+                let calls_before_restart = *entered_rx.borrow();
+                handle.start_proposer().await.unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    entered_rx.wait_for(|&n| n > calls_before_restart),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(!handle.pipeline.readiness().is_ready());
+                assert_eq!(recorded_up_gauge(&restart_recorder), Some(1.0));
+
+                outcome_tx.send(true).unwrap();
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    entered_rx.wait_for(|&n| n >= calls_before_restart + 2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(handle.pipeline.readiness().is_ready());
+                handle.stop_proposer().await.unwrap();
+            });
+        });
     }
 }
