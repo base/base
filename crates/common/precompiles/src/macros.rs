@@ -9,10 +9,26 @@
 /// Native precompiles price storage with revm's default (Osaka) gas schedule, whatever the
 /// active spec.
 ///
+/// This macro is the only constructor of `PrecompileId::Custom` ids in the revm precompile map.
+/// Consumers rely on that: `eth_simulateV1` treats a `Custom` id as a Base native precompile bound
+/// to its canonical address and rejects moving it. Build every Base native precompile through
+/// this macro, and do not use `Custom` for a precompile that can be relocated.
+///
 /// [`DynPrecompile`]: alloy_evm::precompiles::DynPrecompile
 #[cfg(feature = "revm")]
 macro_rules! base_precompile {
-    ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
+    ($id:expr, storage_features: $storage_features:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {
+        $crate::macros::base_precompile!(
+            $id,
+            storage_features: $storage_features,
+            min_gas: 0,
+            |$ctx, $calldata| $impl
+        )
+    };
+    // `min_gas:` is the base cost every call pays, including a rejected DELEGATECALL or CALLCODE.
+    // A call carrying less halts out of gas before any storage-provider setup, so a call that
+    // cannot pay costs the node only the lookup. See `StorageCtx::enter_direct_call`.
+    ($id:expr, storage_features: $storage_features:expr, min_gas: $min_gas:expr, |$ctx:ident, $calldata:ident| $impl:expr $(,)?) => {{
         ::alloy_evm::precompiles::DynPrecompile::new_stateful(
             ::revm::precompile::PrecompileId::Custom($id.into()),
             move |input| {
@@ -21,6 +37,8 @@ macro_rules! base_precompile {
                 ::base_precompile_storage::IntoRevmPrecompileResult::into_revm(
                     ::base_precompile_storage::StorageCtx::enter_direct_call(
                         input.is_direct_call(),
+                        input.gas,
+                        $min_gas,
                         || ::base_precompile_storage::EvmPrecompileStorageProvider::new_with_storage_features(
                             input,
                             ::revm::context_interface::cfg::GasParams::default(),
@@ -37,9 +55,10 @@ macro_rules! base_precompile {
 #[cfg(feature = "revm")]
 pub(crate) use base_precompile;
 
-/// Decodes calldata into the requested ABI interface call or returns an unknown selector error.
+/// Decodes calldata into the requested ABI interface. When a context is supplied,
+/// skip formatting the decoder message on forks that return only the selector.
 macro_rules! decode_precompile_call {
-    ($calldata:expr, $call_ty:ty $(,)?) => {{
+    ($calldata:expr, $call_ty:ty $(, ctx: $ctx:expr)? $(,)?) => {{
         let calldata = $calldata;
         let selector = match calldata.get(..4) {
             Some(bytes) => {
@@ -61,6 +80,13 @@ macro_rules! decode_precompile_call {
             Err(error)
                 if <$call_ty as ::alloy_sol_types::SolInterface>::valid_selector(selector) =>
             {
+                $(
+                    if $ctx.storage_features().selector_only_abi_decode_errors_enabled() {
+                        return Err(::base_precompile_storage::BasePrecompileError::Revert(
+                            selector.into(),
+                        ));
+                    }
+                )?
                 return Err(::base_precompile_storage::BasePrecompileError::AbiDecodeFailed {
                     selector,
                     error: ::alloc::string::ToString::to_string(&error),

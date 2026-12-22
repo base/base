@@ -22,7 +22,7 @@ pub use batch::{
 };
 
 mod brotli;
-pub use brotli::{Brotli, BrotliDecompressionError};
+pub use brotli::{Brotli, BrotliDecompressionError, BrotliHeapAllocator, BrotliHeapMemory};
 
 mod attributes;
 pub use attributes::AttributesWithParent;

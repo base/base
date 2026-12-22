@@ -106,7 +106,7 @@ base_metrics::define_metrics! {
     invalid_dual_proposal_detected_total: counter,
 
     #[describe("Total number of resolve transaction outcomes")]
-    #[label(name = "status", default = ["success", "reverted", "error", "already_resolved"])]
+    #[label(name = "status", default = ["success", "reverted", "error", "already_resolved", "fallback_rejected", "deferred"])]
     resolve_tx_outcome_total: counter,
 
     #[describe("Total number of claimCredit transactions submitted")]
@@ -130,7 +130,7 @@ base_metrics::define_metrics! {
     bond_discovery_games_found_total: counter,
 
     #[describe("Total bond evaluation failures by error type")]
-    #[label(name = "error_type", default = ["game_fetch", "bond_read", "phase_read"])]
+    #[label(name = "error_type", default = ["game_fetch", "bond_read", "phase_read", "ancestor_read"])]
     bond_evaluation_errors_total: counter,
 
     #[describe("Total anchor state update transaction outcomes")]
@@ -169,6 +169,15 @@ impl ChallengerMetrics {
     /// resolved onchain (e.g. by another actor).
     pub const STATUS_ALREADY_RESOLVED: &str = "already_resolved";
 
+    /// Label value when the simulation of a speculative fallback resolve reverted with
+    /// `ParentGameNotResolved()`, so no transaction was sent. It is expected while the stalled
+    /// ancestor of the game is neither blacklisted nor retired.
+    pub const STATUS_FALLBACK_REJECTED: &str = "fallback_rejected";
+
+    /// Label value when a queued resolve was not sent because the resolve queued for its parent
+    /// in the same scan failed or left the parent unresolved. A later scan retries it.
+    pub const STATUS_DEFERRED: &str = "deferred";
+
     /// Label value when an anchor update was skipped (game not eligible).
     pub const STATUS_SKIPPED: &str = "skipped";
 
@@ -180,6 +189,15 @@ impl ChallengerMetrics {
 
     /// Label value for a bond phase determination failure.
     pub const EVAL_ERROR_PHASE_READ: &str = "phase_read";
+
+    /// Label value for a `parentAddress`, `resolvedAt` or `gameOver` read that failed while
+    /// walking the ancestors of an owned game. The owned game gets no resolve in that scan.
+    /// Running out of the scan's read budget is counted as [`Self::EVAL_ERROR_ANCESTOR_BUDGET`].
+    pub const EVAL_ERROR_ANCESTOR_READ: &str = "ancestor_read";
+
+    /// Label value for a discovery scan whose ancestor walks ran out of the scan's read budget,
+    /// counted once per scan. The chains left unread wait for a later scan.
+    pub const EVAL_ERROR_ANCESTOR_BUDGET: &str = "ancestor_budget";
 
     /// Label value for a prover session that exceeded its time budget.
     pub const PROOF_FAILURE_TIMEOUT: &str = "timeout";

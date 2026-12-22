@@ -72,6 +72,14 @@ pub trait ConnectionGate {
     /// Lists all protected peers.
     fn list_protected_peers(&self) -> Vec<PeerId>;
 
+    /// Returns whether the peer is currently protected from disconnection.
+    ///
+    /// Implementors should override this with a direct lookup; the default allocates via
+    /// [`Self::list_protected_peers`] and scans it.
+    fn is_protected(&self, peer_id: &PeerId) -> bool {
+        self.list_protected_peers().contains(peer_id)
+    }
+
     /// Periodic housekeeping. Called by the network actor on a fixed cadence.
     /// Default impl is a no-op for gates that hold no expiring state.
     fn prune(&mut self) {}

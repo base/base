@@ -1782,6 +1782,7 @@ mod tests {
                 proof: vec![0xab, 0xcd].into(),
                 execution_stats: None,
             })),
+            generation: None,
         }
     }
 
@@ -2143,6 +2144,7 @@ mod tests {
                     execution_ms: 7,
                 }),
             })),
+            generation: None,
         };
         let status =
             ProofsStatusJson::from_response("mainnet", &prover_rpc(), "session-stats", &response);

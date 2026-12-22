@@ -58,20 +58,29 @@ impl StorageCtx<'_> {
 
     /// Enters the storage context for one native precompile call.
     ///
+    /// `min_gas` is the base cost every call pays, out of the `gas` the call carries. A call
+    /// carrying less halts out of gas without constructing the provider, so a call that cannot
+    /// pay costs the node only the lookup.
+    ///
     /// Native precompiles only run in their own account context: a delegated call
     /// (`DELEGATECALL`/`CALLCODE`, `is_direct_call == false`) reverts with
-    /// [`DelegateCallNotAllowed`] and zero gas used, without constructing the provider.
+    /// [`DelegateCallNotAllowed`] and `min_gas` used, without constructing the provider.
     pub fn enter_direct_call<S>(
         is_direct_call: bool,
+        gas: u64,
+        min_gas: u64,
         make_storage: impl FnOnce() -> S,
         f: impl for<'ctx> FnOnce(StorageCtx<'ctx>) -> PrecompileResult,
     ) -> PrecompileResult
     where
         S: PrecompileStorageProvider,
     {
+        if gas < min_gas {
+            return BasePrecompileError::OutOfGas.into_precompile_result(0, 0);
+        }
         if !is_direct_call {
             return BasePrecompileError::revert(DelegateCallNotAllowed {})
-                .into_precompile_result(0, 0);
+                .into_precompile_result(min_gas, 0);
         }
         Self::enter(&mut make_storage(), f)
     }
@@ -618,12 +627,16 @@ mod tests {
     fn enter_direct_call_rejects_delegated_calls_before_running() {
         let delegated = StorageCtx::enter_direct_call::<HashMapStorageProvider>(
             false,
+            100,
+            0,
             || panic!("a delegated call must not construct the provider"),
             |_| panic!("a delegated call must not run the precompile body"),
         )
         .unwrap();
         let direct = StorageCtx::enter_direct_call(
             true,
+            100,
+            0,
             || HashMapStorageProvider::new(1),
             |ctx| Ok(ctx.success_output(Bytes::from_static(b"ran"))),
         )
@@ -632,6 +645,44 @@ mod tests {
         assert!(delegated.is_revert());
         assert_eq!(delegated.gas_used, 0);
         assert_eq!(delegated.bytes, Bytes::from(DelegateCallNotAllowed {}.abi_encode()));
+        assert_eq!(direct.bytes, Bytes::from_static(b"ran"));
+    }
+
+    #[test]
+    fn enter_direct_call_charges_min_gas_before_running() {
+        let min_gas = 400;
+        for is_direct_call in [true, false] {
+            let short = StorageCtx::enter_direct_call::<HashMapStorageProvider>(
+                is_direct_call,
+                min_gas - 1,
+                min_gas,
+                || panic!("a call below the base cost must not construct the provider"),
+                |_| panic!("a call below the base cost must not run the precompile body"),
+            )
+            .unwrap();
+            assert!(short.is_halt(), "direct={is_direct_call}");
+        }
+
+        let delegated = StorageCtx::enter_direct_call::<HashMapStorageProvider>(
+            false,
+            min_gas,
+            min_gas,
+            || panic!("a delegated call must not construct the provider"),
+            |_| panic!("a delegated call must not run the precompile body"),
+        )
+        .unwrap();
+        assert!(delegated.is_revert());
+        assert_eq!(delegated.gas_used, min_gas);
+        assert_eq!(delegated.bytes, Bytes::from(DelegateCallNotAllowed {}.abi_encode()));
+
+        let direct = StorageCtx::enter_direct_call(
+            true,
+            min_gas,
+            min_gas,
+            || HashMapStorageProvider::new(1),
+            |ctx| Ok(ctx.success_output(Bytes::from_static(b"ran"))),
+        )
+        .unwrap();
         assert_eq!(direct.bytes, Bytes::from_static(b"ran"));
     }
 }

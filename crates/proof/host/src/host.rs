@@ -207,10 +207,13 @@ impl Host {
     /// Creates the providers required for the host backend.
     pub async fn create_providers(&self) -> Result<HostProviders> {
         let l1_provider = rpc_provider(&self.config.prover.l1_eth_url).await?;
-        let blob_provider = OnlineBlobProvider::init(OnlineBeaconClient::new_http(
+        let blob_provider = OnlineBlobProvider::try_init(OnlineBeaconClient::new_http(
             self.config.prover.l1_beacon_url.clone(),
         ))
-        .await;
+        .await
+        .map_err(|error| {
+            HostError::Custom(format!("failed to initialize blob provider: {error}"))
+        })?;
         let l2_provider = rpc_provider::<Base>(&self.config.prover.l2_eth_url).await?;
         let l2_node_provider = rpc_provider(&self.config.prover.l2_node_url).await?;
 
@@ -301,5 +304,30 @@ mod tests {
             .expect_err("preimage server should not start");
 
         assert!(matches!(err, HostError::UnsupportedChain(UNSUPPORTED_CHAIN_ID)));
+    }
+
+    /// `create_providers` builds the L1 HTTP provider, which connects lazily, and then dials the
+    /// beacon. With the beacon on a closed local port it must return a host error instead of
+    /// panicking, so the caller can release the claimed proof job.
+    #[tokio::test]
+    async fn create_providers_returns_beacon_initialization_error() {
+        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("local port should be reserved")
+            .port();
+        let mut host = host_for_chain(8453);
+        host.config.prover.l1_beacon_url = format!("http://127.0.0.1:{closed_port}");
+
+        let result = host.create_providers().await;
+
+        assert!(
+            matches!(
+                result,
+                Err(HostError::Custom(ref message))
+                    if message.starts_with("failed to initialize blob provider:")
+            ),
+            "expected blob provider initialization error, got {:?}",
+            result.err(),
+        );
     }
 }

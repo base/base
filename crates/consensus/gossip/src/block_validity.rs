@@ -253,17 +253,19 @@ impl BlockHandler {
             }
         }
 
-        self.seen_hashes
-            .entry(envelope.payload.block_number())
-            .or_default()
-            .insert(envelope.payload.block_hash());
+        self.record_seen(envelope.payload.block_number(), envelope.payload.block_hash());
 
-        // Mark the block as seen.
+        Ok(())
+    }
+
+    /// Records a block hash as seen at the given height, evicting the oldest height once the
+    /// cache reaches [`Self::SEEN_HASH_CACHE_SIZE`].
+    pub fn record_seen(&mut self, block_number: u64, block_hash: B256) {
+        self.seen_hashes.entry(block_number).or_default().insert(block_hash);
+
         if self.seen_hashes.len() >= Self::SEEN_HASH_CACHE_SIZE {
             self.seen_hashes.pop_first();
         }
-
-        Ok(())
     }
 
     /// Validate version specific contents of the payload.

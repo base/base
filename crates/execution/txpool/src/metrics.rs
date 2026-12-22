@@ -177,6 +177,32 @@ base_metrics::define_metrics! {
     auth_seconds: histogram,
 }
 
+base_metrics::define_metrics! {
+    txpool.validity_guard,
+    struct = ValidityGuardMetrics,
+    #[describe("Validity readmission guard entries evicted or demoted after a tier cap overflow")]
+    #[label(
+        name = "tier",
+        default = [
+            "mined",
+            "unverified_jump",
+            "abandoned",
+            "pending_mined_race",
+            "tier2_unmined"
+        ]
+    )]
+    overflow: counter,
+}
+
+impl ValidityGuardMetrics {
+    /// Records `count` entries evicted or demoted from an overflowing tier.
+    pub fn record_overflow(tier: &'static str, count: u64) {
+        if count > 0 {
+            Self::overflow(tier).increment(count);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use metrics_util::{

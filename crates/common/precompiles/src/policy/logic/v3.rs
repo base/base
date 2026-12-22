@@ -164,8 +164,23 @@ impl PolicyRegistryV3 {
         Ok(())
     }
 
+    /// Evaluates one child of a composite. The write path rejects composite children (see
+    /// [`Self::validate_composite_child_policies`]); this guard enforces that rule on read even
+    /// if storage bypassed validation (e.g. an RPC state override), which bounds evaluation depth.
+    fn is_authorized_child<S: PolicyAccounting>(
+        &self,
+        storage: &S,
+        child: u64,
+        account: Address,
+    ) -> Result<bool> {
+        if Self::is_composite(Self::base_policy_id(child)) {
+            return Ok(false);
+        }
+        self.is_authorized(storage, child, account)
+    }
+
     /// Evaluates a UNION (OR) composite over its live child set: authorized if any child
-    /// authorizes. An empty set is unauthorized.
+    /// authorizes. An empty set is unauthorized. A composite child counts as unauthorized.
     fn is_authorized_union<S: PolicyAccounting>(
         &self,
         storage: &S,
@@ -173,7 +188,7 @@ impl PolicyRegistryV3 {
         account: Address,
     ) -> Result<bool> {
         for child in storage.read_children(policy_id)? {
-            if self.is_authorized(storage, child, account)? {
+            if self.is_authorized_child(storage, child, account)? {
                 return Ok(true);
             }
         }
@@ -181,7 +196,7 @@ impl PolicyRegistryV3 {
     }
 
     /// Evaluates an INTERSECT (AND) composite over its live child set: authorized only if every
-    /// child authorizes. An empty set is authorized.
+    /// child authorizes. An empty set is authorized. A composite child fails the intersection.
     fn is_authorized_intersect<S: PolicyAccounting>(
         &self,
         storage: &S,
@@ -189,7 +204,7 @@ impl PolicyRegistryV3 {
         account: Address,
     ) -> Result<bool> {
         for child in storage.read_children(policy_id)? {
-            if !self.is_authorized(storage, child, account)? {
+            if !self.is_authorized_child(storage, child, account)? {
                 return Ok(false);
             }
         }
@@ -618,10 +633,10 @@ mod tests {
 
     use super::super::tests::{
         ADMIN, ALICE, BOB, NEW_ADMIN, create_allowlist, create_intersect, create_union,
-        initialized, is_authorized,
+        initialized, is_authorized, planted_composite,
     };
     use crate::{
-        IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyRegistryLogic,
+        IPolicyRegistry, IPolicyRegistry::PolicyType, PolicyAccounting, PolicyRegistryLogic,
         PolicyRegistryV3 as Registry, PolicyVersion,
     };
 
@@ -765,5 +780,47 @@ mod tests {
         );
         assert_eq!(LOGIC.get_policy_admin(&rt, inverted).unwrap(), ADMIN);
         assert_eq!(LOGIC.pending_policy_admin(&rt, inverted).unwrap(), NEW_ADMIN);
+    }
+
+    #[test]
+    fn planted_inverted_composite_child_is_unauthorized() {
+        let mut rt = initialized(PolicyVersion::V3);
+        let union = planted_composite(PolicyVersion::V3, &mut rt, PolicyType::UNION, &[]);
+        rt.write_children(union, &[Registry::inverted_policy_id(union)]).unwrap();
+        let intersect = planted_composite(PolicyVersion::V3, &mut rt, PolicyType::INTERSECT, &[]);
+        rt.write_children(intersect, &[Registry::inverted_policy_id(intersect)]).unwrap();
+        assert!(!is_authorized(PolicyVersion::V3, &rt, union, ALICE));
+        assert!(!is_authorized(PolicyVersion::V3, &rt, intersect, ALICE));
+
+        // ALICE fails `valid_union`, so negating it would authorize her; the guard denies it.
+        let a = create_allowlist(PolicyVersion::V3, &mut rt);
+        let b = create_allowlist(PolicyVersion::V3, &mut rt);
+        let valid_union = create_union(PolicyVersion::V3, &mut rt, vec![a, b]);
+        assert!(!is_authorized(PolicyVersion::V3, &rt, valid_union, ALICE));
+        let outer = planted_composite(
+            PolicyVersion::V3,
+            &mut rt,
+            PolicyType::UNION,
+            &[Registry::inverted_policy_id(valid_union)],
+        );
+        assert!(!is_authorized(PolicyVersion::V3, &rt, outer, ALICE));
+    }
+
+    #[test]
+    fn inverted_planted_self_referential_composite_terminates() {
+        let mut rt = initialized(PolicyVersion::V3);
+        let id = planted_composite(PolicyVersion::V3, &mut rt, PolicyType::UNION, &[]);
+        rt.write_children(id, &[id]).unwrap();
+        // Top-level inversion is unchanged: the inner union is unauthorized, so its inverse authorizes.
+        assert!(is_authorized(PolicyVersion::V3, &rt, Registry::inverted_policy_id(id), ALICE));
+    }
+
+    #[test]
+    fn planted_inverted_builtin_child_evaluates_unchanged() {
+        let mut rt = initialized(PolicyVersion::V3);
+        let inverted_block = Registry::inverted_policy_id(Registry::ALWAYS_BLOCK_ID);
+        let union =
+            planted_composite(PolicyVersion::V3, &mut rt, PolicyType::UNION, &[inverted_block]);
+        assert!(is_authorized(PolicyVersion::V3, &rt, union, ALICE));
     }
 }

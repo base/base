@@ -17,7 +17,7 @@ use base_proof_contracts::{
 use base_proof_rpc::{L1Client, L1Provider, L2Client, L2Provider, RpcClientConfig};
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_runtime::TokioRuntime;
-use base_tx_manager::{BaseTxMetrics, SimpleTxManager};
+use base_tx_manager::{BaseTxMetrics, NonceMode, SignerConfig, SimpleTxManager, TxManagerConfig};
 use eyre::Result;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -32,6 +32,31 @@ use crate::{
 pub struct ChallengerService;
 
 impl ChallengerService {
+    async fn build_tx_manager<P>(
+        provider: P,
+        signing: SignerConfig,
+        tx_config: TxManagerConfig,
+        chain_id: u64,
+    ) -> Result<SimpleTxManager<P>>
+    where
+        P: Provider + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let tx_manager = SimpleTxManager::new(
+            provider,
+            signing,
+            tx_config,
+            chain_id,
+            Arc::new(BaseTxMetrics::new("challenger")),
+        )
+        .await
+        .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?
+        // The challenger driver submits transactions serially. After a restart or send
+        // timeout leaves a tx pending at the `latest` nonce, reprice the first send to
+        // replace it instead of looping on `ReplacementUnderpriced`.
+        .with_nonce_mode(NonceMode::ReplacePending);
+        Ok(tx_manager)
+    }
+
     /// Runs the full challenger service lifecycle.
     ///
     /// # Errors
@@ -71,15 +96,9 @@ impl ChallengerService {
             .get_chain_id()
             .await
             .map_err(|e| eyre::eyre!("failed to fetch L1 chain ID: {e}"))?;
-        let tx_manager = SimpleTxManager::new(
-            l1_provider,
-            config.signing,
-            config.tx_manager,
-            chain_id,
-            Arc::new(BaseTxMetrics::new("challenger")),
-        )
-        .await
-        .map_err(|e| eyre::eyre!("failed to construct tx manager: {e}"))?;
+        let tx_manager =
+            Self::build_tx_manager(l1_provider, config.signing, config.tx_manager, chain_id)
+                .await?;
         let submitter = ChallengeSubmitter::new(tx_manager);
 
         let read_provider = RootProvider::new_http(l1_rpc_url.clone());
@@ -144,14 +163,22 @@ impl ChallengerService {
             config.game_type,
         );
 
+        if let Some(lookback_games) = config.bond_discovery_lookback_games {
+            warn!(
+                lookback_games,
+                "bond-discovery-lookback-games is deprecated and ignored; bond discovery uses bond-discovery-lookback-duration"
+            );
+        }
+
         let bond_manager = if !config.bond_claim_addresses.is_empty() {
             Some(BondManager::new(
                 BondManagerConfig {
                     claim_addresses: config.bond_claim_addresses,
                     l1_rpc_url,
-                    lookback: config.bond_discovery_lookback_games,
+                    lookback_duration: config.bond_discovery_lookback_duration,
                     discovery_interval: config.bond_discovery_interval,
                     metrics_enabled: config.metrics.enabled,
+                    anchor_state_registry: config.anchor_state_registry_addr,
                 },
                 Arc::clone(&factory_client),
                 Arc::clone(&l2_client) as Arc<dyn L2Provider>,
@@ -214,5 +241,66 @@ impl ChallengerService {
 
         info!("Service stopped");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use alloy_primitives::Address;
+    use alloy_provider::{ProviderBuilder, mock::Asserter};
+    use alloy_rpc_types_eth::Block;
+    use alloy_signer_local::PrivateKeySigner;
+    use base_tx_manager::{SignerConfig, TxCandidate, TxManager, TxManagerConfig, TxManagerError};
+
+    use super::ChallengerService;
+
+    #[tokio::test]
+    async fn tx_manager_reprices_initial_replacement_underpriced() {
+        let asserter = Asserter::new();
+        let mut block: Block = Block::default();
+        block.header.base_fee_per_gas = Some(1_000_000_000);
+
+        // SimpleTxManager::new chain_id check
+        asserter.push_success(&1u64);
+        // First send: tip, latest block, gas estimate, nonce 0, refused as underpriced
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(&block));
+        asserter.push_success(&21_000u64);
+        asserter.push_success(&0u64);
+        asserter.push_failure_msg("replacement transaction underpriced");
+        // Reprice under NonceMode::ReplacePending: tip, latest block, replacement publish
+        asserter.push_success(&1_000_000_000u128);
+        asserter.push_success(&Some(&block));
+        asserter.push_failure_msg("insufficient funds for gas * price + value");
+
+        let provider = ProviderBuilder::new().connect_mocked_client(asserter.clone());
+        let tx_config = TxManagerConfig {
+            publish_retry_delay: Duration::from_millis(1),
+            ..TxManagerConfig::default()
+        };
+        let manager = ChallengerService::build_tx_manager(
+            provider,
+            SignerConfig::local(PrivateKeySigner::random()),
+            tx_config,
+            1,
+        )
+        .await
+        .expect("tx manager should build");
+
+        assert!(!manager.nonce_manager().uses_pending_tag());
+
+        let err = manager
+            .send(TxCandidate {
+                to: Some(Address::repeat_byte(0x42)),
+                gas_limit: 21_000,
+                ..Default::default()
+            })
+            .await
+            .expect_err("replacement publish should surface insufficient funds");
+
+        assert_eq!(err, TxManagerError::InsufficientFunds);
+        assert!(asserter.read_q().is_empty(), "every mocked reprice response should be consumed");
     }
 }

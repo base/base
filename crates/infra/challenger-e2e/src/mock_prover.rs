@@ -38,10 +38,11 @@ use std::{
 use alloy_primitives::{Address, Bytes, hex};
 use base_proof_submission::test_utils::SnarkReceiptFixture;
 use base_prover_service_protocol::{
-    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest,
-    GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofResult,
-    ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse, ProverRequesterApiServer,
-    SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofResult, ZkVm,
+    CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
+    DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
+    ListProofsResponse, ProofRequestKind, ProofResult, ProofStatus, ProveBlockRangeRequest,
+    ProveBlockRangeResponse, ProverRequesterApiServer, SnarkPlonkProofRequest,
+    SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use eyre::{Context, Result};
 use jsonrpsee::{
@@ -230,6 +231,7 @@ impl MockProverService {
                 status: ProofStatus::Running,
                 error_message: None,
                 result: None,
+                generation: None,
             });
         }
         // The first attempt is the one that fails, so a requeued session
@@ -247,6 +249,7 @@ impl MockProverService {
             status: ProofStatus::Succeeded,
             error_message: None,
             result: Some(Self::mock_snark_result()),
+            generation: None,
         })
     }
 
@@ -255,6 +258,7 @@ impl MockProverService {
             status: ProofStatus::Failed,
             error_message: Some("injected by the challenger E2E mock prover".to_owned()),
             result: None,
+            generation: None,
         }
     }
 }
@@ -289,6 +293,14 @@ impl ProverRequesterApiServer for MockProverRpc {
     async fn delete_proofs_by_tee_signer(
         &self,
         _request: DeleteProofsByTeeSignerRequest,
+    ) -> RpcResult<u64> {
+        // No TEE proof is ever stored, so there is never anything to delete.
+        Ok(0)
+    }
+
+    async fn delete_stale_tee_proofs(
+        &self,
+        _request: DeleteStaleTeeProofsRequest,
     ) -> RpcResult<u64> {
         // No TEE proof is ever stored, so there is never anything to delete.
         Ok(0)
@@ -402,7 +414,8 @@ mod tests {
     use base_proof_primitives::ProofRequest as TeeRequest;
     use base_proof_submission::SnarkReceiptEncoder;
     use base_prover_service_protocol::{
-        ProofRequest, SnarkPlonkProofRequest, TeeKind, TeeProofRequest, ZkBackend, ZkProofRequest,
+        ClaimPriority, ProofRequest, SnarkPlonkProofRequest, TeeKind, TeeProofRequest, ZkBackend,
+        ZkProofRequest,
     };
 
     use super::*;
@@ -441,6 +454,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 
@@ -539,6 +553,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         };
         let error = service(Duration::ZERO).prove(request).expect_err("TEE refused");
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());
@@ -555,6 +570,7 @@ mod tests {
                 request: ProofRequestKind::Compressed(snark_request.proof),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         };
         let error = service(Duration::ZERO).prove(request).expect_err("compressed refused");
         assert_eq!(error.code(), ErrorCode::InvalidParams.code());

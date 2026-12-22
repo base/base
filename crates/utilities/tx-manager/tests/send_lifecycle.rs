@@ -755,3 +755,59 @@ async fn pre_nonce_estimate_gas_revert_does_not_rewind_concurrent_send() {
     assert_eq!(manager.nonce_manager().next_nonce().await.unwrap().nonce(), 2);
     lease_1.commit();
 }
+
+/// When `tx_send_timeout` expires while `send_async`'s `eth_sendRawTransaction`
+/// is still in flight on the wire, the pre-reserved nonce must NOT be returned
+/// to the reuse pool because the transaction may have reached the node.
+#[tokio::test]
+async fn send_async_timeout_during_in_flight_publish_does_not_recycle_nonce() {
+    let config = TxManagerConfig {
+        tx_send_timeout: Duration::from_millis(300),
+        network_timeout: Duration::from_secs(10),
+        ..fast_send_config()
+    };
+    let (manager, _anvil, _publish_started) =
+        setup_with_first_publish_action(config, FirstPublishAction::HangBeforeNode).await;
+
+    let handle = manager.send_async(simple_tx_candidate()).await;
+    let err = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("send_async should time out")
+        .expect_err("send_async should return SendTimeout");
+    assert_eq!(err, TxManagerError::SendTimeout);
+
+    let lease = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(
+        lease.nonce(),
+        1,
+        "nonce from an in-flight publish interrupted by SendTimeout must not be recycled"
+    );
+}
+
+/// When `eth_sendRawTransaction` returns `already known` on an initial non-blob
+/// publish, the transaction is already in the mempool and its nonce must NOT be
+/// recycled for reuse by the next send.
+#[tokio::test]
+async fn send_initial_non_blob_already_known_does_not_recycle_nonce() {
+    let (manager, _anvil, publish_seen) =
+        setup_with_first_publish_action(fast_send_config(), FirstPublishAction::AlreadyKnown).await;
+
+    let send_manager = manager.clone();
+    let send_handle = tokio::spawn(async move { send_manager.send(simple_tx_candidate()).await });
+
+    tokio::time::timeout(Duration::from_secs(5), publish_seen.notified())
+        .await
+        .expect("send should reach eth_sendRawTransaction and observe AlreadyKnown");
+    // Allow publish_raw_tx to process the AlreadyKnown reply and enter receipt polling.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    manager.close();
+
+    let err = send_handle
+        .await
+        .expect("send task should not panic")
+        .expect_err("closing manager should abort receipt polling for already-known tx");
+    assert_eq!(err, TxManagerError::ChannelClosed);
+
+    let lease = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(lease.nonce(), 1, "nonce confirmed AlreadyKnown in mempool must not be recycled");
+}

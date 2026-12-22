@@ -22,9 +22,10 @@ use base_prover_service_db::{
     ProofStatus as DbProofStatus, ZkVmKind,
 };
 use base_prover_service_protocol::{
-    AbandonProofRequest, BackendSessionState, GetNextProofRequest, GetProofSessionRequest,
-    HeartbeatRequest, ProofJobStatus, ProofRequest as ProtocolProofRequest, ProofRequestKind,
-    ProofResult, ProofType, ProverRequesterApiServer, ProverWorkerApiClient, ProverWorkerApiServer,
+    AbandonProofRequest, BackendSessionState, ClaimPriority, GetNextProofRequest,
+    GetProofSessionRequest, HeartbeatRequest, ProofJobStatus, ProofRequest as ProtocolProofRequest,
+    ProofRequestKind, ProofResult, ProofType, ProveBlockRangeRequest, ProverRequesterApiClient,
+    ProverRequesterApiServer, ProverWorkerApiClient, ProverWorkerApiServer,
     RecordProofSessionRequest, SessionType, WorkerSubmitProofRequest, ZkBackend, ZkProofRequest,
     ZkProofResult, ZkVm,
 };
@@ -435,6 +436,43 @@ async fn worker_submit_unknown_session_is_not_found() {
         .await
         .expect_err("submitting against an unknown session should fail");
     assert_rpc_error_code(&err, ERROR_NOT_FOUND);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL)"]
+async fn prove_block_range_backfill_is_claimed_after_newer_normal_request() {
+    let repo = test_repo().await;
+    drain_claimable_compressed_jobs(&repo).await;
+    let server = RunningServer::spawn(repo).await;
+
+    let submit = |start_block_number: u64, priority: ClaimPriority| {
+        let session_id = Uuid::new_v4().to_string();
+        let request = ProveBlockRangeRequest {
+            proof: compressed_request(&session_id, start_block_number).request_payload,
+            retry_failed: false,
+            priority,
+        };
+        let client = server.client.clone();
+        async move {
+            client.prove_block_range(request).await.expect("prove_block_range should succeed");
+            session_id
+        }
+    };
+    let backfill = submit(10, ClaimPriority::Backfill).await;
+    let normal = submit(20, ClaimPriority::Normal).await;
+
+    for expected in [normal, backfill] {
+        let claimed = server
+            .client
+            .get_next_proof(worker_claim("worker-e2e-priority"))
+            .await
+            .expect("get_next_proof should succeed")
+            .job
+            .expect("a claimable compressed job should be returned");
+        assert_eq!(claimed.session_id, expected);
+    }
 
     server.shutdown().await;
 }
