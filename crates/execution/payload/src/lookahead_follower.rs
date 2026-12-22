@@ -54,6 +54,8 @@ impl fmt::Display for LookaheadFollowerDivergence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LookaheadFollowerStop {
     /// The scout closed the channel after finishing candidate selection.
+    /// The scout closed the channel before signaling clean completion.
+    ScoutDisconnected,
     ScoutFinished,
     /// Sealing / finalization was requested on the build job.
     SealRequested,
@@ -69,6 +71,7 @@ impl LookaheadFollowerStop {
     /// Returns a stable lowercase label for logs and metrics.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::ScoutDisconnected => "scout_disconnected",
             Self::ScoutFinished => "scout_finished",
             Self::SealRequested => "seal",
             Self::Cancelled => "cancelled",
@@ -258,6 +261,14 @@ where
         match self.rx.try_recv() {
             Ok(item) => return Some(self.record_received(item)),
             Err(TryRecvError::Disconnected) => {
+                let reason = if self.progress.is_finished() {
+                    LookaheadFollowerStop::ScoutFinished
+                } else {
+                    LookaheadFollowerStop::ScoutDisconnected
+                };
+                self.stop_with(reason);
+                return None;
+            }
                 self.stop_with(LookaheadFollowerStop::ScoutFinished);
                 return None;
             }
@@ -276,6 +287,15 @@ where
                     return Some(self.record_received(item));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    self.stats.wait_duration += wait_start.elapsed();
+                    let reason = if self.progress.is_finished() {
+                        LookaheadFollowerStop::ScoutFinished
+                    } else {
+                        LookaheadFollowerStop::ScoutDisconnected
+                    };
+                    self.stop_with(reason);
+                    return None;
+                }
                     self.stats.wait_duration += wait_start.elapsed();
                     self.stop_with(LookaheadFollowerStop::ScoutFinished);
                     return None;
@@ -440,6 +460,7 @@ mod tests {
 
         feed.send_accepted(accepted(0, 21_000)).expect("send 0");
         feed.send_accepted(accepted(1, 42_000)).expect("send 1");
+        progress.mark_finished();
         drop(feed);
 
         let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
@@ -554,5 +575,32 @@ mod tests {
             );
             assert!(follower.next(()).is_none());
         }
+
+    #[test]
+    fn reports_scout_disconnected_when_feed_drops_without_finishing() {
+        let (feed, rx) =
+            LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTransaction>>>(2);
+        let progress = Arc::new(LookaheadProgress::new());
+        let cancel = CancelOnDrop::default();
+        drop(feed);
+
+        let mut immediate = LookaheadFollower::new(rx, progress, &cancel, None);
+        assert!(immediate.next(()).is_none());
+        assert_eq!(immediate.stats().stop_reason, Some(LookaheadFollowerStop::ScoutDisconnected));
+
+        let (wait_feed, wait_rx) =
+            LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTransaction>>>(2);
+        let wait_progress = Arc::new(LookaheadProgress::new());
+        let wait_cancel = CancelOnDrop::default();
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            drop(wait_feed);
+        });
+        let mut waiting = LookaheadFollower::new(wait_rx, wait_progress, &wait_cancel, None)
+            .with_poll_interval(Duration::from_millis(1));
+        assert!(waiting.next(()).is_none());
+        dropper.join().expect("dropper thread");
+        assert_eq!(waiting.stats().stop_reason, Some(LookaheadFollowerStop::ScoutDisconnected));
+    }
     }
 }

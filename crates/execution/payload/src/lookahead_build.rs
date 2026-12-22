@@ -185,6 +185,26 @@ pub struct LookaheadScoutOutput {
     pub cancelled: bool,
     /// Wall-clock duration spent executing on the scout.
     pub scout_duration: Duration,
+
+impl LookaheadScoutOutput {
+    /// Constructs an empty cancelled output when the scout observes a stop or cancel signal.
+    pub const fn cancelled(scout_duration: Duration) -> Self {
+        Self {
+            drops: Vec::new(),
+            would_drops: 0,
+            accepted_count: 0,
+            cumulative_gas_used: 0,
+            cumulative_da_bytes: 0,
+            drop_cap_reached: false,
+            permanently_rejected_txs: Vec::new(),
+            unpayable_validity_txs: Vec::new(),
+            nonce_too_low_txs: Vec::new(),
+            dormancy: None,
+            cancelled: true,
+            scout_duration,
+        }
+    }
+}
 }
 
 /// Evictions and dormancy state stitched back onto the build thread after following the scout.
@@ -362,6 +382,20 @@ impl LookaheadBuildHandle {
                 }
             }
             Ok(Ok(Err(err))) => {
+                let failure_kind = match &err {
+                    LookaheadScoutError::Setup(_) => LookaheadFailureKind::Setup,
+                    LookaheadScoutError::Execution(_) => LookaheadFailureKind::Execution,
+                };
+                warn!(
+                    target: "payload_builder",
+                    error = ?err,
+                    kind = %failure_kind,
+                    "lookahead scout returned an error"
+                );
+                metrics.record_truncated(LookaheadTruncationCause::Failure);
+                self.runtime.record_failure(failure_kind);
+                LookaheadStitchOutcome { strict_prefix: true, ..Default::default() }
+            }
                 warn!(
                     target: "payload_builder",
                     error = ?err,
@@ -490,7 +524,7 @@ where
     }
 }
 
-/// [`BlockBuilder`] wrapper used on the scout thread so `execute_best_transactions_with_budget`
+/// [`BlockBuilder`] wrapper used on the scout thread so `execute_best_transactions`
 /// runs unchanged while pool transactions pass through [`LookaheadBlockBuilder`].
 #[derive(Debug)]
 pub struct ScoutBlockBuilder<B, P, T>
@@ -745,5 +779,71 @@ mod tests {
         assert!(stitched.nonce_too_low_txs.is_empty());
         assert!(stitched.dormancy.is_none());
         assert!(!runtime.is_breaker_open());
+
+    #[test]
+    fn stitch_does_not_fail_breaker_on_stopped_scout_output() {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Observe,
+            deadline: Duration::from_millis(50),
+            breaker_failures: 1,
+            ..LookaheadConfig::default()
+        };
+        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+        let worker = runtime
+            .try_spawn(|| Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(2))))
+            .ok()
+            .expect("spawn cancelled scout");
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            stop_handle,
+            CancelOnDrop::default(),
+            Arc::new(LookaheadProgress::new()),
+            Arc::clone(&runtime),
+            config.stuck_timeout(),
+            Instant::now(),
+        );
+        let stitched = handle.finish_and_stitch(
+            &LookaheadFollowerStats::default(),
+            None,
+            &CancelOnDrop::default(),
+        );
+        assert!(stitched.strict_prefix);
+        assert!(!runtime.is_breaker_open());
+    }
+
+    #[test]
+    fn stitch_records_setup_and_execution_errors_as_failures() {
+        for err in [
+            LookaheadScoutError::Setup("provider error".to_owned()),
+            LookaheadScoutError::Execution("evm error".to_owned()),
+        ] {
+            let config = LookaheadConfig {
+                mode: LookaheadMode::Observe,
+                deadline: Duration::from_millis(50),
+                breaker_failures: 1,
+                ..LookaheadConfig::default()
+            };
+            let runtime = Arc::new(LookaheadRuntime::new(config));
+            let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+            let worker = runtime.try_spawn(move || Err(err)).ok().expect("spawn failing scout");
+            let mut handle = LookaheadBuildHandle::new(
+                worker,
+                stop_handle,
+                CancelOnDrop::default(),
+                Arc::new(LookaheadProgress::new()),
+                Arc::clone(&runtime),
+                config.stuck_timeout(),
+                Instant::now(),
+            );
+            let stitched = handle.finish_and_stitch(
+                &LookaheadFollowerStats::default(),
+                None,
+                &CancelOnDrop::default(),
+            );
+            assert!(stitched.strict_prefix);
+            assert!(runtime.is_breaker_open());
+        }
+    }
     }
 }

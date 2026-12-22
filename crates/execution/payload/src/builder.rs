@@ -529,6 +529,7 @@ where
         let scout_exec_cache = args.execution_cache.as_ref().map(|cache| cache.cache().clone());
         let scout_state_provider_metrics = self.config.state_provider_metrics;
         let scout_progress = Arc::clone(&progress);
+        let scout_progress_for_finish = Arc::clone(&progress);
         let scout_slot = Arc::clone(&slot);
         let stop_token_for_check = stop_token.clone();
         let scout_config = lookahead_config;
@@ -566,13 +567,23 @@ where
                     Arc::clone(&scout_slot),
                 )
                 .with_stop_token(stop_token);
-                scout_builder
-                    .apply_pre_execution_changes()
-                    .map_err(|err| LookaheadScoutError::Execution(err.to_string()))?;
-                let mut scout_info =
-                    scout_ctx
-                        .execute_sequencer_transactions(&mut scout_builder)
-                        .map_err(|err| LookaheadScoutError::Execution(err.to_string()))?;
+                if let Err(err) = scout_builder.apply_pre_execution_changes() {
+                    if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
+                        return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
+                    }
+                    return Err(LookaheadScoutError::Execution(err.to_string()));
+                }
+                let mut scout_info = match scout_ctx
+                    .execute_sequencer_transactions(&mut scout_builder)
+                {
+                    Ok(info) => info,
+                    Err(err) => {
+                        if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
+                            return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
+                        }
+                        return Err(LookaheadScoutError::Execution(err.to_string()));
+                    }
+                };
                 let mut dormancy = if scout_ctx.is_one_shot_building_active() {
                     scout_pool.begin_dormancy_build(
                         scout_ctx.parent().hash(),
@@ -606,6 +617,10 @@ where
                         }
                     }
                 };
+                // Mark before `into_summary` drops the feed so the follower sees clean completion.
+                if !cancelled {
+                    scout_progress_for_finish.mark_finished();
+                }
                 let summary = scout_builder.into_summary();
                 Ok(LookaheadScoutOutput {
                     drops: summary.drops,
@@ -689,7 +704,6 @@ where
         let pre_pool_gas = info.cumulative_gas_used;
         let mut follower = LookaheadFollower::new(rx, progress, &ctx.cancel, stuck_timeout);
         let cancelled = ctx.execute_best_transactions(
-        let cancelled = ctx.execute_best_transactions_with_budget(
             &mut info,
             &mut builder,
             &mut follower,
@@ -1648,7 +1662,15 @@ where
         // charges the validity transactions it pulls from the pool, and once the clock is spent
         // it offers none and wakes none, at no cost per transaction left in the pool.
         let validity_clock = dormancy.as_ref().map_or_else(
-            || ValidityClock::new(self.builder_config.predicate_eval_hard_cutoff),
+            || {
+                // The follower replays scout-accepted transactions without a second cutoff clock.
+                let cutoff = if matches!(self.build_role, BuildRole::Follower) {
+                    Duration::MAX
+                } else {
+                    self.builder_config.predicate_eval_hard_cutoff
+                };
+                ValidityClock::new(cutoff)
+            },
             |dormancy| dormancy.clock(),
         );
         best_txs.set_validity_clock(validity_clock.clone());
