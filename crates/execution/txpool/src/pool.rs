@@ -59,7 +59,7 @@ use crate::{
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
-        WAKE_BATCH,
+        WAKE_BATCH, coinbase_tips,
     },
 };
 
@@ -447,7 +447,8 @@ where
             .with_protocol_nonce_lanes()
     }
 
-    /// Gives the lane stores `base_fee`, which ranks their eviction candidates.
+    /// Gives the lane stores `base_fee`, which ranks their eviction candidates
+    /// and decides which coinbase tips their senders can pay.
     ///
     /// Runs under `protocol_fee_update_lock` and `protocol_admission_lock`
     /// before the protocol pool adopts the fee, so an admission never evicts
@@ -464,6 +465,9 @@ where
         for store in self.lane_stores() {
             store.pool.write().set_base_fee(base_fee);
         }
+        // The base fee moves what a self-paid sender's balance leaves for its
+        // tips, so the validity lanes behind its sidecar run follow.
+        self.sync_validity_lanes([], false);
     }
 
     /// Collects the indexed protocol-nonce validity lanes whose executable
@@ -741,7 +745,11 @@ where
                 info.last_seen_block_hash,
             ));
         }
-        // The skipped updates may have changed balances.
+        // The skipped updates may have changed balances. On a reorg,
+        // `on_canonical_state_change` re-reads the accounts of both chains, but
+        // the state-diff listener runs on its own subscription: it may apply a
+        // diff from before the reorg after that re-read, and it never applies
+        // the new chain's diffs, so recorded balances may be stale there too.
         for store in self.lane_stores() {
             store.pool.write().forget_balances();
         }
@@ -1791,22 +1799,22 @@ where
 
     /// A validity lane's cursor at `state_nonce` behind the standard store's
     /// run up to `next_nonce`, carrying that run's [`Bid`] so eviction ranks
-    /// the lane by what blocks it.
+    /// the lane by what blocks it, and the coinbase tips the run pays before
+    /// the lane's own.
     fn validity_cursor(&self, lane_id: LaneId, state_nonce: u64, next_nonce: u64) -> LaneCursor {
         let run = state_nonce..next_nonce;
-        let run_bid = if run.is_empty() {
-            None
+        let (run_bid, run_tips) = if run.is_empty() {
+            (None, U256::ZERO)
         } else if lane_id.1.is_zero() {
-            Bid::of_run(
-                self.protocol_pool
-                    .get_transactions_by_sender(lane_id.0)
-                    .iter()
-                    .filter(|transaction| run.contains(&transaction.nonce())),
-            )
+            let transactions = self.protocol_pool.get_transactions_by_sender(lane_id.0);
+            let run = transactions.iter().filter(|transaction| run.contains(&transaction.nonce()));
+            (Bid::of_run(run.clone()), coinbase_tips(run))
         } else {
-            self.sidecar.pool.read().lane_run_bid(&lane_id, run)
+            let sidecar = self.sidecar.pool.read();
+            let run = sidecar.lane_run(&lane_id, run);
+            (Bid::of_run(run.clone()), coinbase_tips(run))
         };
-        LaneCursor { state_nonce, next_nonce, run_bid }
+        LaneCursor { state_nonce, next_nonce, run_bid, run_tips }
     }
 
     /// Computes the cross-store replacement and cursor for a validity
@@ -2132,7 +2140,6 @@ where
                     }
                     Err(error) => return Err(error),
                 };
-                pool.record_validated_balance(sender, balance, snapshot.balance_epoch);
                 if store == PoolStore::Validity && !outcome.anchor.discarded.is_empty() {
                     let current_best = self.protocol_pool.block_info().last_seen_block_number;
                     self.record_validity_departures(
@@ -2217,6 +2224,10 @@ where
                     }
                     (None, None) => None,
                 };
+                // Only once the insertion is kept: a rolled-back one returns
+                // without re-syncing the validity lanes behind this sender's run,
+                // so it must leave the sender's tips as it found them.
+                pool.record_validated_balance(sender, balance, snapshot.balance_epoch);
                 let mut evicted = pool.evict_over_capacity();
                 drop(fee_guard);
                 if store == PoolStore::Validity {
@@ -2463,7 +2474,8 @@ where
         )
         .with_external_anchors(anchors);
         if bridge_descendants {
-            // A member admitted after the snapshot waits for the next build, as in every store.
+            // A member admitted after the snapshot waits for the next build, as in every store,
+            // and a tip its sender cannot pay stops the run, as in the sidecar's snapshot.
             let (protocol_pool, sidecar_store) = (self.protocol_pool.clone(), self.sidecar.clone());
             let read = move |lane_id: LaneId, nonce| {
                 let (sender, nonce_key) = lane_id;
@@ -2472,7 +2484,10 @@ where
                 } else {
                     sidecar_store.pool.read().lane_transaction(&lane_id, nonce)
                 }
-                .filter(|transaction| transaction.timestamp <= snapshot_at)
+                .filter(|transaction| {
+                    transaction.timestamp <= snapshot_at
+                        && transaction.transaction.coinbase_tip_payable()
+                })
             };
             merged = merged.with_bridged_descendants(BridgedDescendants {
                 next: bridged_next,
@@ -2485,10 +2500,11 @@ where
     /// Wakes the dormant transactions a commit of build `build` that wrote
     /// `state` may satisfy, each followed by the rest of its lane's pending
     /// run and the standard transactions bridged behind it as the pool holds
-    /// them now. Only a commit that may wake something takes the validity
-    /// pool's write lock. The wake stops once `budget` has passed: what it
-    /// leaves dormant, and what it woke but had no time to offer, waits for
-    /// the build's seal and the next build.
+    /// them now. As in the snapshots, a run stops at the first coinbase tip its
+    /// sender cannot pay, the woken transaction included. Only a commit that
+    /// may wake something takes the validity pool's write lock. The wake stops
+    /// once `budget` has passed: what it leaves dormant, and what it woke but
+    /// had no time to offer, waits for the build's seal and the next build.
     fn wake_dormant(&self, build: u64, state: &EvmState, budget: Duration) -> Vec<WokenLane<T>> {
         let start = Instant::now();
         let affected = self.validity.pool.read().dormant_affected_by(state);
@@ -2509,13 +2525,16 @@ where
     }
 
     /// A woken `root` with the rest of its lane, or `None` when it no longer
-    /// heads its lane's pending run.
+    /// heads its lane's pending run or its sender cannot pay its coinbase tip.
     fn woken_lane(
         &self,
         sidecar: &TwoDNoncePool<T>,
         validity: &TwoDNoncePool<T>,
         root: Arc<ValidPoolTransaction<T>>,
     ) -> Option<WokenLane<T>> {
+        if !root.transaction.coinbase_tip_payable() {
+            return None;
+        }
         let Some(lane_id) = Self::lane_id_of(&root.transaction) else {
             return Some((root, Vec::new()));
         };
@@ -2523,7 +2542,11 @@ where
         let end = root.nonce().checked_add(1)?.checked_add(validity_run.len() as u64)?;
         let standard_run =
             (end..).map_while(|nonce| self.standard_transaction(sidecar, lane_id, nonce));
-        let run = validity_run.into_iter().chain(standard_run).collect();
+        let run = validity_run
+            .into_iter()
+            .chain(standard_run)
+            .take_while(|transaction| transaction.transaction.coinbase_tip_payable())
+            .collect();
         Some((root, run))
     }
 
@@ -8131,7 +8154,13 @@ mod tests {
             pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         }
         assert!(is_pending(&pool, backed_hash));
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "over-committed tips rank by priority fee");
+        // The balance pays the lane's first tip, which ranks by its priority
+        // fee, but none behind it.
+        assert_eq!(
+            best_hashes(&pool),
+            vec![honest_hash, backed_hash],
+            "over-committed tips rank by priority fee"
+        );
     }
 
     #[tokio::test]
@@ -8267,7 +8296,7 @@ mod tests {
         let outcome = pool.add_transaction(TransactionOrigin::External, replacement).await.unwrap();
         assert_eq!(outcome.hash, replacement_hash);
         assert!(is_pending(&pool, replacement_hash));
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "an impossible tip must not rank");
+        assert_eq!(best_hashes(&pool), vec![honest_hash], "an impossible tip must not be offered");
     }
 
     #[tokio::test]
@@ -8282,7 +8311,7 @@ mod tests {
         pool.add_transaction(TransactionOrigin::External, removed).await.unwrap();
 
         assert_eq!(pool.remove_transactions(vec![removed_hash]).len(), 1);
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "an impossible tip must not rank");
+        assert_eq!(best_hashes(&pool), vec![honest_hash], "an impossible tip must not be offered");
     }
 
     #[tokio::test]
@@ -8298,9 +8327,11 @@ mod tests {
 
         let second = tipping_channel_base_tx(&sender, Some(&payer), 1, tip);
         insert_after_balance_drop(&pool, second, U256::ZERO).await;
-        let best = best_hashes(&pool);
-        assert_eq!(best[0], honest_hash, "neither of the drained sender's tips may rank");
-        assert_eq!(best.len(), 3);
+        assert_eq!(
+            best_hashes(&pool),
+            vec![honest_hash],
+            "neither of the drained sender's tips may be offered"
+        );
     }
 
     #[tokio::test]
@@ -8314,7 +8345,87 @@ mod tests {
         let hash = *transaction.hash();
         pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         assert!(is_pending(&pool, hash), "the payer still funds the transaction");
-        assert_eq!(best_hashes(&pool)[0], honest_hash, "the payer does not back the sender's tip");
+        assert_eq!(
+            best_hashes(&pool),
+            vec![honest_hash],
+            "the payer does not back the sender's tip"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unpayable_sidecar_tip_is_not_offered_and_yields_its_slot() {
+        let mut config = PoolConfig::default();
+        config.pending_limit.max_txs = 1;
+        let (pool, client) = build_integration_pool_with_config(config);
+        let [attacker, honest] = std::array::from_fn(|_| signer());
+        fund(&client, attacker.address());
+        fund(&client, honest.address());
+
+        // Its priority fee outbids the honest transaction, but no balance can pay its tip.
+        let unpayable = tipping_base_tx_with_fees(
+            &attacker,
+            None,
+            TIPPING_NONCE_KEY,
+            0,
+            0,
+            U256::MAX,
+            (TIPPING_MAX_FEE_PER_GAS, TIPPING_MAX_FEE_PER_GAS),
+        );
+        let unpayable_hash = *unpayable.hash();
+        pool.add_transaction(TransactionOrigin::External, unpayable).await.unwrap();
+        assert!(pool.get(&unpayable_hash).is_some(), "the balance still covers the fees");
+        assert!(best_hashes(&pool).is_empty(), "the builder would skip it on every build");
+
+        let honest_tx = self_paid_eoa_base_tx(&honest, U256::from(1), 0, 0, 1_000);
+        let honest_hash = *honest_tx.hash();
+        pool.add_transaction(TransactionOrigin::External, honest_tx).await.unwrap();
+        assert!(pool.get(&unpayable_hash).is_none(), "the unpayable tip yields its slot");
+        assert_eq!(best_hashes(&pool), vec![honest_hash]);
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_tip_its_balance_pays_at_the_base_fee_is_offered() {
+        let (pool, client) = build_integration_pool();
+        assert_eq!(pool.block_info().pending_basefee, 0);
+        let sender = signer();
+        // The balance covers the gas at the fee cap, or the tip, but not both:
+        // the builder prices the gas at the base fee, so with no priority fee
+        // the tip is payable only while the base fee is zero.
+        client.add_account(sender.address(), ExtendedAccount::new(0, tipping_fees()));
+        let transaction = tipping_nonce_free_base_tx(&sender, 0, tipping_fees());
+        let hash = *transaction.hash();
+        pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
+        assert!(*pool.get(&hash).unwrap().transaction.cost() > tipping_fees());
+        assert_eq!(best_hashes(&pool), vec![hash]);
+
+        pool.set_block_info(BlockInfo { pending_basefee: 1, ..pool.block_info() });
+        assert!(best_hashes(&pool).is_empty(), "the gas now comes off the balance first");
+
+        pool.set_block_info(BlockInfo { pending_basefee: 0, ..pool.block_info() });
+        assert_eq!(best_hashes(&pool), vec![hash]);
+    }
+
+    #[tokio::test]
+    async fn a_self_paid_sidecar_tip_its_balance_pays_only_without_the_gas_is_not_offered() {
+        let (pool, client) = build_integration_pool();
+        let sender = signer();
+        client.add_account(sender.address(), ExtendedAccount::new(0, tipping_fees()));
+        // Its priority fee makes the gas cost the whole balance at any base
+        // fee, so the builder can never pay the 1 wei tip on top.
+        let transaction = tipping_base_tx_with_fees(
+            &sender,
+            None,
+            TxBaseConstants::NONCE_KEY_MAX,
+            0,
+            INTEGRATION_POOL_NOW_MS + 1,
+            U256::from(1),
+            (TIPPING_MAX_FEE_PER_GAS, TIPPING_MAX_FEE_PER_GAS),
+        );
+        let hash = *transaction.hash();
+        pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
+        assert!(pool.get(&hash).is_some(), "the balance covers the fees");
+
+        assert!(best_hashes(&pool).is_empty());
     }
 
     #[test]
@@ -8823,6 +8934,7 @@ mod tests {
                         .map(|hash| pool.protocol_pool.get(&hash).unwrap())
                         .iter()
                 ),
+                run_tips: U256::ZERO,
             }),
             "the lane carries the bid of the standard run in front of it"
         );
@@ -10174,6 +10286,7 @@ mod tests {
                 state_nonce: 0,
                 next_nonce: 1,
                 run_bid: Bid::of_run(pool.sidecar.pool.read().get(&sidecar0).as_ref()),
+                run_tips: U256::ZERO,
             })
         );
 
@@ -11863,6 +11976,50 @@ mod tests {
         assert_eq!(best_hashes(&pool), vec![standard1, standard2]);
     }
 
+    /// A validity lane behind a sidecar run pays its tips from what the run's
+    /// tips leave of the balance.
+    #[tokio::test]
+    async fn a_validity_tip_the_sidecar_run_in_front_leaves_unpaid_is_not_offered() {
+        let (pool, client) = build_integration_pool();
+        let signer = signer();
+        let balance = U256::from(10) * tipping_fees();
+        client.add_account(signer.address(), ExtendedAccount::new(0, balance));
+        let tip = U256::from(6) * tipping_fees();
+        let sidecar0 = add(&pool, tipping_channel_base_tx(&signer, None, 0, tip)).await;
+        let validity1 = add(
+            &pool,
+            tipping_channel_base_tx(&signer, None, 1, tip)
+                .with_validity_predicates(expiry_predicates()),
+        )
+        .await;
+        assert!(in_validity_pool(&pool, validity1));
+        assert_eq!(best_hashes(&pool), vec![sidecar0]);
+
+        // Once the run in front is gone, the balance pays the validity tip.
+        pool.remove_transactions(vec![sidecar0]);
+        let validity = pool.validity.pool.read();
+        assert!(validity.get(&validity1).unwrap().transaction.coinbase_tip_payable());
+    }
+
+    /// A sidecar member whose coinbase tip its sender cannot pay stops the
+    /// standard run bridged behind a validity run, as it stops its lane in the
+    /// sidecar's own snapshot.
+    #[tokio::test]
+    async fn an_unpayable_sidecar_tip_stops_the_bridged_run() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        // Admitted before the validity transaction, they queue behind a gap in the sidecar.
+        let member1 =
+            add(&pool, self_paid_eoa_base_tx(&signer, TIPPING_NONCE_KEY, 1, 0, 1_000)).await;
+        add(&pool, tipping_channel_base_tx(&signer, None, 2, U256::MAX)).await;
+        add(&pool, self_paid_eoa_base_tx(&signer, TIPPING_NONCE_KEY, 3, 0, 1_000)).await;
+        let validity0 =
+            add(&pool, validity_base_tx(&signer, TIPPING_NONCE_KEY, 0, TIPPING_MAX_FEE_PER_GAS))
+                .await;
+
+        assert_eq!(builder_best_hashes(&pool), vec![validity0, member1]);
+    }
+
     #[tokio::test]
     async fn channel_validity_successor_waits_for_the_sidecar_head() {
         let (pool, client) = build_integration_pool();
@@ -12584,6 +12741,37 @@ mod tests {
             assert!(commit_all(&mut best).is_empty());
             best.wake_by_state(&slot_written(SLOT));
             assert_eq!(commit_all(&mut best), vec![root, tail, bridged]);
+        }
+
+        /// A woken lane stops at the first transaction whose coinbase tip its
+        /// sender cannot pay, whether it is the woken root, a member of its
+        /// validity run or a standard transaction bridged behind it.
+        #[rstest]
+        #[case::root(0)]
+        #[case::validity_run(1)]
+        #[case::bridged_standard(2)]
+        #[tokio::test]
+        async fn a_woken_lane_stops_at_an_unpayable_sidecar_tip(#[case] unpayable: u64) {
+            let (pool, client) = build_integration_pool();
+            let signer = funded_signer(&client);
+            let balance = U256::from(10) * tipping_fees();
+            let tip =
+                |nonce| if nonce == unpayable { balance + U256::from(1) } else { U256::from(1) };
+            let tx = |nonce| tipping_channel_base_tx(&signer, None, nonce, tip(nonce));
+            let root = add(&pool, gated(tx(0), slot_is_one())).await;
+            let tail = add(&pool, tx(1).with_validity_predicates(expiry_predicates())).await;
+            let bridged = add(&pool, tx(2)).await;
+            seal(&pool, 1, &[(root, slot_is_one())]);
+            let build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            assert!(commit_all(&mut best).is_empty());
+
+            // The balance drops below the tip only once the root is dormant, as
+            // after a block, so admission still took every member.
+            set_balance(&pool, signer.address(), balance);
+            best.wake_by_state(&slot_written(SLOT));
+            let lane = [root, tail, bridged];
+            assert_eq!(commit_all(&mut best), lane[..unpayable as usize].to_vec());
         }
 
         /// Admissions validated before a block can leave a validity transaction pending below
@@ -13377,6 +13565,96 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(pool_full_reason(&err), ValidityPoolFullReason::InsufficientCapacity));
+    }
+
+    /// Whatever tip the transaction declares, and whichever store holds the
+    /// unpayable tip in front of it, that tip is the cause.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn validity_admission_diagnoses_an_unpayable_sidecar_tip_in_front(
+        #[values(None, Some(U256::from(1)))] tip: Option<U256>,
+        #[values(false, true)] front_in_validity: bool,
+    ) {
+        let (pool, client) = build_integration_pool();
+        let max_txs = if front_in_validity { 2 } else { 1 };
+        let limits = ValidityPoolLimits::inherit().with_max_txs(max_txs);
+        let pool = pool.with_validity_pool_limits(limits);
+        let rival = funded_signer(&client);
+        add(&pool, validity_1559(&rival, 0, 5_000)).await;
+        let signer = funded_signer(&client);
+        let front = tipping_channel_base_tx(&signer, None, 0, U256::MAX);
+        let front = if front_in_validity {
+            front.with_validity_predicates(expiry_predicates())
+        } else {
+            front
+        };
+        let front = add(&pool, front).await;
+        assert_eq!(in_validity_pool(&pool, front), front_in_validity);
+
+        // Whatever the base fee, no fee admits a transaction behind that tip.
+        for base_fee in [0, 500] {
+            let block = SealedBlock::seal_slow(BaseBlock {
+                header: alloy_consensus::Header {
+                    number: 1,
+                    gas_limit: pool.block_info().block_gas_limit,
+                    timestamp: INTEGRATION_POOL_NOW_SECS + 2,
+                    ..Default::default()
+                },
+                body: Default::default(),
+            });
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &block,
+                pending_block_base_fee: base_fee,
+                pending_block_blob_fee: None,
+                changed_accounts: Vec::new(),
+                mined_transactions: Vec::new(),
+                update_kind: PoolUpdateKind::Commit,
+            });
+            let transaction = tip.map_or_else(
+                || validity_base_tx(&signer, TIPPING_NONCE_KEY, 1, TIPPING_MAX_FEE_PER_GAS),
+                |tip| {
+                    tipping_channel_base_tx(&signer, None, 1, tip)
+                        .with_validity_predicates(expiry_predicates())
+                },
+            );
+            let err = pool
+                .add_transaction(TransactionOrigin::Private, transaction.with_pool_full_diagnosis())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                pool_full_reason(&err),
+                ValidityPoolFullReason::AncestorCoinbaseTipUnpayable,
+                "at base fee {base_fee}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validity_admission_diagnoses_its_own_unpayable_coinbase_tip() {
+        let (pool, client) = build_integration_pool();
+        let pool = pool.with_validity_pool_limits(ValidityPoolLimits::inherit().with_max_txs(1));
+        add(&pool, validity_1559(&funded_signer(&client), 0, 5_000)).await;
+
+        // The transaction already outbids the resident on its priority fee, but
+        // no fee admits a coinbase tip its sender's balance cannot pay.
+        let err = pool
+            .add_transaction(
+                TransactionOrigin::Private,
+                tipping_base_tx_with_fees(
+                    &funded_signer(&client),
+                    None,
+                    U256::ZERO,
+                    0,
+                    0,
+                    U256::MAX,
+                    (9_000, 10_000),
+                )
+                .with_validity_predicates(expiry_predicates())
+                .with_pool_full_diagnosis(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(pool_full_reason(&err), ValidityPoolFullReason::CoinbaseTipUnpayable);
     }
 
     #[tokio::test]
@@ -14719,6 +14997,8 @@ mod tests {
                 ValidityPoolFullReason::NonceGap { .. }
                 | ValidityPoolFullReason::AncestorUnderpriced { .. }
                 | ValidityPoolFullReason::AncestorFeeCapBelowBaseFee { .. }
+                | ValidityPoolFullReason::AncestorCoinbaseTipUnpayable
+                | ValidityPoolFullReason::CoinbaseTipUnpayable
                 | ValidityPoolFullReason::SenderSlotLimitReached { .. }
                 | ValidityPoolFullReason::InsufficientCapacity => {
                     let outbidding =
