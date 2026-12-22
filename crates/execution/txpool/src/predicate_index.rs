@@ -402,7 +402,9 @@ impl<T> ParkedPredicateIndex<T> {
                 bucket.extend_all(&mut effects.affected_transactions);
                 effects.woken_buckets += 1;
             }
-        } else {
+        } else if self.storage_slots.contains_key(&address) {
+            // An account with no storage blocker has no bucket a slot could wake, so its
+            // changed slots are not visited.
             for (slot, old, new) in changed_slots {
                 self.wake_bucket(effects, ValidityPredicateKey::Storage(address, slot), old, new);
             }
@@ -736,11 +738,13 @@ pub mod test_utils {
 
 #[cfg(test)]
 mod tests {
+    use alloy_eips::BlockNumHash;
     use alloy_primitives::{Address, B256, U256, map::B256Set};
     use revm::{
         Database,
         database::{
-            AccountStatus, InMemoryDB, TransitionAccount, TransitionState, states::StorageSlot,
+            AccountStatus, BundleAccount, BundleState, InMemoryDB, TransitionAccount,
+            TransitionState, states::StorageSlot,
         },
         state::{Account, AccountInfo, EvmState, EvmStorageSlot},
     };
@@ -751,7 +755,9 @@ mod tests {
         ValidityPredicateEvaluation, ValidityPredicateKey,
         test_utils::{ReadError, RecordingDatabase},
     };
-    use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+    use crate::{
+        DormancyAdvance, PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
+    };
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {
         ValidityPredicate::Balance { address, op, value: U256::from(value) }
@@ -1660,5 +1666,204 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The effects of a block's net writes, `bundle`, as a seal computes them.
+    fn block_effects(index: &ParkedPredicateIndex<()>, bundle: &BundleState) -> StateChangeEffects {
+        index.affected_by_writes(
+            &DormancyAdvance::committed(B256::ZERO, BlockNumHash::default(), bundle).writes,
+        )
+    }
+
+    fn nonce(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {
+        ValidityPredicate::Nonce { address, op, value: U256::from(value) }
+    }
+
+    /// A block's net writes: `info` replacing `original_info`, and slot 7 moving from
+    /// `slot.0` to `slot.1`.
+    fn block_wrote(
+        address: Address,
+        original_info: Option<AccountInfo>,
+        info: Option<AccountInfo>,
+        slot: (u64, u64),
+        status: AccountStatus,
+    ) -> BundleState {
+        let mut bundle = BundleState::default();
+        bundle.state.insert(
+            address,
+            BundleAccount {
+                info,
+                original_info,
+                storage: [(
+                    U256::from(7),
+                    StorageSlot::new_changed(U256::from(slot.0), U256::from(slot.1)),
+                )]
+                .into_iter()
+                .collect(),
+                status,
+            },
+        );
+        bundle
+    }
+
+    #[rstest]
+    fn block_writes_wake_the_blockers_whose_key_changed(#[values(1, 32)] threshold: usize) {
+        let written = Address::with_last_byte(1);
+        let untouched = Address::with_last_byte(2);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        let equals_one = |address| storage(address, U256::MAX, ValidityOperator::Equal, 1);
+        index.park(B256::with_last_byte(0), (), equals_one(written));
+        index.park(B256::with_last_byte(1), (), balance(written, ValidityOperator::Equal, 5));
+        index.park(B256::with_last_byte(2), (), nonce(written, ValidityOperator::Equal, 3));
+        index.park(B256::with_last_byte(3), (), equals_one(untouched));
+        index.park(B256::with_last_byte(4), (), balance(untouched, ValidityOperator::Equal, 5));
+        let before = AccountInfo { nonce: 2, ..Default::default() };
+        let after = AccountInfo { nonce: 3, balance: U256::from(5), ..Default::default() };
+
+        let effects = block_effects(
+            &index,
+            &block_wrote(written, Some(before), Some(after), (0, 1), AccountStatus::Changed),
+        );
+
+        let woken: B256Set = effects.affected_transactions.into_iter().collect();
+        assert_eq!(woken, [0, 1, 2].into_iter().map(B256::with_last_byte).collect::<B256Set>());
+    }
+
+    /// How a state change reaches the index.
+    #[derive(Debug, Clone, Copy)]
+    enum Scan {
+        Commit,
+        PreSelection,
+        Block,
+    }
+
+    /// The transactions woken when `address`'s slot 7 moves from zero to one.
+    fn woken_by_slot_write(
+        index: &ParkedPredicateIndex<()>,
+        scan: Scan,
+        address: Address,
+    ) -> Vec<B256> {
+        let effects = match scan {
+            Scan::Commit => index.affected_by_state(&changed_storage(address, 0, 1)),
+            Scan::PreSelection => index.affected_by_transitions(&TransitionState::single(
+                address,
+                TransitionAccount {
+                    storage: [(U256::from(7), StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            )),
+            Scan::Block => block_effects(
+                index,
+                &block_wrote(
+                    address,
+                    Some(AccountInfo::default()),
+                    Some(AccountInfo::default()),
+                    (0, 1),
+                    AccountStatus::Changed,
+                ),
+            ),
+        };
+        effects.affected_transactions
+    }
+
+    /// A storage write wakes the blockers on the slot it changed and nothing on an account that
+    /// has no storage blocker, and it follows an account's storage blockers as they leave and
+    /// join the index.
+    #[rstest]
+    #[case::commit(Scan::Commit)]
+    #[case::pre_selection(Scan::PreSelection)]
+    #[case::block(Scan::Block)]
+    fn storage_writes_wake_only_accounts_with_a_storage_blocker(
+        #[values(1, 32)] threshold: usize,
+        #[case] scan: Scan,
+    ) {
+        let watched = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+        let equals_one = |address| storage(address, U256::MAX, ValidityOperator::Equal, 1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        index.park(B256::with_last_byte(0), (), equals_one(watched));
+        index.park(B256::with_last_byte(1), (), balance(other, ValidityOperator::Equal, 5));
+        let on_another_slot = ValidityPredicate::Storage {
+            address: watched,
+            slot: U256::from(8),
+            mask: U256::MAX,
+            op: ValidityOperator::Equal,
+            value: U256::from(1),
+        };
+        index.park(B256::with_last_byte(2), (), on_another_slot);
+
+        assert!(index.remove(B256::with_last_byte(2)).is_some());
+        assert_eq!(woken_by_slot_write(&index, scan, watched), vec![B256::with_last_byte(0)]);
+        assert!(woken_by_slot_write(&index, scan, other).is_empty());
+
+        assert!(index.remove(B256::with_last_byte(0)).is_some());
+        assert!(woken_by_slot_write(&index, scan, watched).is_empty());
+
+        index.park(B256::with_last_byte(3), (), equals_one(other));
+        assert_eq!(woken_by_slot_write(&index, scan, other), vec![B256::with_last_byte(3)]);
+    }
+
+    /// A key the block touched but left at its starting value satisfies nothing that failed on
+    /// the parent state, so its blockers stay parked.
+    #[rstest]
+    fn block_writes_that_restore_a_value_wake_nothing(#[values(1, 32)] threshold: usize) {
+        let address = Address::with_last_byte(1);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        index.park(
+            B256::with_last_byte(0),
+            (),
+            storage(address, U256::MAX, ValidityOperator::Equal, 1),
+        );
+        index.park(B256::with_last_byte(1), (), balance(address, ValidityOperator::Equal, 5));
+        index.park(B256::with_last_byte(2), (), nonce(address, ValidityOperator::Equal, 3));
+        let unchanged = AccountInfo { nonce: 2, balance: U256::from(4), ..Default::default() };
+
+        let effects = block_effects(
+            &index,
+            &block_wrote(
+                address,
+                Some(unchanged.clone()),
+                Some(unchanged),
+                (0, 0),
+                AccountStatus::Changed,
+            ),
+        );
+
+        assert!(effects.affected_transactions.is_empty());
+    }
+
+    /// A block that destroyed an account cleared storage its bundle does not list, so every
+    /// storage blocker on that account is woken.
+    #[rstest]
+    #[case::destroyed(AccountStatus::Destroyed)]
+    #[case::destroyed_changed(AccountStatus::DestroyedChanged)]
+    #[case::destroyed_again(AccountStatus::DestroyedAgain)]
+    fn a_block_that_destroyed_an_account_wakes_its_storage_blockers(
+        #[values(1, 32)] threshold: usize,
+        #[case] status: AccountStatus,
+    ) {
+        let destroyed = Address::with_last_byte(1);
+        let other = Address::with_last_byte(2);
+        let mut index = ParkedPredicateIndex::new(threshold);
+        for (byte, (address, slot)) in (0..).zip([(destroyed, 7), (destroyed, 8), (other, 8)]) {
+            let predicate = ValidityPredicate::Storage {
+                address,
+                slot: U256::from(slot),
+                mask: U256::MAX,
+                op: ValidityOperator::GreaterThan,
+                value: U256::from(10),
+            };
+            index.park(B256::with_last_byte(byte), (), predicate);
+        }
+
+        let effects = block_effects(
+            &index,
+            &block_wrote(destroyed, Some(nonce_only()), None, (0, 0), status),
+        );
+
+        let woken: B256Set = effects.affected_transactions.into_iter().collect();
+        assert_eq!(woken, [0, 1].into_iter().map(B256::with_last_byte).collect::<B256Set>());
     }
 }

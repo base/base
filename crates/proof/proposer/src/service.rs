@@ -6,7 +6,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
 
 use alloy_primitives::Address;
@@ -18,7 +17,7 @@ use base_proof_contracts::{
     AggregateVerifierClient, AggregateVerifierContractClient, AnchorStateRegistryClient,
     AnchorStateRegistryContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
-use base_proof_rpc::{L1Client, L2Client, RollupClient, RpcClientConfig};
+use base_proof_rpc::{HttpProvider, L1Client, L2Client, RollupClient, RpcClientConfig};
 use base_prover_service_client::{
     ProofRequesterClient, ProofRequesterProvider, ProverServiceClientConfig,
 };
@@ -27,12 +26,12 @@ use eyre::{Result, WrapErr};
 use jsonrpsee::server::ServerHandle;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
-    Metrics,
+    BoundAdminServer, Metrics,
     config::ProposerConfig,
-    driver::{DriverConfig, PipelineHandle, ProposerDriverControl},
+    driver::{DriverConfig, DriverControlError, PipelineHandle, ProposerDriverControl},
     output_proposer::{OutputProposer, ProposalSubmitter},
     pipeline::ProvingPipeline,
     proof_collector::ProofCollector,
@@ -41,11 +40,6 @@ use crate::{
     proof_submitter::ProofSubmitter,
     proposal_intervals::IntervalResolver,
 };
-
-const SUBMIT_TIMEOUT_SLACK: Duration = Duration::from_mins(2);
-const DEFAULT_TX_SEND_TIMEOUT: Duration = Duration::from_mins(10);
-const DEFAULT_SUBMIT_TIMEOUT: Duration =
-    Duration::from_secs(DEFAULT_TX_SEND_TIMEOUT.as_secs() + SUBMIT_TIMEOUT_SLACK.as_secs());
 
 /// Top-level proposer service.
 #[derive(Debug)]
@@ -87,6 +81,7 @@ impl ProposerService {
             rpc_timeout = ?config.rpc_timeout,
             health_addr = %config.health_addr,
             admin_addr = ?config.admin_addr,
+            max_in_flight_proofs = config.max_in_flight_proofs.get(),
             "Resolved configuration"
         );
 
@@ -94,10 +89,10 @@ impl ProposerService {
         let health_server = HealthServer::bind(config.health_addr).await?;
         let health_handle = tokio::spawn(health_server.serve(Arc::clone(&ready), cancel.clone()));
 
-        let (driver_handle, admin_server, balance_monitor_handle) =
-            match cancel.run_until_cancelled(Self::start_components(config, cancel)).await {
-                Some(Ok(started)) => started,
-                None => {
+        let (driver_handle, tx_manager, bound_admin, balance_monitor) =
+            match cancel.run_until_cancelled(Self::init_components(config, cancel)).await {
+                Some(Ok(initialized)) if !cancel.is_cancelled() => initialized,
+                None | Some(Ok(_)) => {
                     info!("Shutdown signal received during startup, aborting initialization");
                     Self::log_health_shutdown_result(health_handle.await);
                     info!("Service stopped");
@@ -110,7 +105,40 @@ impl ProposerService {
                 }
             };
 
-        if !cancel.is_cancelled() {
+        if let Err(e) = driver_handle.start_proposer().await {
+            if cancel.is_cancelled() {
+                info!("Shutdown signal received during startup, aborting initialization");
+                Self::log_health_shutdown_result(health_handle.await);
+                info!("Service stopped");
+                return Ok(());
+            }
+            cancel.cancel();
+            Self::log_health_shutdown_result(health_handle.await);
+            return Err(eyre::eyre!("failed to start proposer: {e}"));
+        }
+
+        let (admin_server, balance_monitor_handle) = if cancel.is_cancelled() {
+            (None, None)
+        } else {
+            let admin_server = bound_admin.map(|server| {
+                info!("Admin RPC enabled");
+                server.start()
+            });
+            let balance_monitor_handle = balance_monitor.map(|(sender_addr, provider)| {
+                let (layer, mut rx) = BalanceMonitorLayer::new(
+                    sender_addr,
+                    cancel.clone(),
+                    BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
+                );
+                // `layer()` spawns the polling task and returns the provider unchanged.
+                let _ = layer.layer(provider);
+                info!(addr = %sender_addr, "Balance monitor started");
+                tokio::spawn(async move {
+                    while rx.changed().await.is_ok() {
+                        Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
+                    }
+                })
+            });
             ready.store(true, Ordering::SeqCst);
             Metrics::record_startup();
             info!(
@@ -118,12 +146,18 @@ impl ProposerService {
                 game_type,
                 "Service is ready"
             );
-        }
+            (admin_server, balance_monitor_handle)
+        };
 
         Self::run_until_shutdown(
             cancel,
             &ready,
             driver_handle.as_ref(),
+            move || {
+                if let Some(tx_manager) = tx_manager {
+                    tx_manager.close();
+                }
+            },
             admin_server,
             health_handle,
             balance_monitor_handle,
@@ -131,11 +165,19 @@ impl ProposerService {
         .await
     }
 
-    async fn start_components(
+    async fn init_components(
         config: ProposerConfig,
         cancel: &CancellationToken,
-    ) -> Result<(Arc<dyn ProposerDriverControl>, Option<ServerHandle>, Option<JoinHandle<()>>)>
-    {
+    ) -> Result<(
+        Arc<dyn ProposerDriverControl>,
+        Option<SimpleTxManager<HttpProvider>>,
+        Option<BoundAdminServer>,
+        Option<(Address, HttpProvider)>,
+    )> {
+        if config.tx_manager.as_ref().is_some_and(|tx| tx.tx_send_timeout.is_zero()) {
+            eyre::bail!("tx-manager.tx-send-timeout must be greater than 0");
+        }
+
         let l1_config = RpcClientConfig::new(config.l1_eth_rpc.clone())
             .with_timeout(config.rpc_timeout)
             .with_retry_config(config.retry)
@@ -219,15 +261,9 @@ impl ProposerService {
             intermediate_block_interval = startup_intervals.intermediate_block_interval,
             "Validated proposal interval resolver"
         );
-        let submit_timeout =
-            config.tx_manager.as_ref().map_or(Some(DEFAULT_SUBMIT_TIMEOUT), |tx| {
-                (!tx.tx_send_timeout.is_zero())
-                    .then(|| tx.tx_send_timeout.saturating_add(SUBMIT_TIMEOUT_SLACK))
-            });
-
-        let (output_proposer, proposer_address, balance_monitor_provider) = if config.dry_run {
+        let (output_proposer, proposer_address, tx_manager, balance_monitor) = if config.dry_run {
             info!("Dry-run mode enabled - proofs will be sourced but NOT submitted onchain");
-            (Arc::new(crate::DryRunProposer) as Arc<dyn OutputProposer>, None, None)
+            (Arc::new(crate::DryRunProposer) as Arc<dyn OutputProposer>, None, None, None)
         } else {
             let signing = config
                 .signing
@@ -258,16 +294,16 @@ impl ProposerService {
             info!(addr = %sender_addr, "Transaction manager initialized");
 
             let submitter = ProposalSubmitter::new(
-                tx_manager,
-                Arc::clone(&factory_client),
+                tx_manager.clone(),
                 config.dispute_game_factory_addr,
                 config.game_type,
             );
-            let balance_monitor_provider = config.metrics.enabled.then_some(l1_tx_provider);
+            let balance_monitor = config.metrics.enabled.then_some((sender_addr, l1_tx_provider));
             (
                 Arc::new(submitter) as Arc<dyn OutputProposer>,
                 Some(sender_addr),
-                balance_monitor_provider,
+                Some(tx_manager),
+                balance_monitor,
             )
         };
         info!("Output proposer initialized");
@@ -275,7 +311,7 @@ impl ProposerService {
         let driver_config = DriverConfig {
             poll_interval: config.poll_interval,
             recovery_scan_concurrency: config.recovery_scan_concurrency,
-            submit_timeout,
+            max_in_flight_proofs: config.max_in_flight_proofs,
             game_type: config.game_type,
             proposer_address: proposer_address.unwrap_or_default(),
             anchor_state_registry_address: config.anchor_state_registry_addr,
@@ -286,7 +322,7 @@ impl ProposerService {
             Arc::<L2Client>::clone(&l2_client),
             Arc::<RollupClient>::clone(&rollup_client),
             Arc::clone(&intervals),
-            driver_config.proposer_address,
+            &driver_config,
         );
         let proof_submitter = ProofSubmitter::new(
             output_proposer,
@@ -312,7 +348,6 @@ impl ProposerService {
             Arc::clone(&rollup_client),
             proof_submitter,
             Arc::clone(&intervals),
-            driver_config.submit_timeout,
             driver_config.proposer_address,
         );
         let pipeline =
@@ -321,40 +356,21 @@ impl ProposerService {
         let driver_handle: Arc<dyn ProposerDriverControl> =
             Arc::new(PipelineHandle::new(pipeline, cancel.clone()));
 
-        let admin_server = if let Some(admin_addr) = config.admin_addr {
-            info!("Admin RPC enabled");
-            let driver = Arc::clone(&driver_handle);
-            Some(crate::admin::ProposerAdminApiServerImpl::spawn(admin_addr, driver).await?)
+        // Bind the admin socket before starting the pipeline so port conflicts fail fast
+        // without launching a proving session; serving starts only after `start_proposer`.
+        let bound_admin = if let Some(admin_addr) = config.admin_addr {
+            Some(
+                crate::admin::ProposerAdminApiServerImpl::bind(
+                    admin_addr,
+                    Arc::clone(&driver_handle),
+                )
+                .await?,
+            )
         } else {
             None
         };
 
-        if let Err(e) = driver_handle.start_proposer().await {
-            if let Some(admin_server) = admin_server {
-                let _ = admin_server.stop();
-                admin_server.stopped().await;
-            }
-            return Err(eyre::eyre!("failed to start proposer: {e}"));
-        }
-
-        let balance_monitor_handle =
-            proposer_address.zip(balance_monitor_provider).map(|(sender_addr, provider)| {
-                let (layer, mut rx) = BalanceMonitorLayer::new(
-                    sender_addr,
-                    cancel.clone(),
-                    BalanceMonitorLayer::DEFAULT_POLL_INTERVAL,
-                );
-                // `layer()` spawns the polling task and returns the provider unchanged.
-                let _ = layer.layer(provider);
-                info!(addr = %sender_addr, "Balance monitor started");
-                tokio::spawn(async move {
-                    while rx.changed().await.is_ok() {
-                        Metrics::account_balance_wei().set(f64::from(*rx.borrow_and_update()));
-                    }
-                })
-            });
-
-        Ok((driver_handle, admin_server, balance_monitor_handle))
+        Ok((driver_handle, tx_manager, bound_admin, balance_monitor))
     }
 
     fn log_health_shutdown_result(result: std::result::Result<Result<()>, JoinError>) {
@@ -365,27 +381,29 @@ impl ProposerService {
         }
     }
 
-    async fn run_until_shutdown<F>(
+    async fn run_until_shutdown<F, C>(
         cancel: &CancellationToken,
         ready: &AtomicBool,
         driver_handle: &dyn ProposerDriverControl,
+        close_tx_manager: C,
         admin_server: Option<ServerHandle>,
         health_handle: F,
         balance_monitor_handle: Option<JoinHandle<()>>,
     ) -> Result<()>
     where
         F: Future<Output = std::result::Result<Result<()>, JoinError>>,
+        C: FnOnce(),
     {
         tokio::pin!(health_handle);
         let (health_exited, health_exit) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                info!("Shutdown signal received, stopping service...");
+                info!("Shutdown requested, stopping service...");
                 (false, None)
             }
             result = &mut health_handle => {
                 if cancel.is_cancelled() {
-                    info!("Shutdown signal received, stopping service...");
+                    info!("Shutdown requested, stopping service...");
                     Self::log_health_shutdown_result(result);
                     (true, None)
                 } else {
@@ -402,14 +420,32 @@ impl ProposerService {
         };
 
         ready.store(false, Ordering::SeqCst);
+        Metrics::up().set(0.0);
+        // Stop accepting new admin RPCs before closing the tx manager and draining the pipeline.
+        if let Some(admin_server) = admin_server.as_ref() {
+            let _ = admin_server.stop();
+        }
+        // Unblock any in-flight `tx_manager.send()` / receipt poll before joining the pipeline.
+        close_tx_manager();
 
         // Unconditional: a run that exited on the shutdown signal still needs joining.
-        if let Err(e) = driver_handle.stop_proposer().await {
-            info!(reason = %e, "Proposer driver was already stopped");
-        }
+        let pipeline_panic = match driver_handle.stop_proposer().await {
+            Ok(()) => None,
+            Err(DriverControlError::NotRunning) => {
+                info!("Proposer driver was already stopped");
+                None
+            }
+            Err(DriverControlError::Panicked(panic)) => {
+                error!(panic = %panic, "Proving pipeline panicked during run");
+                Some(panic)
+            }
+            Err(err) => {
+                warn!(error = %err, "Unexpected error stopping proposer driver");
+                None
+            }
+        };
 
         if let Some(admin_server) = admin_server {
-            let _ = admin_server.stop();
             admin_server.stopped().await;
         }
 
@@ -428,6 +464,9 @@ impl ProposerService {
         if let Some(err) = health_exit {
             return Err(err);
         }
+        if let Some(panic) = pipeline_panic {
+            return Err(DriverControlError::Panicked(panic).into());
+        }
         Ok(())
     }
 }
@@ -435,6 +474,7 @@ impl ProposerService {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         future::poll_fn,
         net::{Ipv4Addr, SocketAddr},
         sync::{
@@ -442,15 +482,42 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         task::Poll,
+        time::Duration,
     };
 
+    use alloy_primitives::B256;
+    use alloy_provider::RootProvider;
+    use alloy_rpc_types_eth::{Block, Transaction};
+    use alloy_signer_local::PrivateKeySigner;
+    use async_trait::async_trait;
     use base_health::HealthServer;
+    use base_proof_primitives::ProofRequest;
+    use base_prover_service_client::ProofRequesterProvider;
+    use base_tx_manager::{NoopTxMetrics, SignerConfig, TxManagerConfig};
     use clap::Parser;
-    use tokio::{net::TcpListener, sync::Notify};
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::Notify,
+    };
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::{cli::Cli, driver::MockProposerDriverControl};
+    use crate::{
+        cli::Cli,
+        driver::MockProposerDriverControl,
+        proof_adapter::ProposerProofAdapter,
+        test_utils::{
+            MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockL1, MockL2,
+            MockProofRequester, MockRollupClient, PanicOnDemandRollup, test_anchor_root,
+            test_fixed_interval_resolver, test_proof_request, test_sync_status,
+        },
+    };
 
     fn expect_stop_driver() -> MockProposerDriverControl {
         let mut driver = MockProposerDriverControl::new();
@@ -484,6 +551,7 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            || {},
             None,
             health_handle,
             Some(balance_monitor_handle),
@@ -508,6 +576,7 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            || {},
             None,
             health_handle,
             None,
@@ -540,6 +609,7 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            || {},
             None,
             health_future,
             None,
@@ -571,6 +641,7 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            || {},
             None,
             health_handle,
             Some(balance_monitor_handle),
@@ -595,6 +666,7 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            || {},
             None,
             health_handle,
             None,
@@ -613,6 +685,7 @@ mod tests {
             &cancel,
             &ready,
             &driver,
+            || {},
             None,
             health_handle,
             None,
@@ -687,5 +760,539 @@ mod tests {
 
         listener_handle.abort();
         let _ = listener_handle.await;
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_closes_tx_manager_before_stopping_driver() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_for_driver = Arc::clone(&closed);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(move || {
+            assert!(
+                closed_for_driver.load(Ordering::SeqCst),
+                "tx manager must close before stopping driver"
+            );
+            Ok(())
+        });
+
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let closed_for_cb = Arc::clone(&closed);
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            &driver,
+            move || closed_for_cb.store(true, Ordering::SeqCst),
+            None,
+            health_handle,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(!ready.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_succeeds_when_driver_already_stopped() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let mut driver = MockProposerDriverControl::new();
+        driver.expect_stop_proposer().times(1).returning(|| Err(DriverControlError::NotRunning));
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            &driver,
+            || {},
+            None,
+            health_handle,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "shutdown when already stopped should return Ok: {result:?}");
+        assert!(!ready.load(Ordering::SeqCst));
+    }
+
+    /// Hand-rolled fake because `mockall::automock` cannot pause inside an
+    /// `#[async_trait]` method while the test observes `admin_server.stopped()` concurrently.
+    #[derive(Debug, Default)]
+    struct BlockingStopDriver {
+        entered: Notify,
+        released: CancellationToken,
+    }
+
+    #[async_trait]
+    impl ProposerDriverControl for BlockingStopDriver {
+        async fn start_proposer(&self) -> Result<(), DriverControlError> {
+            Ok(())
+        }
+
+        async fn stop_proposer(&self) -> Result<(), DriverControlError> {
+            self.entered.notify_one();
+            self.released.cancelled().await;
+            Ok(())
+        }
+
+        fn is_running(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_stops_admin_server_before_stopping_driver() {
+        let cancel = CancellationToken::new();
+        let ready = Arc::new(AtomicBool::new(true));
+        let admin_driver = Arc::new(MockProposerDriverControl::new());
+        let admin_server = crate::admin::ProposerAdminApiServerImpl::spawn(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            admin_driver,
+        )
+        .await
+        .expect("spawn admin RPC server");
+        let admin_observer = admin_server.clone();
+
+        let driver = Arc::new(BlockingStopDriver::default());
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let shutdown_task = tokio::spawn({
+            let cancel = cancel.clone();
+            let ready = Arc::clone(&ready);
+            let driver = Arc::clone(&driver);
+            async move {
+                ProposerService::run_until_shutdown(
+                    &cancel,
+                    &ready,
+                    driver.as_ref(),
+                    || {},
+                    Some(admin_server),
+                    health_handle,
+                    None,
+                )
+                .await
+            }
+        });
+
+        driver.entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), admin_observer.stopped())
+            .await
+            .expect("admin server must stop accepting requests while driver is draining");
+
+        driver.released.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+            .await
+            .expect("shutdown should finish once driver stops")
+            .expect("shutdown task should not panic");
+        assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_unblocks_in_flight_admin_stop_proposer() {
+        let cancel = CancellationToken::new();
+        let ready = Arc::new(AtomicBool::new(true));
+        let driver = Arc::new(BlockingStopDriver::default());
+        let bound_admin = crate::admin::ProposerAdminApiServerImpl::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Arc::clone(&driver) as Arc<dyn ProposerDriverControl>,
+        )
+        .await
+        .expect("bind admin RPC server");
+        let admin_addr = bound_admin.local_addr();
+        let admin_server = bound_admin.start();
+
+        let entered = driver.entered.notified();
+        let rpc_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(admin_addr).await.expect("connect to admin server");
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"admin_stopProposer","params":[]}"#;
+            let req = format!(
+                "POST / HTTP/1.1\r\nHost: {admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            stream.write_all(req.as_bytes()).await.expect("write admin RPC request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.expect("read admin RPC response");
+            response
+        });
+
+        // Wait until the admin RPC is actively blocked inside `stop_proposer`.
+        entered.await;
+
+        let health_handle = tokio::spawn(async { Ok(()) });
+        cancel.cancel();
+
+        let driver_for_close = Arc::clone(&driver);
+        let shutdown_result = tokio::time::timeout(
+            Duration::from_secs(2),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                driver.as_ref(),
+                move || driver_for_close.released.cancel(),
+                Some(admin_server),
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("shutdown must not deadlock with an in-flight admin_stopProposer RPC");
+        assert!(shutdown_result.is_ok(), "clean shutdown should return Ok: {shutdown_result:?}");
+
+        let response = tokio::time::timeout(Duration::from_secs(2), rpc_task)
+            .await
+            .expect("in-flight admin RPC should complete once tx manager closes")
+            .expect("admin RPC task should not panic");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "unexpected response: {response}");
+        assert!(response.contains(r#""result":null"#), "unexpected response body: {response}");
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn run_until_shutdown_resets_up_gauge_to_zero() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                Metrics::record_startup();
+                let cancel = CancellationToken::new();
+                let ready = AtomicBool::new(true);
+                let driver = expect_stop_driver();
+                let health_handle = tokio::spawn(async { Ok(()) });
+                cancel.cancel();
+
+                ProposerService::run_until_shutdown(
+                    &cancel,
+                    &ready,
+                    &driver,
+                    || {},
+                    None,
+                    health_handle,
+                    None,
+                )
+                .await
+                .expect("clean shutdown should return Ok");
+            });
+        });
+
+        let up_value = snapshotter.snapshot().into_vec().into_iter().find_map(|(ck, _, _, v)| {
+            (ck.kind() == MetricKind::Gauge && ck.key().name() == "base_proposer.up")
+                .then(|| match v {
+                    DebugValue::Gauge(g) => Some(g.into_inner()),
+                    _ => None,
+                })
+                .flatten()
+        });
+        assert_eq!(up_value, Some(0.0));
+    }
+
+    #[tokio::test]
+    async fn init_components_rejects_zero_tx_send_timeout() {
+        let mut config = dry_run_test_config("http://127.0.0.1:8545");
+        config.tx_manager = Some(TxManagerConfig::default());
+        let err = ProposerService::init_components(config, &CancellationToken::new())
+            .await
+            .err()
+            .expect("zero tx_send_timeout should fail fast before RPC initialization");
+        assert!(err.to_string().contains("tx-send-timeout"), "unexpected error: {err}");
+    }
+
+    async fn spawn_stalled_l1_tx_rpc() -> (SocketAddr, Arc<Notify>) {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind stalled L1 RPC listener");
+        let addr = listener.local_addr().expect("read stalled L1 RPC addr");
+        let tx_published = Arc::new(Notify::new());
+        let tx_published_server = Arc::clone(&tx_published);
+        tokio::spawn(async move {
+            let mut block = Block::<Transaction>::default();
+            block.header.base_fee_per_gas = Some(1_000_000_000);
+            let block_json = serde_json::to_value(&block).expect("serialize mock block");
+            let tx_hash = format!("{:#x}", B256::repeat_byte(0x11));
+            let handle_one = |req: &serde_json::Value| -> serde_json::Value {
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+                let result = match method {
+                    "eth_chainId" | "eth_blockNumber" => serde_json::json!("0x1"),
+                    "eth_maxPriorityFeePerGas" => serde_json::json!("0x3b9aca00"),
+                    "eth_getBlockByNumber" => block_json.clone(),
+                    "eth_estimateGas" => serde_json::json!("0x5208"),
+                    "eth_getTransactionCount" => serde_json::json!("0x0"),
+                    "eth_sendRawTransaction" => {
+                        tx_published_server.notify_one();
+                        serde_json::json!(tx_hash)
+                    }
+                    "eth_getTransactionReceipt" => serde_json::Value::Null,
+                    other => panic!("unexpected L1 JSON-RPC method: {other}"),
+                };
+                serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })
+            };
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                let header_end = loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break Some(pos + 4);
+                            }
+                        }
+                    }
+                };
+                let Some(header_end) = header_end else { continue };
+                let headers = String::from_utf8_lossy(&buf[..header_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let Ok(req) = serde_json::from_slice::<serde_json::Value>(
+                    &buf[header_end..buf.len().min(header_end + content_len)],
+                ) else {
+                    continue;
+                };
+                let resp = match &req {
+                    serde_json::Value::Array(items) => {
+                        serde_json::Value::Array(items.iter().map(handle_one).collect())
+                    }
+                    _ => handle_one(&req),
+                };
+                let body = resp.to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = stream.write_all(http.as_bytes()).await;
+            }
+        });
+        (addr, tx_published)
+    }
+
+    async fn spawn_real_tx_manager_pipeline<R: base_proof_rpc::RollupProvider + 'static>(
+        rollup: Arc<R>,
+    ) -> (SimpleTxManager<HttpProvider>, PipelineHandle<R>, CancellationToken) {
+        let (rpc_addr, tx_published) = spawn_stalled_l1_tx_rpc().await;
+        let provider = RootProvider::new_http(
+            format!("http://{rpc_addr}").parse().expect("valid loopback URL"),
+        );
+        let tx_config = TxManagerConfig {
+            tx_send_timeout: Duration::from_secs(600),
+            resubmission_timeout: Duration::from_secs(60),
+            receipt_query_interval: Duration::from_secs(60),
+            ..TxManagerConfig::default()
+        };
+        let tx_manager = SimpleTxManager::new(
+            provider,
+            SignerConfig::local(PrivateKeySigner::random()),
+            tx_config,
+            1,
+            Arc::new(NoopTxMetrics),
+        )
+        .await
+        .expect("construct real SimpleTxManager");
+
+        let target_block = 100;
+        let proof_requester = Arc::new(MockProofRequester::default());
+        let proof_request = ProofRequest {
+            claimed_l2_output_root: B256::repeat_byte(target_block as u8),
+            claimed_l2_block_number: target_block,
+            l1_head_number: 1000,
+            ..test_proof_request()
+        };
+        proof_requester
+            .prove_block_range(ProposerProofAdapter::tee_prove_block_range_request(proof_request))
+            .await
+            .expect("dispatch test proof session");
+
+        let l1 = Arc::new(MockL1::new(1000));
+        let l2 = Arc::new(MockL2);
+        let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let factory: Arc<dyn DisputeGameFactoryClient> =
+            Arc::new(MockDisputeGameFactory::default());
+        let verifier: Arc<dyn AggregateVerifierClient> =
+            Arc::new(MockAggregateVerifier::default().client());
+        let config =
+            DriverConfig { poll_interval: Duration::from_millis(20), ..Default::default() };
+        let intervals = test_fixed_interval_resolver(target_block, target_block);
+        let output_proposer: Arc<dyn OutputProposer> = Arc::new(ProposalSubmitter::new(
+            tx_manager.clone(),
+            Address::repeat_byte(0xAA),
+            config.game_type,
+        ));
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::<MockL1>::clone(&l1),
+            l2,
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_submitter = ProofSubmitter::new(
+            output_proposer,
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
+            Arc::clone(&factory),
+            verifier,
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::clone(&rollup) as Arc<dyn base_proof_rpc::RollupProvider>,
+            anchor_registry,
+            factory,
+            Arc::clone(&intervals),
+        ));
+        let proof_collector = ProofCollector::new(
+            proof_requester,
+            rollup,
+            proof_submitter,
+            intervals,
+            config.proposer_address,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+        let cancel = CancellationToken::new();
+        let driver = PipelineHandle::new(pipeline, cancel.clone());
+        let published = tx_published.notified();
+        driver.start_proposer().await.expect("start pipeline");
+        tokio::time::timeout(Duration::from_secs(5), published)
+            .await
+            .expect("SimpleTxManager should publish the proposal transaction");
+        (tx_manager, driver, cancel)
+    }
+
+    async fn run_real_tx_manager_shutdown_scenario() {
+        let rollup = Arc::new(MockRollupClient {
+            sync_status: test_sync_status(200, B256::ZERO),
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let (tx_manager, driver, cancel) = spawn_real_tx_manager_pipeline(rollup).await;
+
+        let ready = AtomicBool::new(true);
+        let health_handle = tokio::spawn(async { Ok(()) });
+        let tx_manager_for_close = tx_manager.clone();
+        cancel.cancel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                &driver,
+                move || tx_manager_for_close.close(),
+                None,
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("closing real SimpleTxManager must unblock shutdown before tx_send_timeout");
+        assert!(result.is_ok(), "clean shutdown should return Ok: {result:?}");
+        assert!(tx_manager.is_closed(), "tx_manager should be closed by shutdown");
+        assert!(!driver.is_running(), "pipeline should be stopped after shutdown");
+    }
+
+    #[cfg(not(feature = "metrics"))]
+    #[tokio::test]
+    async fn run_until_shutdown_closes_real_tx_manager_and_drains_pipeline() {
+        run_real_tx_manager_shutdown_scenario().await;
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn run_until_shutdown_closes_real_tx_manager_and_drains_pipeline_without_errors() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        ::metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(run_real_tx_manager_shutdown_scenario());
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        let errors_incremented = snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Counter
+                && ck.key().name() == "base_proposer.errors_total"
+                && matches!(value, DebugValue::Counter(count) if *count > 0)
+        });
+        assert!(
+            !errors_incremented,
+            "clean shutdown via SimpleTxManager::close() must not increment errors_total",
+        );
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_closes_real_tx_manager_and_errors_on_pipeline_panic() {
+        let rollup = Arc::new(PanicOnDemandRollup::toggleable(
+            MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            "simulated recovery panic with in-flight tx",
+        ));
+        let (tx_manager, driver, cancel) =
+            spawn_real_tx_manager_pipeline(Arc::clone(&rollup)).await;
+
+        // Trigger a recovery panic while `SimpleTxManager` is awaiting the L1 receipt.
+        // Without any external cancel signal, the service must cancel shutdown, close the
+        // tx manager to unblock the in-flight tx cleanly, drain the pipeline, and return Err.
+        rollup.should_panic.store(true, Ordering::SeqCst);
+
+        let ready = AtomicBool::new(true);
+        let health_cancel = cancel.clone();
+        let health_handle = tokio::spawn(async move {
+            health_cancel.cancelled().await;
+            Ok(())
+        });
+        let tx_manager_for_close = tx_manager.clone();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            ProposerService::run_until_shutdown(
+                &cancel,
+                &ready,
+                &driver,
+                move || tx_manager_for_close.close(),
+                None,
+                health_handle,
+                None,
+            ),
+        )
+        .await
+        .expect("pipeline panic must close real SimpleTxManager and exit before tx_send_timeout")
+        .expect_err("pipeline panic must fail ProposerService");
+
+        assert!(err.to_string().contains("recovery loop panicked"), "got: {err}");
+        assert!(err.to_string().contains("simulated recovery panic"), "got: {err}");
+        assert!(cancel.is_cancelled());
+        assert!(!ready.load(Ordering::SeqCst));
+        assert!(tx_manager.is_closed(), "tx_manager should be closed by panic shutdown");
+        assert!(!driver.is_running(), "pipeline should be stopped after panic shutdown");
     }
 }

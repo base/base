@@ -174,8 +174,8 @@ impl ServiceArgs {
         self.validate_config()?;
 
         info!("initializing database connection");
-        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!(e))?;
-        let pool = db_config.init_pool().await.map_err(|e| eyre!(e))?;
+        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
+        let pool = db_config.init_pool().await.map_err(|e| eyre!("{e:#}"))?;
         let repo = ProofRequestRepo::new(pool);
         info!("database connection initialized");
 

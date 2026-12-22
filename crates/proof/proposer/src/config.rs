@@ -57,6 +57,8 @@ pub struct ProposerConfig {
     pub tx_manager: Option<base_tx_manager::TxManagerConfig>,
     /// Maximum number of concurrent RPC calls during the recovery scan.
     pub recovery_scan_concurrency: NonZeroUsize,
+    /// Maximum number of proof ranges dispatched ahead of the confirmed tip.
+    pub max_in_flight_proofs: NonZeroUsize,
 }
 
 impl ProposerConfig {
@@ -118,16 +120,14 @@ impl ProposerConfig {
         let (signing, tx_manager) = if proposer.dry_run {
             (None, None)
         } else {
-            (
-                Some(
-                    base_tx_manager::SignerConfig::try_from(proposer.signer)
-                        .wrap_err("invalid signing config")?,
-                ),
-                Some(
-                    base_tx_manager::TxManagerConfig::try_from(proposer.tx_manager)
-                        .wrap_err("invalid tx manager config")?,
-                ),
-            )
+            let signing = base_tx_manager::SignerConfig::try_from(proposer.signer)
+                .wrap_err("invalid signing config")?;
+            let tx_manager = base_tx_manager::TxManagerConfig::try_from(proposer.tx_manager)
+                .wrap_err("invalid tx manager config")?;
+            if tx_manager.tx_send_timeout.is_zero() {
+                eyre::bail!("tx-manager.tx-send-timeout must be greater than 0");
+            }
+            (Some(signing), Some(tx_manager))
         };
 
         Ok(Self {
@@ -156,6 +156,7 @@ impl ProposerConfig {
             signing,
             tx_manager,
             recovery_scan_concurrency: proposer.recovery_scan_concurrency,
+            max_in_flight_proofs: proposer.max_in_flight_proofs,
         })
     }
 }
@@ -203,6 +204,7 @@ mod tests {
         let mut cli = minimal_cli();
         cli.proposer.rpc_max_retries = 7;
         cli.proposer.recovery_scan_concurrency = 4.try_into().unwrap();
+        cli.proposer.max_in_flight_proofs = NonZeroUsize::new(3).unwrap();
         cli.admin.admin_enabled = true;
 
         let config = ProposerConfig::from_cli(cli).unwrap();
@@ -211,6 +213,7 @@ mod tests {
         assert_eq!(config.game_type, 1);
         assert_eq!(config.retry.max_attempts, Some(7));
         assert_eq!(config.recovery_scan_concurrency.get(), 4);
+        assert_eq!(config.max_in_flight_proofs.get(), 3);
         assert_eq!(config.admin_addr.unwrap().port(), 8545);
         assert!(matches!(config.signing, Some(base_tx_manager::SignerConfig::Local { .. })));
         assert!(config.tx_manager.is_some());
@@ -218,12 +221,16 @@ mod tests {
 
     #[test]
     fn test_invalid_values() {
-        let cases: [InvalidCase; 12] = [
+        let cases: [InvalidCase; 13] = [
             (
                 |cli| cli.proposer.poll_interval = Duration::ZERO,
                 "poll-interval must be greater than 0",
             ),
             (|cli| cli.proposer.rpc_timeout = Duration::ZERO, "rpc-timeout must be greater than 0"),
+            (
+                |cli| cli.proposer.tx_manager.tx_send_timeout = Duration::ZERO,
+                "tx-manager.tx-send-timeout must be greater than 0",
+            ),
             (
                 |cli| {
                     cli.proposer.rpc_retry_initial_delay = Duration::from_secs(5);
@@ -322,6 +329,7 @@ mod tests {
         cli.proposer.dry_run = true;
         cli.proposer.signer =
             SignerCli { private_key: None, signer_endpoint: None, signer_address: None };
+        cli.proposer.tx_manager.tx_send_timeout = Duration::ZERO;
         let config = ProposerConfig::from_cli(cli).unwrap();
         assert!(config.dry_run);
         assert!(config.signing.is_none());

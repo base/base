@@ -23,7 +23,7 @@ since the last one and for the transactions it considers:
 |---|---|---|---|
 | Dormancy index (`Dormancy`, `ParkedPredicateIndex`) | transactions whose predicate fails on the tip, by the location and comparison that blocks them | seals, canonical advances (`DormancyAdvance`), commits | nothing for dormant transactions; wakes by the locations its commits write |
 | Classification (`Classification`, `ValidityClassification`) | ready roots known to hold on the tip, by the locations and comparisons they read | classifier thread, tip moves | one atomic per candidate |
-| Ready index (`ReadyIndex`) | ready runs in priority order, by tier, gas bucket, classification and fee cap band | inserts, removals, base fee changes | a persistent snapshot (O(1)) walked lazily |
+| Ready index (`ReadyIndex`) | ready runs in priority order, by tier, gas bucket and fee cap band | inserts, removals, base fee changes | a persistent snapshot (O(1)) walked lazily |
 | Pending wakes and ordered offer (`WokenOffer`) | dormant transactions a tip move may have satisfied | seals, advances, the classifier | an offer ordered off the build's path, plus wakes since |
 
 ## Dormancy follows the canonical chain
@@ -49,8 +49,12 @@ dormancy (a transfer to an account demotes the roots checking its balance only i
 balance fails their bound). Demotion clears the root's marker at once and the classifier
 settles the rest in bounded batches.
 
-The builder keeps its 10 ms predicate evaluation budget. Once it is spent, unclassified roots
-are left out exactly as before, and the ready index skips them without visiting each.
+All of a build's validity work shares one 10 ms clock (`ValidityClock`, from the builder's
+`predicate_eval_hard_cutoff`): pulling validity transactions from the pool, evaluating and
+parking them, moving woken ones into the build, and waking dormant ones, with the wakes at build
+start charged at most half of it. Taking a classified root skips its evaluation but not its
+pull. Once the clock is spent the build offers no more validity transactions, classified ones
+included, and the merge stops pulling the validity store, so what is left costs nothing.
 
 ## A persistent ready index
 
@@ -61,8 +65,7 @@ tier keyed by its fee cap (which orders `max_fee - base_fee`). The walk yields e
 a full snapshot sorted by priority would; a differential test checks this over random pools,
 base fee moves, gas limits and classification changes.
 
-Each tier is split by gas bucket, so a walk drops buckets the block can no longer fit, and by
-classification, so it drops unclassified maps once the predicate budget is spent. The uncapped
+Each tier is split by gas bucket, so a walk drops buckets the block can no longer fit. The uncapped
 tier is also split by fee cap band: a run the base fee prices out stays where it is, and a walk
 leaves out bands, and heads, below its base fee. A base fee that swings across a fee cap many
 runs share therefore moves none of them.
@@ -81,7 +84,7 @@ hundreds of thousands of transactions:
   million roots itself; roots that stopped being pending are left out as the build reaches
   them.
 - **A gate closes** (most of the pool fails again). Only the eligible roots that read the gate are
-  demoted, in parallel; builds evaluate demoted roots within the predicate budget and park the
+  demoted, in parallel; builds evaluate demoted roots within the validity clock and park the
   ones that fail, and the classifier re-classifies the rest in the background.
 - **The base fee swings across a shared fee cap.** Priced-out runs stay in place (see above), and
   eviction candidates are re-ranked only before an eviction, so changes that cancel out cost
@@ -203,9 +206,10 @@ to a large one.
 - A pool loaded in one burst whose deadlines all fall within 10 s expires about 25 000
   transactions a block. Builds stay under the deadline (89 ms worst at 1M), but the benchmark
   cannot refill the pool at that rate.
-- The 10 ms predicate evaluation budget is unchanged, so after a write fails hundreds of
-  thousands of eligible transactions at once, builds evaluate at most what fits in it and the
-  classifier re-classifies the rest over the following blocks.
+- The 10 ms validity clock is unchanged and bounds classified transactions too, so a block takes
+  at most the validity transactions whose pulls, evaluations and wakes fit in it, and after a
+  write fails hundreds of thousands of eligible transactions at once, the classifier
+  re-classifies the rest over the following blocks.
 
 ## Reproducing
 

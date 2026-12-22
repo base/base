@@ -121,6 +121,10 @@ base_metrics::define_metrics! {
     dormancy_tip_waits: counter,
     #[describe("Dormant validity transactions woken and waiting for the classifier to make them ready; the owning build offers them meanwhile")]
     dormancy_pending_wakes: gauge,
+    #[describe("Wall time a seal spent waking the dormant transactions its block may have satisfied, in seconds; not recorded for a seal that found the dormancy index empty")]
+    dormancy_settle_seconds: histogram,
+    #[describe("Dormant transactions a seal added to the pending wakes because its block may have satisfied them; not recorded for a seal that found the dormancy index empty")]
+    dormancy_settle_wakes: histogram,
 }
 
 impl ValidityPoolMetrics {

@@ -183,9 +183,10 @@ pub struct Args {
     #[arg(long = "validity-signature-mode", default_value_t = ValiditySignatureMode::Off)]
     pub validity_signature_mode: ValiditySignatureMode,
 
-    /// Hard cutoff, in milliseconds, on cumulative validity-predicate work per payload build:
-    /// evaluating predicates and waking validity transactions after each commit. Once exceeded,
-    /// further validity-gated transactions are deferred to a later build rather than evaluated.
+    /// Hard cutoff, in milliseconds, on cumulative validity-transaction work per payload build:
+    /// pulling validity candidates from the pool, evaluating and parking them, and waking them at
+    /// build start and after each commit. Once the work done reaches the cutoff, the build
+    /// considers no more validity-gated transactions; they wait for a later build.
     #[arg(long = "builder.predicate-eval-hard-cutoff-ms", default_value = "10")]
     pub predicate_eval_hard_cutoff_ms: u64,
 

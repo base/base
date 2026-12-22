@@ -384,6 +384,7 @@ async fn searcher_reactions(early_broadcast: bool) -> Result<Vec<Reaction>> {
             origin_selector: StandaloneOriginSelector::new(l1_info),
             recovery_mode: recovery_mode.clone(),
             rollup_config: Arc::clone(&rollup_config),
+            pending_l1_origin_reset: None,
         },
         cancellation_token: cancellation.clone(),
         conductor: None,

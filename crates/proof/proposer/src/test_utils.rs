@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -33,6 +33,7 @@ use metrics_util::{
     MetricKind,
     debugging::{DebugValue, DebuggingRecorder},
 };
+use tokio::sync::Notify;
 
 use crate::{
     error::ProposerError,
@@ -142,6 +143,56 @@ impl RollupProvider for MockRollupClient {
     }
 }
 
+/// Rollup provider fake whose `sync_status` panics once armed.
+///
+/// Hand-rolled instead of `mockall::automock` because pipeline panic tests arm the panic
+/// concurrently while `ProvingPipeline` and `SimpleTxManager` hold an in-flight L1 transaction.
+#[derive(Debug)]
+pub struct PanicOnDemandRollup {
+    inner: MockRollupClient,
+    /// When `true`, the next `sync_status()` call panics with the configured message.
+    pub should_panic: AtomicBool,
+    panic_message: &'static str,
+}
+
+impl PanicOnDemandRollup {
+    /// Creates a fake that panics immediately on every `sync_status()` call.
+    pub fn always(panic_message: &'static str) -> Self {
+        Self {
+            inner: MockRollupClient {
+                sync_status: test_sync_status(200, B256::ZERO),
+                output_roots: HashMap::new(),
+                max_safe_block: None,
+            },
+            should_panic: AtomicBool::new(true),
+            panic_message,
+        }
+    }
+
+    /// Creates a fake backed by `inner` that starts disarmed and panics once `should_panic` is set.
+    pub const fn toggleable(inner: MockRollupClient, panic_message: &'static str) -> Self {
+        Self { inner, should_panic: AtomicBool::new(false), panic_message }
+    }
+}
+
+#[async_trait]
+impl RollupProvider for PanicOnDemandRollup {
+    async fn sync_status(&self) -> RpcResult<SyncStatus> {
+        if self.should_panic.load(Ordering::SeqCst) {
+            panic!("{}", self.panic_message);
+        }
+        self.inner.sync_status().await
+    }
+
+    async fn output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.output_at_block(block_number).await
+    }
+
+    async fn fresh_output_at_block(&self, block_number: u64) -> RpcResult<OutputAtBlock> {
+        self.inner.fresh_output_at_block(block_number).await
+    }
+}
+
 /// Mock anchor state registry contract client for tests.
 #[derive(Debug)]
 pub struct MockAnchorStateRegistry {
@@ -182,6 +233,8 @@ pub struct MockDisputeGameFactory {
     pub init_bond_should_fail: bool,
     /// Number of `games()` calls observed.
     pub games_calls: AtomicUsize,
+    /// Notified each time `games()` is called.
+    pub games_called: Notify,
 }
 
 impl MockDisputeGameFactory {
@@ -217,6 +270,7 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         extra_data: Bytes,
     ) -> Result<Address, ContractError> {
         self.games_calls.fetch_add(1, Ordering::SeqCst);
+        self.games_called.notify_one();
         if self.games_should_fail {
             return Err(ContractError::Validation("mock: simulated games() RPC failure".into()));
         }
@@ -526,6 +580,8 @@ impl ProofRequesterProvider for MockProofRequester {
 pub struct MockOutputProposer {
     /// Number of `propose_output()` calls.
     pub created: Mutex<u32>,
+    /// Init bond values passed to `propose_output()`.
+    pub init_bonds: Mutex<Vec<U256>>,
     /// Game addresses passed to `verify_proposal_proof()`.
     pub verified: Mutex<Vec<Address>>,
     /// Error returned by the next `propose_output` call.
@@ -548,8 +604,10 @@ impl OutputProposer for MockOutputProposer {
         _proposal: &Proposal,
         _parent_address: Address,
         _intermediate_roots: &[B256],
+        init_bond: U256,
     ) -> Result<ProposalOutcome, ProposerError> {
         *self.created.lock().unwrap() += 1;
+        self.init_bonds.lock().unwrap().push(init_bond);
         if let Some(error) = self.create_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -566,6 +624,60 @@ impl OutputProposer for MockOutputProposer {
             return Err(error);
         }
         Ok(ProposalOutcome::Submitted)
+    }
+}
+
+/// Output proposer fake that signals entry and waits on a release gate before completing.
+///
+/// Hand-rolled instead of `mockall::automock` because cancel-safety tests pause inside
+/// `propose_output` or `verify_proposal_proof` while cancelling the pipeline/collector
+/// concurrently and then release the gate to verify the in-flight send finishes cleanly
+/// without being dropped.
+#[derive(Debug, Default)]
+pub struct BlockingOutputProposer {
+    /// Notified once `propose_output()` or `verify_proposal_proof()` begins executing.
+    pub entered: Notify,
+    /// Released by the test to let the in-flight submission complete.
+    pub release: Notify,
+    /// Number of submission calls started.
+    pub started: AtomicUsize,
+    /// Number of submission calls that ran to completion.
+    pub completed: AtomicUsize,
+    /// Optional error returned when the in-flight submission completes.
+    pub result_error: Mutex<Option<ProposerError>>,
+}
+
+impl BlockingOutputProposer {
+    async fn wait_gate(&self) -> Result<ProposalOutcome, ProposerError> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.completed.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = self.result_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(ProposalOutcome::Submitted)
+    }
+}
+
+#[async_trait]
+impl OutputProposer for BlockingOutputProposer {
+    async fn propose_output(
+        &self,
+        _proposal: &Proposal,
+        _parent_address: Address,
+        _intermediate_roots: &[B256],
+        _init_bond: U256,
+    ) -> Result<ProposalOutcome, ProposerError> {
+        self.wait_gate().await
+    }
+
+    async fn verify_proposal_proof(
+        &self,
+        _game_address: Address,
+        _proposal: &Proposal,
+    ) -> Result<ProposalOutcome, ProposerError> {
+        self.wait_gate().await
     }
 }
 

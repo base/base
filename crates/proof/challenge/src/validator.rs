@@ -54,6 +54,30 @@ pub enum ValidatorError {
         l2_block_number: u64,
     },
 
+    /// The block span is not a multiple of `intermediate_block_interval`.
+    #[error(
+        "unaligned block span: ({l2_block_number} - {starting_block_number}) is not divisible by interval {intermediate_block_interval}"
+    )]
+    UnalignedBlockSpan {
+        /// The starting block number.
+        starting_block_number: u64,
+        /// The end block (L2 block number).
+        l2_block_number: u64,
+        /// The intermediate checkpoint interval.
+        intermediate_block_interval: u64,
+    },
+
+    /// The last intermediate output root does not match the game's claimed final root.
+    #[error(
+        "claimed root mismatch: claimed_root={claimed_root}, last_intermediate_root={last_intermediate_root}"
+    )]
+    ClaimedRootMismatch {
+        /// The final output root claimed by the dispute game.
+        claimed_root: B256,
+        /// The final entry in the intermediate output roots array.
+        last_intermediate_root: B256,
+    },
+
     /// The number of intermediate roots does not match the expected checkpoint count.
     #[error("checkpoint count mismatch: expected {expected}, got {actual}")]
     CheckpointCountMismatch {
@@ -317,78 +341,153 @@ impl<L2: L2Provider + ?Sized> OutputValidator<L2> {
     /// Returns a [`ValidationResult`] where `invalid_intermediate_index`
     /// contains the index of the first mismatched intermediate root, if any.
     ///
+    /// Range, alignment, arithmetic, and checkpoint-count invariants are verified before issuing L2
+    /// RPC calls. `AggregateVerifier.initializeWithInitData` enforces aligned block spans at game
+    /// creation, so short-circuiting before L2 calls cannot skip disputing a valid
+    /// `AggregateVerifier` game.
+    ///
+    /// When every intermediate root matches canonical L2, the validator also checks that the final
+    /// intermediate root equals `claimed_root`, returning [`ValidatorError::ClaimedRootMismatch`]
+    /// instead of `is_valid: true` if they disagree. Checking this after L2 validation ensures a
+    /// game with a wrong intermediate root is still disputed even when `claimed_root` disagrees.
+    ///
     /// # Errors
     ///
     /// Returns [`ValidatorError::InvalidBlockRange`] if
     /// `starting_block_number >= l2_block_number` (degenerate block range),
+    /// [`ValidatorError::UnalignedBlockSpan`] if the block span is not a
+    /// multiple of `intermediate_block_interval`,
     /// [`ValidatorError::CheckpointCountMismatch`] if the provided
     /// `intermediate_roots` length does not match the expected checkpoint count,
-    /// or [`ValidatorError::ArithmeticOverflow`] if checkpoint arithmetic overflows
-    /// (possible with adversarial onchain values).
+    /// [`ValidatorError::ClaimedRootMismatch`] if the last intermediate root
+    /// differs from `claimed_root`, or [`ValidatorError::ArithmeticOverflow`] if
+    /// checkpoint arithmetic overflows (possible with adversarial onchain values).
     pub async fn validate_intermediate_roots(
         &self,
         params: IntermediateValidationParams<'_>,
     ) -> Result<ValidationResult, ValidatorError> {
-        let IntermediateValidationParams {
-            game_address,
-            starting_block_number,
-            l2_block_number,
-            intermediate_block_interval,
-            claimed_root,
-            intermediate_roots,
-        } = params;
-        let intermediate_block_interval = intermediate_block_interval.get();
-
-        if starting_block_number >= l2_block_number {
-            return Err(ValidatorError::InvalidBlockRange {
-                starting_block_number,
-                l2_block_number,
-            });
+        let result = self.validate_intermediate_roots_inner(params).await;
+        if let Err(error) = &result
+            && let Some(reason) = Self::structural_error_reason(error)
+        {
+            ChallengerMetrics::structural_validation_errors_total(reason).increment(1);
         }
+        result
+    }
 
-        // Compute expected checkpoint count so we can verify intermediate_roots
-        // covers every required block.
-        let span = l2_block_number - starting_block_number;
-        let expected_count = usize::try_from(span / intermediate_block_interval).map_err(|_| {
-            ValidatorError::ArithmeticOverflow { block_number: starting_block_number }
-        })?;
-
-        if intermediate_roots.len() != expected_count {
-            return Err(ValidatorError::CheckpointCountMismatch {
-                expected: expected_count,
-                actual: intermediate_roots.len(),
-            });
-        }
-
-        if intermediate_roots.is_empty() {
-            return Ok(ValidationResult {
-                is_valid: true,
-                expected_root: claimed_root,
-                invalid_intermediate_index: None,
-            });
-        }
+    async fn validate_intermediate_roots_inner(
+        &self,
+        params: IntermediateValidationParams<'_>,
+    ) -> Result<ValidationResult, ValidatorError> {
+        let last_intermediate_root = Self::check_intermediate_params(&params)?;
+        let intermediate_block_interval = params.intermediate_block_interval.get();
 
         info!(
-            game = %game_address,
-            starting_block = starting_block_number,
-            end_block = l2_block_number,
+            game = %params.game_address,
+            starting_block = params.starting_block_number,
+            end_block = params.l2_block_number,
             interval = intermediate_block_interval,
-            intermediate_count = intermediate_roots.len(),
+            intermediate_count = params.intermediate_roots.len(),
             "validating intermediate output roots"
         );
 
-        let mut block = starting_block_number;
-        let checkpoints = intermediate_roots.iter().copied().map(move |claimed_root| {
+        let mut block = params.starting_block_number;
+        let checkpoints = params.intermediate_roots.iter().copied().map(move |claimed_root| {
             block += intermediate_block_interval;
             (block, claimed_root)
         });
 
-        let mismatch = self.validate_output_roots(game_address, checkpoints).await?;
-        let is_valid = mismatch.is_none();
-        let expected_root = mismatch.as_ref().map_or(claimed_root, |(_, root)| *root);
-        let invalid_intermediate_index = mismatch.map(|(idx, _)| idx);
+        let mismatch = self.validate_output_roots(params.game_address, checkpoints).await?;
+        if let Some((idx, expected_root)) = mismatch {
+            return Ok(ValidationResult {
+                is_valid: false,
+                expected_root,
+                invalid_intermediate_index: Some(idx),
+            });
+        }
 
-        Ok(ValidationResult { is_valid, expected_root, invalid_intermediate_index })
+        // Checked after L2 validation so a game with a wrong intermediate root is still disputed
+        // rather than failing open on a structural mismatch.
+        if last_intermediate_root != params.claimed_root {
+            return Err(ValidatorError::ClaimedRootMismatch {
+                claimed_root: params.claimed_root,
+                last_intermediate_root,
+            });
+        }
+
+        Ok(ValidationResult {
+            is_valid: true,
+            expected_root: params.claimed_root,
+            invalid_intermediate_index: None,
+        })
+    }
+
+    /// Validates structural invariants of `params` before L2 RPC calls and returns the final
+    /// intermediate root (guaranteed to exist when `span > 0` and divisible by the interval).
+    fn check_intermediate_params(
+        params: &IntermediateValidationParams<'_>,
+    ) -> Result<B256, ValidatorError> {
+        let intermediate_block_interval = params.intermediate_block_interval.get();
+
+        if params.starting_block_number >= params.l2_block_number {
+            return Err(ValidatorError::InvalidBlockRange {
+                starting_block_number: params.starting_block_number,
+                l2_block_number: params.l2_block_number,
+            });
+        }
+
+        // Verify the game span aligns with the checkpoint interval so the last
+        // intermediate root lands on `l2_block_number`.
+        let span = params.l2_block_number - params.starting_block_number;
+        if !span.is_multiple_of(intermediate_block_interval) {
+            return Err(ValidatorError::UnalignedBlockSpan {
+                starting_block_number: params.starting_block_number,
+                l2_block_number: params.l2_block_number,
+                intermediate_block_interval,
+            });
+        }
+
+        let expected_count = usize::try_from(span / intermediate_block_interval).map_err(|_| {
+            ValidatorError::ArithmeticOverflow { block_number: params.starting_block_number }
+        })?;
+
+        if params.intermediate_roots.len() != expected_count {
+            return Err(ValidatorError::CheckpointCountMismatch {
+                expected: expected_count,
+                actual: params.intermediate_roots.len(),
+            });
+        }
+
+        let Some(&last_intermediate_root) = params.intermediate_roots.last() else {
+            return Err(ValidatorError::CheckpointCountMismatch {
+                expected: expected_count,
+                actual: 0,
+            });
+        };
+
+        Ok(last_intermediate_root)
+    }
+
+    const fn structural_error_reason(error: &ValidatorError) -> Option<&'static str> {
+        match error {
+            ValidatorError::InvalidBlockRange { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_INVALID_BLOCK_RANGE)
+            }
+            ValidatorError::UnalignedBlockSpan { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_UNALIGNED_BLOCK_SPAN)
+            }
+            ValidatorError::CheckpointCountMismatch { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_CHECKPOINT_COUNT_MISMATCH)
+            }
+            ValidatorError::ClaimedRootMismatch { .. } => {
+                Some(ChallengerMetrics::STRUCTURAL_ERROR_CLAIMED_ROOT_MISMATCH)
+            }
+            ValidatorError::ArithmeticOverflow { .. } => Some("arithmetic_overflow"),
+            ValidatorError::BlockNotAvailable { .. }
+            | ValidatorError::HeaderHashMismatch { .. }
+            | ValidatorError::AccountProofFailed { .. }
+            | ValidatorError::Rpc(_) => None,
+        }
     }
 }
 
@@ -459,8 +558,8 @@ mod tests {
     async fn test_validate_intermediate_roots_valid() {
         // starting_block = 90, l2_block = 100, interval = 5
         // Checkpoint blocks: 95, 100
-        let final_claimed = B256::repeat_byte(0xAA);
         let (provider, roots) = mock_with_blocks(&[95, 100]);
+        let final_claimed = roots[1];
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x03);
 
@@ -502,7 +601,7 @@ mod tests {
                 starting_block_number: 90,
                 l2_block_number: 100,
                 intermediate_block_interval: NonZeroU64::new(5).unwrap(),
-                claimed_root: B256::ZERO,
+                claimed_root: roots[1],
                 intermediate_roots: &roots,
             })
             .await
@@ -601,31 +700,110 @@ mod tests {
         );
     }
 
-    /// When zero intermediate checkpoints are expected, the function should
-    /// return a valid result even if the arithmetic would overflow.
+    /// Rejects a game whose block span is not divisible by `intermediate_block_interval`.
+    #[rstest]
+    #[case::span_smaller_than_interval(u64::MAX - 1, u64::MAX, NonZeroU64::MAX)]
+    #[case::span_not_multiple_of_interval(90, 97, NonZeroU64::new(5).unwrap())]
     #[tokio::test]
-    async fn test_arithmetic_overflow() {
-        let (provider, roots) = mock_with_blocks(&[]);
+    async fn test_unaligned_block_span_rejected(
+        #[case] starting_block_number: u64,
+        #[case] l2_block_number: u64,
+        #[case] intermediate_block_interval: NonZeroU64,
+    ) {
+        let (provider, _roots) = mock_with_blocks(&[]);
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x0A);
 
-        // starting_block near u64::MAX with interval that causes overflow
-        // span = l2_block_number - starting_block_number = u64::MAX - (u64::MAX - 1) = 1
-        // expected_count = 1 / u64::MAX = 0, so pass empty roots
         let result = validator
             .validate_intermediate_roots(IntermediateValidationParams {
                 game_address,
-                starting_block_number: u64::MAX - 1,
-                l2_block_number: u64::MAX,
-                intermediate_block_interval: NonZeroU64::MAX, // Would overflow: (u64::MAX-1) + u64::MAX, but no checkpoints needed
+                starting_block_number,
+                l2_block_number,
+                intermediate_block_interval,
                 claimed_root: B256::ZERO,
+                intermediate_roots: &[],
+            })
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(ValidatorError::UnalignedBlockSpan {
+                    starting_block_number: s,
+                    l2_block_number: l,
+                    intermediate_block_interval: i,
+                }) if s == starting_block_number
+                    && l == l2_block_number
+                    && i == intermediate_block_interval.get()
+            ),
+            "expected UnalignedBlockSpan, got: {result:?}"
+        );
+    }
+
+    /// Rejects a game whose last intermediate root disagrees with `claimed_root`.
+    #[tokio::test]
+    async fn test_claimed_root_mismatch_rejected() {
+        let (provider, roots) = mock_with_blocks(&[95, 100]);
+        let validator = OutputValidator::new(Arc::new(provider));
+        let game_address = Address::repeat_byte(0x0B);
+        let wrong_claimed = B256::repeat_byte(0xEE);
+
+        let result = validator
+            .validate_intermediate_roots(IntermediateValidationParams {
+                game_address,
+                starting_block_number: 90,
+                l2_block_number: 100,
+                intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+                claimed_root: wrong_claimed,
                 intermediate_roots: &roots,
             })
             .await;
 
-        let validation = result.expect("zero checkpoints should succeed without overflow");
-        assert!(validation.is_valid);
-        assert!(validation.invalid_intermediate_index.is_none());
+        assert!(
+            matches!(
+                result,
+                Err(ValidatorError::ClaimedRootMismatch {
+                    claimed_root,
+                    last_intermediate_root,
+                }) if claimed_root == wrong_claimed && last_intermediate_root == roots[1]
+            ),
+            "expected ClaimedRootMismatch, got: {result:?}"
+        );
+    }
+
+    /// Reports an invalid intermediate root for dispute even when `claimed_root` disagrees with
+    /// the last intermediate root (for example, Anvil-patched E2E games where `rootClaim` stays
+    /// canonical while the final intermediate root is corrupted).
+    #[rstest]
+    #[case::last_root_corrupted_with_canonical_claim(1, None)]
+    #[case::earlier_root_corrupted_with_mismatched_claim(0, Some(B256::repeat_byte(0xEE)))]
+    #[tokio::test]
+    async fn test_invalid_intermediate_root_disputed_despite_claimed_root_mismatch(
+        #[case] corrupted_index: usize,
+        #[case] claimed_root_override: Option<B256>,
+    ) {
+        let (provider, roots) = mock_with_blocks(&[95, 100]);
+        let mut intermediate_roots = roots.clone();
+        intermediate_roots[corrupted_index] = B256::repeat_byte(0xFF);
+        let claimed_root = claimed_root_override.unwrap_or(roots[1]);
+        let validator = OutputValidator::new(Arc::new(provider));
+        let game_address = Address::repeat_byte(0x13);
+
+        let result = validator
+            .validate_intermediate_roots(IntermediateValidationParams {
+                game_address,
+                starting_block_number: 90,
+                l2_block_number: 100,
+                intermediate_block_interval: NonZeroU64::new(5).unwrap(),
+                claimed_root,
+                intermediate_roots: &intermediate_roots,
+            })
+            .await
+            .expect("invalid intermediate root should still be reported for dispute");
+
+        assert!(!result.is_valid);
+        assert_eq!(result.invalid_intermediate_index, Some(corrupted_index));
+        assert_eq!(result.expected_root, roots[corrupted_index]);
     }
 
     /// Regression: when the final checkpoint equals `u64::MAX`, the loop should
@@ -648,7 +826,7 @@ mod tests {
                 starting_block_number: starting,
                 l2_block_number: l2,
                 intermediate_block_interval: interval,
-                claimed_root: B256::ZERO,
+                claimed_root: roots[1],
                 intermediate_roots: &roots,
             })
             .await;
@@ -881,6 +1059,149 @@ mod tests {
                     && matches!(value, DebugValue::Histogram(_))
             }),
             "checkpoint validation should record latency",
+        );
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn structural_validation_errors_emit_dedicated_metric_only() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let (provider, roots) = mock_with_blocks(&[95, 100]);
+        let validator = OutputValidator::new(Arc::new(provider));
+        let game_address = Address::repeat_byte(0x12);
+        let interval = NonZeroU64::new(5).unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                assert!(matches!(
+                    validator
+                        .validate_intermediate_roots(IntermediateValidationParams {
+                            game_address,
+                            starting_block_number: 100,
+                            l2_block_number: 100,
+                            intermediate_block_interval: interval,
+                            claimed_root: roots[1],
+                            intermediate_roots: &[],
+                        })
+                        .await,
+                    Err(ValidatorError::InvalidBlockRange { .. })
+                ));
+                assert!(matches!(
+                    validator
+                        .validate_intermediate_roots(IntermediateValidationParams {
+                            game_address,
+                            starting_block_number: 90,
+                            l2_block_number: 97,
+                            intermediate_block_interval: interval,
+                            claimed_root: roots[1],
+                            intermediate_roots: &[],
+                        })
+                        .await,
+                    Err(ValidatorError::UnalignedBlockSpan { .. })
+                ));
+                assert!(matches!(
+                    validator
+                        .validate_intermediate_roots(IntermediateValidationParams {
+                            game_address,
+                            starting_block_number: 90,
+                            l2_block_number: 100,
+                            intermediate_block_interval: interval,
+                            claimed_root: roots[1],
+                            intermediate_roots: &roots[..1],
+                        })
+                        .await,
+                    Err(ValidatorError::CheckpointCountMismatch { .. })
+                ));
+            });
+        });
+
+        let structural_count = |snapshot: &[(metrics_util::CompositeKey, _, _, DebugValue)],
+                                reason| {
+            snapshot.iter().find_map(|(ck, _, _, value)| {
+                if ck.kind() == MetricKind::Counter
+                    && ck.key().name() == "base_challenger.structural_validation_errors_total"
+                    && ck
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "reason" && label.value() == reason)
+                    && let DebugValue::Counter(value) = value
+                {
+                    return Some(*value);
+                }
+                None
+            })
+        };
+
+        let pre_l2_snapshot = snapshotter.snapshot().into_vec();
+        for expected_reason in [
+            ChallengerMetrics::STRUCTURAL_ERROR_INVALID_BLOCK_RANGE,
+            ChallengerMetrics::STRUCTURAL_ERROR_UNALIGNED_BLOCK_SPAN,
+            ChallengerMetrics::STRUCTURAL_ERROR_CHECKPOINT_COUNT_MISMATCH,
+        ] {
+            assert_eq!(
+                structural_count(&pre_l2_snapshot, expected_reason),
+                Some(1),
+                "expected structural error metric for {expected_reason}",
+            );
+        }
+        assert!(
+            !pre_l2_snapshot.iter().any(|(ck, _, _, _)| {
+                matches!(
+                    ck.key().name(),
+                    "base_challenger.validation_errors_total"
+                        | "base_challenger.validation_latency_seconds"
+                )
+            }),
+            "pre-L2 structural errors must not touch validation_errors_total or validation_latency_seconds",
+        );
+
+        metrics::with_local_recorder(&recorder, || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                assert!(matches!(
+                    validator
+                        .validate_intermediate_roots(IntermediateValidationParams {
+                            game_address,
+                            starting_block_number: 90,
+                            l2_block_number: 100,
+                            intermediate_block_interval: interval,
+                            claimed_root: B256::repeat_byte(0xEE),
+                            intermediate_roots: &roots,
+                        })
+                        .await,
+                    Err(ValidatorError::ClaimedRootMismatch { .. })
+                ));
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            structural_count(&snapshot, ChallengerMetrics::STRUCTURAL_ERROR_CLAIMED_ROOT_MISMATCH),
+            Some(1),
+            "expected structural error metric for claimed_root_mismatch",
+        );
+
+        assert!(
+            !snapshot
+                .iter()
+                .any(|(ck, _, _, _)| ck.key().name() == "base_challenger.validation_errors_total"),
+            "structural errors must not touch validation_errors_total",
+        );
+        let latency_observations = snapshot.iter().find_map(|(ck, _, _, value)| {
+            if ck.kind() == MetricKind::Histogram
+                && ck.key().name() == "base_challenger.validation_latency_seconds"
+                && let DebugValue::Histogram(values) = value
+            {
+                return Some(values.len());
+            }
+            None
+        });
+        assert_eq!(
+            latency_observations,
+            Some(1),
+            "claimed_root_mismatch should record L2 validation latency once",
         );
     }
 }

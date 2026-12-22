@@ -12,8 +12,8 @@ use alloy_primitives::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    AccountWrite, DormancyAdvance, ParkedPredicateIndex, ValidityOperator, ValidityPredicate,
-    two_d_nonce_pool::LaneId,
+    AccountWrite, DormancyAdvance, ParkedPredicateIndex, ValidityClock, ValidityOperator,
+    ValidityPredicate, two_d_nonce_pool::LaneId,
 };
 
 /// The transactions a build left parked, each with the predicate it failed.
@@ -44,22 +44,26 @@ type FinishBuild = Box<dyn FnOnce(Option<SealedBuild>) + Send>;
 pub struct DormancyBuild {
     id: u64,
     generation: u64,
+    clock: ValidityClock,
     parked: BuildParks,
     next_base_fee: Option<u64>,
     finish: Option<FinishBuild>,
 }
 
 impl DormancyBuild {
-    /// Build `id`'s ownership on a tip of classification `generation`; `finish` receives what the
-    /// build left when it seals, or `None` when it is dropped unsealed.
+    /// Build `id`'s ownership on a tip of classification `generation`, with the validity `clock`
+    /// as starting the build left it; `finish` receives what the build left when it seals, or
+    /// `None` when it is dropped unsealed.
     pub fn new(
         id: u64,
         generation: u64,
+        clock: ValidityClock,
         finish: impl FnOnce(Option<SealedBuild>) + Send + 'static,
     ) -> Self {
         Self {
             id,
             generation,
+            clock,
             parked: Vec::new(),
             next_base_fee: None,
             finish: Some(Box::new(finish)),
@@ -78,6 +82,11 @@ impl DormancyBuild {
         self.id
     }
 
+    /// The build's validity clock, charged with the wakes that started the build.
+    pub fn clock(&self) -> ValidityClock {
+        self.clock.clone()
+    }
+
     /// Records that transaction `hash` still fails `predicate` where the build stopped selecting.
     pub fn park(&mut self, hash: TxHash, predicate: ValidityPredicate) {
         self.parked.push((hash, predicate));
@@ -90,8 +99,10 @@ impl DormancyBuild {
     }
 
     /// Records that the build sealed `block_hash`, which made `writes` on its parent. The block
-    /// becomes the tip of the index, the build's parks become dormant on top of it, and
-    /// classifications the writes may change are dropped.
+    /// becomes the tip of the index. Every dormant transaction the block's height or `writes` may
+    /// satisfy is woken first, which covers the wakes the build skipped or cut short; then the
+    /// build's parks become dormant on top of it, and classifications the writes may change are
+    /// dropped.
     pub fn seal(mut self, block_hash: B256, writes: Vec<AccountWrite>) {
         if let Some(finish) = self.finish.take() {
             finish(Some(SealedBuild {
@@ -242,10 +253,10 @@ impl Dormancy {
         self.entries.drain().map(|(_, (slot, _))| slot).collect()
     }
 
-    /// The dormant transactions whose block-number blocker `block` satisfies.
-    pub(crate) fn released_by(&mut self, block: u64) -> Vec<TxHash> {
-        let pending = self.block_releases.split_off(&block.saturating_add(1));
-        std::mem::replace(&mut self.block_releases, pending).into_values().flatten().collect()
+    /// The dormant transactions whose block-number blocker `block` satisfies. They stay indexed
+    /// until [`Self::remove`], so a build that could not wake them all leaves the rest for later.
+    pub(crate) fn released_by(&self, block: u64) -> Vec<TxHash> {
+        self.block_releases.range(..=block).flat_map(|(_, hashes)| hashes).copied().collect()
     }
 
     /// The dormant transactions a commit that wrote `state` may satisfy.

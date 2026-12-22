@@ -4,6 +4,7 @@
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use alloy_primitives::{
@@ -15,7 +16,10 @@ use reth_transaction_pool::{
     BestTransactions, TransactionOrdering, ValidPoolTransaction, error::InvalidPoolTransactionError,
 };
 
-use crate::{BasePooledTx, BestTransactionPriority, PoolStore, two_d_nonce_pool::LaneId};
+use crate::{
+    BasePooledTx, BestTransactionPriority, PoolStore, ValidityClock,
+    two_d_nonce_pool::{LaneId, WAKE_BATCH},
+};
 
 /// A store's best-transactions iterator as the merge drives it.
 ///
@@ -208,6 +212,13 @@ where
     yielded: HashMap<LaneId, u64>,
     /// Lanes with a member marked invalid; nothing else pulled from them is offered.
     invalid_lanes: HashSet<LaneId>,
+    /// The build's validity clock, charged for every pull from the validity
+    /// store. `None` for readers that are not builds, which pull without a
+    /// bound.
+    validity_clock: Option<ValidityClock>,
+    /// Set once the clock is found spent; the validity store is not pulled
+    /// from afterwards.
+    validity_stopped: bool,
 }
 
 impl<T: BasePooledTx, O> MergeBestTransactions<T, O>
@@ -234,6 +245,8 @@ where
             bridged: HeldLanes::default(),
             yielded: HashMap::default(),
             invalid_lanes: HashSet::default(),
+            validity_clock: None,
+            validity_stopped: false,
         }
     }
 
@@ -250,6 +263,29 @@ where
     pub(crate) fn with_bridged_descendants(mut self, bridged: BridgedDescendants<T>) -> Self {
         self.bridged_runs = bridged;
         self
+    }
+
+    /// Bounds the validity transactions this iterator pulls by `clock`: every
+    /// pull from the validity store is charged to it, and once it is spent the
+    /// store is not pulled from again.
+    pub(crate) fn set_validity_clock(&mut self, clock: ValidityClock) {
+        self.validity_clock = Some(clock);
+    }
+
+    /// Whether the validity clock is spent. The call that first finds it
+    /// spent drops the validity store's buffered head and the heads set aside
+    /// for a cross-store predecessor, so no validity transaction is offered
+    /// afterwards. A standard transaction sequenced behind any of them is
+    /// never released, because the slot before it is never yielded.
+    fn validity_spent(&mut self) -> bool {
+        if !self.validity_stopped
+            && self.validity_clock.as_ref().is_some_and(ValidityClock::is_spent)
+        {
+            self.validity_stopped = true;
+            self.sources[PoolStore::Validity.index()].head = None;
+            self.deferred = HeldLanes::default();
+        }
+        self.validity_stopped
     }
 
     /// The nonce slot `transaction` occupies, with the protocol nonce as key
@@ -302,10 +338,36 @@ where
     /// Buffers the next transaction of every store, setting aside validity
     /// transactions that are not released yet and dropping members of
     /// invalidated lanes.
+    ///
+    /// Filling the validity head can pull any number of heads that wait on a
+    /// cross-store predecessor. That is validity work: it is charged to the
+    /// build's clock, which is read again every [`WAKE_BATCH`] pulls, and it
+    /// ends without a head once the clock allows no more. The work is timed
+    /// from the first transaction the store yields, so a drained store, which
+    /// is polled for every standard candidate, costs no clock read.
     fn fill_heads(&mut self) {
         for index in 0..self.sources.len() {
+            let validity = index == PoolStore::Validity.index();
+            if validity && self.validity_spent() {
+                continue;
+            }
+            let mut budget: Option<(Instant, Duration)> = None;
+            let mut pulled = 0_usize;
             while self.sources[index].head.is_none() {
+                if let Some((start, remaining)) = budget
+                    && pulled.is_multiple_of(WAKE_BATCH)
+                    && start.elapsed() >= remaining
+                {
+                    break;
+                }
                 let Some(transaction) = self.sources[index].best.next() else { break };
+                pulled += 1;
+                if validity
+                    && budget.is_none()
+                    && let Some(clock) = &self.validity_clock
+                {
+                    budget = Some((Instant::now(), clock.remaining()));
+                }
                 if let Some((lane_id, nonce)) = Self::slot(&transaction) {
                     if self.invalid_lanes.contains(&lane_id) {
                         let kind = Self::predecessor_invalid(nonce);
@@ -320,6 +382,11 @@ where
                 }
                 let priority = self.priority(&transaction);
                 self.sources[index].head = Some(Head { transaction, priority });
+            }
+            if let Some((start, _)) = budget
+                && let Some(clock) = &self.validity_clock
+            {
+                clock.charge(start.elapsed());
             }
         }
     }
@@ -468,7 +535,7 @@ where
 mod tests {
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
-        time::Instant,
+        time::Duration,
     };
 
     use alloy_consensus::{Transaction, transaction::Recovered};
@@ -491,11 +558,21 @@ mod tests {
     #[derive(Debug)]
     struct StaticBestTransactions<T: BasePooledTx> {
         transactions: VecDeque<Arc<ValidPoolTransaction<T>>>,
+        /// Counts the calls to `next`.
+        pulls: Arc<AtomicUsize>,
     }
 
     impl<T: BasePooledTx> StaticBestTransactions<T> {
         fn new(transactions: Vec<Arc<ValidPoolTransaction<T>>>) -> Self {
-            Self { transactions: transactions.into() }
+            Self::counting(transactions, Arc::default())
+        }
+
+        /// Counts every call to `next` into `pulls`.
+        fn counting(
+            transactions: Vec<Arc<ValidPoolTransaction<T>>>,
+            pulls: Arc<AtomicUsize>,
+        ) -> Self {
+            Self { transactions: transactions.into(), pulls }
         }
     }
 
@@ -503,6 +580,7 @@ mod tests {
         type Item = Arc<ValidPoolTransaction<T>>;
 
         fn next(&mut self) -> Option<Self::Item> {
+            self.pulls.fetch_add(1, Ordering::Relaxed);
             self.transactions.pop_front()
         }
     }
@@ -605,6 +683,76 @@ mod tests {
             origin: TransactionOrigin::External,
             authority_ids: None,
         })
+    }
+
+    /// A spent validity clock costs nothing per transaction the validity store still holds: the
+    /// store is never pulled from again and the other stores are still drained. Every pull is
+    /// charged, so the first one spends a zero cutoff.
+    #[test]
+    fn a_spent_clock_never_pulls_the_validity_store_again() {
+        let validity = (0..8)
+            .map(|_| valid_pool_transaction(signed_tx(&signer(), U256::from(1), 0, 50, 50)))
+            .collect::<Vec<_>>();
+        let first_validity = *validity[0].hash();
+        let protocol = valid_pool_transaction(signed_tx(&signer(), U256::ZERO, 0, 1, 100));
+        let protocol_hash = *protocol.hash();
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let mut merged = MergeBestTransactions::new(
+            Box::new(StaticBestTransactions::new(vec![protocol])),
+            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::counting(validity, Arc::clone(&pulls))),
+            BaseOrdering::coinbase_tip(),
+            10,
+        );
+        // Any pull spends a zero cutoff, so the first one does.
+        let clock = ValidityClock::new(Duration::ZERO);
+        merged.set_validity_clock(clock.clone());
+
+        assert_eq!(merged.next().map(|transaction| *transaction.hash()), Some(first_validity));
+        assert!(clock.is_spent());
+
+        let rest = merged.map(|transaction| *transaction.hash()).collect::<Vec<_>>();
+        assert_eq!(rest, vec![protocol_hash]);
+        assert_eq!(pulls.load(Ordering::Relaxed), 1);
+    }
+
+    /// Validity heads that wait on a cross-store predecessor are pulled and set aside
+    /// without being yielded. The clock still bounds them: it is read every batch, the pulls
+    /// stop once it is spent, and the standard predecessors are all still offered.
+    #[test]
+    fn pulls_of_waiting_validity_heads_stop_once_the_clock_is_spent() {
+        let signers = (0..3 * WAKE_BATCH).map(|_| signer()).collect::<Vec<_>>();
+        let protocol = signers
+            .iter()
+            .map(|signer| valid_pool_transaction(signed_tx(signer, U256::ZERO, 0, 1, 1_000)))
+            .collect::<Vec<_>>();
+        let validity = signers
+            .iter()
+            .map(|signer| {
+                valid_pool_transaction(
+                    signed_tx(signer, U256::ZERO, 1, 900, 1_000)
+                        .with_validity_predicates(expiry_predicates()),
+                )
+            })
+            .collect::<Vec<_>>();
+        let anchors = signers.iter().map(|signer| ((signer.address(), U256::ZERO), 0));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let mut merged = MergeBestTransactions::new(
+            Box::new(StaticBestTransactions::new(protocol)),
+            Box::new(StaticBestTransactions::new(Vec::new())),
+            Box::new(StaticBestTransactions::counting(validity, Arc::clone(&pulls))),
+            BaseOrdering::coinbase_tip(),
+            0,
+        )
+        .with_external_anchors(anchors.collect());
+        let clock = ValidityClock::new(Duration::ZERO);
+        merged.set_validity_clock(clock.clone());
+
+        let offered = merged.map(|transaction| transaction.nonce()).collect::<Vec<_>>();
+
+        assert_eq!(offered, vec![0; 3 * WAKE_BATCH]);
+        assert!(clock.is_spent());
+        assert_eq!(pulls.load(Ordering::Relaxed), WAKE_BATCH);
     }
 
     #[test]

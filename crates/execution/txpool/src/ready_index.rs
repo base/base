@@ -35,7 +35,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
     time::Instant,
 };
@@ -80,31 +80,12 @@ pub(crate) const fn gas_bucket(gas_limit: u64) -> usize {
     bucket
 }
 
-/// Maps per tier: one per gas bucket and classification.
-const SLOTS: usize = GAS_BUCKETS.len() * 2;
-
-/// The map of a head with `gas_limit` that is classified eligible or not: eligible heads and
-/// unknown ones live apart, so a build that can evaluate no more predicates skips the unknown
-/// ones without visiting them.
-const fn slot(gas_limit: u64, eligible: bool) -> usize {
-    gas_bucket(gas_limit) * 2 + if eligible { 0 } else { 1 }
-}
-
-/// Whether `slot` holds heads not classified eligible.
-const fn is_unknown(slot: usize) -> bool {
-    slot % 2 == 1
-}
+/// Maps per tier: one per gas bucket.
+const SLOTS: usize = GAS_BUCKETS.len();
 
 /// The smallest gas limit of the heads in `slot`.
 const fn slot_gas(slot: usize) -> u64 {
-    GAS_BUCKETS[slot / 2]
-}
-
-/// Whether a head is classified as satisfying its validity conditions.
-fn is_eligible<T: BasePooledTx>(head: &ValidPoolTransaction<T>) -> bool {
-    head.transaction
-        .validity_classification()
-        .is_some_and(|classification| classification.eligible_since() != 0)
+    GAS_BUCKETS[slot]
 }
 
 /// What a ready entry stands for: a lane's pending run, or one nonce-free transaction.
@@ -409,7 +390,7 @@ impl<T: BasePooledTx> ReadyIndex<T> {
     /// same run in the same place.
     pub fn set(&mut self, run: ReadyRun<T>) {
         let placement = Placement::of(&run.head, self.base_fee);
-        let bucket = slot(run.head.transaction.gas_limit(), is_eligible(&run.head));
+        let bucket = gas_bucket(run.head.transaction.gas_limit());
         let threshold = Placement::threshold(&run.head);
         if let Some(existing) = self.entries.get(&run.id)
             && existing.run.same_members(&run)
@@ -441,12 +422,7 @@ impl<T: BasePooledTx> ReadyIndex<T> {
     /// A snapshot iterator yielding the ready runs in priority order at `base_fee`. A build
     /// stores its block's remaining gas in `gas_left`, if given, so the walk can drop buckets the
     /// block can no longer fit.
-    pub fn best(
-        &self,
-        base_fee: u64,
-        gas_left: Option<Arc<AtomicU64>>,
-        skip_unknown: Option<Arc<AtomicBool>>,
-    ) -> ReadyIndexBest<T> {
+    pub fn best(&self, base_fee: u64, gas_left: Option<Arc<AtomicU64>>) -> ReadyIndexBest<T> {
         // Bands whose every fee cap is below the base fee cannot pay it, so they are left out.
         let (uncapped_slots, uncapped) = self
             .uncapped
@@ -471,7 +447,6 @@ impl<T: BasePooledTx> ReadyIndex<T> {
             ordering: UnifiedTipOrdering::default(),
             base_fee,
             gas_left,
-            skip_unknown,
         };
         for map in 0..best.uncapped.len() {
             best.load(Tier::Uncapped, map);
@@ -526,8 +501,6 @@ impl<T: BasePooledTx> Ord for MapHead<T> {
 #[derive(Debug)]
 struct Walk<T: BasePooledTx> {
     run: Arc<ReadyRun<T>>,
-    /// Whether the run's head was unclassified when the walk took it.
-    unknown: bool,
     /// Members yielded so far: `0` means the head is next.
     next: usize,
     invalidated: bool,
@@ -568,8 +541,6 @@ pub struct ReadyIndexBest<T: BasePooledTx> {
     base_fee: u64,
     /// The block's remaining gas, as the build last reported it.
     gas_left: Option<Arc<AtomicU64>>,
-    /// Set once the build evaluates no more predicates.
-    skip_unknown: Option<Arc<AtomicBool>>,
 }
 
 impl<T: BasePooledTx> std::fmt::Debug for ReadyIndexBest<T> {
@@ -615,30 +586,20 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
             Tier::Uncapped => self.uncapped_slots[map],
             Tier::Capped => map,
         };
-        let skip_unknown = self.skips_unknown();
-        // An unclassified map is left out once the build evaluates no more predicates.
-        if skip_unknown && is_unknown(bucket) {
-            return;
-        }
-        // In an eligible map, a head whose eligibility the build cleared is left out then too.
-        let skipped = |run: &Arc<ReadyRun<T>>| skip_unknown && !is_eligible(&run.head);
         match tier {
             Tier::Uncapped => {
                 // A head whose fee cap is below the base fee cannot pay it: the merge would reject
                 // it, so it is passed over without being ordered.
                 let base_fee = u128::from(self.base_fee);
-                let next = self.uncapped[map]
-                    .by_ref()
-                    .rev()
-                    .find(|(key, run)| key.max_fee >= base_fee && !skipped(run));
+                let next =
+                    self.uncapped[map].by_ref().rev().find(|(key, _)| key.max_fee >= base_fee);
                 if let Some((key, run)) = next {
                     let bound = Self::uncapped_bound(&key);
                     self.heads.push(MapHead { bound, tier, bucket, map, run });
                 }
             }
             Tier::Capped => {
-                let next = self.capped[map].by_ref().rev().find(|(_, run)| !skipped(run));
-                match next {
+                match self.capped[map].by_ref().next_back() {
                     // A fee cap below the base fee cannot pay it, and every key left in the map
                     // is lower, so the rest of the map is underpriced: the merge rejects those
                     // and a build never includes them.
@@ -653,11 +614,6 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
         }
     }
 
-    /// Whether the build evaluates no more predicates, so unclassified heads are left out.
-    fn skips_unknown(&self) -> bool {
-        self.skip_unknown.as_ref().is_some_and(|skip| skip.load(AtomicOrdering::Relaxed))
-    }
-
     /// The block's remaining gas, or unlimited when the build does not report it.
     fn gas_left(&self) -> u64 {
         self.gas_left.as_ref().map_or(u64::MAX, |gas| gas.load(AtomicOrdering::Relaxed))
@@ -666,20 +622,15 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
     /// The best map head the block can still fit, dropping the maps it cannot.
     fn best_head(&mut self) -> Option<&MapHead<T>> {
         let gas_left = self.gas_left();
-        let skip_unknown = self.skips_unknown();
-        while self.heads.peek().is_some_and(|head| {
-            slot_gas(head.bucket) > gas_left || (skip_unknown && is_unknown(head.bucket))
-        }) {
-            // Every head left in this map needs at least its gas, or is unclassified once the
-            // build evaluates no more predicates: none can be taken.
+        while self.heads.peek().is_some_and(|head| slot_gas(head.bucket) > gas_left) {
+            // Every head left in this map needs at least its gas: none can be taken.
             self.heads.pop();
         }
         self.heads.peek()
     }
 
-    /// Starts walking `run`, taken from `slot`: its head joins the taken heap at its real
-    /// priority.
-    fn take(&mut self, run: Arc<ReadyRun<T>>, slot: usize) {
+    /// Starts walking `run`: its head joins the taken heap at its real priority.
+    fn take(&mut self, run: Arc<ReadyRun<T>>) {
         let index = self.runs.len();
         // As in the full snapshot, only a lane with members behind its head can be held.
         let held = match run.id {
@@ -690,8 +641,7 @@ impl<T: BasePooledTx> ReadyIndexBest<T> {
             ReadyId::NonceFree(_) => false,
         };
         let priority = self.priority(&run.head);
-        let unknown = is_unknown(slot);
-        self.runs.push(Walk { run, unknown, next: 0, invalidated: false, held, waiting: None });
+        self.runs.push(Walk { run, next: 0, invalidated: false, held, waiting: None });
         self.offer(index, priority);
     }
 
@@ -733,20 +683,12 @@ impl<T: BasePooledTx> Iterator for ReadyIndexBest<T> {
             if !take_member {
                 let head = self.heads.pop().expect("best_head found a head");
                 self.load(head.tier, head.map);
-                self.take(head.run, head.bucket);
+                self.take(head.run);
                 continue;
             }
             let (priority, index, member) = self.taken.pop()?;
             let gas_left = self.gas_left();
-            let skip_unknown = self.skips_unknown();
             let walk = &mut self.runs[index];
-            // An unclassified head left once the build evaluates no more predicates, with its
-            // lane, as the build would defer it. A head in an eligible map counts as unclassified
-            // once the build cleared its eligibility by writing what it reads.
-            if member == 0 && skip_unknown && (walk.unknown || !is_eligible(&walk.run.head)) {
-                walk.invalidated = true;
-                continue;
-            }
             if walk.invalidated || walk.next != member {
                 continue;
             }

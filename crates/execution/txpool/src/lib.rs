@@ -60,6 +60,9 @@ pub use predicate_index::{
     StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
 };
 
+mod validity_clock;
+pub use validity_clock::ValidityClock;
+
 mod dormancy;
 pub use dormancy::{BuildParks, DormancyBuild, SealedBuild};
 
@@ -101,11 +104,13 @@ pub use parking::{
 };
 
 mod pool;
+#[cfg(test)]
+pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
 pub use pool::{
     AccountStateDiff, BUILD_END_CHUNK, BaseTransactionPool, DORMANCY_SEAL_WAIT, DORMANCY_TIP_WAIT,
     PendingOffer, REMOVAL_CHUNK, VALIDITY_CLASSIFIER_BATCH, VALIDITY_CLASSIFIER_IDLE,
     VALIDITY_CLASSIFIER_PANIC_BACKOFF, VALIDITY_CLASSIFIER_THREADS, VALIDITY_WAKE_BATCH,
-    ValidityClassifier, WOKEN_OFFER_MIN, WokenOfferSlot,
+    ValidationSnapshot, ValidityClassifier, WOKEN_OFFER_MIN, WokenOfferSlot,
 };
 
 mod state_diff_maintain;
@@ -128,6 +133,11 @@ pub use builder::{
 mod wire;
 pub use wire::{
     ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
+};
+
+mod code_change_history;
+pub use code_change_history::{
+    CodeChangeHistory, MAX_RECENT_CODE_CHANGES, RECENT_CODE_CHANGE_BATCHES,
 };
 
 mod two_d_nonce_pool;

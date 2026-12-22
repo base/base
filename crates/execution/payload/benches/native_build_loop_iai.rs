@@ -104,6 +104,10 @@ impl ParkablePayloadTransactions for Counted {
         self.inner.wake_by_state(state)
     }
 
+    fn set_validity_clock(&mut self, clock: base_execution_txpool::ValidityClock) {
+        self.inner.set_validity_clock(clock);
+    }
+
     fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
         self.inner.discard_parked(transaction_hash)
     }

@@ -17,6 +17,9 @@ base_metrics::define_metrics! {
     #[no_zero]
     last_collected_block: gauge,
 
+    #[describe("Number of proof ranges currently dispatched ahead of the confirmed tip")]
+    in_flight_proofs: gauge,
+
     #[describe("Total proof dispatch outcomes from the prover service")]
     #[label(name = "outcome", default = ["accepted", "failed", "build_failed"])]
     proof_dispatch_total: counter,
@@ -66,9 +69,6 @@ base_metrics::define_metrics! {
 
     #[describe("Total output root mismatches detected at submit time")]
     root_mismatch_total: counter,
-
-    #[describe("Total inline submit attempts that exceeded the submit timeout")]
-    submit_timeouts_total: counter,
 
     #[describe("Time for one pipeline tick (seconds)")]
     tick_duration_seconds: histogram,

@@ -171,10 +171,21 @@ validity transaction right behind reth's or the sidecar's pending run is pending
 pending validity transaction stays queued in reth until the nonce gap closes.
 `best_transactions` merges the three stores by priority but never yields a
 sender's nonce `n + 1` before `n`: a validity head continuing a standard run waits
-until the merge has yielded the transaction before it, and standard transactions
-queued right behind a validity run are released by the merge once that run has
-been yielded, so a predicate-delayed transaction does not keep its descendants out
-of the same block. The lanes that straddle stores are indexed incrementally
+until the merge has yielded the transaction before it. Only the builder's parking
+snapshot (`best_transactions_with_attributes_and_parking`) bridges standard
+transactions queued right behind a validity run and releases them once that run
+has been yielded. When those descendants are in the builder's pool, a
+predicate-delayed validity head does not keep them out of the same block after
+the builder has evaluated its predicates. Plain `best_transactions` snapshots,
+which forwarding readers use, leave those queued runs out: a forwarding node
+cannot evaluate validity predicates, so its full reads do not yield the run or
+resend it on every standard resend window. Forwarded standard descendants behind
+an unevaluated validity head therefore wait until canonical state promotes them
+or the head is replaced, so they cannot join the head's block, unless they
+reached the builder another way: direct builder ingress, or an announcement
+queued while they were pending before a cross-store replacement. Such an
+announcement can still forward a transaction once after it is demoted; later
+plain snapshots omit it. The lanes that straddle stores are indexed incrementally
 (`TwoDNoncePool::lanes_ahead_of_state`, `shared_lanes_pending_end`), so building
 the iterator costs those lanes plus each store's own snapshot, not the pool sizes;
 `benches/best_transactions.rs` measures it on a large pool.
@@ -263,6 +274,34 @@ not written any location they read.
   from a log of pending wakes, and leaves out each root that stopped being pending or was
   offered already as it reaches it. The offer's heaps order only their best roots
   (`TopHeap`), and its roots are freed off the build's path.
+- **One validity clock.** A build has one time budget for its work on validity transactions,
+  `predicate_eval_hard_cutoff`, kept by a `ValidityClock` that the builder, its snapshot and the
+  dormancy index share. Whatever does the work charges it: the snapshot charges the validity
+  transactions it pulls from the pool, including the ones it sets aside for a predecessor in
+  another store, and the woken transactions it moves into the build; the builder charges
+  evaluating and parking them; and every wake is charged, starting with the wakes at build start.
+  Work is charged once it is done and loops read the clock between batches, so a build overruns
+  the budget by at most the piece of work or the batch that spends it, and by what the wakes at
+  build start take beyond their share, described below. Once the clock is spent the snapshot
+  pulls no more validity transactions, offers none, classified or woken ones included, and wakes
+  no dormant one, so what is left in the pool costs the build nothing. Standard transactions are
+  still offered, except one sequenced behind a validity transaction in its own lane, which waits
+  with it for the next build. That includes a standard transaction behind a validity transaction
+  that is already mined but still pooled; this is a known gap.
+- **Wakes during a build are best-effort.** A commit wake stops when the clock allows no more, and
+  a build with a spent clock skips it. The wakes at build start, which put what the height and
+  the writes made before selection may satisfy on the pending list and then offer the pending
+  list, are charged at most half of the time left. They run in batches of 64 and start no batch
+  once that half has passed, so selection keeps the rest however many transactions are released
+  at once. The time they take beyond their half, collecting the released transactions and
+  finishing the batch in progress, is not charged. A build with no budget offers no pending wake.
+  Nothing records a skipped or shortened wake.
+- **Settle at seal.** A seal puts on the pending list every dormant transaction the sealed block's
+  height or its net writes may satisfy, whether or not the build reached it, before it makes the
+  build's parks dormant. Each entry left read no location the block changed, so it still fails on
+  the new tip. A transaction satisfied after the clock was spent is therefore offered to the next
+  build, one block late, and never stays dormant. The settlement is not charged to the clock; its
+  duration and the number of transactions it added to the pending list are recorded.
 - **Follow the canonical chain.** The canonical-state feed moves the tip along each committed
   segment or reorg (`DormancyAdvance`), with the values every changed account and slot has on
   the old and new tip. Dormant transactions whose blocking predicate those values can flip are
@@ -280,7 +319,10 @@ not written any location they read.
 `txpool.validity.dormant_transactions` gauges the index, `txpool.validity.dormancy_pending_wakes`
 the pending list, `txpool.validity.dormancy_discards` counts discards of a non-empty index,
 `txpool.validity.dormancy_advances{outcome}` counts canonical moves, and
-`txpool.validity.dormancy_tip_waits{outcome}` counts builds that waited for the tip. The builder's
+`txpool.validity.dormancy_tip_waits{outcome}` counts builds that waited for the tip. For each seal
+that found the index non-empty, `txpool.validity.dormancy_settle_seconds` records how long it spent
+settling it and `txpool.validity.dormancy_settle_wakes` how many transactions it added to the
+pending list. The builder's
 `validity_predicate_evaluations_total{outcome="classified"}` counts candidates taken on their
 classification.
 

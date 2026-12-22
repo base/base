@@ -15,9 +15,10 @@ use tracing::{debug, warn};
 
 use crate::{AccountStateDiff, DormancyAdvance};
 
-/// Why every guarded transaction was flushed in one shot. Both paths are
-/// fail-safe (the guard cannot prove any admission current), but they differ
-/// wildly in frequency, so they carry distinct metric labels.
+/// Why every guarded transaction and the validity pool were flushed in one
+/// shot. Both paths are fail-safe (the guard cannot prove any admission
+/// current), but they differ wildly in frequency, so they carry distinct
+/// metric labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidationCause {
     /// A canonical chain reorg. The committed segment omits state changes caused
@@ -48,7 +49,8 @@ pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
     /// Invalidates guarded transactions affected by an executed state diff.
     fn invalidate_from_state_diff(&self, diffs: &[AccountStateDiff]) -> usize;
 
-    /// Invalidates every guarded transaction, attributing the flush to `cause`.
+    /// Invalidates every guarded transaction and the validity pool, attributing
+    /// the flush to `cause`.
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
 
     /// Moves the validity pool's dormancy index along the canonical chain.
@@ -71,7 +73,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
                 warn!(
                     missed = missed,
                     removed = removed,
-                    "canonical state stream lagged; invalidated all guarded transactions"
+                    "canonical state stream lagged; invalidated all guarded and validity transactions"
                 );
                 continue;
             }
@@ -94,7 +96,7 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             let removed = pool.invalidate_all_tracked(InvalidationCause::Reorg);
             warn!(
                 removed = removed,
-                "canonical chain reorged; invalidated all guarded transactions"
+                "canonical chain reorged; invalidated all guarded and validity transactions"
             );
             continue;
         }
