@@ -188,6 +188,7 @@ pub struct LookaheadScoutOutput {
     pub cancelled: bool,
     /// Wall-clock duration spent executing on the scout.
     pub scout_duration: Duration,
+}
 
 impl LookaheadScoutOutput {
     /// Constructs an empty cancelled output when the scout observes a stop or cancel signal.
@@ -207,7 +208,6 @@ impl LookaheadScoutOutput {
             scout_duration,
         }
     }
-}
 }
 
 /// Evictions and dormancy state stitched back onto the build thread after following the scout.
@@ -410,15 +410,6 @@ impl LookaheadBuildHandle {
                 );
                 metrics.record_truncated(LookaheadTruncationCause::Failure);
                 self.runtime.record_failure(failure_kind);
-                LookaheadStitchOutcome { strict_prefix: true, ..Default::default() }
-            }
-                warn!(
-                    target: "payload_builder",
-                    error = ?err,
-                    "lookahead scout returned an error"
-                );
-                metrics.record_truncated(LookaheadTruncationCause::Failure);
-                self.runtime.record_failure(LookaheadFailureKind::Setup);
                 LookaheadStitchOutcome { strict_prefix: true, ..Default::default() }
             }
             Ok(Err(LookaheadWorkerFailure::Panic(msg))) => {
@@ -827,6 +818,7 @@ mod tests {
 
         assert!(stitched.dormancy.is_none());
         assert!(!runtime.is_breaker_open());
+    }
 
     #[test]
     fn stitch_does_not_fail_breaker_on_stopped_scout_output() {
@@ -892,7 +884,6 @@ mod tests {
             assert!(stitched.strict_prefix);
             assert!(runtime.is_breaker_open());
         }
-    }
     }
 
     #[test]
