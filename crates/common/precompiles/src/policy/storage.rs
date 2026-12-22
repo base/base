@@ -103,7 +103,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn write_policy_word(&mut self, policy_id: u64, word: U256) -> Result<()> {
-        self.policies.at_mut(&policy_id).write(word)
+        self.policies.at(&policy_id).write(word)
     }
 
     fn read_member(&self, policy_id: u64, account: Address) -> Result<bool> {
@@ -111,11 +111,11 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn set_member(&mut self, policy_id: u64, account: Address) -> Result<()> {
-        self.members.at_mut(&policy_id).at_mut(&account).write(true)
+        self.members.at(&policy_id).at(&account).write(true)
     }
 
     fn delete_member(&mut self, policy_id: u64, account: Address) -> Result<()> {
-        self.members.at_mut(&policy_id).at_mut(&account).delete()
+        self.members.at(&policy_id).at(&account).delete()
     }
 
     fn read_pending_admin(&self, policy_id: u64) -> Result<Address> {
@@ -123,11 +123,11 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn write_pending_admin(&mut self, policy_id: u64, admin: Address) -> Result<()> {
-        self.pending_admins.at_mut(&policy_id).write(admin)
+        self.pending_admins.at(&policy_id).write(admin)
     }
 
     fn delete_pending_admin(&mut self, policy_id: u64) -> Result<()> {
-        self.pending_admins.at_mut(&policy_id).delete()
+        self.pending_admins.at(&policy_id).delete()
     }
 
     fn read_next_counter(&self) -> Result<u64> {
@@ -151,7 +151,7 @@ impl PolicyAccounting for PolicyRegistryStorage<'_> {
     }
 
     fn write_children(&mut self, policy_id: u64, child_policy_ids: &[u64]) -> Result<()> {
-        self.children.at_mut(&policy_id).write(child_policy_ids.to_vec())
+        self.children.at(&policy_id).write(child_policy_ids.to_vec())
     }
 }
 

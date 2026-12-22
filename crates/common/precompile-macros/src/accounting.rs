@@ -375,7 +375,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 key: &str,
             ) -> ::base_precompile_storage::Result<::alloc::string::String> {
                 ::base_precompile_storage::Handler::read(
-                    &self.asset.extra_metadata.handler(key),
+                    &self.asset.extra_metadata.at(key),
                 )
             }
 
@@ -384,7 +384,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 key: &str,
                 value: ::alloc::string::String,
             ) -> ::base_precompile_storage::Result<()> {
-                let mut handler = self.asset.extra_metadata.handler(key);
+                let mut handler = self.asset.extra_metadata.at(key);
                 if value.is_empty() {
                     ::base_precompile_storage::Handler::delete(&mut handler)
                 } else {
@@ -397,7 +397,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<bool> {
                 ::base_precompile_storage::Handler::read(
-                    &self.asset.used_announcement_ids.handler(id),
+                    &self.asset.used_announcement_ids.at(id),
                 )
             }
 
@@ -406,7 +406,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<()> {
                 ::base_precompile_storage::Handler::write(
-                    &mut self.asset.used_announcement_ids.handler(id),
+                    &mut self.asset.used_announcement_ids.at(id),
                     true,
                 )
             }

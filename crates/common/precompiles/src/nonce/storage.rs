@@ -165,7 +165,7 @@ impl NonceManagerStorage<'_> {
             .ok_or_else(|| BasePrecompileError::revert(INonceManager::NonceOverflow {}))?;
 
         self.__initialize()?;
-        self.nonces.at_mut(&account).at_mut(&nonce_key).write(new_nonce)?;
+        self.nonces.at(&account).at(&nonce_key).write(new_nonce)?;
         Ok(new_nonce)
     }
 
@@ -261,12 +261,12 @@ impl NonceManagerStorage<'_> {
             if old_expiry != 0 && old_expiry > now_ms {
                 return Err(BasePrecompileError::revert(INonceManager::ExpiringNonceSetFull {}));
             }
-            self.expiring_nonce_seen.at_mut(&old_hash).write(0)?;
+            self.expiring_nonce_seen.at(&old_hash).write(0)?;
         }
 
         // 5. Record the new entry.
-        self.expiring_nonce_ring.at_mut(&ptr).write(expiring_nonce_hash)?;
-        self.expiring_nonce_seen.at_mut(&expiring_nonce_hash).write(valid_before_ms)?;
+        self.expiring_nonce_ring.at(&ptr).write(expiring_nonce_hash)?;
+        self.expiring_nonce_seen.at(&expiring_nonce_hash).write(valid_before_ms)?;
 
         // 6. Advance the write pointer, wrapping at capacity.
         let next = (ptr + 1) % Self::REPLAY_BUFFER_CAPACITY;
@@ -373,7 +373,7 @@ mod tests {
         StorageCtx::enter(&mut storage, |ctx| {
             let mut mgr = NonceManagerStorage::new(ctx);
             // Seed the channel at the maximum so the next increment overflows.
-            mgr.nonces.at_mut(&ACCOUNT_A).at_mut(&nonce_key).write(u64::MAX).unwrap();
+            mgr.nonces.at(&ACCOUNT_A).at(&nonce_key).write(u64::MAX).unwrap();
             let err = mgr.increment_nonce(ACCOUNT_A, nonce_key).unwrap_err();
             assert_eq!(err, BasePrecompileError::revert(INonceManager::NonceOverflow {}));
         });
@@ -391,8 +391,8 @@ mod tests {
             // (simulating a full ring) so the slot cannot be reclaimed.
             let occupant = B256::repeat_byte(0xAB);
             let ptr = mgr.expiring_nonce_ring_ptr.read().unwrap();
-            mgr.expiring_nonce_ring.at_mut(&ptr).write(occupant).unwrap();
-            mgr.expiring_nonce_seen.at_mut(&occupant).write(now_ms + 20_000).unwrap();
+            mgr.expiring_nonce_ring.at(&ptr).write(occupant).unwrap();
+            mgr.expiring_nonce_seen.at(&occupant).write(now_ms + 20_000).unwrap();
 
             let err = mgr
                 .check_and_mark_expiring_nonce(B256::repeat_byte(0xCD), now_ms + 20_000, now_ms)

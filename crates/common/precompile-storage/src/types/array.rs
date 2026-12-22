@@ -4,13 +4,15 @@
 //! - **Base slot**: Arrays start directly at `base_slot` (not at keccak256)
 //! - Small elements (`T::BYTES` ≤ 16) are packed; larger elements use full slots.
 
+use core::marker::PhantomData;
+
 use alloy_primitives::{Address, U256};
 
 use crate::{
     error::{BasePrecompileError, Result},
     packing,
     provider::{Handler, LayoutCtx, Storable, StorableType},
-    types::{HandlerCache, Slot},
+    types::Slot,
 };
 
 // fixed-size arrays: [T; N] for primitive types T and sizes 1-32
@@ -19,19 +21,28 @@ base_precompile_macros::storable_arrays!();
 base_precompile_macros::storable_nested_arrays!();
 
 /// Type-safe handler for accessing fixed-size arrays `[T; N]` in storage.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ArrayHandler<'a, T: StorableType, const N: usize> {
     base_slot: U256,
     address: Address,
     storage: crate::StorageCtx<'a>,
-    cache: HandlerCache<usize, T::Handler<'a>>,
+    _phantom: PhantomData<T>,
 }
+
+impl<T: StorableType, const N: usize> Clone for ArrayHandler<'_, T, N> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: StorableType, const N: usize> Copy for ArrayHandler<'_, T, N> {}
 
 impl<'a, T: StorableType, const N: usize> ArrayHandler<'a, T, N> {
     /// Creates a new handler for the array at the given base slot and address.
     #[inline]
     pub const fn new(base_slot: U256, address: Address, storage: crate::StorageCtx<'a>) -> Self {
-        Self { base_slot, address, storage, cache: HandlerCache::new() }
+        Self { base_slot, address, storage, _phantom: PhantomData }
     }
 
     #[inline]
@@ -59,26 +70,11 @@ impl<'a, T: StorableType, const N: usize> ArrayHandler<'a, T, N> {
 
     /// Returns a handler for the element at the given index, or `None` if out of bounds.
     #[inline]
-    pub fn at(&self, index: usize) -> Result<Option<&T::Handler<'a>>> {
+    pub fn at(&self, index: usize) -> Result<Option<T::Handler<'a>>> {
         if index >= N {
             return Ok(None);
         }
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        Ok(Some(self.cache.get_or_try_insert(&index, || {
-            Self::try_compute_handler(base_slot, address, storage, index)
-        })?))
-    }
-
-    /// Returns a mutable handler for the element at the given index, or `None` if out of bounds.
-    #[inline]
-    pub fn at_mut(&mut self, index: usize) -> Result<Option<&mut T::Handler<'a>>> {
-        if index >= N {
-            return Ok(None);
-        }
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        Ok(Some(self.cache.get_or_try_insert_mut(&index, || {
-            Self::try_compute_handler(base_slot, address, storage, index)
-        })?))
+        Self::try_compute_handler(self.base_slot, self.address, self.storage, index).map(Some)
     }
 
     #[inline]

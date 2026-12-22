@@ -1,18 +1,10 @@
 //! Type-safe wrapper for EVM storage mappings (hash-based key-value storage).
 
-use alloc::borrow::ToOwned;
-use core::{
-    borrow::Borrow,
-    marker::PhantomData,
-    ops::{Index, IndexMut},
-};
+use core::{borrow::Borrow, marker::PhantomData};
 
 use alloy_primitives::{Address, U256};
 
-use crate::{
-    provider::{Layout, LayoutCtx, StorableType, StorageKey},
-    types::HandlerCache,
-};
+use crate::provider::{Layout, LayoutCtx, StorableType, StorageKey};
 
 /// Marker type for EVM storage mappings.
 #[derive(Debug, Clone)]
@@ -22,13 +14,22 @@ pub struct Mapping<K, V: StorableType> {
 }
 
 /// Type-safe access wrapper for EVM storage mappings.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MappingHandler<'a, K, V: StorableType> {
     base_slot: U256,
     address: Address,
     storage: crate::StorageCtx<'a>,
-    cache: HandlerCache<K, V::Handler<'a>>,
+    _phantom: PhantomData<(K, V)>,
 }
+
+impl<K, V: StorableType> Clone for MappingHandler<'_, K, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K, V: StorableType> Copy for MappingHandler<'_, K, V> {}
 
 impl<K, V: StorableType> Default for Mapping<K, V> {
     fn default() -> Self {
@@ -40,7 +41,7 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
     /// Creates a new mapping with the given base slot and contract address.
     #[inline]
     pub const fn new(base_slot: U256, address: Address, storage: crate::StorageCtx<'a>) -> Self {
-        Self { base_slot, address, storage, cache: HandlerCache::new() }
+        Self { base_slot, address, storage, _phantom: PhantomData }
     }
 
     /// Returns the base storage slot for this mapping.
@@ -49,86 +50,18 @@ impl<'a, K, V: StorableType> MappingHandler<'a, K, V> {
         self.base_slot
     }
 
-    /// Returns a handler for the given key (immutable access, cached).
-    pub fn at(&self, key: &K) -> &V::Handler<'a>
-    where
-        K: StorageKey + Eq + Clone + Ord,
-    {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert(key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
-    }
-
-    /// Builds a handler for the given key without caching it, so the key is never retained.
+    /// Returns a handler for the given key on the stack.
     ///
-    /// Use this for variable-length keys taken from calldata (for example `String` keys
-    /// looked up by `&str`): the cached accessors keep an owned copy of every distinct key
-    /// until the handler is dropped. `Q` must derive the same slot as `K` for equal keys,
-    /// which holds for every `StorageKey` implementation and its `Borrow` form.
-    pub fn handler<Q>(&self, key: &Q) -> V::Handler<'a>
+    /// `key` may be any borrowed form of `K` (for example `&str` for a `String`-keyed mapping),
+    /// so variable-length calldata keys need no owned copy. `Q` must derive the same slot as `K`
+    /// for equal keys, which holds for every `StorageKey` implementation and its `Borrow` form.
+    #[inline]
+    pub fn at<Q>(&self, key: &Q) -> V::Handler<'a>
     where
         K: Borrow<Q>,
         Q: StorageKey + ?Sized,
     {
         V::handle(key.mapping_slot(self.base_slot), LayoutCtx::FULL, self.address, self.storage)
-    }
-
-    /// Looks up a handler by a borrowed key, deriving the slot from the owned mapping
-    /// key only when inserting a new handler.
-    ///
-    /// The cache keeps an owned copy of every distinct key; for variable-length keys
-    /// from calldata, such as strings, use [`Self::handler`] instead.
-    pub fn at_borrowed<Q>(&self, key: &Q) -> &V::Handler<'a>
-    where
-        K: StorageKey + Borrow<Q> + Ord,
-        Q: Ord + ToOwned<Owned = K> + ?Sized,
-    {
-        self.cache.get_or_insert_borrowed(key, |owned| {
-            V::handle(
-                owned.mapping_slot(self.base_slot),
-                LayoutCtx::FULL,
-                self.address,
-                self.storage,
-            )
-        })
-    }
-
-    /// Returns a mutable handler for the given key (mutable access, cached).
-    pub fn at_mut(&mut self, key: &K) -> &mut V::Handler<'a>
-    where
-        K: StorageKey + Eq + Clone + Ord,
-    {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert_mut(key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
-    }
-}
-
-impl<'a, K, V: StorableType> Index<K> for MappingHandler<'a, K, V>
-where
-    K: StorageKey + Eq + Clone + Ord,
-{
-    type Output = V::Handler<'a>;
-
-    fn index(&self, key: K) -> &Self::Output {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert(&key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
-    }
-}
-
-impl<'a, K, V: StorableType> IndexMut<K> for MappingHandler<'a, K, V>
-where
-    K: StorageKey + Eq + Clone + Ord,
-{
-    fn index_mut(&mut self, key: K) -> &mut Self::Output {
-        let (base_slot, address, storage) = (self.base_slot, self.address, self.storage);
-        self.cache.get_or_insert_mut(&key, || {
-            V::handle(key.mapping_slot(base_slot), LayoutCtx::FULL, address, storage)
-        })
     }
 }
 
@@ -151,7 +84,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::String};
+    use alloc::{borrow::ToOwned, format, string::String};
 
     use alloy_primitives::{Address, B256, U256, keccak256};
 
@@ -208,44 +141,30 @@ mod tests {
             let mapping = MappingHandler::<String, U256>::new(base_slot, Address::ZERO, ctx);
             for key in ["", "category", "metadata/地域"] {
                 let owned = key.to_owned();
-                let handle = mapping.at_borrowed(key);
-                assert_eq!(handle.slot(), owned.mapping_slot(base_slot));
-                assert!(core::ptr::eq(handle, mapping.at(&owned)));
+                assert_eq!(mapping.at(key).slot(), owned.mapping_slot(base_slot));
+                assert_eq!(mapping.at(key).slot(), mapping.at(&owned).slot());
             }
         });
     }
 
     #[test]
-    fn uncached_string_handler_shares_storage_with_cached_path() {
+    fn borrowed_and_owned_string_keys_share_storage() {
         let base_slot = U256::from(7u64);
         let (mut storage, _) = crate::hashmap::setup_storage();
         crate::StorageCtx::enter(&mut storage, |ctx| {
-            let mut mapping = MappingHandler::<String, String>::new(base_slot, Address::ZERO, ctx);
+            let mapping = MappingHandler::<String, String>::new(base_slot, Address::ZERO, ctx);
             let long_key = "k".repeat(100);
             for key in ["", "category", "metadata/地域", long_key.as_str()] {
                 let owned = key.to_owned();
-                mapping.handler(key).write(format!("uncached:{key}")).unwrap();
-                assert_eq!(mapping.at(&owned).read().unwrap(), format!("uncached:{key}"));
+                mapping.at(key).write(format!("borrowed:{key}")).unwrap();
+                assert_eq!(mapping.at(&owned).read().unwrap(), format!("borrowed:{key}"));
 
-                mapping.at_mut(&owned).write(format!("cached:{key}")).unwrap();
-                assert_eq!(mapping.handler(key).read().unwrap(), format!("cached:{key}"));
+                mapping.at(&owned).write(format!("owned:{key}")).unwrap();
+                assert_eq!(mapping.at(key).read().unwrap(), format!("owned:{key}"));
 
-                mapping.handler(key).delete().unwrap();
+                mapping.at(key).delete().unwrap();
                 assert_eq!(mapping.at(&owned).read().unwrap(), "");
             }
-        });
-    }
-
-    #[test]
-    fn uncached_handler_matches_cached_slot_for_fixed_keys() {
-        let base_slot = U256::from(9u64);
-        let (mut storage, _) = crate::hashmap::setup_storage();
-        crate::StorageCtx::enter(&mut storage, |ctx| {
-            let mapping = MappingHandler::<Address, bool>::new(base_slot, Address::ZERO, ctx);
-            let key = Address::from([0x55; 20]);
-            mapping.handler(&key).write(true).unwrap();
-            assert_eq!(mapping.handler(&key).slot(), mapping[key].slot());
-            assert!(mapping[key].read().unwrap());
         });
     }
 
@@ -258,13 +177,13 @@ mod tests {
             let mapping = MappingHandler::<Address, U256>::new(base_slot, address, ctx);
 
             let key = Address::from([0x20; 20]);
-            let slot1 = &mapping[key];
-            let slot2 = &mapping[key];
+            let slot1 = mapping.at(&key);
+            let slot2 = mapping.at(&key);
             assert_eq!(slot1.slot(), slot2.slot());
 
             let key1 = Address::from([0x21; 20]);
             let key2 = Address::from([0x22; 20]);
-            assert_ne!(mapping[key1].slot(), mapping[key2].slot());
+            assert_ne!(mapping.at(&key1).slot(), mapping.at(&key2).slot());
         });
     }
 }

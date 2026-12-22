@@ -165,10 +165,10 @@ impl ActivationRegistryStorage<'_> {
 
         if to_activated_state {
             self.__initialize()?;
-            self.features.at_mut(&feature).write(true)?;
+            self.features.at(&feature).write(true)?;
             self.emit_event(IActivationRegistry::FeatureActivated { feature, caller })?;
         } else {
-            self.features.at_mut(&feature).delete()?;
+            self.features.at(&feature).delete()?;
             self.emit_event(IActivationRegistry::FeatureDeactivated { feature, caller })?;
         }
 
