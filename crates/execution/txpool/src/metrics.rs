@@ -122,6 +122,8 @@ base_metrics::define_metrics! {
     dormancy_classified: counter,
     #[describe("Time a build starting waited for the previous build's parks to be merged into the dormancy index, in seconds")]
     dormancy_merge_wait: histogram,
+    #[describe("Dormant validity transactions the canary found runnable on top of the tip, each a wake the index missed")]
+    false_dormancy: counter,
 }
 
 impl ValidityPoolMetrics {
