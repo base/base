@@ -17,7 +17,8 @@ use tokio_vsock::{VsockAddr, VsockStream};
 use tracing::{info, warn};
 
 use crate::{
-    EnclaveFailure, EnclaveHandler, EnclaveRequest, EnclaveResponse, Frame, Server, TransportError,
+    EnclaveFailure, EnclaveHandler, EnclaveRequest, EnclaveResponse, EnclaveStats, Frame, Server,
+    TransportError,
 };
 
 /// Errors returned by [`EnclaveClient`].
@@ -84,6 +85,9 @@ impl EnclaveClient {
     /// deadline; callers bound it through cancellation.
     pub const SIGNER_TIMEOUT: Duration = Duration::from_secs(10);
 
+    /// Deadline for an enclave stats response.
+    pub const STATS_TIMEOUT: Duration = Duration::from_secs(5);
+
     /// In-memory stream buffer; larger than one throttled frame write.
     const IN_PROCESS_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -96,6 +100,16 @@ impl EnclaveClient {
     /// Create a client for an enclave server running in this process.
     pub const fn in_process(server: Arc<Server>) -> Self {
         Self { connector: EnclaveConnector::InProcess(server) }
+    }
+
+    /// Returns the configured vsock CID, or `None` for an in-process enclave.
+    #[must_use]
+    pub const fn vsock_cid(&self) -> Option<u32> {
+        match &self.connector {
+            #[cfg(target_os = "linux")]
+            EnclaveConnector::Vsock { cid, .. } => Some(*cid),
+            EnclaveConnector::InProcess(_) => None,
+        }
     }
 
     /// Send witness preimages to the enclave and return the signed proof.
@@ -151,6 +165,14 @@ impl EnclaveClient {
         match self.call(request, Some(Self::SIGNER_TIMEOUT)).await? {
             EnclaveResponse::SignerAttestation(doc) => Ok(doc),
             _ => Err(EnclaveLinkError::UnexpectedResponse { expected: "signer_attestation" }),
+        }
+    }
+
+    /// Return enclave memory usage and prove-job counters.
+    pub async fn stats(&self) -> Result<EnclaveStats, EnclaveLinkError> {
+        match self.call(EnclaveRequest::Stats, Some(Self::STATS_TIMEOUT)).await? {
+            EnclaveResponse::Stats(stats) => Ok(stats),
+            _ => Err(EnclaveLinkError::UnexpectedResponse { expected: "stats" }),
         }
     }
 
@@ -297,6 +319,25 @@ mod tests {
         let server = Arc::new(Server::new_local().unwrap());
         let client = EnclaveClient::in_process(Arc::clone(&server));
         assert_eq!(client.signer_address().await.unwrap(), server.signer_address());
+    }
+
+    #[tokio::test]
+    async fn in_process_stats_tracks_prove_lifecycle() {
+        let server = Arc::new(Server::new_local().unwrap());
+        let client = EnclaveClient::in_process(Arc::clone(&server));
+        assert_eq!(client.vsock_cid(), None);
+
+        let before = client.stats().await.unwrap();
+        assert_eq!(before.active_connections, 1);
+        assert_eq!(before.prove_jobs_started, 0);
+        assert_eq!(before.prove_jobs_finished, 0);
+
+        let _ = client.prove(Vec::new()).await;
+        let after = client.stats().await.unwrap();
+        assert_eq!(after.active_connections, 1);
+        assert_eq!(after.prove_jobs_started, 1);
+        assert_eq!(after.prove_jobs_finished, 1);
+        assert_eq!(after.in_flight_proves(), 0);
     }
 
     #[tokio::test]

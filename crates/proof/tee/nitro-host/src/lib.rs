@@ -3,6 +3,14 @@
 mod error;
 pub use error::NitroHostError;
 
+mod metrics;
+pub use metrics::{NitroHostMetrics, record_enclave_stats};
+
+mod stats;
+pub use stats::{
+    AfterProveReport, DEFAULT_ENCLAVE_STATS_INTERVAL, EnclaveStatsReporter, StatsTrigger,
+};
+
 mod config;
 pub use config::{ConfigError, NitroWorkerConfig};
 

@@ -7,6 +7,7 @@ use base_proof_primitives::{ProofRequest, ProofResult};
 use base_proof_tee_nitro_enclave::EnclaveClient;
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{
@@ -36,6 +37,7 @@ struct EnclaveService {
 pub struct NitroEnclavePool {
     enclaves: Vec<EnclaveService>,
     checker: Option<Arc<RegistrationChecker>>,
+    stats_cancel: CancellationToken,
 }
 
 impl fmt::Debug for NitroEnclavePool {
@@ -44,6 +46,12 @@ impl fmt::Debug for NitroEnclavePool {
             .field("enclave_count", &self.enclaves.len())
             .field("has_registration_checker", &self.checker.is_some())
             .finish()
+    }
+}
+
+impl Drop for NitroEnclavePool {
+    fn drop(&mut self) {
+        self.stats_cancel.cancel();
     }
 }
 
@@ -60,10 +68,13 @@ impl NitroEnclavePool {
     /// Panics if `enclave_clients` is empty.
     pub fn new_multi(config: ProverConfig, enclave_clients: Vec<Arc<EnclaveClient>>) -> Self {
         assert!(!enclave_clients.is_empty(), "at least one enclave client is required");
+        let stats_cancel = CancellationToken::new();
         let enclaves = enclave_clients
             .into_iter()
-            .map(|enclave_client| {
-                let backend = NitroBackend::new(Arc::clone(&enclave_client));
+            .enumerate()
+            .map(|(enclave_index, enclave_client)| {
+                let backend = NitroBackend::new(Arc::clone(&enclave_client))
+                    .with_stats_context(enclave_index, stats_cancel.clone());
                 EnclaveService {
                     enclave_client,
                     service: ProverService::new(config.clone(), backend),
@@ -74,7 +85,7 @@ impl NitroEnclavePool {
             })
             .collect();
 
-        Self { enclaves, checker: None }
+        Self { enclaves, checker: None, stats_cancel }
     }
 
     /// Attach a registration checker used to select valid enclave signers.
@@ -95,6 +106,11 @@ impl NitroEnclavePool {
     /// Returns the configured enclave clients.
     pub fn enclave_clients(&self) -> Vec<Arc<EnclaveClient>> {
         self.enclaves.iter().map(|enclave| Arc::clone(&enclave.enclave_client)).collect()
+    }
+
+    /// Cancel any in-flight post-prove enclave stats tasks owned by this pool.
+    pub fn cancel_stats(&self) {
+        self.stats_cancel.cancel();
     }
 
     /// Returns the registration checker if one is configured.

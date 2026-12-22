@@ -7,7 +7,10 @@ use base_prover_service_client::ProverWorkerProvider;
 use base_prover_service_protocol::TeeKind;
 use tokio_util::sync::CancellationToken;
 
-use crate::{NitroEnclavePool, ProofGenerator, ProofGeneratorHeartbeatConfig};
+use crate::{
+    DEFAULT_ENCLAVE_STATS_INTERVAL, EnclaveStatsReporter, NitroEnclavePool, ProofGenerator,
+    ProofGeneratorHeartbeatConfig,
+};
 
 /// Runs Nitro TEE proof generation jobs claimed from the prover service.
 #[derive(Debug)]
@@ -16,6 +19,7 @@ pub struct NitroHost<Client> {
     pool: Arc<NitroEnclavePool>,
     discovery: JobDiscoveryConfig,
     heartbeat: ProofGeneratorHeartbeatConfig,
+    stats_interval: Duration,
 }
 
 impl<Client> NitroHost<Client> {
@@ -31,6 +35,7 @@ impl<Client> NitroHost<Client> {
             pool,
             discovery: JobDiscoveryConfig::tee(worker_id, vec![TeeKind::AwsNitro]),
             heartbeat,
+            stats_interval: DEFAULT_ENCLAVE_STATS_INTERVAL,
         }
     }
 
@@ -54,6 +59,13 @@ impl<Client> NitroHost<Client> {
         self.discovery = self.discovery.with_max_concurrent_jobs(max_concurrent_jobs);
         self
     }
+
+    /// Sets the interval between periodic enclave memory and prove-job stats polls.
+    #[must_use]
+    pub const fn with_stats_interval(mut self, stats_interval: Duration) -> Self {
+        self.stats_interval = stats_interval;
+        self
+    }
 }
 
 impl<Client> NitroHost<Client>
@@ -62,6 +74,8 @@ where
 {
     /// Runs the host until cancellation is requested.
     pub async fn run_until_cancelled(self, cancel: CancellationToken) {
+        let enclave_clients = self.pool.enclave_clients();
+        let stats_pool = Arc::clone(&self.pool);
         let submitter = ProofSubmitter::new(self.client.clone());
         let proof_generator = Arc::new(
             ProofGenerator::new(self.pool, submitter, self.heartbeat)
@@ -69,6 +83,17 @@ where
         );
         let discovery = JobDiscovery::new(self.client, proof_generator, self.discovery);
 
-        discovery.run_until_cancelled(cancel).await;
+        tokio::join!(
+            discovery.run_until_cancelled(cancel.clone()),
+            EnclaveStatsReporter::run_until_cancelled(
+                enclave_clients,
+                self.stats_interval,
+                cancel.clone(),
+            ),
+            async move {
+                cancel.cancelled().await;
+                stats_pool.cancel_stats();
+            },
+        );
     }
 }

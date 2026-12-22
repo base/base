@@ -5528,6 +5528,7 @@ dependencies = [
  "async-trait",
  "base-common-genesis",
  "base-health",
+ "base-metrics",
  "base-proof-contracts",
  "base-proof-host",
  "base-proof-preimage",
@@ -5540,12 +5541,14 @@ dependencies = [
  "eyre",
  "jsonrpsee",
  "k256 0.13.4",
+ "metrics",
  "reqwest 0.13.4",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tower 0.5.3",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

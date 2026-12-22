@@ -14,7 +14,7 @@ use rand_08::rngs::OsRng;
 use tracing::info;
 
 use crate::{
-    Ecdsa, NsmSession, ProofOracle, Signing,
+    ConnectionGuard, Ecdsa, EnclaveStats, NsmSession, ProofOracle, Signing, StatsCollector,
     error::{NitroError, NsmError, Result},
 };
 
@@ -57,6 +57,8 @@ pub struct Server {
     signer_key: PrivateKeySigner,
     /// TEE image hash (keccak256 of PCR0 in enclave mode, zero in local mode).
     tee_image_hash: B256,
+    /// Memory and prove-job statistics collector.
+    stats: StatsCollector,
 }
 
 impl Server {
@@ -86,7 +88,7 @@ impl Server {
 
         let signer_key = Ecdsa::generate_from_entropy(|buf| session.fill_random(buf))?;
 
-        Ok(Self { pcr0, signer_key, tee_image_hash })
+        Ok(Self { pcr0, signer_key, tee_image_hash, stats: StatsCollector::new() })
     }
 
     /// Create a new server instance in local mode for development.
@@ -102,7 +104,12 @@ impl Server {
             Err(_) => Ecdsa::generate(&mut OsRng)?,
         };
 
-        Ok(Self { pcr0: Vec::new(), signer_key, tee_image_hash: B256::ZERO })
+        Ok(Self {
+            pcr0: Vec::new(),
+            signer_key,
+            tee_image_hash: B256::ZERO,
+            stats: StatsCollector::new(),
+        })
     }
 
     /// Check if the server is running in local mode.
@@ -137,6 +144,18 @@ impl Server {
         session.get_attestation(public_key, user_data, nonce)
     }
 
+    /// Record an active Enclave link connection until the returned guard drops.
+    #[must_use]
+    pub fn start_connection(&self) -> ConnectionGuard<'_> {
+        self.stats.start_connection()
+    }
+
+    /// Collect a snapshot of enclave memory usage and prove-job counters.
+    #[must_use]
+    pub fn stats(&self) -> EnclaveStats {
+        self.stats.collect()
+    }
+
     /// Run the proof-client pipeline for the given preimages and sign one aggregate proposal
     /// covering the whole range, committing to the roots sampled at the game's intermediate
     /// block interval.
@@ -146,6 +165,7 @@ impl Server {
         &self,
         preimages: impl IntoIterator<Item = (PreimageKey, Vec<u8>)>,
     ) -> Result<ProofResult> {
+        let _job = self.stats.start_prove();
         let (journal, l1_origin_number) =
             ProofOracle::run(preimages, |oracle| self.execute(oracle)).await?;
 
@@ -279,6 +299,19 @@ mod tests {
             Err(NitroError::MissingPreimage(key))
                 if key == PreimageKey::new_keccak256(*agreed_output_root)
         ));
+    }
+
+    #[tokio::test]
+    async fn server_stats_tracks_prove_jobs() {
+        let server = Server::new_local().unwrap();
+        let before = server.stats();
+        assert_eq!(before.prove_jobs_started, 0);
+        assert_eq!(before.prove_jobs_finished, 0);
+        let _ = server.prove(Vec::new()).await;
+        let after = server.stats();
+        assert_eq!(after.prove_jobs_started, 1);
+        assert_eq!(after.prove_jobs_finished, 1);
+        assert_eq!(after.in_flight_proves(), 0);
     }
 
     #[test]

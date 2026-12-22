@@ -4,12 +4,17 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base_proof_primitives::{ProofResult, ProverBackend};
 use base_proof_tee_nitro_enclave::{EnclaveClient, Oracle};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
-use crate::NitroHostError;
+use crate::{AfterProveReport, NitroHostError};
 
 /// TEE proof backend that dispatches to a Nitro Enclave via [`EnclaveClient`].
 pub struct NitroBackend {
     enclave_client: Arc<EnclaveClient>,
+    enclave_index: usize,
+    stats_cancel: CancellationToken,
+    stats_inflight: Arc<Semaphore>,
 }
 
 impl fmt::Debug for NitroBackend {
@@ -20,8 +25,25 @@ impl fmt::Debug for NitroBackend {
 
 impl NitroBackend {
     /// Create a new backend dispatching proofs to the given enclave.
-    pub const fn new(enclave_client: Arc<EnclaveClient>) -> Self {
-        Self { enclave_client }
+    pub fn new(enclave_client: Arc<EnclaveClient>) -> Self {
+        Self {
+            enclave_client,
+            enclave_index: 0,
+            stats_cancel: CancellationToken::new(),
+            stats_inflight: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Configure the enclave index and shutdown token used for post-prove stats reporting.
+    #[must_use]
+    pub fn with_stats_context(
+        mut self,
+        enclave_index: usize,
+        stats_cancel: CancellationToken,
+    ) -> Self {
+        self.enclave_index = enclave_index;
+        self.stats_cancel = stats_cancel;
+        self
     }
 }
 
@@ -43,7 +65,15 @@ impl ProverBackend for NitroBackend {
         #[cfg(feature = "metrics")]
         base_proof_host::Metrics::witness_size_bytes(base_proof_host::Metrics::PROVER_NITRO)
             .record(preimages.iter().map(|(_, value)| value.len()).sum::<usize>() as f64);
-        Ok(self.enclave_client.prove(preimages).await?)
+        let mut report = AfterProveReport::new(
+            self.enclave_index,
+            Arc::clone(&self.enclave_client),
+            self.stats_cancel.clone(),
+            Arc::clone(&self.stats_inflight),
+        );
+        let result = self.enclave_client.prove(preimages).await?;
+        report.mark_succeeded();
+        Ok(result)
     }
 }
 
