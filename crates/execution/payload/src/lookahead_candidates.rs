@@ -7,7 +7,9 @@ use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::ValidPoolTransaction;
 use revm::state::EvmState;
 
-use crate::{ParkablePayloadTransactions, ValidityClock};
+use base_execution_txpool::ValidityClock;
+
+use crate::ParkablePayloadTransactions;
 
 /// Wraps a [`ParkablePayloadTransactions`] source on the scout thread and retains a shared handle
 /// to the current candidate so accepted transactions can be forwarded to the follower.
