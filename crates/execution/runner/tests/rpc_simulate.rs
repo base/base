@@ -226,11 +226,12 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
     let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
     let slot = |byte| B256::with_last_byte(byte);
     let mut genesis = build_test_genesis();
+    // Empty calldata returns slot 1 (`SLOAD`); non-empty calldata executes
     // `SSTORE(calldataload(0), calldataload(32))`, over one genesis slot.
     genesis.alloc.insert(
         passer,
         GenesisAccount::default()
-            .with_code(Some(bytes!("60203560003555")))
+            .with_code(Some(bytes!("3615600d5760203560003555005b60015460005260206000f3")))
             .with_storage(Some(BTreeMap::from([(slot(1), slot(0xaa))]))),
     );
     // A one-block proof window lets the report's replay on the parent of a canonical write
@@ -353,10 +354,16 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
     let error = simulate(modes[0], json!("latest"), large(4_000)).await.unwrap_err();
     assert!(error.to_string().contains("Client adjustable limit reached"), "{error}");
 
-    // Two blocks below the head, an untouched passer still reuses genesis's root, but a write
-    // needs the historical trie beyond the proof window, so the request fails.
+    // Two blocks below the head, an untouched passer or a read-only SLOAD still reuses
+    // genesis's root, but a write needs the historical trie beyond the proof window, so the
+    // request fails.
     harness.build_block_from_transactions(vec![]).await?;
-    assert_eq!(simulate(modes[0], json!("0x0"), json!([{}])).await?, vec![genesis_root]);
+    assert_eq!(simulate(modes[0], json!("0x0"), json!([{}])).await?, vec![genesis_root.clone()]);
+    let read = json!({ "from": Account::Alice.address(), "to": passer, "input": "0x" });
+    assert_eq!(
+        simulate(modes[0], json!("0x0"), json!([{ "calls": [read] }])).await?,
+        vec![genesis_root],
+    );
     let error = simulate(modes[0], json!("0x0"), json!([{ "calls": [write] }])).await.unwrap_err();
     assert!(error.to_string().contains("proof window"), "{error}");
     Ok(())

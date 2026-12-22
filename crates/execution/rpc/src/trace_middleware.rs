@@ -2,9 +2,10 @@
 //!
 //! Flow:
 //!   HTTP layer: reads `traceparent`/`tracestate` headers → extracts [`opentelemetry::Context`] →
-//!               inserts [`InboundOtelContext`] in request extensions and attaches the context to
-//!               the HTTP service future so `#[instrument]` spans on RPC handlers become children
-//!               of the caller's trace.
+//!               attaches the context to the HTTP service future so `#[instrument]` spans on
+//!               HTTP RPC handlers become children of the caller's trace. (Scope is HTTP-only;
+//!               WebSocket upgrade tasks are spawned synchronously inside `TowerServiceNoHttp::call`
+//!               before the returned future is polled.)
 
 use std::{
     future::Future,
@@ -59,13 +60,12 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
+    fn call(&mut self, req: Request<ReqBody>) -> Self::Future {
         let cx = global::get_text_map_propagator(|propagator| {
             propagator.extract(&HeaderExtractor(req.headers()))
         });
 
         if cx.span().span_context().is_valid() {
-            req.extensions_mut().insert(InboundOtelContext(cx.clone()));
             Either::Left(self.inner.call(req).with_context(cx))
         } else {
             Either::Right(self.inner.call(req))

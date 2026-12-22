@@ -334,11 +334,13 @@ where
                 // Always disable EIP-3607
                 evm_env.version_mut().features.remove(EvmFeatures::EIP3607);
 
-                // EIP-7825's transaction gas cap is only active with Amsterdam's
-                // regular/state-gas accounting.
-                if !evm_env.version().feature(EvmFeatures::EIP8037) {
+                // EIP-7825's transaction gas cap is only active when validation is enabled with
+                // Amsterdam's regular/state-gas accounting; simulation also lifts the per-tx total
+                // gas cap to match Reth v2.12.1.
+                if !validation || !evm_env.version().feature(EvmFeatures::EIP8037) {
                     evm_env.version_mut().tx_gas_limit_cap = u64::MAX;
                 }
+                evm_env.version_mut().tx_total_gas_cap = u64::MAX;
 
                 if !validation {
                     // If not explicitly required, we disable nonce check <https://github.com/paradigmxyz/reth/issues/16108>
@@ -413,9 +415,9 @@ where
                 };
 
                 let mut evm = this.evm_config().evm_with_env(&mut db, evm_env.clone());
-                if trace_transfers {
+                if trace_transfers && !evm_env.version().feature(EvmFeatures::EIP7708) {
                     // prepare inspector to capture transfer inside the evm so they are recorded
-                    // and included in logs
+                    // and included in logs (EIP-7708 already emits native transfer logs)
                     evm.set_inspector(TransferInspector::new(false).with_logs(true));
                 }
                 let mut builder =
@@ -1245,5 +1247,46 @@ mod tests {
             let all = semaphore.acquire_many(capacity.try_into().unwrap());
             let _permits = timeout(Duration::from_secs(5), all).await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn masked_precompiles_filters_addresses_ids_and_warm_set() {
+        let mut db = evm2::evm::EmptyDB::default();
+        let evm_env = test_api().evm_config().evm_env(&Header::default()).unwrap();
+        let mut evm = test_api().evm_config().evm_with_env(&mut db, evm_env);
+        let identity = Address::with_last_byte(0x04);
+        let ecrecover = Address::with_last_byte(0x01);
+
+        assert!(evm.precompiles().contains(&identity));
+        evm.mask_precompiles(AddressSet::from_iter([identity]));
+
+        assert!(!evm.precompiles().contains(&identity));
+        assert!(evm.precompiles().contains(&ecrecover));
+        assert!(!evm.precompiles().addresses().contains(&identity));
+        assert!(!evm.precompiles().precompile_ids().iter().any(|(addr, _)| *addr == identity));
+
+        let mut warm = PrewarmSet::new();
+        evm.precompiles().warm_addresses(&mut warm);
+        assert!(!warm.is_warm(&identity));
+        assert!(warm.is_warm(&ecrecover));
+    }
+
+    #[test]
+    fn masked_precompiles_preserves_moved_precompile_at_destination() {
+        let mut db = evm2::evm::EmptyDB::default();
+        let evm_env = test_api().evm_config().evm_env(&Header::default()).unwrap();
+        let mut evm = test_api().evm_config().evm_with_env(&mut db, evm_env);
+        let identity = Address::with_last_byte(0x04);
+        let dest = Address::with_last_byte(0x99);
+
+        evm.precompiles_mut().move_precompiles(&[(identity, dest)]).unwrap();
+        evm.mask_precompiles(AddressSet::from_iter([identity]));
+
+        assert!(!evm.precompiles().contains(&identity));
+        assert!(evm.precompiles().contains(&dest));
+        let mut warm = PrewarmSet::new();
+        evm.precompiles().warm_addresses(&mut warm);
+        assert!(!warm.is_warm(&identity));
+        assert!(warm.is_warm(&dest));
     }
 }

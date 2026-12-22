@@ -4370,6 +4370,114 @@ mod tests {
     }
 
     #[test]
+    fn da_footprint_gas_scalar_db_error_aborts_best_transactions() {
+        #[derive(Debug)]
+        struct FailingL1BlockStorageDb;
+
+        impl evm2::evm::Database for FailingL1BlockStorageDb {
+            type Error = reth_provider::ProviderError;
+
+            fn get_account(
+                &mut self,
+                address: &Address,
+            ) -> Result<Option<evm2::evm::AccountInfo>, Self::Error> {
+                if *address == Predeploys::L1_BLOCK_INFO {
+                    return Ok(Some(evm2::evm::AccountInfo::default()));
+                }
+                Ok(None)
+            }
+
+            fn get_code_by_hash(
+                &mut self,
+                _code_hash: &B256,
+            ) -> Result<evm2::bytecode::Bytecode, Self::Error> {
+                Ok(evm2::bytecode::Bytecode::default())
+            }
+
+            fn get_storage(&mut self, address: &Address, slot: &U256) -> Result<U256, Self::Error> {
+                if *address == Predeploys::L1_BLOCK_INFO
+                    && *slot == L1Block::OPERATOR_FEE_SCALARS_SLOT
+                {
+                    return Err(reth_provider::ProviderError::BestBlockNotFound);
+                }
+                Ok(U256::ZERO)
+            }
+
+            fn get_block_hash(&mut self, _number: &U256) -> Result<B256, Self::Error> {
+                Ok(B256::ZERO)
+            }
+        }
+
+        // Use a post-Jovian timestamp so `BaseFeature::DaFootprint` is active on `base_mainnet`.
+        let mut ctx = pool_payload_context(2_000_000_000);
+        ctx.config.attributes.min_base_fee = Some(0);
+        ctx.config.attributes.eip_1559_params = Some(Default::default());
+        let mut builder = ctx.block_builder(FailingL1BlockStorageDb).expect("block builder");
+        let mut info = ExecutionInfo::new();
+        let invalid = Arc::new(Mutex::new(Vec::new()));
+        let transactions = TestParkableTransactions::recording(vec![], invalid);
+
+        let err = ctx
+            .execute_best_transactions(&mut info, &mut builder, transactions, None)
+            .expect_err("L1Block storage failure must abort best-transaction execution");
+        assert!(
+            matches!(err, reth_payload_builder::PayloadBuilderError::Other(_)),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn base_invalid_tx_error_skips_pool_tx_without_aborting_payload() {
+        let underfunded_sender = Address::repeat_byte(0xb1);
+        let valid_sender = Address::repeat_byte(0xb2);
+        let underfunded_tx = pool_transaction_from(underfunded_sender, 0, U256::ZERO);
+        let valid_tx = pool_transaction_from(valid_sender, 0, U256::ZERO);
+
+        let provider = funded_provider(&[valid_sender]);
+        // Give `underfunded_sender` enough balance for execution gas, but less than the L1 data
+        // fee configured on `L1Block`, so execution rejects it with `BaseInvalidTxError`.
+        provider.add_account(
+            underfunded_sender,
+            ExtendedAccount::new(0, U256::from(100_000_000_000_000u128)),
+        );
+        // Configure non-zero L1 base fee and Ecotone base-fee scalar so L1 fee exceeds 1e14 wei.
+        let mut scalars = [0u8; 32];
+        scalars[24..28].copy_from_slice(&1_000_000u32.to_be_bytes());
+        provider.add_account(
+            Predeploys::L1_BLOCK_INFO,
+            ExtendedAccount::new(0, U256::ZERO).extend_storage([
+                (
+                    StorageKey::from(L1Block::L1_BASE_FEE_SLOT.to_be_bytes::<32>()),
+                    U256::from(1_000_000_000_000u64),
+                ),
+                (
+                    StorageKey::from(L1Block::ECOTONE_L1_FEE_SCALARS_SLOT.to_be_bytes::<32>()),
+                    U256::from_be_bytes(scalars),
+                ),
+            ]),
+        );
+
+        let ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
+        let mut builder = ctx
+            .block_builder(StateProviderDatabase::new((&provider).into_evm_state_provider()))
+            .expect("block builder");
+        builder.apply_pre_execution_changes().expect("pre-execution changes");
+        let mut info = ctx.execute_sequencer_transactions(&mut builder).expect("sequencer");
+        let invalid = Arc::new(Mutex::new(Vec::new()));
+        let transactions = TestParkableTransactions::recording(
+            vec![underfunded_tx, valid_tx],
+            Arc::clone(&invalid),
+        );
+
+        let cancelled = ctx
+            .execute_best_transactions(&mut info, &mut builder, transactions, None)
+            .expect("BaseInvalidTxError must skip the failing tx rather than aborting");
+        assert!(cancelled.is_none());
+        assert_eq!(invalid.lock().unwrap().as_slice(), &[(underfunded_sender, 0)]);
+        assert_eq!(info.cumulative_gas_used, 21_000);
+    }
+
+    #[test]
     fn check_simulated_usage_missing_meter_data_still_executes() {
         let tx = pool_transaction(0);
         let evicted = Arc::new(Mutex::new(Vec::new()));

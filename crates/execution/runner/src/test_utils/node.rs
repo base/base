@@ -34,6 +34,16 @@ use crate::{
 /// Convenience alias for the local blockchain provider type.
 pub type LocalNodeProvider = BaseProvider;
 
+/// Drop guard that removes the local node's temporary datadir only after the node, database
+/// handles, and background runtime have been dropped.
+struct DbDirGuard(PathBuf);
+
+impl Drop for DbDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Handle to a launched local node along with the resources required to keep it alive.
 pub struct LocalNode {
     /// HTTP API address of the local node.
@@ -45,7 +55,9 @@ pub struct LocalNode {
     _node_exit_future: NodeExitFuture,
     _node: Box<dyn Any + Sync + Send>,
     _runtime: Runtime,
-    _db_path: PathBuf,
+    // Must remain the last field so Rust drops the datadir only after `_node` and `_runtime`
+    // have closed MDBX, RocksDB, and background tasks.
+    _db_dir: DbDirGuard,
 }
 
 impl LocalNode {
@@ -67,13 +79,12 @@ impl LocalNode {
 impl Drop for LocalNode {
     fn drop(&mut self) {
         // The engine persists canonical blocks on its own thread (the harness sets a zero
-        // persistence threshold). Removing the datadir under an in-flight write fails it, and
-        // RocksDB then aborts the process at exit, so wait for persistence to catch up first.
+        // persistence threshold). Wait for persistence to catch up before the node, runtime, and
+        // `_db_dir` guard are torn down.
         let deadline = Instant::now() + Self::PERSISTENCE_DRAIN_TIMEOUT;
         while !self.persistence_caught_up() && Instant::now() < deadline {
             std::thread::sleep(Self::PERSISTENCE_DRAIN_POLL);
         }
-        let _ = std::fs::remove_dir_all(&self._db_path);
     }
 }
 
@@ -184,7 +195,7 @@ impl LocalNode {
             _node_exit_future: node_exit_future,
             _node: Box::new(node_handle),
             _runtime: exec,
-            _db_path: db_path,
+            _db_dir: DbDirGuard(db_path),
         })
     }
 

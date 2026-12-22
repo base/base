@@ -1,6 +1,6 @@
 //! Engine API integration for canonical block production.
 
-use std::{fmt, marker::PhantomData};
+use std::{fmt, marker::PhantomData, time::Duration};
 
 use alloy_eips::eip7685::Requests;
 use alloy_primitives::B256;
@@ -101,6 +101,9 @@ impl<P: EngineProtocol> fmt::Debug for EngineApi<P> {
 }
 
 impl<P: EngineProtocol> EngineApi<P> {
+    /// Per-request timeout for Engine API calls so a hung server fails tests promptly.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
     /// Create a client for the configured Engine endpoint.
     async fn client(&self) -> RpcClient {
         P::client(self.jwt_secret, self.address.clone()).await
@@ -112,7 +115,11 @@ impl<P: EngineProtocol> EngineApi<P> {
         payload_id: PayloadId,
     ) -> eyre::Result<<BaseEngineTypes as EngineTypes>::ExecutionPayloadEnvelopeV4> {
         debug!(payload_id = %payload_id, timestamp = %chrono::Utc::now(), "Fetching payload");
-        Ok(self.client().await.request("engine_getPayloadV4", (payload_id,)).await?)
+        Ok(tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request("engine_getPayloadV4", (payload_id,)),
+        )
+        .await??)
     }
 
     /// Get an Osaka/Azul payload by ID from the Engine API.
@@ -121,7 +128,11 @@ impl<P: EngineProtocol> EngineApi<P> {
         payload_id: PayloadId,
     ) -> eyre::Result<<BaseEngineTypes as EngineTypes>::ExecutionPayloadEnvelopeV5> {
         debug!(payload_id = %payload_id, timestamp = %chrono::Utc::now(), "Fetching payload");
-        Ok(self.client().await.request("engine_getPayloadV5", (payload_id,)).await?)
+        Ok(tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request("engine_getPayloadV5", (payload_id,)),
+        )
+        .await??)
     }
 
     /// Submit a new payload to the Engine API
@@ -133,14 +144,14 @@ impl<P: EngineProtocol> EngineApi<P> {
         execution_requests: Requests,
     ) -> eyre::Result<PayloadStatus> {
         debug!(timestamp = %chrono::Utc::now(), "Submitting new payload");
-        Ok(self
-            .client()
-            .await
-            .request(
+        Ok(tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request(
                 "engine_newPayloadV4",
                 (payload, versioned_hashes, parent_beacon_block_root, execution_requests),
-            )
-            .await?)
+            ),
+        )
+        .await??)
     }
 
     /// Update forkchoice on the Engine API
@@ -156,10 +167,9 @@ impl<P: EngineProtocol> EngineApi<P> {
             current_head,
             new_head
         );
-        let result = self
-            .client()
-            .await
-            .request(
+        let result = tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request(
                 "engine_forkchoiceUpdatedV3",
                 (
                     ForkchoiceState {
@@ -169,8 +179,9 @@ impl<P: EngineProtocol> EngineApi<P> {
                     },
                     payload_attributes,
                 ),
-            )
-            .await;
+            ),
+        )
+        .await?;
 
         match &result {
             Ok(fcu) => debug!(fcu = ?fcu, "Forkchoice updated successfully"),
