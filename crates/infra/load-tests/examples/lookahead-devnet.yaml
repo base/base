@@ -11,7 +11,7 @@
 #   FUNDER_KEY=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d
 #
 # Run with:
-#   cargo run -p base-load-tester-bin -- --config crates/infra/load-tests/examples/lookahead-devnet.yaml
+#   cargo run -p base-load-tester-bin -- crates/infra/load-tests/examples/lookahead-devnet.yaml
 
 transaction_submission_rpcs:
   - "http://localhost:7545"
