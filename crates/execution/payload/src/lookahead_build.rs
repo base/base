@@ -1238,33 +1238,7 @@ mod tests {
         assert!(runtime.mark_stuck(&first));
         assert_eq!(runtime.stuck_workers(), 1);
 
-        // With max_stuck_workers = 1, the pool has one reserve slot; filling both exhausts it.
-        let (release2_tx, release2_rx) = crossbeam_channel::bounded::<()>(0);
-        let (started2_tx, started2_rx) = crossbeam_channel::bounded::<()>(1);
-        let second = runtime
-            .try_spawn(move || {
-                let _ = started2_tx.send(());
-                let _ = release2_rx.recv();
-                Ok::<LookaheadScoutOutput, LookaheadScoutError>(LookaheadScoutOutput {
-                    drops: vec![],
-                    would_drops: 0,
-                    accepted_count: 0,
-                    cumulative_gas_used: 0,
-                    cumulative_da_bytes: 0,
-                    drop_cap_reached: false,
-                    permanently_rejected_txs: vec![],
-                    unpayable_validity_txs: vec![],
-                    nonce_too_low_txs: vec![],
-                    dormancy: None,
-                    cancelled: false,
-                    scout_duration: Duration::from_millis(1),
-                })
-            })
-            .ok()
-            .expect("spawn second worker");
-        started2_rx.recv().expect("second worker started");
-        assert!(runtime.mark_stuck(&second));
-        assert_eq!(runtime.stuck_workers(), 2);
+        // With max_stuck_workers = 1, a single stuck worker blocks further spawns until it returns.
         assert!(
             runtime
                 .try_spawn(|| Ok::<LookaheadScoutOutput, LookaheadScoutError>(
@@ -1287,9 +1261,7 @@ mod tests {
         );
 
         let _ = release_tx.send(());
-        let _ = release2_tx.send(());
         let _ = first.recv_summary_timeout(Duration::from_secs(2));
-        let _ = second.recv_summary_timeout(Duration::from_secs(2));
         let deadline = Instant::now() + Duration::from_secs(2);
         while runtime.stuck_workers() > 0 && Instant::now() < deadline {
             std::thread::yield_now();
@@ -1343,6 +1315,7 @@ mod tests {
             .ok()
             .expect("spawn scout");
         started_rx.recv().expect("scout started");
+        std::thread::sleep(config.stuck_timeout().unwrap() + Duration::from_millis(20));
 
         let epoch = runtime.decide_path().epoch;
         let mut handle = LookaheadBuildHandle::new(
@@ -1403,6 +1376,10 @@ mod tests {
             })
             .ok()
             .expect("spawn scout");
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while !worker.is_finished() && Instant::now() < wait_deadline {
+            std::thread::yield_now();
+        }
         let epoch = runtime.decide_path().epoch;
         let mut handle = LookaheadBuildHandle::new(
             worker,
@@ -1434,6 +1411,10 @@ mod tests {
             })
             .ok()
             .expect("spawn panic scout");
+        let panic_deadline = Instant::now() + Duration::from_secs(1);
+        while !panic_worker.is_finished() && Instant::now() < panic_deadline {
+            std::thread::yield_now();
+        }
         let panic_epoch = runtime.decide_path().epoch;
         let mut panic_handle = LookaheadBuildHandle::new(
             panic_worker,
@@ -1454,7 +1435,8 @@ mod tests {
     fn finish_and_stitch_preserves_earlier_drops_on_summary_timeout() {
         let config = LookaheadConfig {
             mode: LookaheadMode::Enforce,
-            deadline: Duration::from_millis(50),
+            deadline: Duration::from_millis(15),
+            stuck_grace: Duration::from_millis(5),
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
         };
@@ -1487,6 +1469,7 @@ mod tests {
             .ok()
             .expect("spawn scout");
         started_rx.recv().expect("scout started");
+        std::thread::sleep(config.stuck_timeout().unwrap() + Duration::from_millis(20));
         let mut handle = LookaheadBuildHandle::new(
             worker,
             stop_handle,
