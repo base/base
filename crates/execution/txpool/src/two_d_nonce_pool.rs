@@ -33,7 +33,7 @@ use crate::{
     BasePooledTx, BestTransactionPriority, UnifiedTipPriority, ValidityClock,
     ValidityPoolFullReason, ValidityPoolMetrics, ValidityPredicate,
     best::MergeSource,
-    dormancy::{Dormancy, DormantSlot},
+    dormancy::{Dormancy, DormantSlot, SetAsideIndex},
 };
 
 /// A finite channel: `(sender, nonce_key)`.
@@ -2483,7 +2483,9 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     /// balances change (see `refresh_tip_backing`), so the snapshot costs the
     /// pending lanes, not every transaction. With `skip_dormant`, as the build
     /// owning the dormancy index takes it, the snapshot walks only the ready
-    /// lanes and nonce-free transactions.
+    /// lanes and nonce-free transactions, unless a discarded index is set
+    /// aside: until [`Self::restore_dormancy`] makes its transactions ready
+    /// again, the ready sets miss them, so the snapshot walks every lane.
     pub(crate) fn best_transactions<O>(
         &self,
         ordering: O,
@@ -2493,7 +2495,10 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     where
         O: TransactionOrdering<Transaction = T>,
     {
-        if !skip_dormant {
+        if skip_dormant {
+            self.dormancy.owner_snapshot_taken.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !skip_dormant || self.dormancy.set_aside.is_some() {
             return BestTwoDTransactions::new(
                 self.lanes.iter().map(|(id, lane)| (*id, lane)),
                 self.nonce_free.values(),
@@ -2502,7 +2507,6 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
                 base_fee,
             );
         }
-        self.dormancy.owner_snapshot_taken.store(true, std::sync::atomic::Ordering::Relaxed);
         BestTwoDTransactions::new(
             self.ready_lanes.iter().filter_map(|id| Some((*id, self.lanes.get(id)?))),
             self.ready_nonce_free.iter().filter_map(|replay_id| self.nonce_free.get(replay_id)),
@@ -2646,8 +2650,16 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
     }
 
     /// Makes `hash` dormant under `predicate`, which fails for block `block`,
-    /// when [`Self::dormant_slot`] finds a slot for it.
+    /// when [`Self::dormant_slot`] finds a slot for it. While a discarded index
+    /// is set aside nothing becomes dormant: `hash` is queued for
+    /// classification after the restore instead.
     fn make_dormant(&mut self, hash: TxHash, predicate: ValidityPredicate, block: u64) {
+        if self.dormancy.set_aside.is_some() {
+            if self.hashes.contains_key(&hash) {
+                self.dormancy.queue.insert(hash);
+            }
+            return;
+        }
         let Some(slot) = self.dormant_slot(hash, &predicate) else { return };
         self.dormancy.park(hash, slot, predicate, block);
         self.dormancy.queue.swap_remove(&hash);
@@ -2661,16 +2673,20 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
 
     /// Pops at most `budget` queued hashes to classify against the state of
     /// canonical block `canonical`, leaving the rest queued. `None` unless
-    /// `canonical` is the tip and something is queued. Only pooled
-    /// transactions that are not dormant and could be are returned; the rest
-    /// are dropped but still count against `budget`, so one call stays
-    /// bounded even when most of the queue no longer qualifies.
+    /// `canonical` is the tip, no discarded index is set aside and something
+    /// is queued. Only pooled transactions that are not dormant and could be
+    /// are returned; the rest are dropped but still count against `budget`,
+    /// so one call stays bounded even when most of the queue no longer
+    /// qualifies.
     pub(crate) fn take_classification(
         &mut self,
         canonical: BlockNumHash,
         budget: usize,
     ) -> Option<Vec<Arc<ValidPoolTransaction<T>>>> {
-        if self.dormancy.tip != Some(canonical) || self.dormancy.queue.is_empty() {
+        if self.dormancy.tip != Some(canonical)
+            || self.dormancy.set_aside.is_some()
+            || self.dormancy.queue.is_empty()
+        {
             return None;
         }
         let mut candidates = Vec::new();
@@ -2685,9 +2701,12 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         Some(candidates)
     }
 
-    /// The tip to classify the queue against, while anything is queued.
+    /// The tip to classify the queue against, while anything is queued and no
+    /// discarded index is set aside.
     pub(crate) fn classification_tip(&self) -> Option<BlockNumHash> {
-        self.dormancy.tip.filter(|_| !self.dormancy.queue.is_empty())
+        self.dormancy
+            .tip
+            .filter(|_| !self.dormancy.queue.is_empty() && self.dormancy.set_aside.is_none())
     }
 
     /// Makes each of `dormant`, which a classification taken at `tip` found
@@ -2788,16 +2807,30 @@ impl<T: BasePooledTx> TwoDNoncePool<T> {
         }
     }
 
-    /// Makes every dormant transaction ready.
+    /// Makes every dormant transaction ready, in constant time: the index is
+    /// set aside until [`Self::restore_dormancy`] puts its transactions back
+    /// into snapshots.
     fn empty_dormancy(&mut self) {
         if self.dormancy.is_empty() {
             return;
         }
-        for slot in self.dormancy.take_slots() {
-            self.make_ready(slot);
-        }
+        self.dormancy.set_index_aside();
         ValidityPoolMetrics::dormancy_discards().increment(1);
         ValidityPoolMetrics::dormant_transactions().set(0.0);
+    }
+
+    /// Puts back into snapshots the transactions of the index a discard set
+    /// aside and queues them for classification against the tip. Returns the
+    /// set-aside index for the caller to free after releasing the lock.
+    pub(crate) fn restore_dormancy(&mut self) -> Option<SetAsideIndex> {
+        let set_aside = self.dormancy.set_aside.take();
+        for (hash, (slot, _)) in set_aside.iter().flat_map(|index| &index.entries) {
+            self.make_ready(*slot);
+            if self.hashes.contains_key(hash) {
+                self.dormancy.queue.insert(*hash);
+            }
+        }
+        set_aside
     }
 
     /// Records in the fence what a commit of build `build`, which owns the
@@ -5728,6 +5761,71 @@ mod tests {
                 pool.begin_build(B256::repeat_byte(2), 3, Some(&no_writes), &unlimited_clock())
                     .is_some()
             );
+        }
+
+        /// Seals build `build` on a tip the index lost mid-build, which sets the carried index aside.
+        fn seal_off_the_lost_tip(
+            pool: &mut TwoDNoncePool<BasePooledTransaction>,
+            build: u64,
+            block: u8,
+        ) -> BlockNumHash {
+            pool.observe_canonical(BlockNumHash::new(1, B256::repeat_byte(9)), false);
+            pool.seal_build(build, B256::repeat_byte(block), &BundleState::default());
+            BlockNumHash::new(u64::from(block), B256::repeat_byte(block))
+        }
+
+        /// While a discarded index is set aside nothing becomes dormant: a sealed build's parks
+        /// queue for classification, which waits for the restore.
+        #[test]
+        fn parks_wait_for_classification_while_an_index_is_set_aside() {
+            let (mut pool, tip) = pool_with_tip();
+            let carried = admit(&mut pool, &signer(), 1_000);
+            pool.take_classification(tip, usize::MAX).unwrap();
+            pool.install_classification(tip, vec![(carried, slot_is_one())]);
+            let parked = admit(&mut pool, &signer(), 1_000);
+            pool.take_classification(tip, usize::MAX).unwrap();
+            let no_writes = TransitionState::default();
+            let build =
+                pool.begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock()).unwrap();
+            let sealed = seal_off_the_lost_tip(&mut pool, build, 2);
+            pool.merge_build_parks(build, vec![(parked, slot_is_one())]);
+            pool.release_build(build);
+
+            assert!(!pool.dormancy.is_dormant(&parked));
+            assert!(pool.take_classification(sealed, usize::MAX).is_none());
+            pool.restore_dormancy();
+            let mut taken = hashes(&pool.take_classification(sealed, usize::MAX).unwrap());
+            taken.sort();
+            let mut expected = vec![carried, parked];
+            expected.sort();
+            assert_eq!(taken, expected);
+        }
+
+        /// A build whose snapshot offered every transaction, because an index was set aside, has
+        /// its commits wake what a classification makes dormant later without returning it.
+        #[test]
+        fn a_full_owner_snapshot_counts_as_taken() {
+            let (mut pool, tip) = pool_with_tip();
+            let hash = admit(&mut pool, &signer(), 1_000);
+            pool.take_classification(tip, usize::MAX).unwrap();
+            pool.install_classification(tip, vec![(hash, slot_is_one())]);
+            let no_writes = TransitionState::default();
+            let build =
+                pool.begin_build(tip.hash, 2, Some(&no_writes), &unlimited_clock()).unwrap();
+            let sealed = seal_off_the_lost_tip(&mut pool, build, 2);
+            pool.release_build(build);
+            let build =
+                pool.begin_build(sealed.hash, 3, Some(&no_writes), &unlimited_clock()).unwrap();
+            let _ = pool.best_transactions(BaseOrdering::coinbase_tip(), 0, true);
+
+            pool.restore_dormancy();
+            pool.take_classification(sealed, usize::MAX).unwrap();
+            pool.install_classification(sealed, vec![(hash, slot_is_one())]);
+
+            assert!(pool.dormancy.is_dormant(&hash));
+            let (woke, to_offer) =
+                pool.wake_for_commit(build, &[hash], Instant::now(), Duration::MAX);
+            assert!(woke && to_offer.is_empty());
         }
 
         /// A queued lane root left behind a gap, as a reorg leaves it, can no longer be dormant;

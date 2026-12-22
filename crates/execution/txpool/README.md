@@ -285,8 +285,8 @@ inclusion; dormancy only decides what the build sees.
   too, ending the build's ownership. A seal with nothing parked ends the build's ownership at once.
 - **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
   run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
-  for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
-  dormant leaves the queue. Classification runs continuously while the tip is current: each
+  for classification; no admission queues without a tip, and a transaction leaving the pool or
+  becoming dormant leaves the queue. Classification runs continuously while the tip is current: each
   validity admission and canonical block, while the tip has anything queued, wakes the pool's one
   classifier thread (started on first such wake, so a node that never seals never starts it). It
   evaluates queued transactions that could still be dormant, dropping any that no longer could,
@@ -343,7 +343,13 @@ inclusion; dormancy only decides what the build sees.
   than the tip, when the owning build ends without sealing, and on a reorg or a canonical block at
   or past the tip's height that is not the tip. A reorg onto the tip keeps the index. A discard
   while a build owns the index only forgets the tip: that build still wakes what it left out, and
-  its seal makes its own parks dormant, not what it carried from before the discard.
+  its seal discards what it carried from before the discard. A discard takes constant time
+  wherever it happens, including on the build path: it sets the index aside. Until canonical
+  maintenance has put the set-aside transactions back into snapshots, in one lock hold, the owning
+  build's snapshot offers every transaction, as other snapshots do, and nothing becomes dormant:
+  sealed parks join the classification queue, and classification waits. So at most one index is
+  ever set aside. Maintenance also queues the set-aside transactions for classification, so they
+  are classified against the tip rather than evaluated by every build.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
 
