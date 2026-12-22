@@ -58,11 +58,11 @@ use revm::{
     database::TransitionState,
 };
 use tokio::sync::broadcast;
-use tracing::{debug, debug_span, info, instrument, trace, warn};
+use tracing::{debug, debug_span, error, info, instrument, trace, warn};
 
 use crate::{
-    Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
-    InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
+    Attributes, BasePayloadBuilderAttributes, BuilderMetrics, ClassificationSampler,
+    CoinbaseTipAffordability, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
     ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
     PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, ValidityEvaluationCounters,
     ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
@@ -1228,6 +1228,7 @@ where
             ParkedPredicateIndex::new(self.builder_config.predicate_bucket_ordered_threshold);
         let mut predicate_loads = PredicateLoadTracker::default();
         let mut evaluation_counters = ValidityEvaluationCounters::default();
+        let mut classification_sampler = ClassificationSampler::new(block_number);
         // The one budget for this build's validity work. A build that owns the dormancy index
         // continues the clock its build-start wakes were charged to. The iterator shares it: it
         // charges the validity transactions it pulls from the pool, and once the clock is spent
@@ -1425,7 +1426,11 @@ where
                 evaluation_counters.increment(ValidityEvaluationOutcome::Classified, 1);
             }
 
-            if has_validity_predicates && !classified {
+            // A sample is evaluated anyway, so a classification that should have been cleared shows
+            // up in metrics and logs; a sampled candidate whose conditions fail is left out.
+            let sampled = classified && classification_sampler.pick();
+
+            if has_validity_predicates && (!classified || sampled) {
                 validity_candidates_evaluated += 1;
                 let evaluation_start = Instant::now();
                 let evaluation = {
@@ -1440,7 +1445,26 @@ where
                     )
                 };
                 validity_clock.charge(evaluation_start.elapsed());
+                if sampled {
+                    let result = match &evaluation {
+                        Ok(ValidityPredicateEvaluation::Matched) => "held",
+                        Ok(ValidityPredicateEvaluation::Unsatisfied { predicate, .. }) => {
+                            error!(
+                                target: "payload_builder",
+                                tx_hash = %tx_hash,
+                                block_number = %block_number,
+                                predicate = ?predicate,
+                                "pool classified a validity transaction whose predicate fails"
+                            );
+                            "failed"
+                        }
+                        Err(_) => "read_error",
+                    };
+                    ValidityMetrics::validity_classification_checks_total(result).increment(1);
+                }
                 match evaluation {
+                    // Counted as classified above.
+                    Ok(ValidityPredicateEvaluation::Matched) if sampled => {}
                     Ok(ValidityPredicateEvaluation::Matched) => {
                         evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
                     }
@@ -1968,7 +1992,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{HashMap, VecDeque},
+        collections::{HashMap, HashSet, VecDeque},
         mem::ManuallyDrop,
         sync::{Arc, Mutex},
         time::{Duration, Instant},
@@ -2019,10 +2043,10 @@ mod tests {
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
     use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
     use crate::{
-        BasePayloadBuilderAttributes, MeteringProvider, NoopMeteringProvider,
-        ParkablePayloadTransactions, ResourceMeteringConfig, ResourceMeteringDimension,
-        ResourceMeteringOperation, ResourceMeteringSchedule, SharedMeteringProvider,
-        config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
+        BasePayloadBuilderAttributes, ClassificationSampler, MeteringProvider,
+        NoopMeteringProvider, ParkablePayloadTransactions, ResourceMeteringConfig,
+        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
+        SharedMeteringProvider, config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
@@ -3428,6 +3452,72 @@ mod tests {
             )),
             "{evaluation} missing from:\n{rendered}"
         );
+    }
+
+    /// One in every [`ClassificationSampler::INTERVAL`] classified candidates is evaluated anyway.
+    /// With wrong classifications, that one is caught and left out; correct ones are all included.
+    #[rstest::rstest]
+    #[case::correct(U256::ZERO, 0)]
+    #[case::wrong(U256::ONE, 1)]
+    fn native_builder_checks_a_sample_of_classified_candidates(
+        #[case] required_balance: U256,
+        #[case] left_out: usize,
+    ) {
+        let watched = Address::repeat_byte(0x62);
+        let transactions: Vec<_> = (0..ClassificationSampler::INTERVAL)
+            .map(|index| {
+                let sender = Address::with_last_byte(0x80 + index as u8);
+                let transaction = pool_transaction_from(sender, 0, U256::from(index))
+                    .with_validity_predicates(vec![ValidityPredicate::Balance {
+                        address: watched,
+                        op: ValidityOperator::Equal,
+                        value: required_balance,
+                    }]);
+                transaction
+                    .validity_classification()
+                    .expect("pooled transactions carry one")
+                    .set_eligible_since(1);
+                transaction
+            })
+            .collect();
+        let senders: Vec<_> = transactions.iter().map(|transaction| transaction.sender()).collect();
+        let hashes: Vec<_> = transactions.iter().map(|transaction| *transaction.hash()).collect();
+        let provider = funded_provider(&senders);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let outcome = metrics::with_local_recorder(&recorder, || {
+            Builder::new(move |_, _| TestParkableTransactions::new(transactions))
+                .with_dormancy(|_, _, _, cutoff| {
+                    Some(DormancyBuild::new(1, 1, ValidityClock::new(cutoff), |_| {}))
+                })
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    pool_payload_context(DENIM_TIMESTAMP),
+                )
+                .expect("payload must build")
+        });
+
+        let (BuildOutcomeKind::Better { payload } | BuildOutcomeKind::Freeze(payload)) = outcome
+        else {
+            panic!("expected a built payload, got {outcome:?}")
+        };
+        let included: HashSet<_> =
+            payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
+        let missing = hashes.iter().filter(|hash| !included.contains(*hash)).count();
+        assert_eq!(missing, left_out);
+        let rendered = handle.render();
+        for (result, count) in [("held", 1 - left_out), ("failed", left_out), ("read_error", 0)] {
+            assert_eq!(
+                rendered.contains(&format!(
+                    r#"validity_classification_checks_total{{result="{result}"}} 1"#
+                )),
+                count == 1,
+                "{result} in:\n{rendered}"
+            );
+        }
     }
 
     /// A commit is charged to the predicate budget only when it wakes something. With a 1 ns budget

@@ -62,6 +62,11 @@ base_metrics::define_metrics! {
     #[describe("Validity predicate evaluation attempts")]
     #[label(outcome)]
     validity_predicate_evaluations_total: counter,
+    #[describe(
+        "Sampled candidates the pool classified as satisfying their validity predicates that the builder evaluated anyway, by result; any `failed` is a wrong classification"
+    )]
+    #[label(name = "result", default = ["held", "failed", "read_error"])]
+    validity_classification_checks_total: counter,
 }
 
 base_metrics::define_metrics! {

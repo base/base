@@ -13,8 +13,8 @@ A build walks candidates in priority order, evaluates each validity transaction'
 the block's state, and executes what holds. The pool holds far more transactions than a block
 fits, and most of them fail their predicates most of the time. Before this work a build took a
 snapshot of every ready lane (`O(ready)`), evaluated predicates of transactions it could have
-known were failing, and re-did that work every block, so the cost grew with the pool: about
-840 ms per build at a million resident.
+known were failing, and re-did that work every block, so the cost grew with the pool: in a
+benchmark holding a million resident, a typical build took about 510 ms.
 
 The pool now keeps four pieces of state across builds so a build pays only for what changed
 since the last one and for the transactions it considers:
@@ -48,6 +48,12 @@ demote only the eligible roots a write can actually fail, using the same compari
 dormancy (a transfer to an account demotes the roots checking its balance only if the new
 balance fails their bound). Demotion clears the root's marker at once and the classifier
 settles the rest in bounded batches.
+
+A classification that should have been cleared would include a transaction whose predicates fail,
+so the builder evaluates one in every 64 eligible roots it takes anyway (`ClassificationSampler`).
+`validity_classification_checks_total{result}` counts the outcomes. Any `failed` is a wrong
+classification: it is logged as an error with the failing predicate, and that transaction is left
+out of the block.
 
 All of a build's validity work shares one 10 ms clock (`ValidityClock`, from the builder's
 `predicate_eval_hard_cutoff`): pulling validity transactions from the pool, evaluating and
@@ -105,6 +111,38 @@ forkchoice update that starts a build to the moment `getPayload` returns it; the
 real signed EIP-1559 transfers with real predicates, admitted through the same checks as
 `base_sendRawTransactionValidity`.
 
+These are benchmarks of a pool filled to a million, not production measurements: no production
+pool has held that many.
+
+### Before and after
+
+The same mixed workload (8 predicates, 10% eligible, two bursts, churn, 500 ordinary transactions
+a second) at a million resident, two runs of 200 builds each, alternating between the base commit
+and this change with `main` merged:
+
+| Build | p50 ms | p99 ms | max ms | Misses |
+|---|---|---|---|---|
+| base | 510 | 1496 | 1761 | 400 of 400 |
+| this change | 13 | 40 | 41 | 0 of 400 |
+
+### Current revision
+
+Seven scenarios of the matrix below at 300 builds each, with `main`'s validity clock merged and
+classification sampling on. The sampled checks found no wrong classification in 19 284.
+
+| Scenario | Misses | Skipped slots | p50 ms | p99 ms | max ms | Checks held | Checks failed |
+|---|---|---|---|---|---|---|---|
+| B-p1 | 0 | 0 | 29.8 | 77.1 | 91.7 | 2,968 | 0 |
+| D-burst100 | 0 | 0 | 29.0 | 76.6 | 115.7 | 2,632 | 0 |
+| F-dep-balance | 0 | 0 | 10.0 | 64.2 | 65.8 | 2,775 | 0 |
+| G-mixed | 0 | 0 | 17.2 | 63.7 | 64.8 | 2,982 | 0 |
+| H-flap | 0 | 0 | 16.1 | 82.3 | 91.4 | 2,000 | 0 |
+| H-hot | 0 | 0 | 1.3 | 45.5 | 47.5 | 2,967 | 0 |
+| J-combined | 0 | 0 | 16.3 | 61.0 | 63.0 | 2,960 | 0 |
+
+The full matrix, long runs, pool sizes and ordinary-transaction comparison below predate that
+merge and have not been repeated since.
+
 Holding a million resident under the 60 s ingress window means replacing tens of thousands of
 transactions a second, so the long runs give each transaction a deadline 30 to 60 s out and
 top the pool back up to a million from senders whose transaction expired or was included
@@ -132,8 +170,8 @@ top the pool back up to a million from senders whose transaction expired or was 
 | J-combined | mixed predicates, 50% and 20% bursts, churn, 2000 tx/s | 0 | 0 | 13.9 | 55.1 | 62.0 | 974,179 |
 
 No scenario missed the deadline or skipped a slot. A-rest, B-p8, B-p16, D-burst50, D-burst100
-and H-flap were measured on the final revision; the other scenarios on the revision before it,
-which differs only in how many entries one check of an ordered offer pops. The closest build to
+and H-flap were measured on the last revision before the merge; the other scenarios on the one
+before that, which differs only in how many entries one check of an ordered offer pops. The closest build to
 the deadline is D-burst100's 144 ms, in the block where the whole pool becomes eligible.
 
 Minimum occupancy dips below a million where every block is full of validity transactions
@@ -149,7 +187,7 @@ about 860k at their lowest, and the other scenarios stay above 900k.
 | Mixed traffic, 10 000 builds | 10 000 | 0 | 0 | 10.7 | 49.3 | 69.8 | 967,254 | 10.9 GiB |
 | Stability, 60 minutes | 18 001 | 0 | 0 | 13.1 | 50.8 | 98.0 | 891,314 | 18.8 GiB |
 
-Both ran on the revision before the final one (see above). They mix 1 to 16 predicates, 2000
+They mix 1 to 16 predicates, 2000
 ordinary transactions a second, churn, and bursts of up to
 30% of the pool opening and closing, with the turnover above. Over the hour, each sixth of the
 run has a p99 between 43 and 58 ms and a resident set between 15.2 and 15.7 GiB.

@@ -324,7 +324,8 @@ that found the index non-empty, `txpool.validity.dormancy_settle_seconds` record
 settling it and `txpool.validity.dormancy_settle_wakes` how many transactions it added to the
 pending list. The builder's
 `validity_predicate_evaluations_total{outcome="classified"}` counts candidates taken on their
-classification.
+classification, and `validity_classification_checks_total{result}` the sample of those it evaluates
+anyway; any `failed` is a wrong classification.
 
 ## Usage
 
