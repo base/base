@@ -93,13 +93,6 @@ pub enum EnclaveFailure {
     Busy,
 }
 
-impl EnclaveFailure {
-    /// Returns `true` when the enclave rejected the request because it is at capacity.
-    pub const fn is_busy(&self) -> bool {
-        matches!(self, Self::Busy)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +112,9 @@ mod tests {
             let (decoded, _): (EnclaveFailure, _) =
                 bincode::serde::decode_from_slice(&bytes, cfg).unwrap();
             assert_eq!(&decoded, variant);
-            assert_eq!(decoded.is_busy(), *expected_discriminant == 3);
+            if *expected_discriminant == 3 {
+                assert_eq!(bytes, vec![3], "Busy must remain a unit variant at discriminant 3");
+            }
         }
     }
 

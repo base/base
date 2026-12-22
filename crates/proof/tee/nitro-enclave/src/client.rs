@@ -180,30 +180,30 @@ impl EnclaveClient {
             tokio::pin!(write_fut);
             tokio::select! {
                 biased;
-                read_result = &mut read_fut => Some(read_result),
+                read_result = &mut read_fut => Ok(Some(read_result)),
                 write_result = &mut write_fut => match write_result {
-                    Ok(()) => None,
-                    Err(write_err @ TransportError::Io(_)) => {
-                        let limit = response_timeout.map_or(Self::REJECTION_READ_TIMEOUT, |d| {
-                            d.min(Self::REJECTION_READ_TIMEOUT)
-                        });
-                        match timeout(limit, &mut read_fut).await {
-                            Ok(Ok(
-                                response @ (EnclaveResponse::Failure(_)
-                                | EnclaveResponse::Error(_)),
-                            )) => Some(Ok(response)),
-                            _ => Some(Err(write_err)),
-                        }
-                    }
-                    Err(write_err) => Some(Err(write_err)),
+                    Ok(()) => Ok(None),
+                    Err(write_err @ TransportError::Io(_)) => Err(write_err),
+                    Err(write_err) => Ok(Some(Err(write_err))),
                 },
             }
         };
         drop(request);
 
         let response = match early_response {
-            Some(result) => result?,
-            None => match response_timeout {
+            Ok(Some(result)) => result?,
+            Err(write_err) => {
+                let limit = response_timeout
+                    .map_or(Self::REJECTION_READ_TIMEOUT, |d| d.min(Self::REJECTION_READ_TIMEOUT));
+                match timeout(limit, &mut read_fut).await {
+                    Ok(Ok(
+                        response @ (EnclaveResponse::Failure(_) | EnclaveResponse::Error(_)),
+                    )) => response,
+                    Ok(Err(codec_err @ TransportError::Codec(_))) => return Err(codec_err.into()),
+                    _ => return Err(write_err.into()),
+                }
+            }
+            Ok(None) => match response_timeout {
                 Some(limit) => timeout(limit, read_fut)
                     .await
                     .map_err(|_| EnclaveLinkError::Timeout { operation })??,
@@ -271,7 +271,11 @@ mod tests {
     };
 
     use base_proof_preimage::PreimageKeyType;
-    use tokio::io::{AsyncReadExt, ReadBuf, duplex};
+    use tokio::{
+        io::{AsyncReadExt, ReadBuf, duplex},
+        net::{TcpListener, TcpStream},
+        time::Instant,
+    };
 
     use super::*;
 
@@ -426,11 +430,21 @@ mod tests {
         response_bytes: Vec<u8>,
         read_offset: usize,
         write_failed: bool,
+        stall_reads: bool,
     }
 
     impl BrokenWriteStream {
         fn with_response(response_bytes: Vec<u8>) -> Self {
-            Self { response_bytes, read_offset: 0, write_failed: false }
+            Self { response_bytes, read_offset: 0, write_failed: false, stall_reads: false }
+        }
+
+        const fn stalled_reads() -> Self {
+            Self {
+                response_bytes: Vec::new(),
+                read_offset: 0,
+                write_failed: false,
+                stall_reads: true,
+            }
         }
     }
 
@@ -440,7 +454,7 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            if !self.write_failed {
+            if !self.write_failed || self.stall_reads {
                 return Poll::Pending;
             }
             let remaining = &self.response_bytes[self.read_offset..];
@@ -472,19 +486,71 @@ mod tests {
 
     #[tokio::test]
     async fn early_busy_rejection_cancels_upload_mid_stream() {
-        let (host, mut enclave) = duplex(16 * 1024);
+        const REQUEST_BYTES: usize = 4 * 1024 * 1024;
+        // Buffer is larger than one yield window (896 KiB) so the upload only pauses at
+        // `Frame::write_throttled`'s periodic yield while the peer stays open and keeps draining.
+        let (host, mut enclave) = duplex(2 * 1024 * 1024);
         let peer = tokio::spawn(async move {
             let mut header = [0u8; 8];
             enclave.read_exact(&mut header).await.unwrap();
             Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
                 .await
                 .unwrap();
+            let mut drained = header.len();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = enclave.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                drained += n;
+            }
+            drained
         });
         let key = PreimageKey::new([7; 32], PreimageKeyType::Local);
-        let request = EnclaveRequest::Prove(vec![(key, vec![0xAB; 2 * 1024 * 1024])]);
+        let request = EnclaveRequest::Prove(vec![(key, vec![0xAB; REQUEST_BYTES])]);
         let err = EnclaveClient::exchange(host, request, None).await.unwrap_err();
-        peer.await.unwrap();
+        let drained = peer.await.unwrap();
         assert!(matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)), "{err:?}");
+        assert!(
+            drained < REQUEST_BYTES,
+            "upload should cancel before sending the full frame, drained {drained} of {REQUEST_BYTES} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_early_busy_rejection_cancels_upload_mid_stream() {
+        const REQUEST_BYTES: usize = 4 * 1024 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut enclave, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 8];
+            enclave.read_exact(&mut header).await.unwrap();
+            Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::shutdown(&mut enclave).await.unwrap();
+            let mut drained = header.len();
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                match enclave.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
+            drained
+        });
+        let host = TcpStream::connect(addr).await.unwrap();
+        let key = PreimageKey::new([7; 32], PreimageKeyType::Local);
+        let request = EnclaveRequest::Prove(vec![(key, vec![0xAB; REQUEST_BYTES])]);
+        let err = EnclaveClient::exchange(host, request, None).await.unwrap_err();
+        let drained = peer.await.unwrap();
+        assert!(matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)), "{err:?}");
+        assert!(
+            drained < REQUEST_BYTES,
+            "TCP upload should cancel before sending the full frame, drained {drained} of {REQUEST_BYTES} bytes"
+        );
     }
 
     #[tokio::test]
@@ -499,11 +565,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broken_pipe_write_recovers_legacy_error_rejection() {
+        let mut wire = Vec::new();
+        Frame::write(&mut wire, &EnclaveResponse::Error("boom".into())).await.unwrap();
+        let stream = BrokenWriteStream::with_response(wire);
+        let err = EnclaveClient::exchange(stream, EnclaveRequest::Prove(Vec::new()), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Proof(ref m)) if m == "boom"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_write_ignores_non_rejection_response() {
+        let mut wire = Vec::new();
+        Frame::write(&mut wire, &EnclaveResponse::SignerPublicKey(vec![0x04; 65])).await.unwrap();
+        let stream = BrokenWriteStream::with_response(wire);
+        let err = EnclaveClient::exchange(stream, EnclaveRequest::SignerPublicKey, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Frame(TransportError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::BrokenPipe),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_write_surfaces_codec_error() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&4u64.to_be_bytes());
+        wire.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let stream = BrokenWriteStream::with_response(wire);
+        let err = EnclaveClient::exchange(stream, EnclaveRequest::Prove(Vec::new()), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EnclaveLinkError::Frame(TransportError::Codec(_))), "{err:?}");
+    }
+
+    #[tokio::test]
     async fn broken_pipe_without_rejection_preserves_write_error() {
         let stream = BrokenWriteStream::with_response(Vec::new());
         let err = EnclaveClient::exchange(stream, EnclaveRequest::Prove(Vec::new()), None)
             .await
             .unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Frame(TransportError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::BrokenPipe),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn broken_pipe_rejection_read_is_bounded_by_timeout() {
+        let start = Instant::now();
+        let err = EnclaveClient::exchange(
+            BrokenWriteStream::stalled_reads(),
+            EnclaveRequest::Prove(Vec::new()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), EnclaveClient::REJECTION_READ_TIMEOUT);
+        assert!(
+            matches!(err, EnclaveLinkError::Frame(TransportError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::BrokenPipe),
+            "{err:?}"
+        );
+
+        let short_timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let err = EnclaveClient::exchange(
+            BrokenWriteStream::stalled_reads(),
+            EnclaveRequest::SignerPublicKey,
+            Some(short_timeout),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(start.elapsed(), short_timeout);
         assert!(
             matches!(err, EnclaveLinkError::Frame(TransportError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::BrokenPipe),
             "{err:?}"

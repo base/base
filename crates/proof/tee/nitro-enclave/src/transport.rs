@@ -99,9 +99,11 @@ impl Frame {
         writer: &mut (impl AsyncWriteExt + Unpin),
         data: &[u8],
     ) -> TransportResult<()> {
-        for (index, chunk) in data.chunks(MAX_WRITE_SIZE).enumerate() {
+        let chunks = data.chunks(MAX_WRITE_SIZE);
+        let total = chunks.len();
+        for (index, chunk) in chunks.enumerate() {
             writer.write_all(chunk).await?;
-            if (index + 1).is_multiple_of(YIELD_EVERY_CHUNKS) {
+            if index + 1 < total && (index + 1).is_multiple_of(YIELD_EVERY_CHUNKS) {
                 tokio::task::yield_now().await;
             }
         }
@@ -111,6 +113,11 @@ impl Frame {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+
     use super::*;
 
     #[tokio::test]
@@ -123,5 +130,35 @@ mod tests {
         assert_eq!(wire[..8], (payload_len as u64).to_be_bytes());
         let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
         assert_eq!(decoded, value);
+    }
+
+    #[tokio::test]
+    async fn frame_write_yields_mid_upload_and_skips_trailing_yield() {
+        let exact_boundary = vec![0xAB_u8; YIELD_EVERY_CHUNKS * MAX_WRITE_SIZE - 16];
+        let mut wire = Vec::new();
+        {
+            let mut write = Box::pin(Frame::write(&mut wire, &exact_boundary));
+            let first_poll = poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+            assert!(
+                matches!(first_poll, Poll::Ready(Ok(()))),
+                "a frame with exactly {YIELD_EVERY_CHUNKS} chunks must not yield after its final chunk"
+            );
+        }
+        let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(decoded, exact_boundary);
+
+        let multi_window = vec![0xCD_u8; YIELD_EVERY_CHUNKS * MAX_WRITE_SIZE];
+        let mut wire = Vec::new();
+        {
+            let mut write = Box::pin(Frame::write(&mut wire, &multi_window));
+            let first_poll = poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "a frame spanning more than {YIELD_EVERY_CHUNKS} chunks must yield on an always-ready writer"
+            );
+            write.await.unwrap();
+        }
+        let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(decoded, multi_window);
     }
 }
