@@ -445,6 +445,14 @@ where
                 let dest = &mut self.destinations[idx];
                 if dest.recently_sent.was_recently_sent_at(hash, now) {
                     txs_ignored[idx] += 1;
+                    // A keyed predecessor cannot be looked up later, so record it now; otherwise
+                    // its announced successor would force another full read.
+                    if let Some(seq) =
+                        *sequence.get_or_insert_with(|| BestTransactionLane::for_transaction(&tx))
+                        && seq.nonce_key != U256::ZERO
+                    {
+                        dest.queued.insert(seq, tx.nonce());
+                    }
                     continue;
                 }
                 let wire = Arc::clone(shared_wire.get_or_insert_with(|| Arc::new(OnceLock::new())));
@@ -731,8 +739,10 @@ mod tests {
     };
 
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
-    use alloy_primitives::{Address, Signature, TxKind};
-    use base_common_consensus::BaseTxEnvelope;
+    use alloy_primitives::{Address, Bytes, Signature, TxKind};
+    use base_common_consensus::{
+        BasePooledTransaction as ConsensusPooledTransaction, BaseTxEnvelope, TxBase, TxBaseSigned,
+    };
     use base_execution_txpool::{BasePooledTransaction, ValidityOperator, ValidityPredicate};
     use reth_transaction_pool::{
         BlockInfo, TransactionOrigin,
@@ -1698,6 +1708,82 @@ mod tests {
 
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), run).await.unwrap().unwrap();
+    }
+
+    /// A Base transaction from one sender in nonce lane 1.
+    fn keyed(nonce: u64) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
+        let tx = TxBase {
+            chain_id: 8453,
+            sender: None,
+            nonce_key: U256::ONE,
+            nonce_sequence: nonce,
+            valid_after: 0,
+            valid_before: 0,
+            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: 1,
+            gas_limit: 21_000,
+            account_changes: Vec::new(),
+            calls: Vec::new(),
+            metadata: Bytes::new(),
+            payer: None,
+        };
+        let signed = TxBaseSigned::new(tx, Bytes::from(vec![0; 65]), Bytes::new());
+        let sender_byte = 0xd1;
+        Arc::new(ValidPoolTransaction {
+            transaction: BasePooledTransaction::from_pooled(Recovered::new_unchecked(
+                ConsensusPooledTransaction::Base(signed),
+                Address::repeat_byte(sender_byte),
+            )),
+            transaction_id: TransactionId::new(SenderId::from(u64::from(sender_byte)), nonce),
+            propagate: true,
+            timestamp: Instant::now(),
+            origin: TransactionOrigin::External,
+            authority_ids: None,
+        })
+    }
+
+    #[test]
+    fn shared_hub_announced_keyed_successor_of_a_sent_transaction_needs_no_full_read() {
+        let (first, second) = (keyed(0), keyed(1));
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        let read = Arc::clone(&first);
+        pool.expect_best_transactions()
+            .returning(move || Box::new(vec![Arc::clone(&read)].into_iter()));
+        let announced = Arc::clone(&second);
+        pool.expect_get().returning(move |_| Some(Arc::clone(&announced)));
+        let cfg = ReaderConfig {
+            resend_after: Duration::from_secs(30),
+            validity_hold: Duration::from_secs(60),
+            channel_capacity: 4,
+            poll_interval: Duration::from_secs(30),
+            fifo_percent: 0,
+        };
+        let (sender, mut queue) = mpsc::channel(4);
+        let (_failures, reports) = mpsc::channel(4);
+        let mut hub: ForwardingHub<MockReaderPool, NoExtensions> = ForwardingHub::new(
+            pool,
+            cfg.clone(),
+            vec![HubDestination::new("http://d0.test".parse().unwrap(), &cfg, sender, reports)],
+            Arc::new(Notify::new()),
+            CancellationToken::new(),
+        );
+        let fill = |hub: &mut ForwardingHub<MockReaderPool, NoExtensions>| {
+            ForwardingHub::<MockReaderPool, NoExtensions>::fill_destination(
+                &mut hub.destinations[0],
+                &cfg,
+            )
+        };
+        assert!(hub.reconcile_all());
+        assert_eq!(fill(&mut hub), Some(1));
+
+        assert!(hub.reconcile_all());
+        hub.push_announced(&mut vec![*second.hash()], Instant::now());
+
+        assert!(!hub.destinations[0].dirty);
+        assert_eq!(fill(&mut hub), Some(1));
+        assert_eq!(queue.try_recv().unwrap().tx_hash(), *first.hash());
+        assert_eq!(queue.try_recv().unwrap().tx_hash(), *second.hash());
     }
 
     /// A dirty-only repair reconcile must only rebuild dirty destinations and leave clean
