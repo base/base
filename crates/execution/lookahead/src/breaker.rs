@@ -195,7 +195,7 @@ impl LookaheadBreaker {
     /// (for example due to a stuck worker or drop cap) without a breaker-eligible failure.
     ///
     /// Outcomes from an earlier epoch are ignored.
-    pub fn cancel_probe(&mut self, epoch: u64) {
+    pub const fn cancel_probe(&mut self, epoch: u64) {
         if epoch != self.epoch {
             return;
         }
