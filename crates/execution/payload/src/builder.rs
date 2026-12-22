@@ -681,9 +681,9 @@ where
             runtime,
             stuck_timeout,
             build_start,
-            breaker_epoch,
-            dormancy_started,
         )
+        .with_breaker_epoch(breaker_epoch)
+        .with_dormancy_started(dormancy_started)
         .with_drop_cap_flag(handle_drop_cap_flag)
         .with_shared_drops(shared_drops);
 
@@ -5223,9 +5223,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let follower_provider = funded_provider(&[sender]);
         let mut follower_ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
         follower_ctx.build_role = BuildRole::Follower;
@@ -5281,9 +5280,7 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (_feed, rx) = LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTx>>>(
-            config.queue_capacity,
-        );
+        let (_feed, rx) = LookaheadChannel::bounded::<PooledCandidate>(config.queue_capacity);
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
@@ -5304,9 +5301,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let mut ctx = pool_payload_context(DENIM_TIMESTAMP - 1);
         ctx.build_role = BuildRole::Follower;
         let seal_handle = ctx.cancel.clone();
@@ -5337,9 +5333,7 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (feed, rx) = LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTx>>>(
-            config.queue_capacity,
-        );
+        let (feed, rx) = LookaheadChannel::bounded::<PooledCandidate>(config.queue_capacity);
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let epoch = runtime.decide_path().epoch;
@@ -5362,9 +5356,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let cancel = CancelOnDrop::default();
         let mut follower = LookaheadFollower::new(rx, progress, &cancel, config.stuck_timeout())
             .with_poll_interval(Duration::from_millis(1));
@@ -5383,9 +5376,7 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (_feed, rx) = LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTx>>>(
-            config.queue_capacity,
-        );
+        let (_feed, rx) = LookaheadChannel::bounded::<PooledCandidate>(config.queue_capacity);
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
@@ -5406,9 +5397,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let cancel = CancelOnDrop::default();
         let drop_cancel = cancel.clone();
         let cancel_thread = std::thread::spawn(move || {

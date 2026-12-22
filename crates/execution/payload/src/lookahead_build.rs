@@ -283,7 +283,7 @@ pub struct LookaheadBuildHandle {
 
 impl LookaheadBuildHandle {
     /// Creates a handle for a newly dispatched scout run.
-    pub const fn new(
+    pub fn new(
         worker: LookaheadWorkerHandle<Result<LookaheadScoutOutput, LookaheadScoutError>>,
         stop_handle: LookaheadStopHandle,
         scout_cancel: CancelOnDrop,
@@ -291,8 +291,6 @@ impl LookaheadBuildHandle {
         runtime: Arc<LookaheadRuntime>,
         stuck_timeout: Option<Duration>,
         build_start: Instant,
-        breaker_epoch: u64,
-        dormancy_started: Arc<AtomicBool>,
     ) -> Self {
         Self {
             worker,
@@ -302,8 +300,8 @@ impl LookaheadBuildHandle {
             runtime,
             stuck_timeout,
             build_start,
-            breaker_epoch,
-            dormancy_started,
+            breaker_epoch: 0,
+            dormancy_started: Arc::new(AtomicBool::new(false)),
             dormancy_discarded: false,
             finished: false,
             drop_cap_flag: None,
@@ -339,6 +337,18 @@ impl LookaheadBuildHandle {
         if output_drop_cap_reached || flag_reached {
             LookaheadMetrics.record_truncated(LookaheadTruncationCause::DropCap);
         }
+    }
+
+    /// Sets the breaker epoch that guards probe cancellation for this scout run.
+    pub const fn with_breaker_epoch(mut self, breaker_epoch: u64) -> Self {
+        self.breaker_epoch = breaker_epoch;
+        self
+    }
+
+    /// Sets the flag recording whether the scout opened the dormancy filter.
+    pub fn with_dormancy_started(mut self, dormancy_started: Arc<AtomicBool>) -> Self {
+        self.dormancy_started = dormancy_started;
+        self
     }
 
     /// Requests cooperative finalization on the scout without touching the build job's cancel token.
@@ -823,7 +833,7 @@ where
         }
         if matches!(outcome, base_execution_lookahead::LookaheadExecOutcome::Dropped(_))
             && let Some(shared) = &self.shared_drops
-            && let Some(latest) = self.adapter.drops().last().cloned()
+            && let Some(latest) = self.adapter.drops().last().copied()
             && let Ok(mut guard) = shared.lock()
         {
             guard.push(latest);
@@ -964,9 +974,9 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            dormancy_started,
-        );
+        )
+        .with_breaker_epoch(epoch)
+        .with_dormancy_started(dormancy_started);
 
         let stats = LookaheadFollowerStats {
             yielded: 2,
@@ -1023,9 +1033,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let stitched = handle.finish_and_stitch(
             &LookaheadFollowerStats::default(),
             None,
@@ -1063,9 +1072,9 @@ mod tests {
                 Arc::clone(&runtime),
                 config.stuck_timeout(),
                 Instant::now(),
-                epoch,
-                Arc::new(AtomicBool::new(true)),
-            );
+            )
+            .with_breaker_epoch(epoch)
+            .with_dormancy_started(Arc::new(AtomicBool::new(true)));
             let recorder = PrometheusBuilder::new().build_recorder();
             let prometheus_handle = recorder.handle();
             let stitched = metrics::with_local_recorder(&recorder, || {
@@ -1114,9 +1123,9 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .with_breaker_epoch(epoch)
+        .with_dormancy_started(Arc::new(AtomicBool::new(true)));
         let stats = LookaheadFollowerStats {
             stop_reason: Some(LookaheadFollowerStop::SealRequested),
             ..Default::default()
@@ -1169,9 +1178,9 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .with_breaker_epoch(epoch)
+        .with_dormancy_started(Arc::new(AtomicBool::new(true)));
         let recorder = PrometheusBuilder::new().build_recorder();
         let prometheus_handle = recorder.handle();
         let stitched = metrics::with_local_recorder(&recorder, || {
@@ -1344,9 +1353,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let stitched =
             handle.finish_and_stitch(&LookaheadFollowerStats::default(), None, &job_cancel);
         assert!(stitched.strict_prefix);
@@ -1404,9 +1412,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(epoch);
         let stats = LookaheadFollowerStats {
             yielded: 1,
             committed: 1,
@@ -1436,9 +1443,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            panic_epoch,
-            Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_breaker_epoch(panic_epoch);
         let _ =
             panic_handle.finish_and_stitch(&LookaheadFollowerStats::default(), None, &job_cancel);
         assert!(runtime.is_breaker_open());
@@ -1489,9 +1495,8 @@ mod tests {
             Arc::clone(&runtime),
             config.stuck_timeout(),
             Instant::now(),
-            epoch,
-            Arc::new(AtomicBool::new(false)),
         )
+        .with_breaker_epoch(epoch)
         .with_shared_drops(shared_drops);
         let stats = LookaheadFollowerStats {
             stop_reason: Some(LookaheadFollowerStop::ScoutStuck),
@@ -1538,9 +1543,8 @@ mod tests {
                 Arc::clone(&runtime),
                 config.stuck_timeout(),
                 Instant::now(),
-                epoch,
-                Arc::new(AtomicBool::new(false)),
             )
+            .with_breaker_epoch(epoch)
             .with_drop_cap_flag(drop_cap_flag);
             let _ = handle.finish_and_stitch(
                 &LookaheadFollowerStats::default(),
