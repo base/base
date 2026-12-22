@@ -82,14 +82,14 @@ impl LookaheadEvictionCounters {
     }
 }
 
+/// Boxed eviction job queued on [`LookaheadEvictionQueue`].
+pub type LookaheadEvictionJob = Box<dyn FnOnce() + Send + 'static>;
+
 /// Bounded, lazily spawned single-thread queue that runs lookahead pool evictions off the build
 /// thread so sealing never blocks on a pool lock held by an abandoned scout.
 ///
 /// Dropping this queue closes the channel so the worker exits after draining queued work, without
 /// joining so shutdown cannot hang on a wedged pool lock.
-/// Boxed eviction job queued on [`LookaheadEvictionQueue`].
-pub type LookaheadEvictionJob = Box<dyn FnOnce() + Send + 'static>;
-
 #[derive(Debug)]
 pub struct LookaheadEvictionQueue {
     capacity: usize,
