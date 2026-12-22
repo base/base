@@ -274,8 +274,15 @@ inclusion; dormancy only decides what the build sees.
   network upgrade, and RPC and forwarding readers. Pending and queued counts and lane events do
   not change.
 - **Park.** A transaction still parked on a failed predicate when the owning build stops
-  selecting becomes dormant when the build seals, under that predicate, and the sealed block
-  becomes the tip.
+  selecting becomes dormant under that predicate on top of the sealed block. The seal settles
+  what the build carried (below), makes the sealed block the tip and returns; the pool's one merger
+  thread, which needs no async runtime, then merges the parks into the index off the build path, `DORMANCY_MERGE_CHUNK` per hold of the
+  pool's lock. The sealing build owns the index until the merge ends, so a build starting
+  meanwhile waits for it, up to `DORMANCY_MERGE_WAIT_LIMIT` (100 ms), and past that runs without
+  the index, without waiting for the lock. The wait is not work on validity transactions, so it is
+  not charged to the build's validity clock. A discard before the merge ends makes the merge stop
+  and discard the index instead, and a merge that panics or that the merger never runs discards it
+  too, ending the build's ownership. A seal with nothing parked ends the build's ownership at once.
 - **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
   run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
   for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
@@ -324,14 +331,14 @@ inclusion; dormancy only decides what the build sees.
   beyond their half, collecting the released transactions and finishing the batch in progress,
   is not charged: a build can spend that much more than the budget on validity transactions.
   Nothing records a skipped or shortened wake.
-- **Settle at seal.** A seal first wakes every dormant transaction the sealed block's height or
-  its net state writes may satisfy, whether or not the build woke it at the time and including
-  those classified during the build, and only then
-  makes the build's parks dormant. Each entry left in the index read no location the block
-  changed, so it still fails on the new tip. A transaction satisfied after the clock was spent
-  is therefore offered to the next build, one block late, and never stays dormant. The
-  settlement is not charged to the clock; it wakes at most the entries in the index, and its
-  duration and the number of entries it woke are recorded.
+- **Settle at seal.** Before a seal returns, and before the build's parks merge, it wakes every
+  dormant transaction the sealed block's height or its net state writes may satisfy, whether or
+  not the build woke it at the time and including those classified during the build. The parks
+  need no settling: each failed its predicate where the build stopped selecting. Each entry left
+  in the index read no location the block changed, so it still fails on the new tip. A transaction
+  satisfied after the clock was spent is therefore offered to the next build, one block late, and
+  never stays dormant. The settlement is not charged to the clock; it wakes at most the entries in
+  the index, and its duration and the number of entries it woke are recorded.
 - **Discard.** Every dormant transaction becomes ready again when a build starts on a parent other
   than the tip, when the owning build ends without sealing, and on a reorg or a canonical block at
   or past the tip's height that is not the tip. A reorg onto the tip keeps the index. A discard
@@ -346,6 +353,8 @@ found the index non-empty `txpool.validity.dormancy_settle_seconds` records how 
 settling it and `txpool.validity.dormancy_settle_wakes` how many dormant transactions it woke, and
 `txpool.validity.dormancy_classified{snapshot="before"|"after"}` counts classification installs
 made before or after the owning build took its snapshot; only `before` saves that build any work.
+`txpool.validity.dormancy_merge_wait` records how long a build starting waited for the previous
+build's parks to merge.
 The end-to-end check is the native builder's in-build
 `base_builder.validity_predicate_evaluations_total{outcome="not_satisfied"}` rate.
 

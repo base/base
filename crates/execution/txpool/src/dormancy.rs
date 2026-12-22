@@ -2,14 +2,18 @@
 //! snapshot of the build that owns its dormancy index, until a write or a block height can satisfy
 //! them.
 
-use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+use std::{
+    collections::BTreeMap,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{AddressSet, B256Map, B256Set, HashMap, HashSet, IndexSet},
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use revm::{
     database::{BundleState, TransitionState},
     state::EvmState,
@@ -27,6 +31,14 @@ pub const DORMANCY_CLASSIFICATION_CHUNK: usize = 256;
 /// Most state locations the owning build's [`WriteFence`] records; past it every location counts
 /// as written.
 pub const DORMANCY_FENCE_CAPACITY: usize = 65_536;
+
+/// Parks a merge makes dormant per hold of the validity pool's write lock, so a merge holds it only
+/// briefly and stops soon after its tip is discarded.
+pub const DORMANCY_MERGE_CHUNK: usize = 256;
+
+/// Longest a build starting waits for the previous build's parks to be merged into the dormancy
+/// index before running without the index.
+pub const DORMANCY_MERGE_WAIT_LIMIT: Duration = Duration::from_millis(100);
 
 /// The transactions a build left parked, each with the predicate it failed.
 pub type BuildParks = Vec<(TxHash, ValidityPredicate)>;
@@ -72,9 +84,11 @@ impl DormancyBuild {
         self.parked.push((hash, predicate));
     }
 
-    /// Records that the build sealed `block_hash`, which becomes the tip of the index. The index
-    /// first drops every entry the state the block `written` may satisfy, which covers the wakes
-    /// the build skipped, and then makes the build's parks dormant on top of the block.
+    /// Records that the build sealed `block_hash`, which becomes the tip of the index. Before this
+    /// returns, the index drops every entry the state the block `written` may satisfy, which
+    /// covers the wakes the build skipped. The build's parks, which failed where it stopped
+    /// selecting, are made dormant on top of the block after this returns, on the pool's merge
+    /// thread; the build keeps ownership of the index until that merge ends.
     pub fn seal(mut self, block_hash: B256, written: &BundleState) {
         if let Some(finish) = self.finish.take() {
             finish(Some((block_hash, written, std::mem::take(&mut self.parked))));
@@ -96,6 +110,66 @@ impl std::fmt::Debug for DormancyBuild {
             .field("id", &self.id)
             .field("parked", &self.parked.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// How long a build starting waited for a pending merge, and whether the merge ended meanwhile.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MergeWait {
+    pub waited: Duration,
+    pub ended: bool,
+}
+
+/// Tells a build starting whether a sealed build's parks are still being merged into the dormancy
+/// index off the build path, and lets it wait for the merge to end.
+#[derive(Debug, Default)]
+pub(crate) struct DormancyMergeGate {
+    merges: Mutex<MergeCounts>,
+    finished: Condvar,
+}
+
+/// The merges started and finished so far. At most one is pending, since the sealing build owns
+/// the index until its merge ends, but counting lets a waiter tell its merge ended even when
+/// another started since.
+#[derive(Debug, Default)]
+struct MergeCounts {
+    started: u64,
+    finished: u64,
+    /// Builds waiting for a merge right now.
+    waiters: usize,
+}
+
+impl DormancyMergeGate {
+    /// Records that a merge started; [`Self::finish`] ends it.
+    pub(crate) fn start(&self) {
+        self.merges.lock().started += 1;
+    }
+
+    /// Records that a merge ended and wakes the builds waiting for it.
+    pub(crate) fn finish(&self) {
+        self.merges.lock().finished += 1;
+        self.finished.notify_all();
+    }
+
+    /// Waits up to `limit` for the merges started so far to end, or returns `None` when none was
+    /// pending.
+    pub(crate) fn wait(&self, limit: Duration) -> Option<MergeWait> {
+        let mut merges = self.merges.lock();
+        let started_so_far = merges.started;
+        if merges.finished >= started_so_far {
+            return None;
+        }
+        let started = Instant::now();
+        merges.waiters += 1;
+        self.finished.wait_while_for(&mut merges, |merges| merges.finished < started_so_far, limit);
+        merges.waiters -= 1;
+        Some(MergeWait { waited: started.elapsed(), ended: merges.finished >= started_so_far })
+    }
+
+    /// Whether a build is waiting for a merge right now.
+    #[cfg(test)]
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.merges.lock().waiters > 0
     }
 }
 
@@ -200,7 +274,8 @@ pub(crate) struct Dormancy {
     pub classified_mid_build: B256Set,
     /// The last block this node sealed; `None` before a seal and after a discard.
     pub tip: Option<BlockNumHash>,
-    /// The build that owns the index.
+    /// The build that owns the index, from its start until it is abandoned or its parks are merged
+    /// after its seal.
     pub owner: Option<u64>,
     /// Builds started so far, which is the latest one's id.
     pub builds: u64,
@@ -273,9 +348,8 @@ impl Dormancy {
         Some(slot)
     }
 
-    /// Ends the owning build's ownership, forgetting what it wrote and classified.
-    pub(crate) fn end_build(&mut self) {
-        self.owner = None;
+    /// Forgets what the owning build wrote and classified, as its seal or abandonment does.
+    pub(crate) fn forget_build(&mut self) {
         self.fence = Mutex::default();
         self.owner_snapshot_taken = AtomicBool::default();
         self.classified_mid_build.clear();
