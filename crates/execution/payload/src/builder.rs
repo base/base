@@ -673,6 +673,7 @@ where
             };
 
         let stuck_timeout = lookahead_config.stuck_timeout();
+        let runtime_for_eviction = Arc::clone(&runtime);
         let mut handle = LookaheadBuildHandle::new(
             worker,
             stop_handle,
@@ -744,8 +745,17 @@ where
         if lookahead_config.mode.is_enforce() {
             let enforce_hashes = stitched.enforce_eviction_hashes(diverged);
             if !enforce_hashes.is_empty() {
+                let count = enforce_hashes.len();
+                // Mark synchronously in the lock-free rejection cache so subsequent builds skip
+                // these hashes immediately even if background pool eviction is delayed or dropped.
                 ctx.builder_config.rejection_cache.mark_rejected(&enforce_hashes);
-                let _ = self.pool.remove_transactions(enforce_hashes);
+                RejectionCacheMetrics::insertions().increment(count as u64);
+                RejectionCacheMetrics::size()
+                    .set(ctx.builder_config.rejection_cache.entry_count() as f64);
+                let eviction_pool = self.pool.clone();
+                runtime_for_eviction.enqueue_eviction("enforce_drop", count, move || {
+                    let _ = eviction_pool.remove_transactions(enforce_hashes);
+                });
             }
         }
         info.unpayable_validity_txs = stitched.unpayable_validity_txs;
@@ -754,15 +764,23 @@ where
         let dormancy = stitched.dormancy;
         let pool = self.pool.clone();
         let stale_nonce_pool = self.pool.clone();
+        let remove_runtime = Arc::clone(&runtime_for_eviction);
+        let prune_runtime = Arc::clone(&runtime_for_eviction);
         apply_post_selection_evictions(
             &ctx,
             &mut info,
             !stitched.strict_prefix,
             |hashes| {
-                let _ = pool.remove_transactions(hashes);
+                let count = hashes.len();
+                remove_runtime.enqueue_eviction("remove", count, move || {
+                    let _ = pool.remove_transactions(hashes);
+                });
             },
             |hashes| {
-                let _ = stale_nonce_pool.prune_transactions(hashes);
+                let count = hashes.len();
+                prune_runtime.enqueue_eviction("prune", count, move || {
+                    let _ = stale_nonce_pool.prune_transactions(hashes);
+                });
             },
         );
         if cancelled.is_some() {
@@ -2473,10 +2491,15 @@ mod tests {
         BlockHeader, Header, Sealed, SignableTransaction, Transaction, TxEip1559,
         transaction::Recovered,
     };
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_eips::{
+        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
+        eip2718::Encodable2718,
+        eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+        eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
+    };
     use alloy_evm::Evm;
     use alloy_primitives::{
-        Address, B64, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256,
+        Address, B64, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256, map::AddressSet,
     };
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
     use base_common_chains::{BaseUpgrade, ChainConfig};
@@ -2491,29 +2514,44 @@ mod tests {
         LookaheadMode, LookaheadProgress, LookaheadStopHandle,
     };
     use base_execution_txpool::{
-        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityClock,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+        BasePooledTransaction, BasePooledTx, DormancyBuild, ParkableBestTransactions,
+        ParkableTransactionPool, UnixMillis, ValidityClock, ValidityOperator, ValidityPredicate,
+        WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
-    use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
+    use reth_basic_payload_builder::{
+        BuildArguments, BuildOutcome, BuildOutcomeKind, PayloadBuilder, PayloadConfig,
+    };
     use reth_chainspec::ChainSpec;
+    use reth_eth_wire_types::HandleMempoolData;
     use reth_ethereum_forks::ForkCondition;
     use reth_evm::execute::BlockBuilder;
     use reth_payload_builder::PayloadId;
     use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
     use reth_primitives_traits::{Account, SealedHeader, SignedTransaction, WithEncoded};
-    use reth_provider::{noop::NoopProvider, test_utils::MockEthProvider};
+    use reth_provider::{
+        noop::NoopProvider,
+        test_utils::{ExtendedAccount, MockEthProvider},
+    };
     use reth_revm::{database::StateProviderDatabase, db::State, test_utils::StateProviderTest};
     use reth_storage_api::StateProvider;
     use reth_tasks::CancelOnDrop;
     use reth_transaction_pool::{
-        PoolTransaction, TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
+        AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
+        BestTransactionsAttributes, BlockInfo, GetPooledTransactionLimit, NewBlobSidecar,
+        NewTransactionEvent, PoolResult, PoolSize, PoolTransaction, PropagatedTransactions,
+        TransactionEvents, TransactionOrigin, TransactionPool, ValidPoolTransaction,
+        blobstore::{BlobStore, BlobStoreError, NoopBlobStore},
+        error::{InvalidPoolTransactionError, PoolError},
+        identifier::TransactionId,
+        pool::TransactionListenerKind,
     };
     use reth_trie_common::{HashedPostState, updates::TrieUpdates};
     use reth_trie_parallel::state_root_task::{
         PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
     };
     use revm::{Database, database::TransitionState, state::EvmState};
+    use tokio::sync::mpsc::{self, Receiver};
 
     #[cfg(feature = "metrics")]
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
@@ -5420,5 +5458,817 @@ mod tests {
         assert_eq!(follower.stats().stop_reason, Some(LookaheadFollowerStop::Cancelled));
         cancel_thread.join().expect("cancel thread");
         let _ = gate_tx.send(());
+    }
+
+    /// 64-iteration PUSH1/SUB/JUMPI loop (~1.7k gas, hundreds of opcode steps) so enforce-mode
+    /// deadlines trigger deterministically when paired with a 1ns deadline and step interval 1.
+    fn loop_contract_bytecode() -> Bytes {
+        Bytes::from_static(&[
+            0x60, 0x40, // PUSH1 64
+            0x5b, // JUMPDEST (pc = 2)
+            0x60, 0x01, // PUSH1 1
+            0x90, // SWAP1
+            0x03, // SUB
+            0x80, // DUP1
+            0x60, 0x02, // PUSH1 2
+            0x57, // JUMPI
+            0x00, // STOP
+        ])
+    }
+
+    /// Hand-rolled fake because `mockall::automock` cannot express `ParkableTransactionPool`
+    /// returning a boxed `dyn ParkableBestTransactions` trait object or coordinate blocking gates
+    /// across scout, eviction, and builder threads.
+    #[derive(Default)]
+    struct ScriptedPoolState {
+        txs: Vec<PooledCandidate>,
+        removed: Vec<TxHash>,
+        pruned: Vec<TxHash>,
+        remove_gate: Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>,
+        iterator_gate: Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>,
+        dormancy_enabled: bool,
+        dormancy_sealed: Option<B256>,
+        dormancy_dropped: bool,
+        dormancy_parks: Vec<TxHash>,
+    }
+
+    #[derive(Clone, Default)]
+    struct ScriptedLookaheadPool {
+        state: Arc<Mutex<ScriptedPoolState>>,
+    }
+
+    impl ScriptedLookaheadPool {
+        fn with_txs(&self, txs: Vec<PooledCandidate>) {
+            self.state.lock().unwrap().txs = txs;
+        }
+
+        fn set_remove_gate(
+            &self,
+            started_tx: crossbeam_channel::Sender<()>,
+            release_rx: crossbeam_channel::Receiver<()>,
+        ) {
+            self.state.lock().unwrap().remove_gate = Some((started_tx, release_rx));
+        }
+
+        fn set_iterator_gate(
+            &self,
+            started_tx: crossbeam_channel::Sender<()>,
+            release_rx: crossbeam_channel::Receiver<()>,
+        ) {
+            self.state.lock().unwrap().iterator_gate = Some((started_tx, release_rx));
+        }
+
+        fn enable_dormancy(&self) {
+            self.state.lock().unwrap().dormancy_enabled = true;
+        }
+
+        fn removed(&self) -> Vec<TxHash> {
+            self.state.lock().unwrap().removed.clone()
+        }
+
+        fn dormancy_sealed(&self) -> Option<B256> {
+            self.state.lock().unwrap().dormancy_sealed
+        }
+
+        fn dormancy_dropped(&self) -> bool {
+            self.state.lock().unwrap().dormancy_dropped
+        }
+    }
+
+    struct ScriptedBestTransactions {
+        ready: VecDeque<PooledCandidate>,
+        parked: HashMap<TxHash, PooledCandidate>,
+        gate: Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>,
+    }
+
+    impl Iterator for ScriptedBestTransactions {
+        type Item = PooledCandidate;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if let Some((started_tx, release_rx)) = self.gate.take() {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }
+            self.ready.pop_front()
+        }
+    }
+
+    impl BestTransactions for ScriptedBestTransactions {
+        fn mark_invalid(&mut self, _transaction: &Self::Item, _kind: InvalidPoolTransactionError) {}
+
+        fn no_updates(&mut self) {}
+
+        fn set_skip_blobs(&mut self, _skip_blobs: bool) {}
+    }
+
+    impl ParkableBestTransactions<BasePooledTransaction> for ScriptedBestTransactions {
+        fn park(&mut self, transaction: &PooledCandidate) {
+            self.parked.insert(*transaction.hash(), Arc::clone(transaction));
+        }
+
+        fn promote(&mut self, transaction_hash: TxHash) -> bool {
+            let Some(tx) = self.parked.remove(&transaction_hash) else {
+                return false;
+            };
+            self.ready.push_back(tx);
+            true
+        }
+
+        fn discard_parked(
+            &mut self,
+            transaction_hash: TxHash,
+            _kind: InvalidPoolTransactionError,
+        ) -> bool {
+            self.parked.remove(&transaction_hash).is_some()
+        }
+
+        fn mark_committed(&mut self, _transaction: &PooledCandidate) {}
+    }
+
+    impl TransactionPool for ScriptedLookaheadPool {
+        type Transaction = BasePooledTransaction;
+
+        fn pool_size(&self) -> PoolSize {
+            PoolSize::default()
+        }
+
+        fn block_info(&self) -> BlockInfo {
+            BlockInfo {
+                block_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                last_seen_block_hash: B256::ZERO,
+                last_seen_block_number: 0,
+                pending_basefee: 0,
+                pending_blob_fee: None,
+            }
+        }
+
+        async fn add_transaction_and_subscribe(
+            &self,
+            _origin: TransactionOrigin,
+            transaction: Self::Transaction,
+        ) -> PoolResult<TransactionEvents> {
+            let hash = *transaction.hash();
+            Err(PoolError::other(hash, Box::new(std::io::Error::other("read-only scripted pool"))))
+        }
+
+        async fn add_transaction(
+            &self,
+            _origin: TransactionOrigin,
+            transaction: Self::Transaction,
+        ) -> PoolResult<AddedTransactionOutcome> {
+            let hash = *transaction.hash();
+            Err(PoolError::other(hash, Box::new(std::io::Error::other("read-only scripted pool"))))
+        }
+
+        async fn add_transactions(
+            &self,
+            _origin: TransactionOrigin,
+            transactions: Vec<Self::Transaction>,
+        ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+            transactions
+                .into_iter()
+                .map(|tx| {
+                    let hash = *tx.hash();
+                    Err(PoolError::other(
+                        hash,
+                        Box::new(std::io::Error::other("read-only scripted pool")),
+                    ))
+                })
+                .collect()
+        }
+
+        async fn add_transactions_with_origins(
+            &self,
+            transactions: Vec<(TransactionOrigin, Self::Transaction)>,
+        ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+            transactions
+                .into_iter()
+                .map(|(_, tx)| {
+                    let hash = *tx.hash();
+                    Err(PoolError::other(
+                        hash,
+                        Box::new(std::io::Error::other("read-only scripted pool")),
+                    ))
+                })
+                .collect()
+        }
+
+        fn transaction_event_listener(&self, _tx_hash: TxHash) -> Option<TransactionEvents> {
+            None
+        }
+
+        fn all_transactions_event_listener(&self) -> AllTransactionsEvents<Self::Transaction> {
+            AllTransactionsEvents::new(mpsc::channel(1).1)
+        }
+
+        fn pending_transactions_listener_for(
+            &self,
+            _kind: TransactionListenerKind,
+        ) -> Receiver<TxHash> {
+            mpsc::channel(1).1
+        }
+
+        fn new_transactions_listener(&self) -> Receiver<NewTransactionEvent<Self::Transaction>> {
+            mpsc::channel(1).1
+        }
+
+        fn blob_transaction_sidecars_listener(&self) -> Receiver<NewBlobSidecar> {
+            mpsc::channel(1).1
+        }
+
+        fn new_transactions_listener_for(
+            &self,
+            _kind: TransactionListenerKind,
+        ) -> Receiver<NewTransactionEvent<Self::Transaction>> {
+            mpsc::channel(1).1
+        }
+
+        fn pooled_transaction_hashes(&self) -> Vec<TxHash> {
+            vec![]
+        }
+
+        fn pooled_transaction_hashes_max(&self, _max: usize) -> Vec<TxHash> {
+            vec![]
+        }
+
+        fn pooled_transactions(&self) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn pooled_transactions_max(&self, _max: usize) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn get_pooled_transaction_elements(
+            &self,
+            _tx_hashes: Vec<TxHash>,
+            _limit: GetPooledTransactionLimit,
+        ) -> Vec<<Self::Transaction as PoolTransaction>::Pooled> {
+            vec![]
+        }
+
+        fn append_pooled_transaction_elements(
+            &self,
+            _tx_hashes: &[TxHash],
+            _limit: GetPooledTransactionLimit,
+            _out: &mut Vec<<Self::Transaction as PoolTransaction>::Pooled>,
+        ) {
+        }
+
+        fn get_pooled_transaction_element(
+            &self,
+            _tx_hash: TxHash,
+        ) -> Option<Recovered<<Self::Transaction as PoolTransaction>::Pooled>> {
+            None
+        }
+
+        fn best_transactions(&self) -> Box<dyn BestTransactions<Item = PooledCandidate>> {
+            Box::new(ScriptedBestTransactions {
+                ready: self.state.lock().unwrap().txs.clone().into(),
+                parked: HashMap::new(),
+                gate: self.state.lock().unwrap().iterator_gate.take(),
+            })
+        }
+
+        fn best_transactions_with_attributes(
+            &self,
+            _attributes: BestTransactionsAttributes,
+        ) -> Box<dyn BestTransactions<Item = PooledCandidate>> {
+            self.best_transactions()
+        }
+
+        fn pending_transactions(&self) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn pending_transactions_max(&self, _max: usize) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn queued_transactions(&self) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn pending_and_queued_txn_count(&self) -> (usize, usize) {
+            (0, 0)
+        }
+
+        fn all_transactions(&self) -> AllPoolTransactions<Self::Transaction> {
+            AllPoolTransactions::default()
+        }
+
+        fn all_transactions_by_sender(
+            &self,
+            _sender: Address,
+        ) -> AllPoolTransactions<Self::Transaction> {
+            AllPoolTransactions::default()
+        }
+
+        fn all_transaction_hashes(&self) -> Vec<TxHash> {
+            vec![]
+        }
+
+        fn remove_transactions(&self, hashes: Vec<TxHash>) -> Vec<PooledCandidate> {
+            let gate = self.state.lock().unwrap().remove_gate.take();
+            if let Some((started_tx, release_rx)) = gate {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }
+            self.state.lock().unwrap().removed.extend(hashes);
+            vec![]
+        }
+
+        fn remove_transactions_and_descendants(
+            &self,
+            _hashes: Vec<TxHash>,
+        ) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn remove_transactions_by_sender(&self, _sender: Address) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn prune_transactions(&self, hashes: Vec<TxHash>) -> Vec<PooledCandidate> {
+            self.state.lock().unwrap().pruned.extend(hashes);
+            vec![]
+        }
+
+        fn retain_unknown<A>(&self, _announcement: &mut A)
+        where
+            A: HandleMempoolData,
+        {
+        }
+
+        fn retain_contains<A>(&self, _announcement: &mut A)
+        where
+            A: HandleMempoolData,
+        {
+        }
+
+        fn get(&self, _tx_hash: &TxHash) -> Option<PooledCandidate> {
+            None
+        }
+
+        fn get_all(&self, _txs: Vec<TxHash>) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn on_propagated(&self, _txs: PropagatedTransactions) {}
+
+        fn get_transactions_by_sender(&self, _sender: Address) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn get_pending_transactions_with_predicate(
+            &self,
+            _predicate: impl FnMut(&ValidPoolTransaction<Self::Transaction>) -> bool,
+        ) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn get_pending_transactions_by_sender(&self, _sender: Address) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn get_queued_transactions_by_sender(&self, _sender: Address) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn get_highest_transaction_by_sender(&self, _sender: Address) -> Option<PooledCandidate> {
+            None
+        }
+
+        fn get_highest_consecutive_transaction_by_sender(
+            &self,
+            _sender: Address,
+            _on_chain_nonce: u64,
+        ) -> Option<PooledCandidate> {
+            None
+        }
+
+        fn get_transaction_by_sender_and_nonce(
+            &self,
+            _sender: Address,
+            _nonce: u64,
+        ) -> Option<PooledCandidate> {
+            None
+        }
+
+        fn get_transactions_by_origin(&self, _origin: TransactionOrigin) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn get_pending_transactions_by_origin(
+            &self,
+            _origin: TransactionOrigin,
+        ) -> Vec<PooledCandidate> {
+            vec![]
+        }
+
+        fn unique_senders(&self) -> AddressSet {
+            AddressSet::default()
+        }
+
+        fn get_blob(
+            &self,
+            _tx_hash: TxHash,
+        ) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
+            Ok(None)
+        }
+
+        fn get_all_blobs(
+            &self,
+            _tx_hashes: Vec<TxHash>,
+        ) -> Result<Vec<(TxHash, Arc<BlobTransactionSidecarVariant>)>, BlobStoreError> {
+            Ok(vec![])
+        }
+
+        fn get_all_blobs_exact(
+            &self,
+            tx_hashes: Vec<TxHash>,
+        ) -> Result<Vec<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
+            if tx_hashes.is_empty() {
+                return Ok(vec![]);
+            }
+            Err(BlobStoreError::MissingSidecar(tx_hashes[0]))
+        }
+
+        fn get_blobs_for_versioned_hashes_v1(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Vec<Option<BlobAndProofV1>>, BlobStoreError> {
+            Ok(vec![None; versioned_hashes.len()])
+        }
+
+        fn get_blobs_for_versioned_hashes_v2(
+            &self,
+            _versioned_hashes: &[B256],
+        ) -> Result<Option<Vec<BlobAndProofV2>>, BlobStoreError> {
+            Ok(None)
+        }
+
+        fn get_blobs_for_versioned_hashes_v3(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Vec<Option<BlobAndProofV2>>, BlobStoreError> {
+            Ok(vec![None; versioned_hashes.len()])
+        }
+
+        fn get_blobs_for_versioned_hashes_v4(
+            &self,
+            versioned_hashes: &[B256],
+            _cell_mask: BlobCellMask,
+        ) -> Result<Vec<Option<BlobCellsAndProofsV1>>, BlobStoreError> {
+            Ok(vec![None; versioned_hashes.len()])
+        }
+
+        fn has_blobs_for_versioned_hashes(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Vec<bool>, BlobStoreError> {
+            Ok(vec![false; versioned_hashes.len()])
+        }
+
+        fn blob_store(&self) -> Box<dyn BlobStore> {
+            Box::new(NoopBlobStore)
+        }
+    }
+
+    impl ParkableTransactionPool for ScriptedLookaheadPool {
+        fn best_transactions_with_attributes_and_parking(
+            &self,
+            _attributes: BestTransactionsAttributes,
+            _dormancy: Option<&DormancyBuild>,
+        ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
+            let state = self.state.lock().unwrap();
+            let ready = state.txs.clone().into();
+            drop(state);
+            let gate = self.state.lock().unwrap().iterator_gate.take();
+            Box::new(ScriptedBestTransactions { ready, parked: HashMap::new(), gate })
+        }
+
+        fn begin_dormancy_build(
+            &self,
+            _parent: B256,
+            _block_number: u64,
+            _pre_selection: Option<&TransitionState>,
+            cutoff: Duration,
+        ) -> Option<DormancyBuild> {
+            let enabled = self.state.lock().unwrap().dormancy_enabled;
+            if !enabled {
+                return None;
+            }
+            let state = Arc::clone(&self.state);
+            Some(DormancyBuild::new(1, ValidityClock::new(cutoff), move |result| {
+                let mut guard = state.lock().unwrap();
+                match result {
+                    Some((hash, _bundle, parks)) => {
+                        guard.dormancy_sealed = Some(hash);
+                        guard.dormancy_parks = parks.into_iter().map(|(h, _)| h).collect();
+                    }
+                    None => {
+                        guard.dormancy_dropped = true;
+                    }
+                }
+            }))
+        }
+    }
+
+    fn enforce_test_provider(
+        chain_spec: Arc<BaseChainSpec>,
+        senders: &[Address],
+        contract: Option<(Address, Bytes)>,
+    ) -> MockEthProvider<BasePrimitives, Arc<BaseChainSpec>> {
+        let provider = MockEthProvider::<BasePrimitives>::new().with_chain_spec(chain_spec);
+        provider.add_account(
+            Predeploys::BASE_TIME,
+            ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(BaseTime::proxy_bytecode())
+                .extend_storage([(
+                    StorageKey::from(BaseTime::ADMIN_SLOT.to_be_bytes::<32>()),
+                    U256::from_be_slice(Predeploys::PROXY_ADMIN.as_slice()),
+                )]),
+        );
+        provider.add_account(Predeploys::L1_BLOCK_INFO, ExtendedAccount::new(0, U256::ZERO));
+        for sender in senders {
+            provider.add_account(
+                *sender,
+                ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u128)),
+            );
+        }
+        if let Some((addr, bytecode)) = contract {
+            provider.add_account(addr, ExtendedAccount::new(1, U256::ZERO).with_bytecode(bytecode));
+        }
+        provider
+    }
+
+    fn enforce_build_args(
+        ctx: &BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+    ) -> BuildArguments<
+        BasePayloadBuilderAttributes<BaseTxEnvelope>,
+        crate::BaseBuiltPayload<BasePrimitives>,
+    > {
+        BuildArguments {
+            cached_reads: Default::default(),
+            execution_cache: None,
+            state_root_handle: None,
+            config: ctx.config.clone(),
+            cancel: CancelOnDrop::default(),
+            best_payload: None,
+        }
+    }
+
+    fn contract_call_from(sender: Address, nonce: u64, to: Address) -> BasePooledTransaction {
+        let transaction = pool_transaction_to(nonce, to, U256::ZERO);
+        let encoded_len = transaction.encoded_length();
+        BasePooledTransaction::new(
+            Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
+            encoded_len,
+        )
+    }
+
+    fn payload_tx_hashes(
+        outcome: BuildOutcome<crate::BaseBuiltPayload<BasePrimitives>>,
+    ) -> Vec<TxHash> {
+        match outcome {
+            BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => payload
+                .block()
+                .body()
+                .transactions()
+                .map(|tx| *SignedTransaction::tx_hash(tx))
+                .collect(),
+            other => panic!("expected built payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lookahead_enforce_evicts_dropped_tx_off_build_thread_without_blocking_seal() {
+        let contract = Address::repeat_byte(0x99);
+        let slow_sender = Address::repeat_byte(0x41);
+        let fast_sender = Address::repeat_byte(0x42);
+        let slow_tx = pooled_candidate(contract_call_from(slow_sender, 0, contract));
+        let fast_tx = pooled_candidate(pool_transaction_from(fast_sender, 0, U256::ZERO));
+        let slow_hash = *slow_tx.hash();
+        let fast_hash = *fast_tx.hash();
+
+        let pool = ScriptedLookaheadPool::default();
+        pool.with_txs(vec![slow_tx, fast_tx]);
+        pool.enable_dormancy();
+        let (remove_started_tx, remove_started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (remove_release_tx, remove_release_rx) = crossbeam_channel::bounded::<()>(0);
+        pool.set_remove_gate(remove_started_tx, remove_release_rx);
+
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let chain_spec = Arc::clone(&ctx.chain_spec);
+        let evm_config = ctx.evm_config.clone();
+        let provider = enforce_test_provider(
+            chain_spec,
+            &[slow_sender, fast_sender],
+            Some((contract, loop_contract_bytecode())),
+        );
+        let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_nanos(1),
+            deadline_check_interval_steps: 1,
+            deadline_min_gas_limit: 0,
+            stuck_grace: Duration::from_secs(5),
+            max_drops_per_build: 4,
+            ..LookaheadConfig::default()
+        }));
+        let mut builder_config = ctx.builder_config.clone();
+        builder_config.lookahead = Some(Arc::clone(&runtime));
+        let rejection_cache = builder_config.rejection_cache.clone();
+        let builder = super::BasePayloadBuilder::new(pool.clone(), provider, evm_config)
+            .with_builder_config(builder_config);
+
+        let outcome = builder.try_build(enforce_build_args(&ctx)).expect("enforce build");
+        let included = payload_tx_hashes(outcome);
+        assert!(!included.contains(&slow_hash), "slow tx must be dropped in enforce mode");
+        assert!(included.contains(&fast_hash), "fast tx must still be included");
+        assert!(
+            rejection_cache.is_rejected(&slow_hash),
+            "dropped tx must be marked synchronously in rejection cache"
+        );
+        assert!(pool.removed().is_empty(), "eviction must not have blocked sealing");
+        assert!(pool.dormancy_sealed().is_some(), "full enforce build must seal dormancy");
+        assert!(!pool.dormancy_dropped());
+
+        remove_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background eviction started");
+        let _ = remove_release_tx.send(());
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while runtime.eviction_stats().completed < 1 && Instant::now() < wait_until {
+            std::thread::yield_now();
+        }
+        assert!(pool.removed().contains(&slow_hash));
+        assert_eq!(runtime.eviction_stats().completed, 1);
+        assert_eq!(runtime.eviction_stats().dropped, 0);
+    }
+
+    #[test]
+    fn lookahead_enforce_seals_while_scout_and_eviction_are_blocked() {
+        let sender = Address::repeat_byte(0x51);
+        let tx = pooled_candidate(pool_transaction_from(sender, 0, U256::ZERO));
+        let pool = ScriptedLookaheadPool::default();
+        pool.with_txs(vec![tx]);
+        pool.enable_dormancy();
+        let (scout_started_tx, scout_started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (scout_release_tx, scout_release_rx) = crossbeam_channel::bounded::<()>(0);
+        pool.set_iterator_gate(scout_started_tx, scout_release_rx);
+
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let chain_spec = Arc::clone(&ctx.chain_spec);
+        let evm_config = ctx.evm_config.clone();
+        let provider = enforce_test_provider(chain_spec, &[sender], None);
+        let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_millis(10),
+            stuck_grace: Duration::from_millis(50),
+            max_drops_per_build: 4,
+            ..LookaheadConfig::default()
+        }));
+        // Wedge the eviction worker before building to confirm sealing never waits on it.
+        let (evict_started_tx, evict_started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (evict_release_tx, evict_release_rx) = crossbeam_channel::bounded::<()>(0);
+        assert!(runtime.enqueue_eviction("enforce_drop", 1, move || {
+            let _ = evict_started_tx.send(());
+            let _ = evict_release_rx.recv();
+        }));
+        evict_started_rx.recv_timeout(Duration::from_secs(2)).expect("eviction worker wedged");
+
+        let mut builder_config = ctx.builder_config.clone();
+        builder_config.lookahead = Some(Arc::clone(&runtime));
+        let builder = super::BasePayloadBuilder::new(pool.clone(), provider, evm_config)
+            .with_builder_config(builder_config);
+
+        let outcome = builder.try_build(enforce_build_args(&ctx)).expect("enforce build seals");
+        scout_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("scout entered blocked iterator");
+        assert!(payload_tx_hashes(outcome).is_empty(), "strict prefix seals smaller on-time block");
+        assert!(pool.dormancy_dropped(), "strict prefix must discard dormancy unsealed");
+        assert!(pool.dormancy_sealed().is_none());
+        assert_eq!(runtime.eviction_stats().completed, 0, "sealed while eviction stayed blocked");
+
+        let _ = scout_release_tx.send(());
+        let _ = evict_release_tx.send(());
+    }
+
+    #[test]
+    fn lookahead_enforce_skips_still_in_pool_dropped_tx_and_sender_recovers_nonce() {
+        let contract = Address::repeat_byte(0x98);
+        let sender = Address::repeat_byte(0x61);
+        let other_sender = Address::repeat_byte(0x62);
+        let slow_tx = pooled_candidate(contract_call_from(sender, 0, contract));
+        let other_tx = pooled_candidate(pool_transaction_from(other_sender, 0, U256::ZERO));
+        let replacement_tx = pooled_candidate(pool_transaction_from(sender, 0, U256::from(1)));
+        let slow_hash = *slow_tx.hash();
+        let other_hash = *other_tx.hash();
+        let replacement_hash = *replacement_tx.hash();
+        assert_ne!(slow_hash, replacement_hash);
+
+        let pool = ScriptedLookaheadPool::default();
+        let (remove_started_tx, remove_started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (remove_release_tx, remove_release_rx) = crossbeam_channel::bounded::<()>(0);
+        pool.set_remove_gate(remove_started_tx, remove_release_rx);
+        pool.with_txs(vec![Arc::clone(&slow_tx)]);
+
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let chain_spec = Arc::clone(&ctx.chain_spec);
+        let evm_config = ctx.evm_config.clone();
+        let provider = enforce_test_provider(
+            chain_spec,
+            &[sender, other_sender],
+            Some((contract, loop_contract_bytecode())),
+        );
+        let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_nanos(1),
+            deadline_check_interval_steps: 1,
+            deadline_min_gas_limit: 0,
+            stuck_grace: Duration::from_secs(5),
+            max_drops_per_build: 4,
+            ..LookaheadConfig::default()
+        }));
+        let mut builder_config = ctx.builder_config.clone();
+        builder_config.lookahead = Some(Arc::clone(&runtime));
+        let rejection_cache = builder_config.rejection_cache.clone();
+        let builder = super::BasePayloadBuilder::new(pool.clone(), provider, evm_config)
+            .with_builder_config(builder_config);
+
+        // Build 1 drops `slow_tx` while holding the eviction gate so it remains in the pool.
+        let first = builder.try_build(enforce_build_args(&ctx)).expect("first build");
+        assert!(!payload_tx_hashes(first).contains(&slow_hash));
+        assert!(rejection_cache.is_rejected(&slow_hash));
+        remove_started_rx.recv_timeout(Duration::from_secs(2)).expect("eviction started");
+        assert!(pool.removed().is_empty(), "slow_tx is still in pool when build 2 starts");
+
+        // Build 2 still sees `slow_tx` in the pool and skips it via the rejection cache.
+        pool.with_txs(vec![slow_tx, other_tx]);
+        let second = builder.try_build(enforce_build_args(&ctx)).expect("second build");
+        let second_hashes = payload_tx_hashes(second);
+        assert!(!second_hashes.contains(&slow_hash), "still-in-pool dropped tx must be skipped");
+        assert!(second_hashes.contains(&other_hash), "other senders proceed normally");
+
+        // Release eviction and verify the sender can recover nonce 0 with a replacement tx.
+        let _ = remove_release_tx.send(());
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while runtime.eviction_stats().completed < 1 && Instant::now() < wait_until {
+            std::thread::yield_now();
+        }
+        assert!(pool.removed().contains(&slow_hash));
+
+        pool.with_txs(vec![replacement_tx]);
+        let third = builder.try_build(enforce_build_args(&ctx)).expect("third build");
+        assert!(
+            payload_tx_hashes(third).contains(&replacement_hash),
+            "same sender must recover nonce 0 without sender penalty"
+        );
+    }
+
+    #[test]
+    fn lookahead_enforce_skips_eviction_on_divergence() {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_secs(5),
+            ..LookaheadConfig::default()
+        };
+        let runtime = Arc::new(LookaheadRuntime::new(config));
+        let (stop_handle, _stop_token) = LookaheadStopHandle::new();
+        let progress = Arc::new(LookaheadProgress::new());
+        let dropped_hash = TxHash::repeat_byte(0xaa);
+        let shared_drops = Arc::new(Mutex::new(vec![base_execution_lookahead::LookaheadDrop {
+            tx_hash: dropped_hash,
+            sender: Address::repeat_byte(0x01),
+            nonce: 0,
+            reason: base_execution_lookahead::LookaheadDropReason::Interrupted,
+            evm_duration: Duration::from_millis(20),
+        }]));
+        let epoch = runtime.decide_path().epoch;
+        let worker = runtime
+            .try_spawn(move || Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(20))))
+            .ok()
+            .expect("spawn scout");
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            stop_handle,
+            CancelOnDrop::default(),
+            progress,
+            runtime,
+            config.stuck_timeout(),
+            Instant::now(),
+        )
+        .with_breaker_epoch(epoch)
+        .with_shared_drops(shared_drops);
+        let stitched = handle.finish_and_stitch(
+            &crate::LookaheadFollowerStats::default(),
+            Some(crate::LookaheadFollowerDivergence::GasMismatch),
+            &CancelOnDrop::default(),
+        );
+        assert!(stitched.strict_prefix);
+        assert!(stitched.enforce_eviction_hashes(true).is_empty());
+        assert_eq!(stitched.enforce_eviction_hashes(false), vec![dropped_hash]);
     }
 }
