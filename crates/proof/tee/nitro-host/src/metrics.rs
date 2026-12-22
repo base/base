@@ -71,38 +71,38 @@ base_metrics::define_metrics! {
     enclave_stats_errors_total: counter,
 }
 
-/// Record an [`EnclaveStats`] snapshot into Prometheus gauges for `enclave`.
-pub fn record_enclave_stats(enclave: &str, stats: &EnclaveStats) {
-    if let Some(kb) = stats.mem_total_kb {
-        NitroHostMetrics::enclave_mem_total_kb(enclave.to_owned()).set(kb as f64);
+impl NitroHostMetrics {
+    /// Record an [`EnclaveStats`] snapshot into Prometheus gauges for `enclave`.
+    pub fn record(enclave: &str, stats: &EnclaveStats) {
+        if let Some(kb) = stats.mem_total_kb {
+            Self::enclave_mem_total_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.mem_free_kb {
+            Self::enclave_mem_free_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.mem_available_kb {
+            Self::enclave_mem_available_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.slab_kb {
+            Self::enclave_slab_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.sunreclaim_kb {
+            Self::enclave_sunreclaim_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.vm_rss_kb {
+            Self::enclave_vm_rss_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.vm_hwm_kb {
+            Self::enclave_vm_hwm_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(kb) = stats.rss_anon_kb {
+            Self::enclave_rss_anon_kb(enclave.to_owned()).set(kb as f64);
+        }
+        if let Some(threads) = stats.threads {
+            Self::enclave_threads(enclave.to_owned()).set(threads as f64);
+        }
+        Self::enclave_active_connections(enclave.to_owned()).set(stats.active_connections as f64);
+        Self::enclave_in_flight_proves(enclave.to_owned()).set(stats.in_flight_proves() as f64);
+        Self::enclave_uptime_secs(enclave.to_owned()).set(stats.uptime_secs as f64);
     }
-    if let Some(kb) = stats.mem_free_kb {
-        NitroHostMetrics::enclave_mem_free_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(kb) = stats.mem_available_kb {
-        NitroHostMetrics::enclave_mem_available_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(kb) = stats.slab_kb {
-        NitroHostMetrics::enclave_slab_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(kb) = stats.sunreclaim_kb {
-        NitroHostMetrics::enclave_sunreclaim_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(kb) = stats.vm_rss_kb {
-        NitroHostMetrics::enclave_vm_rss_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(kb) = stats.vm_hwm_kb {
-        NitroHostMetrics::enclave_vm_hwm_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(kb) = stats.rss_anon_kb {
-        NitroHostMetrics::enclave_rss_anon_kb(enclave.to_owned()).set(kb as f64);
-    }
-    if let Some(threads) = stats.threads {
-        NitroHostMetrics::enclave_threads(enclave.to_owned()).set(threads as f64);
-    }
-    NitroHostMetrics::enclave_active_connections(enclave.to_owned())
-        .set(stats.active_connections as f64);
-    NitroHostMetrics::enclave_in_flight_proves(enclave.to_owned())
-        .set(stats.in_flight_proves() as f64);
-    NitroHostMetrics::enclave_uptime_secs(enclave.to_owned()).set(stats.uptime_secs as f64);
 }

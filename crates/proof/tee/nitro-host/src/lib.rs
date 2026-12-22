@@ -4,7 +4,7 @@ mod error;
 pub use error::NitroHostError;
 
 mod metrics;
-pub use metrics::{NitroHostMetrics, record_enclave_stats};
+pub use metrics::NitroHostMetrics;
 
 mod stats;
 pub use stats::{

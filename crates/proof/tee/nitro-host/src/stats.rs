@@ -12,7 +12,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::{NitroHostMetrics, record_enclave_stats};
+use crate::NitroHostMetrics;
 
 /// Default interval between periodic enclave stats polls.
 pub const DEFAULT_ENCLAVE_STATS_INTERVAL: Duration = Duration::from_secs(30);
@@ -143,7 +143,7 @@ impl EnclaveStatsReporter {
         let enclave_label = enclave_index.to_string();
         match result {
             Ok(stats) => {
-                record_enclave_stats(&enclave_label, &stats);
+                NitroHostMetrics::record(&enclave_label, &stats);
                 info!(
                     enclave_index,
                     cid,
@@ -386,6 +386,7 @@ mod tests {
             AfterProveReport::new(0, Arc::clone(&client), active, Arc::clone(&inflight));
         guard.mark_succeeded();
         drop(guard);
+        assert_eq!(inflight.available_permits(), 0);
 
         tokio::time::timeout(Duration::from_secs(1), async {
             while inflight.available_permits() == 0 {
