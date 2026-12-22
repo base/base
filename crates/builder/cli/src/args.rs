@@ -239,7 +239,7 @@ pub struct Args {
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
 
-    /// Lookahead execution mode (`off`, `observe`, or `enforce`). Defaults to `off` (direct path).
+    /// Lookahead execution mode (`off` or `observe`). Defaults to `off` (direct path).
     #[arg(long = "builder.lookahead-mode", default_value_t = LookaheadMode::Off)]
     pub lookahead_mode: LookaheadMode,
 
@@ -290,7 +290,7 @@ pub struct Args {
     )]
     pub lookahead_queue_capacity: usize,
 
-    /// Consecutive breaker-eligible worker failures that open the lookahead circuit breaker.
+    /// Breaker-eligible worker failures within the rolling window that open the circuit breaker.
     #[arg(
         long = "builder.lookahead-breaker-failures",
         default_value_t = DEFAULT_BREAKER_FAILURES,
@@ -427,6 +427,11 @@ impl Args {
                     breaker_failures: self.lookahead_breaker_failures,
                     breaker_cooloff_builds: self.lookahead_breaker_cooloff_builds,
                 };
+                if cfg.mode == LookaheadMode::Enforce {
+                    eyre::bail!(
+                        "lookahead enforce mode is not supported yet; use `off` or `observe`"
+                    );
+                }
                 cfg.validate().wrap_err("invalid lookahead configuration")?;
                 cfg.is_enabled().then_some(cfg)
             },
@@ -693,6 +698,18 @@ mod tests {
             "--builder.lookahead-breaker-failures",
         ] {
             assert!(CommandParser::try_parse_from(["builder", flag, "0"]).is_err());
+        }
+
+        #[test]
+        fn lookahead_enforce_mode_is_rejected_before_enforce_support_lands() {
+            let parsed =
+                CommandParser::try_parse_from(["builder", "--builder.lookahead-mode", "enforce"])
+                    .unwrap();
+            let err = parsed
+                .into_builder_config(Arc::new(NoopMeteringProvider))
+                .try_to_builder_config(Arc::new(NoopMeteringProvider))
+                .expect_err("enforce mode must be rejected before enforce wiring PR");
+            assert!(err.to_string().contains("not supported yet"));
         }
     }
 
