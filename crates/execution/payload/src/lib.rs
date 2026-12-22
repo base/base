@@ -27,7 +27,9 @@ pub use resource_metering::{
     ResourceThrottlingDecision, ResourceThrottlingLimitExceeded, ResourceThrottlingLimitScope,
 };
 mod resource_metering_metrics;
-pub use resource_metering_metrics::{RejectionCacheMetrics, ResourceMeteringMetrics};
+pub use resource_metering_metrics::{
+    LookaheadEvictionMetrics, RejectionCacheMetrics, ResourceMeteringMetrics,
+};
 pub mod payload;
 pub use payload::{BaseBuiltPayload, BasePayloadBuilderAttributes};
 
@@ -53,9 +55,11 @@ pub use base_execution_lookahead::{
     LookaheadMode,
 };
 pub use lookahead_build::{
-    DEFAULT_UNBOUNDED_SCOUT_WAIT, LookaheadBuildHandle, LookaheadCurrentSlot,
-    LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput,
-    LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts, SlotRecordingTransactions,
+    DEFAULT_EVICTION_QUEUE_CAPACITY, DEFAULT_UNBOUNDED_SCOUT_WAIT, LookaheadBuildHandle,
+    LookaheadCurrentSlot, LookaheadEvictionCounters, LookaheadEvictionQueue,
+    LookaheadEvictionStats, LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError,
+    LookaheadScoutOutput, LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts,
+    SlotRecordingTransactions,
 };
 
 mod metrics;

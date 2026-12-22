@@ -28,6 +28,23 @@ base_metrics::define_metrics! {
     size: gauge,
 }
 
+base_metrics::define_metrics! {
+    base_payload.lookahead_eviction,
+    struct = LookaheadEvictionMetrics,
+    #[describe("Transactions enqueued for background pool eviction by lookahead builds")]
+    #[label(kind)]
+    enqueued: counter,
+    #[describe("Transactions whose background pool eviction completed")]
+    #[label(kind)]
+    completed: counter,
+    #[describe("Transactions whose background pool eviction was dropped because the queue was full or stopped")]
+    #[label(kind)]
+    dropped: counter,
+    #[describe("Transactions whose background pool eviction panicked")]
+    #[label(kind)]
+    failed: counter,
+}
+
 impl ResourceMeteringMetrics {
     /// Records a budget observation, and a throttle when the builder enforces the schedule.
     pub fn record_limit(error: &ResourceThrottlingLimitExceeded, enforced: bool) {
