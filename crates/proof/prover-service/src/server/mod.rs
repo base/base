@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use base_prover_service_db::{ClaimProofJob, ProofRequestRepo};
+use base_prover_service_db::ProofRequestRepo;
 use base_prover_service_protocol::{
     CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
     DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
@@ -161,18 +161,7 @@ impl ServerConfig {
         if let Err(msg) = self.worker.check() {
             return Err(msg);
         }
-        if self.worker_queue.reclaim_attempts == 0 {
-            return Err("worker_queue.reclaim_attempts must be greater than 0");
-        }
-        if self.worker_queue.reaper_batch_size == 0 {
-            return Err("worker_queue.reaper_batch_size must be greater than 0");
-        }
-        if self.worker_queue.abandon_cooldown_base_seconds
-            > ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS
-        {
-            return Err("worker_queue.abandon_cooldown_base_seconds exceeds maximum");
-        }
-        Ok(())
+        self.worker_queue.check()
     }
 }
 
@@ -311,7 +300,9 @@ fn record_worker_rpc_result<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClaimProofJob, ServerConfig, WorkerApiConfig, WorkerQueueConfig};
+    use base_prover_service_db::ClaimProofJob;
+
+    use super::{ServerConfig, WorkerApiConfig, WorkerQueueConfig};
 
     const VALID: WorkerApiConfig = WorkerApiConfig {
         default_lock_duration_seconds: 300,

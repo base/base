@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use base_prover_service_db::{FailExpiredProofJobs, ProofJob, ProofRequestRepo, RetryOutcome};
+use base_prover_service_db::{
+    ClaimProofJob, FailExpiredProofJobs, ProofJob, ProofRequestRepo, RetryOutcome,
+};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, error, info, info_span, warn};
@@ -23,6 +25,24 @@ pub struct WorkerQueueConfig {
 impl WorkerQueueConfig {
     /// Default for [`Self::abandon_cooldown_base_seconds`].
     pub const DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS: u32 = 30;
+
+    /// Checks worker-queue tuning invariants without panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static message describing the violated bound.
+    pub const fn check(&self) -> Result<(), &'static str> {
+        if self.reclaim_attempts == 0 {
+            return Err("worker_queue.reclaim_attempts must be greater than 0");
+        }
+        if self.reaper_batch_size == 0 {
+            return Err("worker_queue.reaper_batch_size must be greater than 0");
+        }
+        if self.abandon_cooldown_base_seconds > ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS {
+            return Err("worker_queue.abandon_cooldown_base_seconds exceeds maximum");
+        }
+        Ok(())
+    }
 }
 
 impl Default for WorkerQueueConfig {

@@ -11,7 +11,6 @@ use base_prover_service_protocol::RpcBodyLimits;
 use clap::Parser;
 use eyre::eyre;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
 base_cli_utils::define_metrics_args!("BASE_PROVER_SERVICE", 7302);
@@ -198,28 +197,12 @@ impl ServiceArgs {
         health_listen_addr: SocketAddr,
         cancel: CancellationToken,
     ) -> eyre::Result<()> {
-        self.validate_config()?;
+        let service_config = self.service_config(health_listen_addr);
+        service_config.validate()?;
 
         let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
 
-        let server_config = ServerConfig {
-            max_proof_retries: self.max_proof_retries,
-            worker: WorkerApiConfig::new(
-                self.worker_default_lock_duration_seconds,
-                self.worker_max_lock_duration_seconds,
-                self.worker_max_tee_claim_age_seconds,
-                self.worker_max_zk_claim_age_seconds,
-            ),
-            worker_queue: WorkerQueueConfig {
-                reclaim_attempts: self.worker_queue_reclaim_attempts,
-                reaper_batch_size: self.worker_queue_reaper_batch_size,
-                abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
-            },
-        };
-
-        let service_config = self.service_config(health_listen_addr);
-
-        ProverService::run(db_config, server_config, service_config, cancel).await
+        ProverService::new(service_config).run(db_config, cancel).await
     }
 
     const fn service_config(&self, health_listen_addr: SocketAddr) -> ProverServiceConfig {
@@ -233,33 +216,21 @@ impl ServiceArgs {
             worker_max_response_body_bytes: self.worker_rpc_max_response_body_bytes,
             status_poller_interval_secs: self.status_poller_interval_secs,
             stuck_request_timeout_mins: self.stuck_request_timeout_mins,
+            server: ServerConfig {
+                max_proof_retries: self.max_proof_retries,
+                worker: WorkerApiConfig {
+                    default_lock_duration_seconds: self.worker_default_lock_duration_seconds,
+                    max_lock_duration_seconds: self.worker_max_lock_duration_seconds,
+                    max_tee_claim_age_seconds: self.worker_max_tee_claim_age_seconds,
+                    max_zk_claim_age_seconds: self.worker_max_zk_claim_age_seconds,
+                },
+                worker_queue: WorkerQueueConfig {
+                    reclaim_attempts: self.worker_queue_reclaim_attempts,
+                    reaper_batch_size: self.worker_queue_reaper_batch_size,
+                    abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
+                },
+            },
         }
-    }
-
-    fn validate_config(&self) -> eyre::Result<()> {
-        if self.worker_default_lock_duration_seconds > self.worker_max_lock_duration_seconds {
-            eyre::bail!(
-                "WORKER_DEFAULT_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_LOCK_DURATION_SECONDS"
-            );
-        }
-
-        if self.worker_max_lock_duration_seconds > self.worker_max_tee_claim_age_seconds {
-            eyre::bail!(
-                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_TEE_CLAIM_AGE_SECONDS"
-            );
-        }
-
-        if self.worker_max_lock_duration_seconds > self.worker_max_zk_claim_age_seconds {
-            eyre::bail!(
-                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_ZK_CLAIM_AGE_SECONDS"
-            );
-        }
-
-        info!("configuration validated");
-        Ok(())
     }
 }
 
@@ -277,13 +248,23 @@ mod tests {
         parse(args).expect("flags should parse")
     }
 
+    fn default_health_addr() -> SocketAddr {
+        HealthArgs::default().socket_addr()
+    }
+
     fn validation_error(args: &ServiceArgs) -> String {
-        args.validate_config().expect_err("configuration should be rejected").to_string()
+        args.service_config(default_health_addr())
+            .validate()
+            .expect_err("configuration should be rejected")
+            .to_string()
     }
 
     #[test]
     fn validate_config_accepts_defaults() {
-        parse_valid(&[]).validate_config().expect("default flags should be valid");
+        parse_valid(&[])
+            .service_config(default_health_addr())
+            .validate()
+            .expect("default flags should be valid");
     }
 
     #[test]
@@ -299,7 +280,9 @@ mod tests {
             "600",
         ]);
 
-        args.validate_config().expect("equal bounds should be valid");
+        args.service_config(default_health_addr())
+            .validate()
+            .expect("equal bounds should be valid");
     }
 
     #[test]
@@ -311,13 +294,13 @@ mod tests {
             "3600",
         ]);
 
-        assert!(validation_error(&args).contains("WORKER_DEFAULT_LOCK_DURATION_SECONDS"));
+        assert!(validation_error(&args).contains("default lock duration"));
     }
 
-    /// Each claim-age flag paired with the env var its validation error names.
+    /// Each claim-age flag paired with the phrase its validation error names.
     const CLAIM_AGE_FLAGS: [(&str, &str); 2] = [
-        ("--worker-max-tee-claim-age-seconds", "WORKER_MAX_TEE_CLAIM_AGE_SECONDS"),
-        ("--worker-max-zk-claim-age-seconds", "WORKER_MAX_ZK_CLAIM_AGE_SECONDS"),
+        ("--worker-max-tee-claim-age-seconds", "max TEE claim age"),
+        ("--worker-max-zk-claim-age-seconds", "max ZK claim age"),
     ];
 
     #[test]
@@ -329,13 +312,10 @@ mod tests {
 
     #[test]
     fn validate_config_rejects_max_lock_above_each_claim_age() {
-        for (flag, env) in CLAIM_AGE_FLAGS {
+        for (flag, expected) in CLAIM_AGE_FLAGS {
             let args = parse_valid(&["--worker-max-lock-duration-seconds", "7201", flag, "7200"]);
 
-            assert_eq!(
-                validation_error(&args),
-                format!("WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to {env}")
-            );
+            assert!(validation_error(&args).contains(expected));
         }
     }
 
@@ -422,5 +402,20 @@ mod tests {
         assert_eq!(custom.health.socket_addr(), "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
         let custom_cfg = custom.args.service_config(custom.health.socket_addr());
         assert_eq!(custom_cfg.health_listen_addr, "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
+
+        let conflict = Cli::try_parse_from([
+            "prover-service",
+            "--tracing-otlp-protocol",
+            "http",
+            "--health.port",
+            "9000",
+        ])
+        .expect("conflicting port flags should parse");
+        let err = conflict
+            .args
+            .service_config(conflict.health.socket_addr())
+            .validate()
+            .expect_err("health port colliding with requester RPC port should be rejected");
+        assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
     }
 }
