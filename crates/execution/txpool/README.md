@@ -7,7 +7,9 @@ Transaction pool for Base.
 Extends Reth's transaction pool with Base-specific validation and ordering for the Base node.
 `BaseTransactionValidator` enforces L1 data fee checks and Base-specific validity rules.
 `BaseOrdering` and `TimestampOrdering` provide customizable transaction prioritization strategies.
-Also includes a `BuilderApiImpl` for builder-specific pool management.
+Also includes a `BuilderApiImpl` for builder-specific pool management, and `PublicPoolView`, the
+transactions public RPC methods may list: it leaves out validity transactions the pool does not
+propagate.
 
 ### Pluggable builder wire format
 

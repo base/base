@@ -3009,7 +3009,9 @@ where
     ) {
         let mut current_size = 0;
         for hash in tx_hashes {
-            let Some(transaction) = self.get(hash) else {
+            // Peers get only what the pool propagates, as in reth's pool.
+            let Some(transaction) = self.get(hash).filter(|transaction| transaction.propagate)
+            else {
                 continue;
             };
             let Some((pooled, encoded_length)) = pooled_element(&transaction) else {
@@ -4139,7 +4141,7 @@ mod tests {
 
     use alloy_consensus::{
         SignableTransaction, Transaction, TxEip1559, TxEip7702,
-        transaction::{Recovered, SignerRecoverable},
+        transaction::{Recovered, SignerRecoverable, TxHashRef},
     };
     use alloy_eips::{
         BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag,
@@ -4191,9 +4193,9 @@ mod tests {
     use crate::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BuilderApiImpl, BuilderApiServer,
         BuilderBuildTarget, BuilderHead, BuilderHeadError, DEFAULT_MAX_VALIDITY_PREDICATES,
-        LimitClass, MockBuilderHead, NoExtensions, TransactionValidity, ValidatedTransaction,
-        ValidityOperator, ValidityPredicate, WatchSet, is_already_imported_rejection,
-        two_d_nonce_pool::RECENT_BALANCE_BATCHES,
+        LimitClass, MockBuilderHead, NoExtensions, PublicPoolView, TransactionValidity,
+        ValidatedTransaction, ValidityOperator, ValidityPredicate, WatchSet,
+        is_already_imported_rejection, two_d_nonce_pool::RECENT_BALANCE_BATCHES,
     };
 
     fn test_chain_id() -> u64 {
@@ -14762,6 +14764,113 @@ mod tests {
         let (checked, kind) =
             if in_lane { (blockers, "lane blockers") } else { (floors, "fee floors") };
         assert!(checked >= 8, "only {checked} {kind} were checked");
+    }
+
+    fn hashes<'a>(
+        transactions: impl IntoIterator<Item = &'a Arc<ValidPoolTransaction<BasePooledTransaction>>>,
+    ) -> HashSet<TxHash> {
+        transactions.into_iter().map(|transaction| *transaction.hash()).collect()
+    }
+
+    /// The public view leaves out the validity transactions the pool does not propagate, while
+    /// the pool's own getters, which pool maintenance and transaction forwarding read, still
+    /// return them.
+    #[tokio::test]
+    async fn public_view_leaves_out_private_validity_transactions() {
+        let (pool, client) = build_integration_pool();
+        let (private, local, standard) = (signer(), signer(), signer());
+        for account in [&private, &local, &standard] {
+            fund(&client, account.address());
+        }
+        let private_pending = validity_1559(&private, 0, 1_000);
+        let private_queued = validity_1559(&private, 2, 1_000);
+        let local_validity = validity_1559(&local, 0, 1_000);
+        let standard_tx = signed_1559(&standard, 0);
+        let (private_pending_hash, private_queued_hash) =
+            (*private_pending.hash(), *private_queued.hash());
+        let (local_hash, standard_hash) = (*local_validity.hash(), *standard_tx.hash());
+        for (origin, transaction) in [
+            (TransactionOrigin::Private, private_pending),
+            (TransactionOrigin::Private, private_queued),
+            (TransactionOrigin::Local, local_validity),
+            (TransactionOrigin::External, standard_tx),
+        ] {
+            pool.add_transaction(origin, transaction).await.unwrap();
+        }
+
+        let public = PublicPoolView::new(&pool);
+        let all = public.all_transactions();
+        assert_eq!(
+            hashes(&public.pending_transactions()),
+            HashSet::from([local_hash, standard_hash])
+        );
+        assert_eq!(hashes(&all.pending), HashSet::from([local_hash, standard_hash]));
+        assert!(all.queued.is_empty());
+        let by_sender = public.all_transactions_by_sender(private.address());
+        assert!(by_sender.pending.is_empty() && by_sender.queued.is_empty());
+        assert_eq!(
+            hashes(&public.all_transactions_by_sender(local.address()).pending),
+            HashSet::from([local_hash])
+        );
+        assert!(public.transaction_by_sender_and_nonce(private.address(), 0).is_none());
+        assert!(public.transaction_by_sender_and_nonce(private.address(), 2).is_none());
+        assert_eq!(
+            public.transaction_by_sender_and_nonce(local.address(), 0).map(|tx| *tx.hash()),
+            Some(local_hash)
+        );
+        assert_eq!(
+            public.transaction_by_sender_and_nonce(standard.address(), 0).map(|tx| *tx.hash()),
+            Some(standard_hash)
+        );
+
+        assert!(hashes(&pool.pending_transactions()).contains(&private_pending_hash));
+        assert!(hashes(&pool.queued_transactions()).contains(&private_queued_hash));
+        let all = pool.all_transactions();
+        assert!(hashes(&all.pending).contains(&private_pending_hash));
+        assert!(hashes(&all.queued).contains(&private_queued_hash));
+        let by_sender = pool.all_transactions_by_sender(private.address());
+        assert_eq!(hashes(&by_sender.pending), HashSet::from([private_pending_hash]));
+        assert_eq!(hashes(&by_sender.queued), HashSet::from([private_queued_hash]));
+        assert_eq!(
+            pool.get_transaction_by_sender_and_nonce(private.address(), 0).map(|tx| *tx.hash()),
+            Some(private_pending_hash)
+        );
+    }
+
+    /// Peers that request transactions by hash get only the transactions the pool propagates,
+    /// from every store.
+    #[tokio::test]
+    async fn pooled_transaction_elements_serve_only_propagated_transactions() {
+        let (pool, client) = build_integration_pool();
+        let accounts = [signer(), signer(), signer(), signer()];
+        for account in &accounts {
+            fund(&client, account.address());
+        }
+        let private_validity = validity_1559(&accounts[0], 0, 1_000);
+        let private_standard = signed_1559(&accounts[1], 0);
+        let local_validity = validity_1559(&accounts[2], 0, 1_000);
+        let standard_tx = signed_1559(&accounts[3], 0);
+        let requested = [
+            *private_validity.hash(),
+            *private_standard.hash(),
+            *local_validity.hash(),
+            *standard_tx.hash(),
+        ];
+        for (origin, transaction) in [
+            (TransactionOrigin::Private, private_validity),
+            (TransactionOrigin::Private, private_standard),
+            (TransactionOrigin::Local, local_validity),
+            (TransactionOrigin::External, standard_tx),
+        ] {
+            pool.add_transaction(origin, transaction).await.unwrap();
+        }
+
+        let served = pool
+            .get_pooled_transaction_elements(requested.to_vec(), GetPooledTransactionLimit::None)
+            .iter()
+            .map(|element| *element.tx_hash())
+            .collect::<HashSet<_>>();
+        assert_eq!(served, HashSet::from([requested[2], requested[3]]));
     }
 
     #[tokio::test]

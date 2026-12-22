@@ -6,7 +6,8 @@ RPC extensions for the Base execution node.
 
 Provides JSON-RPC API implementations for Base chains, including the full Ethereum API
 (`BaseEthApi`), the Engine API (`BaseEngineApi`), debug, miner, sequencer, and witness endpoints.
-Also includes `SequencerClient` for forwarding transactions to the sequencer and error types for
+`BasePublicPoolApi` serves the `eth` and `txpool` methods that list the transaction pool, leaving
+out private validity transactions. Also includes `SequencerClient` for forwarding transactions to the sequencer and error types for
 Base-specific RPC failures.
 
 ## Usage

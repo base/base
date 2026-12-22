@@ -14,6 +14,8 @@ pub mod error;
 pub mod eth;
 pub mod metrics;
 pub mod miner;
+mod public_pool;
+pub use public_pool::{BasePublicPoolApi, PublicPoolEthApiServer};
 pub mod sequencer;
 pub mod state;
 mod trace_middleware;

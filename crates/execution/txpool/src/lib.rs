@@ -92,6 +92,9 @@ mod pool;
 pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
 pub use pool::{AccountStateDiff, BaseTransactionPool, ValidationSnapshot};
 
+mod public_view;
+pub use public_view::PublicPoolView;
+
 mod state_diff_maintain;
 pub use state_diff_maintain::{
     InvalidationCause, StateDiffInvalidation, maintain_state_diff_invalidation,
