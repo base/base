@@ -6,7 +6,10 @@
 #[path = "../../../txpool/benches/support/pool.rs"]
 mod pool;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_consensus::{Header, SignableTransaction, TxEip1559};
 use alloy_eips::eip2718::Encodable2718;
@@ -133,10 +136,20 @@ impl Pool {
     ) -> (ParkableBestPayloadTransactions<BasePooledTransaction>, DormancyBuild) {
         // Each iteration starts at parent zero, off the previous iteration's sealed tip.
         let parent = B256::from(U256::from(block - 1));
-        let build = self
-            .pool
-            .begin_dormancy_build(parent, block, Some(&TransitionState::default()), Duration::MAX)
-            .expect("exclusive benchmark build");
+        // The previous iteration's seal merges its parks on the pool's merge thread, which can
+        // outlast one bounded wait under callgrind; each retry waits on that merge again.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let build = loop {
+            if let Some(build) = self.pool.begin_dormancy_build(
+                parent,
+                block,
+                Some(&TransitionState::default()),
+                Duration::MAX,
+            ) {
+                break build;
+            }
+            assert!(Instant::now() < deadline, "the previous seal's dormancy merge did not finish");
+        };
         let best = self.pool.best_transactions_with_attributes_and_parking(
             BestTransactionsAttributes::new(0, None),
             Some(&build),

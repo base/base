@@ -7,7 +7,7 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self as std_mpsc, Receiver, Sender, SyncSender, sync_channel},
+        mpsc::{self as std_mpsc, Receiver, SendError, Sender, SyncSender, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -43,7 +43,10 @@ use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError, PoolErrorKind},
     pool::{AddedTransactionState, QueuedReason, TransactionEvent},
 };
-use revm::{database::TransitionState, state::EvmState};
+use revm::{
+    database::{BundleState, TransitionState},
+    state::EvmState,
+};
 use tokio::{
     spawn,
     sync::{
@@ -54,14 +57,16 @@ use tokio::{
 use tracing::{debug, warn};
 
 use crate::{
-    Admission, BasePooledTx, BaseTransactionValidator, BaseTxPoolError, CodeChangeHistory,
-    DORMANCY_CLASSIFICATION_CHUNK, DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics,
+    Admission, BasePooledTx, BaseTransactionValidator, BaseTxPoolError, BuildParks,
+    CodeChangeHistory, DORMANCY_CLASSIFICATION_CHUNK, DORMANCY_MERGE_CHUNK,
+    DORMANCY_MERGE_WAIT_LIMIT, DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics,
     InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
     ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
     StateDiffInvalidation, UnixMillis, ValidityAuthorization, ValidityClock,
     ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, ValidityPredicateEvaluation,
     ValidityReadmissionGuard, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
+    dormancy::DormancyMergeGate,
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
         WAKE_BATCH,
@@ -319,6 +324,108 @@ impl DormancyClassifier {
     }
 }
 
+/// Work for the dormancy merger's thread.
+type MergeJob = Box<dyn FnOnce() + Send>;
+
+/// Handle to the one worker thread that merges sealed builds' parks into a
+/// validity pool's dormancy index, off the build path, which needs no async
+/// runtime. The worker exits once every handle drops.
+#[derive(Clone)]
+struct DormancyMerger {
+    jobs: Sender<MergeJob>,
+    exited: Arc<AtomicBool>,
+}
+
+impl DormancyMerger {
+    fn spawn() -> io::Result<Self> {
+        let (jobs, received) = std::sync::mpsc::channel::<MergeJob>();
+        thread::Builder::new().name("dormancy-merger".to_owned()).spawn(move || {
+            for job in received {
+                job();
+            }
+        })?;
+        Ok(Self { jobs, exited: Arc::default() })
+    }
+
+    /// Runs `job` on the worker, or here once the worker has exited.
+    fn run(&self, job: MergeJob) {
+        if let Err(SendError(job)) = self.jobs.send(job) {
+            if !self.exited.swap(true, Ordering::Relaxed) {
+                warn!("dormancy merger exited; merging parks inline");
+            }
+            job();
+        }
+    }
+}
+
+/// Merges a sealed build's parks into the validity pool's dormancy index,
+/// [`DORMANCY_MERGE_CHUNK`] per write-lock hold, the build keeping the index
+/// until the last chunk. However the merge ends, dropping it finishes the merge
+/// on the gate, waking the builds waiting for it; a merge that never completed,
+/// because it panicked or its worker exited before running it, discards the
+/// index instead, ending the build's ownership.
+struct SealMerge<T: BasePooledTx> {
+    pool: Arc<RwLock<TwoDNoncePool<T>>>,
+    /// `None` for a build that parked nothing, whose seal ends its ownership
+    /// with no merge for a build starting to wait on.
+    gate: Option<Arc<DormancyMergeGate>>,
+    build: u64,
+    parked: BuildParks,
+    merged: bool,
+}
+
+impl<T: BasePooledTx> SealMerge<T> {
+    /// Starts the merge of build `build`'s `parked`, on `gate` when given.
+    fn start(
+        pool: Arc<RwLock<TwoDNoncePool<T>>>,
+        gate: Option<Arc<DormancyMergeGate>>,
+        build: u64,
+        parked: BuildParks,
+    ) -> Self {
+        if let Some(gate) = &gate {
+            gate.start();
+        }
+        Self { pool, gate, build, parked, merged: false }
+    }
+
+    /// Seals `block_hash` and ends the ownership of a build that parked
+    /// nothing, in one lock hold.
+    fn seal_alone(mut self, block_hash: B256, written: &BundleState) {
+        let mut pool = self.pool.write();
+        pool.seal_build(self.build, block_hash, written);
+        pool.release_build(self.build);
+        drop(pool);
+        self.merged = true;
+    }
+
+    fn run(mut self) {
+        let mut parks = std::mem::take(&mut self.parked).into_iter();
+        loop {
+            let mut pool = self.pool.write();
+            let merging =
+                pool.merge_build_parks(self.build, parks.by_ref().take(DORMANCY_MERGE_CHUNK));
+            if !merging || parks.len() == 0 {
+                pool.release_build(self.build);
+                break;
+            }
+            // A fair unlock hands the lock to waiting threads before the next chunk retakes it.
+            RwLockWriteGuard::unlock_fair(pool);
+        }
+        self.merged = true;
+    }
+}
+
+impl<T: BasePooledTx> Drop for SealMerge<T> {
+    fn drop(&mut self) {
+        if !self.merged {
+            self.pool.write().abandon_build(self.build);
+        }
+        if let Some(gate) = &self.gate {
+            gate.finish();
+        }
+    }
+}
+
 /// A transaction occupying the same `(sender, nonce key, nonce)` slot as a
 /// newcomer, but held by a different store than the one the newcomer targets.
 struct CrossStoreReplacement<T: BasePooledTx> {
@@ -465,6 +572,14 @@ pub struct BaseTransactionPool<
     /// canonical block. `None` once the worker failed to start; builds then evaluate every
     /// admission themselves.
     dormancy_classifier: Arc<OnceLock<Option<DormancyClassifier>>>,
+    /// Whether the last sealed build's parks are still being merged into the
+    /// dormancy index, off the build path.
+    dormancy_merge: Arc<DormancyMergeGate>,
+    /// How long a build starting waits for that merge.
+    dormancy_merge_wait: Duration,
+    /// The dormancy merger, started by the first build. `None` once the worker
+    /// failed to start; seals then merge their parks themselves.
+    dormancy_merger: Arc<OnceLock<Option<DormancyMerger>>>,
     #[cfg(test)]
     fee_update_lanes_visited: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -515,6 +630,9 @@ where
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             validity_base_fee: Arc::clone(&self.validity_base_fee),
             dormancy_classifier: Arc::clone(&self.dormancy_classifier),
+            dormancy_merge: Arc::clone(&self.dormancy_merge),
+            dormancy_merge_wait: self.dormancy_merge_wait,
+            dormancy_merger: Arc::clone(&self.dormancy_merger),
             #[cfg(test)]
             fee_update_lanes_visited: Arc::clone(&self.fee_update_lanes_visited),
             #[cfg(test)]
@@ -579,6 +697,9 @@ where
             reconcile_backlog: Arc::default(),
             validity_base_fee: Arc::new(AtomicU64::new(initial_base_fee)),
             dormancy_classifier: Arc::default(),
+            dormancy_merge: Arc::default(),
+            dormancy_merge_wait: DORMANCY_MERGE_WAIT_LIMIT,
+            dormancy_merger: Arc::default(),
             #[cfg(test)]
             fee_update_lanes_visited: Arc::default(),
             #[cfg(test)]
@@ -2872,6 +2993,20 @@ where
             .as_ref()
     }
 
+    /// The pool's dormancy merger, started on first use. A worker that fails to
+    /// start leaves seals merging their parks themselves.
+    fn dormancy_merger(&self) -> Option<&DormancyMerger> {
+        self.dormancy_merger
+            .get_or_init(|| {
+                DormancyMerger::spawn()
+                    .inspect_err(|error| {
+                        warn!(error = %error, "dormancy merger failed to start; seals merge inline");
+                    })
+                    .ok()
+            })
+            .as_ref()
+    }
+
     /// Waits until the dormancy classifier has handled everything queued so far.
     #[cfg(test)]
     fn drain_dormancy_queue(&self)
@@ -3887,15 +4022,40 @@ where
         pre_selection: Option<&TransitionState>,
         cutoff: Duration,
     ) -> Option<DormancyBuild> {
+        if let Some(wait) = self.dormancy_merge.wait(self.dormancy_merge_wait) {
+            ValidityPoolMetrics::dormancy_merge_wait().record(wait.waited.as_secs_f64());
+            if !wait.ended {
+                // The sealing build still owns the index, and its merge may
+                // hold the lock, so run without the index rather than wait.
+                return None;
+            }
+        }
         let clock = ValidityClock::new(cutoff);
         let build =
             self.validity.pool.write().begin_build(parent, block_number, pre_selection, &clock)?;
-        let pool = Arc::clone(&self.validity.pool);
-        Some(DormancyBuild::new(build, clock, move |sealed| match sealed {
-            Some((block_hash, written, parked)) => {
-                pool.write().seal_build(build, block_hash, written, parked);
+        let (pool, gate) = (Arc::clone(&self.validity.pool), Arc::clone(&self.dormancy_merge));
+        let merger = self.dormancy_merger().cloned();
+        Some(DormancyBuild::new(build, clock, move |sealed| {
+            let Some((block_hash, written, parked)) = sealed else {
+                pool.write().abandon_build(build);
+                return;
+            };
+            if parked.is_empty() {
+                SealMerge::start(pool, None, build, parked).seal_alone(block_hash, written);
+                return;
             }
-            None => pool.write().abandon_build(build),
+            // The seal settles the entries the build carried and moves the
+            // tip, so no entry the block may satisfy outlives it. The parks
+            // merge afterwards on the merger's thread, the build keeping the
+            // index until then, so the next build waits on the gate rather
+            // than seeing it half merged. The merge starts before the seal, so
+            // a seal that panics still ends the build's ownership.
+            let merge = SealMerge::start(Arc::clone(&pool), Some(gate), build, parked);
+            pool.write().seal_build(build, block_hash, written);
+            match merger {
+                Some(merger) => merger.run(Box::new(move || merge.run())),
+                None => merge.run(),
+            }
         }))
     }
 }
@@ -12829,6 +12989,17 @@ mod tests {
             }
         }
 
+        /// Fails until `CONTRACT`'s `OTHER_SLOT` holds one.
+        fn other_slot_is_one() -> ValidityPredicate {
+            ValidityPredicate::Storage {
+                address: CONTRACT,
+                slot: OTHER_SLOT,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::from(1),
+            }
+        }
+
         fn gated(
             transaction: BasePooledTransaction,
             blocker: ValidityPredicate,
@@ -12860,6 +13031,15 @@ mod tests {
             })
         }
 
+        /// An integration pool where a build starting waits up to 10 s for the previous build's
+        /// parks to merge, so a slow test thread does not outwait a merge it expects to finish.
+        fn dormancy_pool() -> (IntegrationPool, MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>)
+        {
+            let (mut pool, client) = build_integration_pool();
+            pool.dormancy_merge_wait = Duration::from_secs(10);
+            (pool, client)
+        }
+
         /// The hash this node gives block `number`.
         fn block_hash(number: u64) -> B256 {
             B256::from(U256::from(number))
@@ -12872,13 +13052,44 @@ mod tests {
                 .expect("no other build owns the index")
         }
 
-        /// Builds and seals block `number`, leaving `parked` parked.
+        /// Builds and seals block `number`, leaving `parked` parked, and waits for the parks to
+        /// merge.
         fn seal(pool: &IntegrationPool, number: u64, parked: &[(TxHash, ValidityPredicate)]) {
             let mut build = begin(pool, number);
             for (hash, predicate) in parked {
                 build.park(*hash, predicate.clone());
             }
             build.seal(block_hash(number), &BundleState::default());
+            pool.dormancy_merge.wait(Duration::from_secs(10));
+        }
+
+        /// Occupies the merger's thread until the returned sender sends or drops, so merges queue
+        /// behind it; `then` runs on that thread afterwards.
+        fn hold_merger(
+            pool: &IntegrationPool,
+            then: impl FnOnce() + Send + 'static,
+        ) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            pool.dormancy_merger().expect("the merger runs").run(Box::new(move || {
+                let _ = held.recv();
+                then();
+            }));
+            release
+        }
+
+        /// Builds block `number`, parks `parked` in it and seals it from a thread without an async
+        /// runtime, as the payload builder seals; panics unless the seal returns promptly.
+        fn seal_without_runtime(pool: &IntegrationPool, number: u64, parked: &[TxHash]) {
+            let mut build = begin(pool, number);
+            for hash in parked {
+                build.park(*hash, slot_is_one());
+            }
+            let (sealed, returned) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                build.seal(block_hash(number), &BundleState::default());
+                let _ = sealed.send(());
+            });
+            returned.recv_timeout(Duration::from_secs(5)).expect("the seal returns");
         }
 
         /// The snapshot of the build `build` owns, as the native builder takes it.
@@ -12995,7 +13206,7 @@ mod tests {
         #[case::nonce_free(true)]
         #[tokio::test]
         async fn a_sealed_park_is_left_out_only_by_the_next_owning_build(#[case] nonce_free: bool) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let parked = add(&pool, gated(transaction(&client, nonce_free), slot_is_one())).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
@@ -13028,7 +13239,7 @@ mod tests {
             #[case] fee: u128,
             #[case] underpriced: bool,
         ) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let incumbent = gated(signed_1559_with_fees(&signer, 0, 1_000, 1_000), slot_is_one());
             let cost = *incumbent.cost();
@@ -13075,7 +13286,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_commit_wakes_a_dormant_transaction_into_the_running_build() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let nonce_free = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000);
             let parked = add(&pool, gated(nonce_free, slot_is_one())).await;
@@ -13093,7 +13304,7 @@ mod tests {
         /// behind it out of the snapshot; woken, it is offered with them in nonce order.
         #[tokio::test]
         async fn lane_successors_wait_behind_a_dormant_root() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             let tail = add(&pool, validity_1559(&signer, 1, 1_000)).await;
@@ -13113,7 +13324,7 @@ mod tests {
         /// build had no room for is offered behind it again in the next.
         #[tokio::test]
         async fn a_stale_validity_head_bridges_its_standard_descendant_in_every_build() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             // The canonical nonce moves to 1 while the validator's state still reads 0.
             commit_block(&pool, 1, vec![account_at(signer.address(), 1)], Vec::new());
@@ -13148,7 +13359,7 @@ mod tests {
         #[case::bridged_standard(false)]
         #[tokio::test]
         async fn a_woken_lane_offers_what_arrived_after_the_snapshot(#[case] validity: bool) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             seal(&pool, 1, &[(root, slot_is_one())]);
@@ -13169,7 +13380,7 @@ mod tests {
         #[case::canonical_block_off_the_tip(PoolUpdateKind::Commit)]
         #[tokio::test]
         async fn a_discard_mid_build_keeps_the_running_builds_wakes(#[case] kind: PoolUpdateKind) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let later = ValidityPredicate::BlockNumber {
                 op: ValidityOperator::GreaterThanOrEqual,
                 value: U256::from(100),
@@ -13193,9 +13404,228 @@ mod tests {
             assert!(next.contains(&carried), "what it carried is not");
         }
 
+        /// A seal returns before its parks merge, without an async runtime; a build starting
+        /// meanwhile waits for the merge, records the wait, and then owns the index with the parks
+        /// dormant.
+        #[tokio::test]
+        async fn a_build_starting_during_a_merge_waits_for_it() {
+            let (pool, client) = dormancy_pool();
+            let parked = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let release = hold_merger(&pool, || {});
+            seal_without_runtime(&pool, 1, &[parked]);
+
+            let starter = {
+                let pool = pool.clone();
+                std::thread::spawn(move || {
+                    let recorder = DebuggingRecorder::new();
+                    let build = metrics::with_local_recorder(&recorder, || begin(&pool, 2));
+                    let waited = recorder.snapshotter().snapshot().into_vec().into_iter().any(
+                        |(key, _, _, value)| {
+                            key.key().name() == "txpool.validity.dormancy_merge_wait"
+                                && matches!(value, DebugValue::Histogram(samples) if !samples.is_empty())
+                        },
+                    );
+                    (build, waited)
+                })
+            };
+            while !pool.dormancy_merge.has_waiters() && !starter.is_finished() {
+                std::thread::yield_now();
+            }
+
+            release.send(()).unwrap();
+            let (build, waited) = starter.join().unwrap();
+            assert!(waited, "the build waited for the merge");
+            assert!(!offered(&pool, &build).contains(&parked), "it starts from the merged parks");
+        }
+
+        /// A build that outwaits a running merge runs without the index, without waiting for the
+        /// lock the merge needs.
+        #[tokio::test]
+        async fn a_build_outwaiting_a_merge_runs_without_the_index() {
+            let (mut pool, client) = dormancy_pool();
+            pool.dormancy_merge_wait = Duration::from_millis(10);
+            let parked = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let (running, merge_runs) = std::sync::mpsc::channel();
+            let release = hold_merger(&pool, move || {
+                let _ = running.send(());
+            });
+            seal_without_runtime(&pool, 1, &[parked]);
+            let held = pool.validity.pool.read();
+            release.send(()).unwrap();
+            merge_runs.recv().unwrap();
+
+            let (started, start_returned) = std::sync::mpsc::channel();
+            let starter = pool.clone();
+            std::thread::spawn(move || {
+                let no_writes = TransitionState::default();
+                let build =
+                    starter.begin_dormancy_build(block_hash(1), 2, Some(&no_writes), NO_CUTOFF);
+                let _ = started.send(build.is_some());
+            });
+            let owned = start_returned.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            assert_eq!(owned, Ok(false), "the sealing build still owns the index");
+        }
+
+        /// A seal that hands parks to the merger still settles what the build carried, before the
+        /// merge runs: the next build, which starts during the merge and waits for it, is offered
+        /// the transaction whose wake a spent clock skipped, and not the park.
+        #[tokio::test]
+        async fn a_build_starting_during_a_merge_is_offered_a_skipped_wake() {
+            let (pool, client) = dormancy_pool();
+            let skipped = dormant_on(&pool, &client, 1, &slot_is_one()).await[0];
+            let blocker = other_slot_is_one();
+            let parked = add(&pool, gated(transaction(&client, false), blocker.clone())).await;
+            let mut build = begin(&pool, 2);
+            let mut best = snapshot(&pool, &build);
+            let clock = tight_clock();
+            best.set_validity_clock(clock.clone());
+            clock.charge(Duration::ZERO);
+            assert!(!best.wake_by_state(&slot_written(SLOT)));
+            drop(best);
+            build.park(parked, blocker);
+            let release = hold_merger(&pool, || {});
+            build.seal(block_hash(2), &block_wrote(SLOT));
+
+            let starter = {
+                let pool = pool.clone();
+                std::thread::spawn(move || begin(&pool, 3))
+            };
+            while !pool.dormancy_merge.has_waiters() && !starter.is_finished() {
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+            let build = starter.join().unwrap();
+            let mut best = snapshot(&pool, &build);
+            assert_eq!(commit_all(&mut best), vec![skipped]);
+            assert!(best.wake_by_state(&slot_written(OTHER_SLOT)), "the park is in the index");
+            assert_eq!(commit_all(&mut best), vec![parked]);
+        }
+
+        /// A build that outwaits a merge runs without the index, so its commits wake nothing in
+        /// it and its seal settles nothing. The build on top of it is offered every park, whether
+        /// the merge ended before that build started or only while it waited.
+        #[rstest]
+        #[case::merge_ends_first(true)]
+        #[case::merge_ends_while_the_build_waits(false)]
+        #[tokio::test]
+        async fn a_park_a_build_without_the_index_satisfied_is_offered_on_top_of_it(
+            #[case] merge_ends_first: bool,
+        ) {
+            let (mut pool, client) = dormancy_pool();
+            let parked = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let release = hold_merger(&pool, || {});
+            seal_without_runtime(&pool, 1, &[parked]);
+            pool.dormancy_merge_wait = Duration::from_millis(10);
+            let no_writes = TransitionState::default();
+            let start = |pool: &IntegrationPool, number: u64| {
+                let parent = block_hash(number - 1);
+                pool.begin_dormancy_build(parent, number, Some(&no_writes), NO_CUTOFF)
+            };
+            assert!(start(&pool, 2).is_none());
+            let mut best = pool.best_transactions_with_attributes_and_parking(
+                BestTransactionsAttributes::new(0, None),
+                None,
+            );
+            let head = best.next().expect("a build without the index is offered the park");
+            assert_eq!(*head.hash(), parked);
+            best.park(&head);
+            best.wake_by_state(&slot_written(SLOT));
+            drop(best);
+
+            // Block 2 wrote the slot the park waits for; block 3 builds on it.
+            pool.dormancy_merge_wait = Duration::from_secs(10);
+            if merge_ends_first {
+                release.send(()).unwrap();
+                pool.dormancy_merge.wait(Duration::from_secs(10));
+            }
+            let build = std::thread::scope(|scope| {
+                let starter = scope.spawn(|| start(&pool, 3));
+                if !merge_ends_first {
+                    while !pool.dormancy_merge.has_waiters() && !starter.is_finished() {
+                        std::thread::yield_now();
+                    }
+                    release.send(()).unwrap();
+                }
+                starter.join().unwrap()
+            });
+            let build = build.expect("the merge ended the sealing build's ownership");
+            assert!(offered(&pool, &build).contains(&parked));
+        }
+
+        /// The canonical block that is the tip can land while its parks merge. A park it mined
+        /// does not become dormant, so the rest of its lane is offered to the next build.
+        #[tokio::test]
+        async fn a_tip_landing_during_its_merge_keeps_a_mined_parks_successor_offered() {
+            let (pool, client) = dormancy_pool();
+            let signer = funded_signer(&client);
+            let root = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
+            let successor = add(&pool, validity_1559(&signer, 1, 1_000)).await;
+            let waiting = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let release = hold_merger(&pool, || {});
+            let mut build = begin(&pool, 1);
+            build.park(root, slot_is_one());
+            build.park(waiting, slot_is_one());
+            let tip = canonical_block(&pool, 1).hash();
+            build.seal(tip, &BundleState::default());
+
+            commit_block(&pool, 1, vec![account_at(signer.address(), 1)], vec![root]);
+            release.send(()).unwrap();
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            assert_eq!(offered(&pool, &build), vec![successor]);
+        }
+
+        /// A seal with nothing parked leaves no merge for the next build to wait on.
+        #[tokio::test]
+        async fn a_seal_without_parks_leaves_no_merge_pending() {
+            let (mut pool, _client) = dormancy_pool();
+            pool.dormancy_merge_wait = Duration::from_millis(10);
+            let _release = hold_merger(&pool, || {});
+            seal_without_runtime(&pool, 1, &[]);
+
+            let no_writes = TransitionState::default();
+            assert!(
+                pool.begin_dormancy_build(block_hash(1), 2, Some(&no_writes), NO_CUTOFF).is_some()
+            );
+        }
+
+        /// A merge takes the lock chunk by chunk and merges every park.
+        #[tokio::test]
+        async fn a_merge_larger_than_a_chunk_merges_every_park() {
+            let (pool, client) = dormancy_pool();
+            let mut parked = Vec::new();
+            for _ in 0..=DORMANCY_MERGE_CHUNK {
+                parked.push(add(&pool, gated(transaction(&client, true), slot_is_one())).await);
+            }
+            let parks: Vec<_> = parked.iter().map(|hash| (*hash, slot_is_one())).collect();
+            seal(&pool, 1, &parks);
+
+            let offered = offered(&pool, &begin(&pool, 2));
+            assert!(parked.iter().all(|hash| !offered.contains(hash)));
+        }
+
+        /// A merge its worker never runs, because the worker panicked first, discards the index
+        /// and ends the sealing build's ownership.
+        #[tokio::test]
+        async fn a_merge_that_never_runs_discards_the_index_and_ends_ownership() {
+            let (pool, client) = dormancy_pool();
+            let carried = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let parked = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            seal(&pool, 1, &[(carried, slot_is_one())]);
+            let release = hold_merger(&pool, || panic!("the merger stops"));
+
+            seal_without_runtime(&pool, 2, &[parked]);
+            release.send(()).unwrap();
+            pool.dormancy_merge.wait(Duration::from_secs(10));
+
+            let offered = offered(&pool, &begin(&pool, 3));
+            assert!(offered.contains(&carried) && offered.contains(&parked));
+        }
+
         #[tokio::test]
         async fn a_reorg_onto_the_tip_keeps_the_index() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             let tip = canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
@@ -13225,7 +13655,7 @@ mod tests {
         #[case::reorg(Discard::Reorg)]
         #[tokio::test]
         async fn leaving_the_tip_wakes_every_dormant_transaction(#[case] discard: Discard) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), slot_is_one())).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
@@ -13266,7 +13696,7 @@ mod tests {
             #[case] number: u64,
             #[case] pre_selection: TransitionState,
         ) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let signer = funded_signer(&client);
             let parked = add(&pool, gated(signed_1559(&signer, 0), blocker.clone())).await;
             seal(&pool, 1, &[(parked, blocker)]);
@@ -13286,7 +13716,7 @@ mod tests {
         /// transaction dormant again.
         #[tokio::test]
         async fn a_removed_dormant_transaction_leaves_the_index() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let never_available =
                 DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), |hash| {
                     Err(ProviderError::BlockHashNotFound(hash))
@@ -13315,7 +13745,7 @@ mod tests {
             #[case] blocker: ValidityPredicate,
             #[case] ready: bool,
         ) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let tip = seal_canonical_tip(&pool);
             let admitted = add(&pool, gated(transaction(&client, nonce_free), blocker)).await;
 
@@ -13346,7 +13776,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_admission_without_a_tip_is_not_classified() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let admitted = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
             let tip = seal_canonical_tip(&pool);
             commit_block(&pool, 1, Vec::new(), Vec::new());
@@ -13371,7 +13801,7 @@ mod tests {
         /// looking it up after the first miss and leave the queue for canonical maintenance.
         #[tokio::test]
         async fn admissions_skip_an_unavailable_tip_until_a_canonical_block() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let lookups = Arc::new(AtomicUsize::new(0));
             let available = Arc::new(AtomicBool::new(false));
             let (counted, inserted, state) =
@@ -13432,7 +13862,7 @@ mod tests {
         async fn a_write_by_the_owning_build_voids_a_later_classification(
             #[case] pre_selection: bool,
         ) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let tip = seal_canonical_tip(&pool);
             let writes = if pre_selection {
                 slot_set_before_selection()
@@ -13453,7 +13883,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_commit_offers_a_transaction_classified_before_the_snapshot() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let tip = seal_canonical_tip(&pool);
             let no_writes = TransitionState::default();
             let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
@@ -13506,7 +13936,7 @@ mod tests {
         /// it relies on classifications made during the build before.
         #[tokio::test]
         async fn an_admission_mid_build_is_dormant_in_the_next_build_before_canonical_catches_up() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let tip = seal_canonical_tip(&pool);
             commit_block(&pool, 1, Vec::new(), Vec::new());
             let no_writes = TransitionState::default();
@@ -13523,7 +13953,7 @@ mod tests {
 
         #[tokio::test]
         async fn the_next_build_offers_what_a_commit_wakes_however_it_was_classified() {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let (gate, _) = gate_classifier(&pool, &client);
             let tip = seal_canonical_tip(&pool);
             let mid_build = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
@@ -13555,7 +13985,7 @@ mod tests {
         #[case::it_drops(true)]
         #[tokio::test]
         async fn a_pass_reaches_an_admission_queued_behind_a_chunk(#[case] gapped: bool) {
-            let (pool, client) = build_integration_pool();
+            let (pool, client) = dormancy_pool();
             let (gate, passes) = gate_classifier(&pool, &client);
             let tip = seal_canonical_tip(&pool);
             let behind = add(&pool, gated(transaction(&client, false), slot_is_one())).await;

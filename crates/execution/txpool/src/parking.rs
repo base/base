@@ -133,7 +133,10 @@ where
     /// wakes that start it are the first charge on the returned build's clock, and they are
     /// charged at most half of it. They can take longer than that half: what to wake is
     /// collected before the first check of the limit, and a batch of 64 that has started
-    /// finishes. Returns `None` if the pool has no index or another build owns it.
+    /// finishes. Returns `None` if the pool has no index or another build owns it. While the
+    /// previous seal's parks are still merging, this blocks for up to
+    /// [`DORMANCY_MERGE_WAIT_LIMIT`](crate::DORMANCY_MERGE_WAIT_LIMIT), which is not charged to
+    /// the clock, and returns `None` if the merge has not finished by then.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
