@@ -6,7 +6,7 @@ Transaction forwarding service and node extension for Base. Forwards transaction
 
 This crate provides:
 
-- **`TxForwardingService`**: Starts one reader and forwarder pipeline per destination
+- **`TxForwardingService`**: Starts one shared `ForwardingHub` reader and one forwarder per destination
 - **`TxForwardingHandle`**: Gracefully stops readers and drains destination queues
 - **Per-destination delivery**: Each builder has an independent bounded queue and deduplication cache
 - **Resend logic**: Automatically resends transactions that haven't been included after a configurable window; validity transactions are resent only after a failed forward, because they are expected to wait in the pool until their predicates hold and the builder keeps them until their block expiry
@@ -28,21 +28,25 @@ Picks are interleaved, so at 20% every fifth transaction in a batch comes from t
 
 A transaction's position is fixed once it enters the queue. The queue defaults to two batches
 (`--tx-forwarding-queue-capacity`), so the order is decided about one round trip before the send.
-Under a deep backlog the reader keeps filling the queue from its current lanes for up to 10ms, or
-as long as the last full read took if that was longer, rather than refreshing them for every free
-slot. A new transaction can wait that long before it is considered.
+Under a deep backlog the hub keeps filling each destination's queue from its current lanes until the
+next backstop or repair walk, inserting newly announced transactions into the existing lanes
+incrementally.
 
-The reader runs a full `best_transactions()` backstop read about every 2 seconds while the pool's
-announcement listener is open. In between, newly pending announcements are looked up in batches via
-`get_all` and scheduled resends are driven directly from a per-destination min-heap (verified still
-pending before re-enqueueing), so steady-state forwarding avoids full-pool walks. Announcements that
+The shared `ForwardingHub` runs a full `best_transactions()` backstop read about every 2 seconds
+while the pool's announcement listener is open. In between, newly pending announcements are looked
+up in batches via `get_all` and scheduled resends for standard protocol-nonce transactions (plus
+rejection-backed-off retries) are driven from a per-destination min-heap (verified still pending
+before re-enqueueing), avoiding steady-state full-pool walks. Keyed 2D-nonce and nonce-free resends
+batch onto the 2s backstop pass (so they can wait up to ~2s past `resend_after`). Announcements that
 cannot be placed in nonce order (a successor whose predecessor is pooled but unsent, a mid-chain
-replacement behind later nonces, or a keyed 2D-nonce follow-up) trigger a repair full read capped at
-every 100ms. So does an announcement listener found full, because the pool drops announcements that
-do not fit. The 2s backstop catches anything else.
+replacement behind later nonces, or keyed 2D-nonce follow-ups whose predecessor cannot be looked up
+by nonce) trigger a repair full read capped at every 100ms (cost-paced by `2 * cost`). So does an
+announcement listener found full, because the pool drops announcements that do not fit. The 2s
+backstop catches anything else.
 
-A slow builder backpressures only its own reader. Transactions are marked as recently sent only
-after that builder's queue accepts them, so another destination cannot suppress their delivery.
+A slow builder backpressures only its own bounded queue (`try_reserve`), never blocking other
+destinations on the shared hub. Transactions are marked as recently sent only after that builder's
+queue accepts them, so another destination cannot suppress their delivery.
 Each forwarder sends an isolated request immediately, but drains any other requests already waiting
 for that destination into the same RPC batch up to the configured batch size. A batch of inserts
 goes out as one `base_insertValidatedTransactions` call, which the builder admits as one pool batch

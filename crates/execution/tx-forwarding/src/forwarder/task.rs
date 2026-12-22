@@ -46,7 +46,7 @@ impl ToRpcParams for RawRpcParams {
 
 /// One request serialized once for both byte-size budgeting and RPC transmission.
 enum PreparedPayload {
-    BatchedInsert(Box<RawValue>),
+    BatchedInsert(Arc<RawValue>),
     SingleCall(Option<Box<RawValue>>),
     SerializeError,
 }
@@ -62,7 +62,7 @@ impl PreparedRequest {
     fn from_request<R: ForwardRequest>(request: &R, prefer_batched: bool) -> Self {
         let method = request.method();
         let tx_hash = request.tx_hash();
-        if prefer_batched && let Some(raw_res) = request.batched_insert() {
+        if prefer_batched && let Some(raw_res) = request.batched_insert_arc() {
             return raw_res.map_or_else(
                 |_| Self {
                     tx_hash,
@@ -182,7 +182,8 @@ pub(crate) struct DestinationForwarder<R> {
     buffer_limit: usize,
     /// Where to report hashes whose forward failed or was rejected, so the reader updates backoff.
     failures: Option<mpsc::Sender<(TxHash, InsertRejectionClass)>>,
-    /// Optional wakeup handle signaled whenever items are drained from `receiver`.
+    /// Optional wakeup handle signaled whenever items are drained from `receiver` or a failure is
+    /// reported.
     capacity_notify: Option<Arc<Notify>>,
 }
 
@@ -225,11 +226,14 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     fn report_failure(&self, tx_hash: Option<TxHash>, class: InsertRejectionClass) {
         if let (Some(failures), Some(tx_hash)) = (&self.failures, tx_hash) {
             let _ = failures.try_send((tx_hash, class));
+            if let Some(notify) = &self.capacity_notify {
+                notify.notify_one();
+            }
         }
     }
 
-    /// Signals `notify` whenever the forwarder drains requests from its queue so a producer
-    /// waiting for capacity can wake immediately instead of polling on a timer.
+    /// Signals `notify` whenever the forwarder drains requests from its queue or reports a failure,
+    /// so an idle reader refills the queue or schedules the retry at once instead of on a timer.
     pub(crate) fn with_capacity_notify(mut self, notify: Arc<Notify>) -> Self {
         self.capacity_notify = Some(notify);
         self
@@ -391,7 +395,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
     }
 
     #[cfg(test)]
-    async fn send_with_retries(&self, batch: Vec<R>) {
+    pub(crate) async fn send_with_retries(&self, batch: Vec<R>) {
         let prefer_batched = self.config.batched_insert;
         let prepared: Vec<PreparedRequest> = batch
             .iter()

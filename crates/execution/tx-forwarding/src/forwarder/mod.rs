@@ -10,7 +10,7 @@ pub use config::ForwardingClient;
 mod metrics;
 
 mod request;
-pub use request::{ForwardRequest, InsertValidatedTransaction};
+pub use request::{ForwardRequest, InsertValidatedTransaction, SharedValidatedTransaction};
 
 mod task;
 pub(super) use task::DestinationForwarder;
