@@ -32,14 +32,14 @@ Under a deep backlog the reader keeps filling the queue from its current lanes f
 as long as the last full read took if that was longer, rather than refreshing them for every free
 slot. A new transaction can wait that long before it is considered.
 
-The reader reads the whole pool about every 100ms, and no more often while the pool's
-announcement listener is open. In between, it looks up each newly pending transaction the pool
-announces and adds it to the current lanes, so forwarding a new transaction does not cost a pass
-over every pending one. The periodic full read sends transactions due for a resend, anything whose
-announcement was dropped, and announced transactions that could not be placed in nonce order (a
-successor whose predecessor is pooled but unsent, or a replacement behind later nonces). 100ms is
-the normal repair cadence, not a delivery ceiling: a full read can come a few milliseconds late,
-and it still waits for queue capacity.
+The reader runs a full `best_transactions()` backstop read about every 2 seconds while the pool's
+announcement listener is open. In between, newly pending announcements are looked up in batches via
+`get_all` and scheduled resends are driven directly from a per-destination min-heap (verified still
+pending before re-enqueueing), so steady-state forwarding avoids full-pool walks. Announcements that
+cannot be placed in nonce order (a successor whose predecessor is pooled but unsent, a mid-chain
+replacement behind later nonces, or a keyed 2D-nonce follow-up) trigger a repair full read capped at
+every 100ms. So does an announcement listener found full, because the pool drops announcements that
+do not fit. The 2s backstop catches anything else.
 
 A slow builder backpressures only its own reader. Transactions are marked as recently sent only
 after that builder's queue accepts them, so another destination cannot suppress their delivery.
