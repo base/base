@@ -22,10 +22,12 @@ use crate::LookaheadLimits;
 /// fires.
 ///
 /// The inspector counts interpreter steps and reads the monotonic clock every
-/// `check_interval_steps` steps, as well as at every call and create boundary (covering precompile
-/// calls). When triggered, it halts the interpreter with `OutOfGas` (rather than
-/// `FatalExternalError`, which panics in `revm-handler`) and latches interruption so outer frames
-/// unwind immediately instead of catching the halt.
+/// `check_interval_steps` steps (default 64), as well as at every call and create boundary
+/// (covering precompile calls). A single long opcode or precompile call is not interrupted
+/// mid-operation, so there is no fixed upper time bound on overshoot past the deadline.
+/// When triggered, it halts the interpreter with `OutOfGas` (rather than `FatalExternalError`,
+/// which panics in `revm-handler`) and latches interruption so outer frames unwind immediately
+/// instead of catching the halt.
 #[derive(Debug, Clone)]
 pub struct DeadlineInspector {
     check_interval_steps: u32,
@@ -192,8 +194,8 @@ mod tests {
         context::TxEnv,
         database::InMemoryDB,
         interpreter::{
-            InputsImpl, InstructionResult, SharedMemory, interpreter::ExtBytecode,
-            interpreter_types::LoopControl,
+            CallInputs, CallOutcome, CreateInputs, CreateOutcome, InputsImpl, InstructionResult,
+            SharedMemory, interpreter::ExtBytecode, interpreter_types::LoopControl,
         },
         primitives::{Address, Bytes, TxKind, U256, address, hardfork::SpecId},
         state::AccountInfo,
@@ -201,8 +203,9 @@ mod tests {
 
     use super::*;
 
-    const CALLER: Address = address!("0000000000000000000000000000000000000001");
-    const TARGET: Address = address!("0000000000000000000000000000000000000002");
+    const CALLER: Address = address!("0000000000000000000000000000000000001000");
+    const TARGET: Address = address!("0000000000000000000000000000000000002000");
+    const INNER: Address = address!("0000000000000000000000000000000000003000");
 
     // JUMPDEST, PUSH1 0x00, JUMP
     const INFINITE_LOOP: [u8; 4] = [0x5b, 0x60, 0x00, 0x56];
@@ -210,22 +213,59 @@ mod tests {
     // PUSH1 0x01, PUSH1 0x02, ADD, POP, STOP
     const SHORT_PROGRAM: [u8; 6] = [0x60, 0x01, 0x60, 0x02, 0x01, 0x50];
 
-    fn setup_db(code: &[u8]) -> InMemoryDB {
+    fn setup_db(contracts: &[(Address, &[u8])]) -> InMemoryDB {
         let mut db = InMemoryDB::default();
         db.insert_account_info(
             CALLER,
             AccountInfo { balance: U256::from(1_000_000_000u64), ..Default::default() },
         );
-        let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(code));
-        db.insert_account_info(
-            TARGET,
-            AccountInfo {
-                code_hash: bytecode.hash_slow(),
-                code: Some(bytecode),
-                ..Default::default()
-            },
-        );
+        for (addr, code) in contracts {
+            let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(code));
+            db.insert_account_info(
+                *addr,
+                AccountInfo {
+                    code_hash: bytecode.hash_slow(),
+                    code: Some(bytecode),
+                    ..Default::default()
+                },
+            );
+        }
         db
+    }
+
+    struct StopOnTargetInspector {
+        inner: DeadlineInspector,
+        stop: Arc<AtomicBool>,
+        stop_on_call_target: Option<Address>,
+        stop_on_create: bool,
+    }
+
+    impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for StopOnTargetInspector {
+        fn initialize_interp(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+            self.inner.initialize_interp(interp, context);
+        }
+
+        fn step(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+            self.inner.step(interp, context);
+        }
+
+        fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+            if self.stop_on_call_target == Some(inputs.bytecode_address) {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            Inspector::<CTX, INTR>::call(&mut self.inner, context, inputs)
+        }
+
+        fn create(
+            &mut self,
+            context: &mut CTX,
+            inputs: &mut CreateInputs,
+        ) -> Option<CreateOutcome> {
+            if self.stop_on_create {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            Inspector::<CTX, INTR>::create(&mut self.inner, context, inputs)
+        }
     }
 
     fn tx_env(gas_limit: u64) -> TxEnv {
@@ -239,7 +279,7 @@ mod tests {
 
     #[test]
     fn halts_long_running_program_past_deadline() {
-        let db = setup_db(&INFINITE_LOOP);
+        let db = setup_db(&[(TARGET, &INFINITE_LOOP)]);
         let mut inspector = DeadlineInspector::new(64);
         inspector.arm_at(Instant::now() - Duration::from_millis(1));
 
@@ -252,7 +292,7 @@ mod tests {
 
     #[test]
     fn does_not_halt_when_unarmed() {
-        let db = setup_db(&SHORT_PROGRAM);
+        let db = setup_db(&[(TARGET, &SHORT_PROGRAM)]);
         let mut inspector = DeadlineInspector::new(1);
 
         let mut evm = Context::mainnet().with_db(db).build_mainnet_with_inspector(&mut inspector);
@@ -296,7 +336,7 @@ mod tests {
 
     #[test]
     fn stops_on_stop_signal() {
-        let db = setup_db(&INFINITE_LOOP);
+        let db = setup_db(&[(TARGET, &INFINITE_LOOP)]);
         let stop = Arc::new(AtomicBool::new(true));
         let mut inspector = DeadlineInspector::new(64).with_stop_signal(stop);
         inspector.arm(LookaheadLimits::with_deadline(Duration::from_secs(60), true));
@@ -314,5 +354,63 @@ mod tests {
         inspector.arm(LookaheadLimits::with_deadline(Duration::ZERO, false));
         assert!(!inspector.is_armed());
         assert!(!inspector.was_interrupted());
+    }
+
+    #[test]
+    fn interrupts_nested_call_and_prevents_outer_continuation() {
+        // CALL(gas=GAS, addr=INNER, val=0, 0, 0, 0, 0); POP; SSTORE(0, 1); STOP
+        let outer_code: [u8; 22] = [
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0x30, 0x00, 0x5a,
+            0xf1, 0x50, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00,
+        ];
+        let db = setup_db(&[(TARGET, &outer_code), (INNER, &INFINITE_LOOP)]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut inner = DeadlineInspector::new(64).with_stop_signal(Arc::clone(&stop));
+        inner.arm(LookaheadLimits::with_deadline(Duration::from_secs(60), true));
+        let mut wrapper = StopOnTargetInspector {
+            inner,
+            stop,
+            stop_on_call_target: Some(INNER),
+            stop_on_create: false,
+        };
+
+        let mut evm = Context::mainnet().with_db(db).build_mainnet_with_inspector(&mut wrapper);
+        let exec = evm.inspect_tx(tx_env(10_000_000)).expect("evm executes");
+
+        assert!(wrapper.inner.was_interrupted());
+        assert!(!exec.result.is_success());
+        let outer_slot = exec
+            .state
+            .get(&TARGET)
+            .and_then(|acct| acct.storage.get(&U256::ZERO))
+            .map(|slot| slot.present_value)
+            .unwrap_or(U256::ZERO);
+        assert_eq!(outer_slot, U256::ZERO);
+    }
+
+    #[test]
+    fn interrupts_nested_create_and_prevents_outer_continuation() {
+        // CREATE(val=0, offset=0, size=1); POP; SSTORE(0, 1); STOP
+        let outer_code: [u8; 14] =
+            [0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x50, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
+        let db = setup_db(&[(TARGET, &outer_code)]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut inner = DeadlineInspector::new(64).with_stop_signal(Arc::clone(&stop));
+        inner.arm(LookaheadLimits::with_deadline(Duration::from_secs(60), true));
+        let mut wrapper =
+            StopOnTargetInspector { inner, stop, stop_on_call_target: None, stop_on_create: true };
+
+        let mut evm = Context::mainnet().with_db(db).build_mainnet_with_inspector(&mut wrapper);
+        let exec = evm.inspect_tx(tx_env(10_000_000)).expect("evm executes");
+
+        assert!(wrapper.inner.was_interrupted());
+        assert!(!exec.result.is_success());
+        let outer_slot = exec
+            .state
+            .get(&TARGET)
+            .and_then(|acct| acct.storage.get(&U256::ZERO))
+            .map(|slot| slot.present_value)
+            .unwrap_or(U256::ZERO);
+        assert_eq!(outer_slot, U256::ZERO);
     }
 }

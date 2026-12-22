@@ -7,6 +7,8 @@ use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::ValidPoolTransaction;
 use revm::state::EvmState;
 
+use base_execution_txpool::ValidityClock;
+
 use crate::ParkablePayloadTransactions;
 
 /// Wraps a [`ParkablePayloadTransactions`] source on the scout thread and retains a shared handle
@@ -82,6 +84,11 @@ where
         self.inner.mark_current_committed();
     }
 
+    fn mark_current_skipped(&mut self) {
+        self.current = None;
+        self.inner.mark_current_skipped();
+    }
+
     fn promote(&mut self, transaction_hash: TxHash) -> bool {
         self.inner.promote(transaction_hash)
     }
@@ -92,6 +99,10 @@ where
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
         self.inner.wake_by_state(state)
+    }
+
+    fn set_validity_clock(&mut self, clock: ValidityClock) {
+        self.inner.set_validity_clock(clock);
     }
 }
 
@@ -108,14 +119,18 @@ mod tests {
 
     use super::*;
 
+    // Hand-rolled test fake because the tests need an ordered multi-method call log across both
+    // `PayloadTransactions` and `ParkablePayloadTransactions` plus a live `VecDeque`.
     struct TestSource {
         queued: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
         parked: usize,
         committed: usize,
+        skipped: usize,
         invalid: Vec<(Address, u64)>,
         promoted: Vec<TxHash>,
         discarded: Vec<TxHash>,
         woken: bool,
+        validity_clock_set: bool,
     }
 
     impl TestSource {
@@ -124,10 +139,12 @@ mod tests {
                 queued: txs.into(),
                 parked: 0,
                 committed: 0,
+                skipped: 0,
                 invalid: Vec::new(),
                 promoted: Vec::new(),
                 discarded: Vec::new(),
                 woken: false,
+                validity_clock_set: false,
             }
         }
     }
@@ -155,6 +172,10 @@ mod tests {
             self.committed += 1;
         }
 
+        fn mark_current_skipped(&mut self) {
+            self.skipped += 1;
+        }
+
         fn promote(&mut self, transaction_hash: TxHash) -> bool {
             self.promoted.push(transaction_hash);
             true
@@ -168,6 +189,10 @@ mod tests {
         fn wake_by_state(&mut self, _state: &EvmState) -> bool {
             self.woken = true;
             true
+        }
+
+        fn set_validity_clock(&mut self, _clock: ValidityClock) {
+            self.validity_clock_set = true;
         }
     }
 
@@ -240,5 +265,21 @@ mod tests {
         assert_eq!(inner.promoted, vec![first_hash]);
         assert_eq!(inner.discarded, vec![third_hash]);
         assert!(inner.woken);
+        assert_eq!(inner.skipped, 0);
+        assert!(!inner.validity_clock_set);
+    }
+
+    #[test]
+    fn forwards_mark_current_skipped_and_set_validity_clock() {
+        let tx = candidate(0);
+        let mut adapter = LookaheadCandidates::new(TestSource::new(vec![tx]));
+        adapter.set_validity_clock(ValidityClock::new(std::time::Duration::from_millis(5)));
+        let _next = adapter.next(()).expect("candidate");
+        adapter.mark_current_skipped();
+        assert!(adapter.current().is_none());
+        let inner = adapter.into_inner();
+        assert_eq!(inner.skipped, 1);
+        assert_eq!(inner.committed, 0);
+        assert!(inner.validity_clock_set);
     }
 }

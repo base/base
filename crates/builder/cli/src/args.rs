@@ -290,7 +290,7 @@ pub struct Args {
     )]
     pub lookahead_queue_capacity: usize,
 
-    /// Consecutive breaker-eligible worker failures that open the lookahead circuit breaker.
+    /// Breaker-eligible worker failures within the rolling window that open the circuit breaker.
     #[arg(
         long = "builder.lookahead-breaker-failures",
         default_value_t = DEFAULT_BREAKER_FAILURES,
@@ -427,6 +427,9 @@ impl Args {
                     breaker_failures: self.lookahead_breaker_failures,
                     breaker_cooloff_builds: self.lookahead_breaker_cooloff_builds,
                 };
+                if cfg.mode == LookaheadMode::Enforce && cfg.max_drops_per_build == 0 {
+                    eyre::bail!("lookahead max_drops_per_build must be >= 1 when mode is enforce");
+                }
                 cfg.validate().wrap_err("invalid lookahead configuration")?;
                 cfg.is_enabled().then_some(cfg)
             },
@@ -694,6 +697,40 @@ mod tests {
         ] {
             assert!(CommandParser::try_parse_from(["builder", flag, "0"]).is_err());
         }
+    }
+
+    #[test]
+    fn lookahead_enforce_mode_requires_nonzero_max_drops() {
+        let ok = CommandParser::try_parse_from([
+            "builder",
+            "--builder.lookahead-mode",
+            "enforce",
+            "--builder.lookahead-max-drops-per-build",
+            "1",
+        ])
+        .unwrap();
+        let cfg = ok
+            .args
+            .into_builder_config(Arc::new(NoopMeteringProvider))
+            .unwrap()
+            .lookahead
+            .expect("enforce config enabled");
+        assert_eq!(cfg.mode, LookaheadMode::Enforce);
+        assert_eq!(cfg.max_drops_per_build, 1);
+
+        let bad = CommandParser::try_parse_from([
+            "builder",
+            "--builder.lookahead-mode",
+            "enforce",
+            "--builder.lookahead-max-drops-per-build",
+            "0",
+        ])
+        .unwrap();
+        let err = bad
+            .args
+            .into_builder_config(Arc::new(NoopMeteringProvider))
+            .expect_err("enforce mode with zero max drops must be rejected");
+        assert!(err.to_string().contains("max_drops_per_build"));
     }
 
     #[test]

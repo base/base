@@ -41,6 +41,9 @@ pub struct LookaheadFeed<T> {
 
 impl<T> LookaheadFeed<T> {
     /// Sends an accepted transaction to the follower, failing if the receiver was dropped.
+    ///
+    /// Blocks indefinitely if the bounded queue is full; worker threads should use
+    /// [`Self::send_accepted_with_stop`] instead.
     pub fn send_accepted(&self, item: AcceptedTx<T>) -> Result<(), AcceptedTx<T>> {
         self.tx.send(item).map_err(|err| err.0)
     }
