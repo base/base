@@ -54,9 +54,9 @@ impl fmt::Display for LookaheadFollowerDivergence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LookaheadFollowerStop {
     /// The scout closed the channel after finishing candidate selection.
+    ScoutFinished,
     /// The scout closed the channel before signaling clean completion.
     ScoutDisconnected,
-    ScoutFinished,
     /// Sealing / finalization was requested on the build job.
     SealRequested,
     /// The build job was cancelled.
@@ -71,8 +71,8 @@ impl LookaheadFollowerStop {
     /// Returns a stable lowercase label for logs and metrics.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ScoutDisconnected => "scout_disconnected",
             Self::ScoutFinished => "scout_finished",
+            Self::ScoutDisconnected => "scout_disconnected",
             Self::SealRequested => "seal",
             Self::Cancelled => "cancelled",
             Self::ScoutStuck => "stuck",
@@ -269,9 +269,6 @@ where
                 self.stop_with(reason);
                 return None;
             }
-                self.stop_with(LookaheadFollowerStop::ScoutFinished);
-                return None;
-            }
             Err(TryRecvError::Empty) => {}
         }
 
@@ -294,10 +291,6 @@ where
                         LookaheadFollowerStop::ScoutDisconnected
                     };
                     self.stop_with(reason);
-                    return None;
-                }
-                    self.stats.wait_duration += wait_start.elapsed();
-                    self.stop_with(LookaheadFollowerStop::ScoutFinished);
                     return None;
                 }
                 Err(RecvTimeoutError::Timeout) => {
@@ -537,6 +530,7 @@ mod tests {
             );
             assert!(follower.next(()).is_none());
         }
+    }
 
     #[test]
     fn reports_scout_disconnected_when_feed_drops_without_finishing() {
@@ -563,6 +557,5 @@ mod tests {
         assert!(waiting.next(()).is_none());
         dropper.join().expect("dropper thread");
         assert_eq!(waiting.stats().stop_reason, Some(LookaheadFollowerStop::ScoutDisconnected));
-    }
     }
 }
