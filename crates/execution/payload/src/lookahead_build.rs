@@ -737,10 +737,9 @@ const fn map_divergence_cause(cause: LookaheadFollowerDivergence) -> LookaheadDi
 #[cfg(test)]
 mod tests {
     use base_execution_lookahead::LookaheadMode;
+    use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
-
-    use metrics_exporter_prometheus::PrometheusBuilder;
 
     fn read_counter(rendered: &str, name: &str) -> u64 {
         rendered
