@@ -2130,4 +2130,32 @@ mod tests {
         RuntimeUpgradeRegistry::clear_chain(chain_id);
         assert!(spec.denim_timestamp_schedule().unwrap().is_none());
     }
+
+    /// The fee schedule answers what the full runtime chain spec does, at every fork boundary.
+    #[test]
+    fn fee_schedule_matches_the_runtime_chain_spec() {
+        let spec = BaseChainSpecBuilder::base_mainnet().build();
+        let runtime = spec.runtime_chain_spec();
+        let boundaries: Vec<u64> = runtime
+            .forks_iter()
+            .filter_map(|(_, condition)| match condition {
+                ForkCondition::Timestamp(timestamp) => Some(timestamp),
+                _ => None,
+            })
+            .flat_map(|at| [at.saturating_sub(1), at, at.saturating_add(1)])
+            .chain([0, u64::MAX])
+            .collect();
+        for timestamp in boundaries {
+            assert_eq!(
+                spec.base_fee_params_at_timestamp(timestamp),
+                runtime.base_fee_params_at_timestamp(timestamp),
+                "base fee params at {timestamp}"
+            );
+            assert_eq!(
+                spec.blob_params_at_timestamp(timestamp),
+                runtime.blob_params_at_timestamp(timestamp),
+                "blob params at {timestamp}"
+            );
+        }
+    }
 }

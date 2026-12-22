@@ -64,7 +64,21 @@ mod validity_clock;
 pub use validity_clock::ValidityClock;
 
 mod dormancy;
-pub use dormancy::{BuildParks, DormancyBuild};
+pub use dormancy::{BuildParks, DormancyBuild, SealedBuild};
+
+mod classification;
+pub use classification::{CLASSIFICATION_HISTORY, Classification, WrittenKeys};
+
+mod top_heap;
+pub use top_heap::TopHeap;
+
+mod ready_index;
+pub use ready_index::{
+    CappedKey, GAS_BUCKETS, ReadyId, ReadyIndex, ReadyIndexBest, ReadyRun, UncappedKey,
+};
+
+mod dormancy_advance;
+pub use dormancy_advance::{AccountWrite, DormancyAdvance};
 
 mod block_expiry;
 pub use block_expiry::BlockExpiryIndex;
@@ -72,7 +86,7 @@ pub use block_expiry::BlockExpiryIndex;
 mod transaction;
 pub use transaction::{
     BasePooledTransaction, BasePooledTx, CoinbaseTipBacking, TimestampedTransaction,
-    unix_time_millis,
+    ValidityClassification, unix_time_millis,
 };
 
 mod ordering;
@@ -83,14 +97,21 @@ pub use ordering::{
 
 mod parking;
 pub use parking::{
-    BestTransactionLane, BestTransactionLaneState, DormancyWake, ParkableBestTransactions,
-    ParkableTransactionPool, ParkedBestTransactions, WokenLane,
+    BestTransactionLane, BestTransactionLaneState, BucketedEntries, DormancyWake, DormancyWakes,
+    OFFER_CHUNK, OFFER_HEAPED, OfferRoots, PARALLEL_OFFER_MIN, PENDING_CHECK_BATCH,
+    ParkableBestTransactions, ParkableTransactionPool, ParkedBestTransactions, StillPending,
+    WokenOffer, WokenRun,
 };
 
 mod pool;
 #[cfg(test)]
 pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
-pub use pool::{AccountStateDiff, BaseTransactionPool, ValidationSnapshot, ValidityDeparture};
+pub use pool::{
+    AccountStateDiff, BUILD_END_CHUNK, BaseTransactionPool, DORMANCY_SEAL_WAIT, DORMANCY_TIP_WAIT,
+    PendingOffer, REMOVAL_CHUNK, VALIDITY_CLASSIFIER_BATCH, VALIDITY_CLASSIFIER_IDLE,
+    VALIDITY_CLASSIFIER_PANIC_BACKOFF, VALIDITY_CLASSIFIER_THREADS, VALIDITY_WAKE_BATCH,
+    ValidationSnapshot, ValidityClassifier, ValidityDeparture, WOKEN_OFFER_MIN, WokenOfferSlot,
+};
 #[cfg(test)]
 pub use pool::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
 
@@ -122,7 +143,7 @@ pub use code_change_history::{
 };
 
 mod two_d_nonce_pool;
-pub use two_d_nonce_pool::SidecarSenderIds;
+pub use two_d_nonce_pool::{PENDING_LOG_LIMIT, SidecarSenderIds};
 
 mod store;
 pub use store::PoolStore;

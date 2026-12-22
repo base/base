@@ -252,75 +252,118 @@ reaches the transaction's validity bound. Hashes remembered after a feed gap hav
 limit, because the pool cannot tell which of them the skipped blocks mined: they stay until they
 are seen mined or their tier's cap evicts them.
 
-### Dormant validity transactions
+### Dormant, eligible and ready validity transactions
 
-The native block builder parks a validity transaction whose predicate fails. Rather than offer
-it to every later build, the validity pool keeps it dormant: out of the builder's
-best-transactions snapshot until a write or a block height can satisfy it, so a build costs the
-ready transactions, not the waiting ones. The build loop still evaluates every predicate before
-inclusion; dormancy only decides what the build sees.
+The validity pool is built to hold millions of validity transactions while a build costs what
+changed and what it includes, not the pool size. Every validity transaction that could execute
+next (a nonce-free transaction, or the root of a lane anchored at canonical state) is in one of
+three states relative to the dormancy tip, the block the pool's knowledge refers to:
 
-- **One tip-scoped index.** The validity pool keeps one predicate index of dormant transactions,
-  keyed by the state location that blocks each, and a tip: the last block this node sealed.
-  A transaction is dormant only if it failed its predicate on top of the tip, and only a seal
-  establishes that. Only a nonce-free transaction or the root of a lane anchored at canonical
-  state can be dormant.
-- **Only the owning build skips them.** `begin_dormancy_build` hands at most one build at a time a
-  `DormancyBuild`. That build's snapshot leaves out dormant nonce-free transactions and every lane
-  whose root is dormant, with the rest of the lane, without walking them. It still walks the
-  lanes that share a nonce space with a standard store, dormant ones included, to collect the
-  standard transactions bridged behind them; that cost for mixed lanes is a known gap. Every other
-  snapshot offers them: a build started while another owns the index, a build before the Denim
-  network upgrade, and RPC and forwarding readers. Pending and queued counts and lane events do
-  not change.
+- **dormant**: known to fail a predicate on the tip, indexed by the state location blocking it;
+- **eligible**: known to satisfy every predicate on the tip at the next height, indexed by every
+  location its predicates read;
+- **unknown**: neither yet, queued for the classifier.
+
+Builds see eligible and unknown transactions through the ready index and dormant ones only when
+something may satisfy them again. The build loop still checks every predicate before inclusion:
+an eligible transaction is taken without re-evaluating its predicates only when the block has
+not written any location they read.
+
+- **One tip-scoped index.** `begin_dormancy_build` hands at most one build at a time a
+  `DormancyBuild`, the owning build. Its snapshot leaves out dormant transactions with the rest
+  of their lane. It still walks the lanes that share a nonce space with a standard store to
+  collect the standard transactions bridged behind them; that cost for mixed lanes is a known
+  gap. Every other snapshot offers them: a build started while another owns the index, a build
+  before the Denim network upgrade, a build at a base fee the pool has not seen, and RPC and
+  forwarding readers. Pending and queued counts and lane events do not change.
+- **Ready index.** The owning build's snapshot walks the validity pool's ready runs from a
+  persistent priority index (`ReadyIndex`), so taking it costs nothing per transaction. Heads
+  are placed by the pool's base fee in an uncapped tier keyed by bid and a capped tier keyed by
+  fee cap, which orders `max_fee - base_fee`. A base fee change moves only the heads whose tier
+  it changes while they can pay it, so the keys stay exact priorities. A head the base fee
+  prices out stays put: the uncapped tier is split by fee cap band, and the walk leaves out
+  bands, and heads, below the base fee, so a base fee swinging across a fee cap many heads share
+  moves none of them. Each tier is split into gas buckets, and the walk drops buckets the
+  block's remaining gas cannot fit, and fee caps below the base fee.
+- **Classification.** A classifier thread (`spawn_validity_classifier`) evaluates unknown
+  transactions on the tip in parallel and marks them dormant or eligible
+  (`ValidityClassification`). Each tip move starts a classification generation; eligible
+  transactions watching a location the move changed, or whose block-number bound it crosses,
+  return to unknown. Results computed on an earlier tip are checked against the moves since
+  before they apply. The classifier takes the pool's write lock in short holds, and only while
+  no build owns the index.
 - **Park.** A transaction still parked on a failed predicate when the owning build stops
   selecting becomes dormant when the build seals, under that predicate, and the sealed block
-  becomes the tip.
-- **Wake by state.** A commit in the owning build wakes the dormant transactions whose blocking
-  location it wrote; each rejoins the running build at its priority, followed by the rest of its
-  lane as the pool holds it then, including successors admitted or replaced after the build's
-  snapshot. The writes made before selection (system calls, deposits) wake at build start.
-- **Wake by block number.** A block-number blocker wakes at the first block that satisfies it.
+  becomes the tip. The seal applies on its own thread after the payload is ready; the next
+  build, canonical advances and classifier batches wait for it.
+- **Wake.** Waking never mutates the pool inside a build. A commit in the owning build offers the
+  dormant transactions whose blocking location it wrote; each joins the build at its priority
+  once nothing outranks it, and the rest of its lane, as the pool holds it then, is read when it
+  commits. The writes made before selection, the block height, the sealed block's writes and
+  canonical advances put what they may satisfy on a pending list. The owning build offers
+  pending transactions the same way, and the classifier makes them ready in the background.
+  Parking a pending transaction again, on a predicate it fails on the tip, takes it off the
+  list.
+- **Ordered offer.** A burst can leave hundreds of thousands pending, which a build would
+  otherwise order on its own path. Once a build seals, the classifier orders the pending list
+  at the next block's base fee, which the builder computes from the sealed block as the pool
+  will once it is canonical (`WokenOffer`). The next build on that tip, base fee and priority
+  epoch (which moves with any sender's tip backing) offers it and what was woken since, read
+  from a log of pending wakes, and leaves out each root that stopped being pending or was
+  offered already as it reaches it. The offer's heaps order only their best roots
+  (`TopHeap`), and its roots are freed off the build's path.
 - **One validity clock.** A build has one time budget for its work on validity transactions,
   `predicate_eval_hard_cutoff`, kept by a `ValidityClock` that the builder, its snapshot and the
   dormancy index share. Whatever does the work charges it: the snapshot charges the validity
   transactions it pulls from the pool, including the ones it sets aside for a predecessor in
-  another store, the builder charges evaluating and parking them, and every wake is charged,
-  starting with the wakes at build start. Work is charged once it is done and loops read the
-  clock between batches, so a build overruns the budget by at most the piece of work or the
-  batch that spends it, and by what the wakes at build start take beyond their share, described
-  below. Once the clock is spent the snapshot pulls no more validity
-  transactions, offers none and wakes no dormant one, so what is left in the pool costs the
-  build nothing. Standard transactions are still offered, except one sequenced behind a validity
-  transaction in its own lane, which waits with it for the next build. That includes a standard
-  transaction behind a validity transaction that is already mined but still pooled; this is a
-  known gap.
-- **Wakes during a build are best-effort.** A wake stops when the clock allows no more, and a
-  build with a spent clock skips it. The wakes at build start are charged at most half of the
-  budget. They run in batches of 64 and start no batch once that half has passed, so selection
-  keeps the other half however many transactions are released at once. The time they take
-  beyond their half, collecting the released transactions and finishing the batch in progress,
-  is not charged: a build can spend that much more than the budget on validity transactions.
+  another store, and the woken transactions it moves into the build; the builder charges
+  evaluating and parking them; and every wake is charged, starting with the wakes at build start.
+  Work is charged once it is done and loops read the clock between batches, so a build overruns
+  the budget by at most the piece of work or the batch that spends it, and by what the wakes at
+  build start take beyond their share, described below. Once the clock is spent the snapshot
+  pulls no more validity transactions, offers none, classified or woken ones included, and wakes
+  no dormant one, so what is left in the pool costs the build nothing. Standard transactions are
+  still offered, except one sequenced behind a validity transaction in its own lane, which waits
+  with it for the next build. That includes a standard transaction behind a validity transaction
+  that is already mined but still pooled; this is a known gap.
+- **Wakes during a build are best-effort.** A commit wake stops when the clock allows no more, and
+  a build with a spent clock skips it. The wakes at build start, which put what the height and
+  the writes made before selection may satisfy on the pending list and then offer the pending
+  list, are charged at most half of the time left. They run in batches of 64 and start no batch
+  once that half has passed, so selection keeps the rest however many transactions are released
+  at once. The time they take beyond their half, collecting the released transactions and
+  finishing the batch in progress, is not charged. A build with no budget offers no pending wake.
   Nothing records a skipped or shortened wake.
-- **Settle at seal.** A seal first wakes every dormant transaction the sealed block's height or
-  its net state writes may satisfy, whether or not the build woke it at the time, and only then
-  makes the build's parks dormant. Each entry left in the index read no location the block
-  changed, so it still fails on the new tip. A transaction satisfied after the clock was spent
-  is therefore offered to the next build, one block late, and never stays dormant. The
-  settlement is not charged to the clock; it wakes at most the entries in the index, and its
-  duration and the number of entries it woke are recorded.
-- **Discard.** Every dormant transaction becomes ready again when a build starts on a parent other
-  than the tip, when the owning build ends without sealing, and on a reorg or a canonical block at
-  or past the tip's height that is not the tip. A reorg onto the tip keeps the index. A discard
-  while a build owns the index only forgets the tip: that build still wakes what it left out, and
-  its seal makes its own parks dormant, not what it carried from before the discard.
+- **Settle at seal.** A seal puts on the pending list every dormant transaction the sealed block's
+  height or its net writes may satisfy, whether or not the build reached it, before it makes the
+  build's parks dormant. Each entry left read no location the block changed, so it still fails on
+  the new tip. A transaction satisfied after the clock was spent is therefore offered to the next
+  build, one block late, and never stays dormant. The settlement is not charged to the clock; its
+  duration and the number of transactions it added to the pending list are recorded.
+- **Follow the canonical chain.** The canonical-state feed moves the tip along each committed
+  segment or reorg (`DormancyAdvance`), with the values every changed account and slot has on
+  the old and new tip. Dormant transactions whose blocking predicate those values can flip are
+  woken; the rest still fail on the new tip because nothing they read changed. A reorg to a
+  lower height also wakes transactions blocked on a block number they must differ from. An
+  advance that does not start at the tip is ignored. While a build owns the index the advance
+  still applies, and that build's seal then leaves its own parks ready.
+- **Discard.** Every dormant transaction becomes ready again when a build starts on a parent
+  other than the tip. Such a build first waits up to `DORMANCY_TIP_WAIT` for the feed to move the
+  tip there, since reth sends a block's canonical state change before it starts the build on it.
+  An abandoned build and a reorg onto the tip keep the index.
 - **Removal.** Removing, replacing, evicting or mining a dormant transaction, or anything else
   that changes its lane's root, drops it from the index.
 
-`txpool.validity.dormant_transactions` gauges the index after each seal or discard,
-`txpool.validity.dormancy_discards` counts discards of a non-empty index, and for each seal that
-found the index non-empty `txpool.validity.dormancy_settle_seconds` records how long it spent
-settling it and `txpool.validity.dormancy_settle_wakes` how many dormant transactions it woke.
+`txpool.validity.dormant_transactions` gauges the index, `txpool.validity.dormancy_pending_wakes`
+the pending list, `txpool.validity.dormancy_discards` counts discards of a non-empty index,
+`txpool.validity.dormancy_advances{outcome}` counts canonical moves, and
+`txpool.validity.dormancy_tip_waits{outcome}` counts builds that waited for the tip. For each seal
+that found the index non-empty, `txpool.validity.dormancy_settle_seconds` records how long it spent
+settling it and `txpool.validity.dormancy_settle_wakes` how many transactions it added to the
+pending list. The builder's
+`validity_predicate_evaluations_total{outcome="classified"}` counts candidates taken on their
+classification, and `validity_classification_checks_total{result}` the sample of those it evaluates
+anyway; any `failed` is a wrong classification.
 
 ## Usage
 

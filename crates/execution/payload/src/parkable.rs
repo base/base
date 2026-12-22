@@ -59,6 +59,10 @@ pub trait ParkablePayloadTransactions:
         false
     }
 
+    /// Records that the block has `gas` left; candidates whose gas limit exceeds it need not be
+    /// offered, since the block would reject them. The default ignores it.
+    fn limit_gas(&mut self, _gas: u64) {}
+
     /// Bounds the iterator's work on validity transactions by the build's validity `clock`: the
     /// iterator charges the validity transactions it pulls to the clock, and offers none once
     /// the clock is spent. The default ignores the clock and keeps offering them.
@@ -179,6 +183,10 @@ where
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
         self.inner.wake_by_state(state)
+    }
+
+    fn limit_gas(&mut self, gas: u64) {
+        self.inner.limit_gas(gas);
     }
 
     fn set_validity_clock(&mut self, clock: ValidityClock) {

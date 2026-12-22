@@ -46,7 +46,6 @@ use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_payload_util::PayloadTransactions;
 use reth_revm::db::State;
-use revm::database::BundleState;
 
 /// Consecutive blocks built per run.
 const BLOCKS: u64 = 5;
@@ -179,7 +178,7 @@ fn setup() -> Blocks {
                 .expect("in-memory execution cannot fail"),
             );
             included += builder.executor().receipts().len();
-            build.seal(B256::from(U256::from(block)), &BundleState::default());
+            build.seal(B256::from(U256::from(block)), Vec::new());
             finished.push((builder, info));
         }
         let totals = BlockTotals {

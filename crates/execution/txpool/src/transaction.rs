@@ -3,7 +3,7 @@ use std::{
     borrow::Cow,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -73,6 +73,47 @@ impl Clone for CoinbaseTipBacking {
     }
 }
 
+/// The validity pool's classification generation from which this transaction's validity
+/// conditions are known to hold on the dormancy tip, or zero when they are not known to.
+///
+/// The validity pool sets it when its classifier finds every condition satisfied on the tip and
+/// clears it as soon as the tip moves across a write to a location they read or a height that
+/// changes a block-number bound. A build on a tip of that generation or later can therefore
+/// rely on it for any condition the block has not written yet. Cloning resets it: a clone is
+/// not the instance the pool classified.
+///
+/// It also records the last build that was offered the transaction as woken, so a build offers a
+/// woken transaction once however many wakes find it.
+#[derive(Debug, Default)]
+pub struct ValidityClassification {
+    eligible_since: AtomicU64,
+    offered_to: AtomicU64,
+}
+
+impl ValidityClassification {
+    /// The generation the conditions hold from, or zero.
+    pub fn eligible_since(&self) -> u64 {
+        self.eligible_since.load(Ordering::Acquire)
+    }
+
+    /// Records the generation the conditions hold from; zero clears it.
+    pub fn set_eligible_since(&self, generation: u64) {
+        self.eligible_since.store(generation, Ordering::Release);
+    }
+
+    /// Records that build `build` offers the transaction as woken, and returns whether that is the
+    /// first time it does.
+    pub fn offer_to(&self, build: u64) -> bool {
+        self.offered_to.swap(build, Ordering::AcqRel) != build
+    }
+}
+
+impl Clone for ValidityClassification {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Pool transaction for Base.
 ///
 /// This type wraps the actual transaction and caches values that are frequently used by the pool.
@@ -116,6 +157,8 @@ pub struct BasePooledTransaction<
     sender_cost: OnceLock<U256>,
     /// Whether the sender's balance currently backs the declared coinbase tip.
     coinbase_tip_backing: CoinbaseTipBacking,
+    /// Whether the validity pool's classifier found the validity conditions satisfied.
+    validity_classification: ValidityClassification,
     /// The build-time predicates captured during Base transaction validation. Unset for other
     /// transaction types; see [`crate::WatchManifest`].
     watch_manifest: OnceLock<crate::WatchManifest>,
@@ -166,6 +209,7 @@ impl<Cons: SignedTransaction, Pooled> BasePooledTransaction<Cons, Pooled> {
             limit_class: OnceLock::new(),
             sender_cost: OnceLock::new(),
             coinbase_tip_backing: CoinbaseTipBacking::default(),
+            validity_classification: ValidityClassification::default(),
             watch_manifest: OnceLock::new(),
             metering: None,
         }
@@ -607,6 +651,12 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// Defaults to a no-op.
     fn set_coinbase_tip_backed(&self, _backed: bool) {}
 
+    /// The validity pool's classification of this transaction's validity conditions; see
+    /// [`ValidityClassification`]. `None` for transactions that do not carry one.
+    fn validity_classification(&self) -> Option<&ValidityClassification> {
+        None
+    }
+
     /// Returns the Base transaction `nonce_key` when this transaction belongs to a
     /// finite non-zero nonce channel handled by the 2D nonce pool.
     fn base_tx_nonce_channel_key(&self) -> Option<U256> {
@@ -760,6 +810,10 @@ where
 
     fn set_coinbase_tip_backed(&self, backed: bool) {
         self.coinbase_tip_backing.set(backed);
+    }
+
+    fn validity_classification(&self) -> Option<&ValidityClassification> {
+        Some(&self.validity_classification)
     }
 
     fn metering(&self) -> Option<&MeterBundleResponse> {

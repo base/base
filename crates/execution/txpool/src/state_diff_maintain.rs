@@ -5,6 +5,7 @@
 //! deltas into the Base transaction invalidation index.
 
 use alloy_consensus::{BlockHeader, constants::KECCAK_EMPTY, transaction::TxHashRef};
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, TxHash, U256};
 use futures::StreamExt;
 use reth_primitives_traits::BlockBody;
@@ -13,7 +14,7 @@ use revm::database::BundleState;
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, warn};
 
-use crate::AccountStateDiff;
+use crate::{AccountStateDiff, DormancyAdvance};
 
 /// Commits deeper than this are fed exact mined validity hashes so a deep
 /// canonical update cannot become a blind spot for the readmission guard.
@@ -58,6 +59,9 @@ pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
     /// the flush to `cause`.
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize;
 
+    /// Moves the validity pool's dormancy index along the canonical chain.
+    fn advance_dormancy(&self, advance: &DormancyAdvance);
+
     /// Whether a deep commit has any validity hash or guard entry to reconcile.
     fn deep_feed_active(&self) -> bool {
         false
@@ -99,6 +103,15 @@ pub async fn maintain_state_diff_invalidation<P, N>(
             None => break,
         };
 
+        // Moving the tip waits for a seal and takes the validity pool's write lock, so it runs off
+        // the runtime's workers; notifications still apply one at a time, in order.
+        let (advancing, advance) = (pool.clone(), dormancy_advance(&notification));
+        if let Err(error) =
+            tokio::task::spawn_blocking(move || advancing.advance_dormancy(&advance)).await
+        {
+            warn!(error = %error, "dormancy advance task failed");
+        }
+
         if matches!(&notification, CanonStateNotification::Reorg { .. }) {
             // The committed segment omits state changes caused solely by rolling
             // back the reverted segment. Correct targeted handling would need
@@ -133,6 +146,36 @@ pub async fn maintain_state_diff_invalidation<P, N>(
                 accounts = diffs.len(),
                 "invalidated Base transactions from canonical state diff"
             );
+        }
+    }
+}
+
+/// The dormancy tip move `notification` makes: along a committed segment, or from a reverted
+/// segment's tip to the new canonical tip.
+fn dormancy_advance<N: reth_node_api::NodePrimitives>(
+    notification: &CanonStateNotification<N>,
+) -> DormancyAdvance {
+    match notification {
+        CanonStateNotification::Commit { new } => DormancyAdvance::committed(
+            new.first().parent_hash(),
+            new.tip().num_hash(),
+            &new.execution_outcome().bundle,
+        ),
+        CanonStateNotification::Reorg { old, new } => {
+            let to = if new.is_empty() {
+                let fork = old.fork_block();
+                BlockNumHash::new(fork.number, fork.hash)
+            } else {
+                new.tip().num_hash()
+            };
+            let empty = BundleState::default();
+            let new_bundle = if new.is_empty() { &empty } else { &new.execution_outcome().bundle };
+            DormancyAdvance::reorged(
+                old.tip().hash(),
+                to,
+                &old.execution_outcome().bundle,
+                new_bundle,
+            )
         }
     }
 }

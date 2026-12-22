@@ -25,7 +25,7 @@ use fixture::{
 };
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_revm::db::State;
-use revm::database::{BundleState, InMemoryDB};
+use revm::database::InMemoryDB;
 
 /// Consecutive blocks built per iteration.
 const BLOCKS: u64 = 10;
@@ -46,7 +46,7 @@ fn run_block(ctx: &Ctx, pool: &Pool, db: &InMemoryDB, block: u64) -> usize {
         ctx.execute_best_transactions(&mut info, &mut builder, transactions, Some(&mut build))
             .expect("in-memory execution cannot fail"),
     );
-    build.seal(B256::from(U256::from(block)), &BundleState::default());
+    build.seal(B256::from(U256::from(block)), Vec::new());
     builder.executor().receipts().len()
 }
 

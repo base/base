@@ -7,13 +7,11 @@ use alloy_primitives::{
     Address, TxHash, U256,
     map::{AddressMap, B256Map, B256Set, HashMap, U256Map, U256Set},
 };
-use revm::{
-    Database,
-    database::{BundleState, TransitionState},
-    state::EvmState,
-};
+use revm::{Database, database::TransitionState, state::EvmState};
 
-use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+use crate::{
+    AccountWrite, PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
+};
 
 /// The number of parked predicates at which a flat bucket becomes ordered by default.
 ///
@@ -292,33 +290,25 @@ impl<T> ParkedPredicateIndex<T> {
         effects
     }
 
-    /// Returns parked transactions and index-bucket wakeups triggered by the net changes a block's
-    /// [`BundleState`] holds relative to the block's parent state.
+    /// Returns parked transactions and index-bucket wakeups triggered by moving between two states
+    /// that differ by `writes`.
     ///
-    /// A transaction that still failed its predicate on the parent state and is not returned here
-    /// still fails it on the block: no key its blocking predicate reads has a different value.
-    pub fn affected_by_bundle(&self, bundle: &BundleState) -> StateChangeEffects {
+    /// The dormancy index uses it to follow the canonical chain: each write carries the values on
+    /// both states, so only predicates that can flip between them wake.
+    pub fn affected_by_writes(&self, writes: &[AccountWrite]) -> StateChangeEffects {
         let mut effects = StateChangeEffects::default();
-        for (address, account) in &bundle.state {
-            let old = account.original_info.as_ref();
-            let new = account.info.as_ref();
+        for write in writes {
             self.wake_account(
                 &mut effects,
-                *address,
+                write.address,
                 AccountChange {
-                    old_nonce: old.map_or(0, |info| info.nonce),
-                    new_nonce: new.map_or(0, |info| info.nonce),
-                    old_balance: old.map_or(U256::ZERO, |info| info.balance),
-                    new_balance: new.map_or(U256::ZERO, |info| info.balance),
-                    // Storage can exist only on an account that had code or a nonce before.
-                    storage_destroyed: account.status.was_destroyed()
-                        && old.is_some_and(|info| !info.has_no_code_and_nonce()),
+                    old_nonce: write.old_nonce,
+                    new_nonce: write.new_nonce,
+                    old_balance: write.old_balance,
+                    new_balance: write.new_balance,
+                    storage_destroyed: write.storage_destroyed,
                 },
-                account
-                    .storage
-                    .iter()
-                    .filter(|(_, slot)| slot.is_changed())
-                    .map(|(key, slot)| (*key, slot.previous_or_original_value, slot.present_value)),
+                write.slots.iter().copied(),
             );
         }
         effects
@@ -748,8 +738,10 @@ pub mod test_utils {
 
 #[cfg(test)]
 mod tests {
+    use alloy_eips::BlockNumHash;
     use alloy_primitives::{Address, B256, U256, map::B256Set};
     use revm::{
+        Database,
         database::{
             AccountStatus, BundleAccount, BundleState, InMemoryDB, TransitionAccount,
             TransitionState, states::StorageSlot,
@@ -763,7 +755,9 @@ mod tests {
         ValidityPredicateEvaluation, ValidityPredicateKey,
         test_utils::{ReadError, RecordingDatabase},
     };
-    use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
+    use crate::{
+        DormancyAdvance, PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate,
+    };
 
     fn balance(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {
         ValidityPredicate::Balance { address, op, value: U256::from(value) }
@@ -1551,6 +1545,136 @@ mod tests {
         assert_eq!(effects.affected_transactions, vec![B256::with_last_byte(0)]);
     }
 
+    /// A small deterministic generator so failures reproduce from the printed seed.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+    }
+
+    /// Random account state over a small domain: balance, nonce and four slots per address.
+    fn random_state(rng: &mut Lcg, addresses: &[Address]) -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        for address in addresses {
+            db.insert_account_info(
+                *address,
+                AccountInfo {
+                    balance: U256::from(rng.below(8)),
+                    nonce: rng.below(8),
+                    ..Default::default()
+                },
+            );
+            for slot in 0..4u64 {
+                db.insert_account_storage(*address, U256::from(slot), U256::from(rng.below(8)))
+                    .unwrap();
+            }
+        }
+        db
+    }
+
+    fn random_predicate(rng: &mut Lcg, addresses: &[Address]) -> ValidityPredicate {
+        let address = addresses[rng.below(addresses.len() as u64) as usize];
+        let op = [
+            ValidityOperator::LessThan,
+            ValidityOperator::LessThanOrEqual,
+            ValidityOperator::Equal,
+            ValidityOperator::NotEqual,
+            ValidityOperator::GreaterThan,
+            ValidityOperator::GreaterThanOrEqual,
+        ][rng.below(6) as usize];
+        let value = U256::from(rng.below(9));
+        match rng.below(3) {
+            0 => ValidityPredicate::Balance { address, op, value },
+            1 => ValidityPredicate::Nonce { address, op, value },
+            _ => ValidityPredicate::Storage {
+                address,
+                slot: U256::from(rng.below(4)),
+                mask: [U256::MAX, U256::from(3), U256::from(6)][rng.below(3) as usize],
+                op,
+                value,
+            },
+        }
+    }
+
+    /// Differential check of the canonical-advance wake against direct evaluation: after moving
+    /// between two random states, every parked predicate that holds on the new state must be
+    /// woken. Missing one would leave an eligible transaction dormant.
+    #[test]
+    fn advancing_between_random_states_wakes_every_newly_satisfied_predicate() {
+        let addresses: Vec<_> = (1..=3).map(Address::with_last_byte).collect();
+        let context = PredicateContext { block_number: 1 };
+        for seed in 0..300u64 {
+            let mut rng = Lcg(seed);
+            let threshold = [1, 2, 1_000][rng.below(3) as usize];
+            let mut old = random_state(&mut rng, &addresses);
+            let mut new = old.clone();
+            // Change a random subset of fields; some accounts change nothing.
+            let mut writes = Vec::new();
+            for address in &addresses {
+                let before = old.basic(*address).unwrap().unwrap_or_default();
+                let mut after = before.clone();
+                if rng.below(2) == 0 {
+                    after.balance = U256::from(rng.below(8));
+                }
+                if rng.below(2) == 0 {
+                    after.nonce = rng.below(8);
+                }
+                new.insert_account_info(*address, after.clone());
+                let mut slots = Vec::new();
+                for slot in (0..4u64).map(U256::from) {
+                    let previous = old.storage(*address, slot).unwrap();
+                    if rng.below(2) == 0 {
+                        let present = U256::from(rng.below(8));
+                        new.insert_account_storage(*address, slot, present).unwrap();
+                        slots.push((slot, previous, present));
+                    }
+                }
+                writes.push(crate::AccountWrite {
+                    address: *address,
+                    old_nonce: before.nonce,
+                    new_nonce: after.nonce,
+                    old_balance: before.balance,
+                    new_balance: after.balance,
+                    storage_destroyed: false,
+                    slots,
+                });
+            }
+
+            let mut index = ParkedPredicateIndex::new(threshold);
+            let mut parked = Vec::new();
+            for id in 0..64u64 {
+                let predicate = random_predicate(&mut rng, &addresses);
+                // Only predicates failing on the old state are ever parked.
+                if !predicate.matches(&mut old, &context).unwrap() {
+                    let hash = B256::from(U256::from(id));
+                    index.park(hash, (), predicate.clone());
+                    parked.push((hash, predicate));
+                }
+            }
+            let woken: B256Set =
+                index.affected_by_writes(&writes).affected_transactions.into_iter().collect();
+            for (hash, predicate) in &parked {
+                if predicate.matches(&mut new, &context).unwrap() {
+                    assert!(woken.contains(hash), "seed {seed}: missed {predicate:?}");
+                }
+            }
+        }
+    }
+
+    /// The effects of a block's net writes, `bundle`, as a seal computes them.
+    fn block_effects(index: &ParkedPredicateIndex<()>, bundle: &BundleState) -> StateChangeEffects {
+        index.affected_by_writes(
+            &DormancyAdvance::committed(B256::ZERO, BlockNumHash::default(), bundle).writes,
+        )
+    }
+
     fn nonce(address: Address, op: ValidityOperator, value: u64) -> ValidityPredicate {
         ValidityPredicate::Nonce { address, op, value: U256::from(value) }
     }
@@ -1596,13 +1720,10 @@ mod tests {
         let before = AccountInfo { nonce: 2, ..Default::default() };
         let after = AccountInfo { nonce: 3, balance: U256::from(5), ..Default::default() };
 
-        let effects = index.affected_by_bundle(&block_wrote(
-            written,
-            Some(before),
-            Some(after),
-            (0, 1),
-            AccountStatus::Changed,
-        ));
+        let effects = block_effects(
+            &index,
+            &block_wrote(written, Some(before), Some(after), (0, 1), AccountStatus::Changed),
+        );
 
         let woken: B256Set = effects.affected_transactions.into_iter().collect();
         assert_eq!(woken, [0, 1, 2].into_iter().map(B256::with_last_byte).collect::<B256Set>());
@@ -1633,13 +1754,16 @@ mod tests {
                     ..Default::default()
                 },
             )),
-            Scan::Block => index.affected_by_bundle(&block_wrote(
-                address,
-                Some(AccountInfo::default()),
-                Some(AccountInfo::default()),
-                (0, 1),
-                AccountStatus::Changed,
-            )),
+            Scan::Block => block_effects(
+                index,
+                &block_wrote(
+                    address,
+                    Some(AccountInfo::default()),
+                    Some(AccountInfo::default()),
+                    (0, 1),
+                    AccountStatus::Changed,
+                ),
+            ),
         };
         effects.affected_transactions
     }
@@ -1696,13 +1820,16 @@ mod tests {
         index.park(B256::with_last_byte(2), (), nonce(address, ValidityOperator::Equal, 3));
         let unchanged = AccountInfo { nonce: 2, balance: U256::from(4), ..Default::default() };
 
-        let effects = index.affected_by_bundle(&block_wrote(
-            address,
-            Some(unchanged.clone()),
-            Some(unchanged),
-            (0, 0),
-            AccountStatus::Changed,
-        ));
+        let effects = block_effects(
+            &index,
+            &block_wrote(
+                address,
+                Some(unchanged.clone()),
+                Some(unchanged),
+                (0, 0),
+                AccountStatus::Changed,
+            ),
+        );
 
         assert!(effects.affected_transactions.is_empty());
     }
@@ -1731,13 +1858,10 @@ mod tests {
             index.park(B256::with_last_byte(byte), (), predicate);
         }
 
-        let effects = index.affected_by_bundle(&block_wrote(
-            destroyed,
-            Some(nonce_only()),
-            None,
-            (0, 0),
-            status,
-        ));
+        let effects = block_effects(
+            &index,
+            &block_wrote(destroyed, Some(nonce_only()), None, (0, 0), status),
+        );
 
         let woken: B256Set = effects.affected_transactions.into_iter().collect();
         assert_eq!(woken, [0, 1].into_iter().map(B256::with_last_byte).collect::<B256Set>());

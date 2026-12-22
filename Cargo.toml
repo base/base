@@ -178,6 +178,7 @@ base-observability-events = { path = "crates/common/observability-events", defau
 # Builder
 base-builder-cli = { path = "crates/builder/cli" }
 base-builder-core = { path = "crates/builder/core" }
+base-validity-bench = { path = "crates/builder/validity-bench" }
 base-builder-metering = { path = "crates/builder/metering" }
 
 # Consensus
@@ -571,6 +572,7 @@ thiserror = { version = "2.0", default-features = false }
 lru = "0.18"
 moka = "0.12.16"
 rayon = "1.11"
+imbl = "7.0.1"
 dashmap = "6.2"
 parking_lot = "0.12.3"
 crossbeam-channel = "0.5.13"

@@ -62,6 +62,11 @@ base_metrics::define_metrics! {
     #[describe("Validity predicate evaluation attempts")]
     #[label(outcome)]
     validity_predicate_evaluations_total: counter,
+    #[describe(
+        "Sampled candidates the pool classified as satisfying their validity predicates that the builder evaluated anyway, by result; any `failed` is a wrong classification"
+    )]
+    #[label(name = "result", default = ["held", "failed", "read_error"])]
+    validity_classification_checks_total: counter,
 }
 
 base_metrics::define_metrics! {
@@ -163,6 +168,9 @@ type CounterHandle = base_metrics::NoopMetric;
 pub enum ValidityEvaluationOutcome {
     /// Primary scan: every predicate held.
     Matched,
+    /// Primary scan: the pool classified every predicate as holding on the build's parent and
+    /// the block wrote nothing they read, so they were not evaluated again.
+    Classified,
     /// Primary scan: a predicate did not hold.
     NotSatisfied,
     /// Primary scan: reading predicate state failed.
@@ -185,8 +193,9 @@ pub enum ValidityEvaluationOutcome {
 
 impl ValidityEvaluationOutcome {
     /// Every variant in declaration order; its length sizes [`ValidityEvaluationCounters`].
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Matched,
+        Self::Classified,
         Self::NotSatisfied,
         Self::ReadError,
         Self::BudgetExhausted,
@@ -202,6 +211,7 @@ impl ValidityEvaluationOutcome {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Matched => "matched",
+            Self::Classified => "classified",
             Self::NotSatisfied => "not_satisfied",
             Self::ReadError => "read_error",
             Self::BudgetExhausted => "budget_exhausted",

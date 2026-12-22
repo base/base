@@ -239,6 +239,23 @@ bench-execution-trie-witness-reads:
 bench-execution-trie-deep-history-reads:
     cargo bench -p base-execution-trie --bench deep_history_reads
 
+# Runs the end-to-end validity transaction pool benchmark on a local node (crates/builder/validity-bench/README.md)
+validity-bench *args:
+    cargo run -p base-validity-bench-bin --release -- "$@"
+
+# Runs the validity pool benchmark once per pool size; extra args apply to every run
+validity-bench-sweep sizes="0 10000 40000 100000 250000 500000 750000 1000000 1250000 2000000" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p base-validity-bench-bin --release
+    root="target/validity-bench/sweep-$(date +%s)"
+    shift
+    for size in {{ sizes }}; do
+        ./target/release/validity-bench --validity-txs "$size" --output-dir "$root/n$size" "$@" \
+            || echo "n$size failed; see $root/n$size/summary.md"
+    done
+    echo "results in $root"
+
 # Run basectl TUI dashboard
 basectl *args:
     cargo run -p basectl --release -- monitor {{args}}

@@ -113,9 +113,17 @@ base_metrics::define_metrics! {
     dormant_transactions: gauge,
     #[describe("Times the validity pool discarded a non-empty dormancy index, making every dormant transaction ready")]
     dormancy_discards: counter,
+    #[describe("Canonical blocks the dormancy index followed, labeled by whether the tip moved along the chain or the block was off the tip")]
+    #[label(name = "outcome", default = ["advanced", "off_tip"])]
+    dormancy_advances: counter,
+    #[describe("Builds that started off the dormancy tip and waited for the canonical feed to move it there, labeled by whether it did in time")]
+    #[label(name = "outcome", default = ["caught_up", "timed_out"])]
+    dormancy_tip_waits: counter,
+    #[describe("Dormant validity transactions woken and waiting for the classifier to make them ready; the owning build offers them meanwhile")]
+    dormancy_pending_wakes: gauge,
     #[describe("Wall time a seal spent waking the dormant transactions its block may have satisfied, in seconds; not recorded for a seal that found the dormancy index empty")]
     dormancy_settle_seconds: histogram,
-    #[describe("Dormant transactions a seal woke because its block may have satisfied them; not recorded for a seal that found the dormancy index empty")]
+    #[describe("Dormant transactions a seal added to the pending wakes because its block may have satisfied them; not recorded for a seal that found the dormancy index empty")]
     dormancy_settle_wakes: histogram,
 }
 

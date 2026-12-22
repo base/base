@@ -4752,12 +4752,14 @@ dependencies = [
  "futures",
  "hostname",
  "iai-callgrind",
+ "imbl",
  "jsonrpsee",
  "metrics",
  "metrics-util",
  "mockall",
  "moka",
  "parking_lot",
+ "rayon",
  "reth-chain-state",
  "reth-chainspec",
  "reth-db-api",
@@ -4768,6 +4770,7 @@ dependencies = [
  "reth-node-api",
  "reth-primitives-traits",
  "reth-provider",
+ "reth-revm",
  "reth-storage-api",
  "reth-tasks",
  "reth-transaction-pool",
@@ -6622,6 +6625,64 @@ dependencies = [
  "clap",
  "serde",
  "tracing",
+]
+
+[[package]]
+name = "base-validity-bench"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.5.0",
+ "alloy-eips 2.5.0",
+ "alloy-genesis",
+ "alloy-primitives",
+ "alloy-rpc-client",
+ "alloy-rpc-types-engine",
+ "alloy-signer 2.5.0",
+ "alloy-signer-local 2.5.0",
+ "base-builder-cli",
+ "base-builder-core",
+ "base-common-consensus",
+ "base-common-rpc-types-engine",
+ "base-execution-chainspec",
+ "base-execution-txpool",
+ "base-node-core",
+ "base-node-runner",
+ "base-test-utils",
+ "base-txpool-rpc",
+ "clap",
+ "eyre",
+ "futures",
+ "humantime",
+ "libc",
+ "metrics-exporter-prometheus",
+ "parking_lot",
+ "rayon",
+ "reth-db",
+ "reth-node-builder",
+ "reth-node-core",
+ "reth-node-metrics",
+ "reth-storage-api",
+ "reth-tasks",
+ "reth-transaction-pool",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "base-validity-bench-bin"
+version = "0.0.0"
+dependencies = [
+ "base-reth-cli",
+ "base-validity-bench",
+ "clap",
+ "eyre",
+ "reth-cli-util",
+ "tokio",
 ]
 
 [[package]]
