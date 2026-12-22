@@ -303,3 +303,20 @@ pub fn bless_or_assert_gas(
     }
     assert_eq!(actual, expected, "storage-access footprint (sload, sstore, keccak256) drift");
 }
+
+/// Asserts the gas charged per case at `upgrade` matches its pins, or prints it under
+/// `BLESS_GOLDEN=1`.
+#[track_caller]
+pub fn bless_or_assert_gas_charged(
+    upgrade: BaseUpgrade,
+    actual: &[(&str, u64)],
+    expected: &[(&str, u64)],
+) {
+    if std::env::var("BLESS_GOLDEN").ok().as_deref() == Some("1") {
+        for (label, gas) in actual {
+            println!("GAS_CHARGED {upgrade:?} {label} = {gas}");
+        }
+        return;
+    }
+    assert_eq!(actual, expected, "charged gas drift at {upgrade:?}");
+}

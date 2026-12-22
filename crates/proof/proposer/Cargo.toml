@@ -75,6 +75,7 @@ derive_more = { workspace = true, features = ["debug"] }
 
 [dev-dependencies]
 mockall.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 alloy-consensus.workspace = true
 alloy-rpc-types-eth.workspace = true

@@ -183,8 +183,10 @@ impl Server {
             .map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
 
         let mut sampler = IntermediateRootSampler::new(boot_info.intermediate_block_interval);
-        for (_, output_root) in &block_results {
-            sampler.push(*output_root);
+        for (l2_info, output_root) in &block_results {
+            sampler
+                .push(l2_info.block_info.number, *output_root)
+                .map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
         }
         let intermediate_roots =
             sampler.finish().map_err(|e| NitroError::ProofPipeline(e.to_string()))?;

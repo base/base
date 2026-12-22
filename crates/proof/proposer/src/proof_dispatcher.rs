@@ -249,16 +249,32 @@ impl ProofDispatcher {
                             {
                                 return Err(ProposerError::Prover(e.to_string()));
                             }
-                            self.proof_requester
+                            match self
+                                .proof_requester
                                 .delete_proof_request(DeleteProofRequest {
                                     session_id: session_id.clone(),
+                                    expected_status: Some(ProofStatus::Failed),
+                                    expected_generation: response.generation,
                                 })
                                 .await
-                                .map_err(|error| ProposerError::Prover(error.to_string()))?;
-                            info!(
-                                session_id = %session_id,
-                                "Deleted exhausted proof request for redispatch"
-                            );
+                            {
+                                Ok(()) => {
+                                    info!(
+                                        session_id = %session_id,
+                                        "Deleted exhausted proof request for redispatch"
+                                    );
+                                }
+                                // Another caller concurrently changed or recovered this request.
+                                Err(error) if error.is_failed_precondition() => {
+                                    info!(
+                                        session_id = %session_id,
+                                        error = %error,
+                                        "Skipped deleting exhausted proof request because its state or generation changed"
+                                    );
+                                    return Ok(session_id);
+                                }
+                                Err(error) => return Err(ProposerError::Prover(error.to_string())),
+                            }
                         }
                         // Another recovery path may already have requeued or completed it.
                         Ok(_) => return Ok(session_id),
@@ -457,8 +473,9 @@ mod tests {
     use base_proof_contracts::ContractError;
     use base_prover_service_client::ProverServiceClientError;
     use base_prover_service_protocol::{
-        DeleteProofsByTeeSignerRequest, GetProofResponse, ListProofsRequest, ListProofsResponse,
-        PROOF_REQUEST_NOT_FOUND_MESSAGE, ProveBlockRangeRequest, ProveBlockRangeResponse,
+        DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest, GetProofResponse,
+        ListProofsRequest, ListProofsResponse, PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofRequestKind,
+        ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
     use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
     #[cfg(feature = "metrics")]
@@ -473,6 +490,8 @@ mod tests {
         MockL1, MockL2, MockProofRequester, MockRollupClient, test_fixed_interval_resolver,
         test_l1_block_ref, test_l1_header, test_l2_block_ref, test_proof_request, test_sync_status,
     };
+
+    const PROPOSER: Address = Address::repeat_byte(0x17);
 
     mockall::mock! {
         Requester {}
@@ -494,6 +513,10 @@ mod tests {
             async fn delete_proofs_by_tee_signer(
                 &self,
                 request: DeleteProofsByTeeSignerRequest,
+            ) -> Result<u64, ProverServiceClientError>;
+            async fn delete_stale_tee_proofs(
+                &self,
+                request: DeleteStaleTeeProofsRequest,
             ) -> Result<u64, ProverServiceClientError>;
             async fn list_proofs(
                 &self,
@@ -540,7 +563,11 @@ mod tests {
                 max_safe_block: None,
             }),
             test_fixed_interval_resolver(100, 100),
-            &DriverConfig { max_in_flight_proofs, ..Default::default() },
+            &DriverConfig {
+                max_in_flight_proofs,
+                proposer_address: PROPOSER,
+                ..Default::default()
+            },
         )
     }
 
@@ -679,7 +706,7 @@ mod tests {
             let session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
                 agreed_l2_output_root: expected_parent,
                 claimed_l2_output_root: root,
-                proposer: Address::ZERO,
+                proposer: PROPOSER,
                 intermediate_block_interval: NonZeroU64::new(100).unwrap(),
             });
             for attempt in 0..2 {
@@ -687,12 +714,11 @@ mod tests {
                 requester
                     .expect_prove_block_range()
                     .withf(move |request| {
-                        let base_prover_service_protocol::ProofRequestKind::Tee(tee) =
-                            &request.proof.request
-                        else {
+                        let ProofRequestKind::Tee(tee) = &request.proof.request else {
                             return false;
                         };
                         request.proof.session_id == expected_session_id
+                            && tee.proof.proposer == PROPOSER
                             && tee.proof.claimed_l2_block_number == target
                             && tee.proof.agreed_l2_output_root == expected_parent
                             && tee.proof.l1_head_number == 1000
@@ -709,24 +735,30 @@ mod tests {
                     });
                 if attempt == 0 {
                     let expected_session_id = session_id.clone();
+                    let expected_generation = 42 + target;
                     requester
                         .expect_get_proof()
                         .withf(move |request| request.session_id == expected_session_id)
                         .times(1)
                         .in_sequence(&mut sequence)
-                        .returning(|_| {
+                        .returning(move |_| {
                             Ok(GetProofResponse {
                                 status: ProofStatus::Failed,
                                 error_message: Some(
                                     "Worker claim expired after exhausting 5 attempts".into(),
                                 ),
                                 result: None,
+                                generation: Some(expected_generation),
                             })
                         });
-                    let expected_session_id = session_id.clone();
+                    let expected_delete = DeleteProofRequest {
+                        session_id: session_id.clone(),
+                        expected_status: Some(ProofStatus::Failed),
+                        expected_generation: Some(expected_generation),
+                    };
                     requester
                         .expect_delete_proof_request()
-                        .withf(move |request| request.session_id == expected_session_id)
+                        .withf(move |request| *request == expected_delete)
                         .times(1)
                         .in_sequence(&mut sequence)
                         .returning(|_| Ok(()));
@@ -752,7 +784,7 @@ mod tests {
             let mut requester = MockRequester::new();
             requester.expect_prove_block_range().times(1).returning(|_| Err(exhausted_error()));
             requester.expect_get_proof().times(1).returning(move |_| {
-                Ok(GetProofResponse { status, error_message: None, result: None })
+                Ok(GetProofResponse { status, error_message: None, result: None, generation: None })
             });
             requester.expect_delete_proof_request().never();
 
@@ -789,6 +821,7 @@ mod tests {
                         status: ProofStatus::Failed,
                         error_message: Some(PROOF_REQUEST_CANCELLED_MESSAGE.into()),
                         result: None,
+                        generation: None,
                     })
                 });
             } else {
@@ -824,6 +857,7 @@ mod tests {
                         status: ProofStatus::Failed,
                         error_message: None,
                         result: None,
+                        generation: None,
                     })
                 }
             });
@@ -884,7 +918,12 @@ mod tests {
         let mut requester = MockRequester::new();
         requester.expect_prove_block_range().times(2).returning(|_| Err(exhausted_error()));
         requester.expect_get_proof().times(1).returning(|_| {
-            Ok(GetProofResponse { status: ProofStatus::Failed, error_message: None, result: None })
+            Ok(GetProofResponse {
+                status: ProofStatus::Failed,
+                error_message: None,
+                result: None,
+                generation: None,
+            })
         });
         requester.expect_delete_proof_request().times(1).returning(|_| Ok(()));
 
@@ -1259,5 +1298,81 @@ mod tests {
         assert_eq!(current.l2_block_number(), 300);
         assert_eq!(current.in_flight(), 2);
         assert_eq!(dispatched_through.load(Ordering::Acquire), 300);
+    }
+
+    #[tokio::test]
+    async fn tick_treats_stale_delete_failed_precondition_as_concurrent_recovery_and_continues() {
+        let mut requester = MockRequester::new();
+        let mut sequence = Sequence::new();
+        let first_root = B256::repeat_byte(200);
+        let first_session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+            agreed_l2_output_root: cursor().output_root(),
+            claimed_l2_output_root: first_root,
+            proposer: PROPOSER,
+            intermediate_block_interval: NonZeroU64::new(100).unwrap(),
+        });
+        let second_root = B256::repeat_byte(44); // 300 as u8 == 44
+        let second_session_id = ProposerProofAdapter::tee_session_id(&TeeSessionKey {
+            agreed_l2_output_root: first_root,
+            claimed_l2_output_root: second_root,
+            proposer: PROPOSER,
+            intermediate_block_interval: NonZeroU64::new(100).unwrap(),
+        });
+
+        let first_session_for_prove = first_session_id.clone();
+        requester
+            .expect_prove_block_range()
+            .withf(move |request| request.proof.session_id == first_session_for_prove)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| Err(exhausted_error()));
+        let first_session_for_get = first_session_id.clone();
+        requester
+            .expect_get_proof()
+            .withf(move |request| request.session_id == first_session_for_get)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| {
+                Ok(GetProofResponse {
+                    status: ProofStatus::Failed,
+                    error_message: Some("worker lease expired".into()),
+                    result: None,
+                    generation: Some(42),
+                })
+            });
+        let expected_delete = DeleteProofRequest {
+            session_id: first_session_id,
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(42),
+        };
+        requester
+            .expect_delete_proof_request()
+            .withf(move |request| *request == expected_delete)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_| {
+                Err(rpc_error(
+                    ProverServiceClientError::ERROR_FAILED_PRECONDITION,
+                    "proof request no longer matches expected state",
+                ))
+            });
+        requester
+            .expect_prove_block_range()
+            .withf(move |request| request.proof.session_id == second_session_id)
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|request| {
+                Ok(ProveBlockRangeResponse { session_id: request.proof.session_id })
+            });
+
+        let mut current = cursor();
+        let confirmed = confirmed_at(100, current.output_root());
+        let dispatched_through = AtomicU64::new(0);
+        dispatcher(Arc::new(requester))
+            .tick(&mut current, &confirmed, &test_sync_status(300, B256::ZERO), &dispatched_through)
+            .await;
+
+        assert_eq!(current.l2_block_number(), 300);
+        assert_eq!(current.output_root(), second_root);
     }
 }

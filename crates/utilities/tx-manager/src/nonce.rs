@@ -219,6 +219,19 @@ where
         self
     }
 
+    /// Configures the nonce manager to use the `latest` block tag when fetching the
+    /// initial nonce from chain, undoing [`with_pending_tag`](Self::with_pending_tag).
+    pub const fn without_pending_tag(mut self) -> Self {
+        self.use_pending_tag = false;
+        self
+    }
+
+    /// Returns whether the nonce manager fetches the initial nonce with the `pending`
+    /// block tag.
+    pub const fn uses_pending_tag(&self) -> bool {
+        self.use_pending_tag
+    }
+
     /// Maximum number of retry attempts when `reset()` races with
     /// `next_nonce()`, clearing the cache between the RPC fetch and
     /// lock re-acquisition.

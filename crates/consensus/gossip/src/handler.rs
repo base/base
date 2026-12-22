@@ -26,6 +26,10 @@ pub trait Handler: Send {
 
     /// Specifies which topics the handler is interested in
     fn topics(&self) -> Vec<TopicHash>;
+
+    /// Specifies every topic the handler may ever subscribe to, including retired ones.
+    /// Peers may only advertise these topics.
+    fn allowed_topics(&self) -> Vec<TopicHash>;
 }
 
 /// Responsible for managing blocks received via p2p gossip
@@ -108,6 +112,16 @@ impl Handler for BlockHandler {
         let timestamp =
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         self.topics_at(timestamp)
+    }
+
+    /// All four block topic versions, independent of the clock and fork schedule.
+    fn allowed_topics(&self) -> Vec<TopicHash> {
+        vec![
+            self.blocks_v1_topic.hash(),
+            self.blocks_v2_topic.hash(),
+            self.blocks_v3_topic.hash(),
+            self.blocks_v4_topic.hash(),
+        ]
     }
 }
 

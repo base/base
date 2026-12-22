@@ -12,6 +12,8 @@ pub use transfer::{CommittedTransferInspector, EthTransfer, TRANSFER_LOG_MARKER}
 
 mod block;
 mod call;
+mod fee_history;
+pub use fee_history::RethFeeHistory;
 mod pending_block;
 mod precompile_overrides;
 pub use precompile_overrides::CodeOverriddenPrecompiles;
@@ -24,6 +26,7 @@ use std::{
 };
 
 use alloy_primitives::U256;
+use alloy_rpc_types_eth::{BlockNumberOrTag, FeeHistory};
 use base_common_rpc_types::BaseRpcTypes;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseNextBlockEnvAttributes;
@@ -265,6 +268,21 @@ where
     BaseEthApiError: FromEvmError<N::Evm>,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
 {
+    /// Base has no blob transactions. Jovian repurposes `header.blob_gas_used` as the DA
+    /// footprint, which must not leak into blob utilization on reth's cache-miss path.
+    /// Delegates to reth `2b20e42`'s default `EthFees::fee_history` through an adapter.
+    async fn fee_history(
+        &self,
+        block_count: u64,
+        newest_block: BlockNumberOrTag,
+        reward_percentiles: Option<Vec<f64>>,
+    ) -> Result<FeeHistory, Self::Error> {
+        let mut history = RethFeeHistory(self.clone())
+            .fee_history(block_count, newest_block, reward_percentiles)
+            .await?;
+        history.blob_gas_used_ratio.fill(0.0);
+        Ok(history)
+    }
 }
 
 impl<N, Rpc> Trace for BaseEthApi<N, Rpc>

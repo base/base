@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
-use alloy_consensus::Header;
+use alloy_consensus::{BlockBody, Header};
 use alloy_primitives::B256;
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::ClientBuilder;
@@ -33,7 +33,8 @@ pub struct AlloyL2ChainProvider {
     trust_rpc: bool,
     /// The rollup configuration.
     rollup_config: Arc<RollupConfig>,
-    /// Cache only by hash: a reorg can replace the canonical block at a given height.
+    /// Cache only by hash: a reorg can replace the canonical block at a given height. Entries
+    /// store only header + tx[0] (used for `L2BlockInfo` and `SystemConfig` extraction).
     block_by_hash_cache: LruCache<B256, Arc<BaseBlock>>,
 }
 
@@ -105,7 +106,7 @@ impl AlloyL2ChainProvider {
                     .into_consensus()
                     .map_transactions(|t| t.inner.inner.into_inner());
                 self.verify_block_hash(&block.header, hash)?;
-                let block = Arc::new(block);
+                let block = Arc::new(Self::strip_user_transactions(block));
                 self.block_by_hash_cache.put(hash, Arc::clone(&block));
                 return Ok(block);
             }
@@ -131,6 +132,27 @@ impl AlloyL2ChainProvider {
             "L2 block not visible after exhausting retry budget"
         );
         Err(AlloyL2ChainProviderError::BlockHashNotFound(hash))
+    }
+
+    /// Drops user transactions (`transactions[1..]`) so `block_by_hash_cache` retains only the
+    /// header and L1-attributes deposit needed for `L2BlockInfo` and `SystemConfig`.
+    fn strip_user_transactions(mut block: BaseBlock) -> BaseBlock {
+        block.body.transactions = block.body.transactions.into_iter().next().into_iter().collect();
+        block.body.ommers = Vec::new();
+        block.body.withdrawals = None;
+        block
+    }
+
+    /// Clones only the header and first transaction of `block` for `block_by_hash_cache`.
+    fn header_and_first_tx(block: &BaseBlock) -> BaseBlock {
+        BaseBlock {
+            header: block.header.clone(),
+            body: BlockBody {
+                transactions: block.body.transactions.first().cloned().into_iter().collect(),
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        }
     }
 
     /// Verifies that a header hashes to the expected hash when `trust_rpc` is false.
@@ -253,7 +275,8 @@ impl BatchValidationProvider for AlloyL2ChainProvider {
                     .into_consensus()
                     .map_transactions(|t| t.inner.inner.into_inner());
                 self.verify_block_hash(&block.header, block_hash)?;
-                self.block_by_hash_cache.put(block_hash, Arc::new(block.clone()));
+                self.block_by_hash_cache
+                    .put(block_hash, Arc::new(Self::header_and_first_tx(&block)));
                 return Ok(block);
             }
 
@@ -303,7 +326,11 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    use alloy_consensus::{Sealable, transaction::Recovered};
+    use alloy_primitives::{Address, Bytes};
     use alloy_provider::RootProvider;
+    use alloy_rpc_types_eth::Transaction as RpcTransaction;
+    use base_common_consensus::{BaseTxEnvelope, TxBase, TxBaseConstants, TxBaseSigned, TxDeposit};
     use httpmock::{HttpMockRequest, HttpMockResponse, Method::POST, MockServer};
     use serde_json::{Value, json};
 
@@ -584,5 +611,96 @@ mod tests {
 
         number_mock.assert_calls_async(1).await;
         hash_mock.assert_calls_async(1).await;
+    }
+
+    fn block_with_user_txs_json(number: u64, block_hash: B256) -> Value {
+        let deposit = BaseTxEnvelope::Deposit(TxDeposit::default().seal_slow());
+        let base_tx = BaseTxEnvelope::Base(TxBaseSigned::new(
+            TxBase {
+                chain_id: 8_453,
+                gas_limit: 58_230,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                calls: vec![Vec::new(); TxBaseConstants::MAX_CALL_PHASES_PER_TX],
+                ..Default::default()
+            },
+            Bytes::from(vec![0u8; 65]),
+            Bytes::new(),
+        ));
+        let rpc_tx = |tx: BaseTxEnvelope, idx: u64| RpcTransaction {
+            inner: Recovered::new_unchecked(tx, Address::ZERO),
+            block_hash: Some(block_hash),
+            block_number: Some(number),
+            block_timestamp: Some(1),
+            transaction_index: Some(idx),
+            effective_gas_price: Some(1),
+        };
+        let mut blk = block_json(number);
+        blk["hash"] = json!(format!("{block_hash:#x}"));
+        blk["transactions"] = json!([rpc_tx(deposit, 0), rpc_tx(base_tx, 1)]);
+        blk
+    }
+
+    #[tokio::test]
+    async fn test_block_by_hash_cache_drops_user_transactions() {
+        let server = MockServer::start_async().await;
+        let block_hash = B256::repeat_byte(0x11);
+        let payload = block_with_user_txs_json(42, block_hash);
+        let mock = server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockByHash"}"#);
+                then.respond_with(move |req| {
+                    HttpMockResponse::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(json_rpc_response(req, payload.clone()))
+                        .build()
+                });
+            })
+            .await;
+
+        let mut provider = l2_provider(&server);
+        let block = provider.block_by_hash(block_hash).await.unwrap();
+        assert_eq!(block.body.transactions.len(), 1);
+        assert_eq!(block.body.transactions.capacity(), 1);
+        assert!(block.body.transactions[0].is_deposit());
+
+        // Second lookup hits the stripped cache entry without another RPC.
+        let cached = provider.block_by_hash(block_hash).await.unwrap();
+        assert_eq!(cached.body.transactions.len(), 1);
+        mock.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    async fn test_block_by_number_keeps_user_txs_but_hash_cache_strips_them() {
+        let server = MockServer::start_async().await;
+        let block_hash = B256::repeat_byte(0x22);
+        let payload = block_with_user_txs_json(42, block_hash);
+        let mock = server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/")
+                    .json_body_includes(r#"{"method":"eth_getBlockByNumber"}"#);
+                then.respond_with(move |req| {
+                    HttpMockResponse::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(json_rpc_response(req, payload.clone()))
+                        .build()
+                });
+            })
+            .await;
+
+        let mut provider = l2_provider(&server);
+        let full_block = provider.block_by_number(42).await.unwrap();
+        assert_eq!(full_block.body.transactions.len(), 2);
+
+        let by_hash = provider.block_by_hash(block_hash).await.unwrap();
+        assert_eq!(by_hash.body.transactions.len(), 1);
+        assert_eq!(by_hash.body.transactions.capacity(), 1);
+        assert!(by_hash.body.transactions[0].is_deposit());
+        mock.assert_calls_async(1).await;
     }
 }

@@ -4,6 +4,7 @@
 //! backend is determined by the binary (e.g. Prometheus, `DogStatsD`).
 
 use base_prover_service_db::{ApiProofType, ProofJob};
+use base_prover_service_protocol::ClaimPriority;
 use metrics::{counter, describe_counter, describe_histogram, histogram};
 
 // ---------------------------------------------------------------------------
@@ -16,9 +17,11 @@ pub const REQUESTS: &str = "prover_service.requests";
 /// RPC response latency in milliseconds. Tags: method, success
 pub const RESPONSE_LATENCY_MS: &str = "prover_service.response_latency_ms";
 /// End-to-end wall-clock duration from proof request creation to completion.
-/// Tags: `proof_type`, status
+/// Tags: `proof_type`, `priority` (normal/backfill), status. Backfill jobs wait
+/// behind normal jobs by design, so filter on `priority` for proposal latency.
 pub const PROOF_REQUEST_DURATION_MS: &str = "prover_service.proof_request_duration_ms";
-/// Terminal proof request outcomes. Tags: `proof_type`, status (succeeded/failed)
+/// Terminal proof request outcomes. Tags: `proof_type`, `priority`
+/// (normal/backfill), status (succeeded/failed)
 pub const PROOF_REQUESTS_COMPLETED: &str = "prover_service.proof_requests_completed";
 /// Stuck requests detected and failed. Tags: `proof_type`
 pub const STUCK_REQUESTS: &str = "prover_service.stuck_requests";
@@ -102,19 +105,26 @@ pub fn record_response_latency(method: &str, success: bool, duration_ms: f64) {
 }
 
 /// Record end-to-end proof request duration in milliseconds.
-pub fn record_proof_request_duration(proof_type: &str, status: &str, duration_ms: f64) {
+pub fn record_proof_request_duration(
+    proof_type: &str,
+    priority: ClaimPriority,
+    status: &str,
+    duration_ms: f64,
+) {
     histogram!(PROOF_REQUEST_DURATION_MS,
         "proof_type" => proof_type.to_string(),
+        "priority" => priority.as_str(),
         "status" => status.to_string(),
     )
     .record(duration_ms);
 }
 
 /// Increment terminal proof request completion counter.
-pub fn inc_proof_requests_completed(status: &str, proof_type: &str) {
+pub fn inc_proof_requests_completed(status: &str, proof_type: &str, priority: ClaimPriority) {
     counter!(PROOF_REQUESTS_COMPLETED,
         "status" => status.to_string(),
         "proof_type" => proof_type.to_string(),
+        "priority" => priority.as_str(),
     )
     .increment(1);
 }
@@ -149,11 +159,11 @@ pub fn record_claim_age_exceeded(job: &ProofJob) {
 /// Record terminal outcome and duration metrics for a proof job.
 pub fn record_terminal_proof_job(status: &str, job: &ProofJob) {
     let proof_type = api_proof_type_label(job.api_proof_type);
-    inc_proof_requests_completed(status, proof_type);
+    inc_proof_requests_completed(status, proof_type, job.claim_priority);
 
     if let Some(completed_at) = job.completed_at {
         let duration_ms = (completed_at - job.created_at).num_milliseconds().max(0) as f64;
-        record_proof_request_duration(proof_type, status, duration_ms);
+        record_proof_request_duration(proof_type, job.claim_priority, status, duration_ms);
     } else {
         tracing::warn!(
             proof_request_id = %job.id,
@@ -238,6 +248,36 @@ mod tests {
             }),
             "terminal completion should record proof duration",
         );
+    }
+
+    #[test]
+    fn terminal_proof_job_labels_metrics_with_claim_priority() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let created_at = Utc::now();
+        let normal = proof_job(created_at, Some(created_at + Duration::milliseconds(10)));
+        let backfill = ProofJob { claim_priority: ClaimPriority::Backfill, ..normal.clone() };
+
+        metrics::with_local_recorder(&recorder, || {
+            record_terminal_proof_job(PROOF_STATUS_SUCCEEDED, &normal);
+            record_terminal_proof_job(PROOF_STATUS_SUCCEEDED, &backfill);
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        for name in [PROOF_REQUESTS_COMPLETED, PROOF_REQUEST_DURATION_MS] {
+            let mut priorities = snapshot
+                .iter()
+                .filter(|(ck, _, _, _)| ck.key().name() == name)
+                .filter_map(|(ck, _, _, _)| {
+                    ck.key()
+                        .labels()
+                        .find(|label| label.key() == "priority")
+                        .map(|label| label.value().to_owned())
+                })
+                .collect::<Vec<_>>();
+            priorities.sort();
+            assert_eq!(priorities, ["backfill", "normal"], "{name} should be split by priority");
+        }
     }
 
     #[test]
@@ -374,6 +414,7 @@ mod tests {
             tee_kind: None,
             job_status: ProofJobStatus::Succeeded,
             attempt: 1,
+            retry_count: 0,
             worker_id: Some("worker-1".to_owned()),
             lock_id: Some(Uuid::new_v4()),
             lock_expires_at: None,
@@ -381,6 +422,7 @@ mod tests {
             last_heartbeat_at: None,
             error_message: None,
             result_payload: None,
+            claim_priority: ClaimPriority::Normal,
             created_at,
             updated_at: completed_at.unwrap_or(created_at),
             completed_at,
