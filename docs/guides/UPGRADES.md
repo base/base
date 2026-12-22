@@ -12,7 +12,7 @@ Upgrade activation flows through three layers:
 
 1. **Config layer** — `UpgradeConfig` stores an optional activation timestamp per upgrade. `RollupConfig` embeds it and exposes `is_X_active(timestamp)` helpers.
 2. **Trait layer** — `BaseUpgrade` (enum) and `BaseUpgrades` (trait) provide typed, generic activation checks used by both the consensus and execution layers.
-3. **Execution layer** — `BaseSpecId` maps the active upgrade to an EVM spec. `spec_by_timestamp_after_bedrock` and `RollupConfig::spec_id` resolve which spec to use. `BaseEvmTypes::precompiles` and `BaseEvm2Precompiles` route to the correct precompile set.
+3. **Execution layer** — `BaseSpecId` maps the active upgrade to an EVM spec (`From<BaseSpecId> for evm2::SpecId`). `BaseForkActivations` resolves the active upgrade at a timestamp, and `BaseEvmTypes::native_precompiles` / `BaseEvm2Precompiles` route to the correct precompile set.
 
 ---
 
@@ -265,11 +265,11 @@ including `ForkCondition::Never` for an unscheduled upgrade.
 
 Skip this section if the upgrade only affects protocol-level behavior (batch decoding, derivation rules, system config) without introducing new EVM opcodes, precompile addresses, or gas rule changes.
 
-### 9. Update the `BaseSpecId` / `into_eth_spec` mapping
+### 9. Update the `From<BaseSpecId> for evm2::SpecId` mapping
 
-**Files:** [`crates/common/chains/src/upgrade.rs`](../../crates/common/chains/src/upgrade.rs) and [`crates/common/evm2/src/spec.rs`](../../crates/common/evm2/src/spec.rs)
+**File:** [`crates/common/evm2/src/spec.rs`](../../crates/common/evm2/src/spec.rs)
 
-`BaseSpecId(BaseUpgrade)` wraps `BaseUpgrade` directly and delegates `From<BaseSpecId> for evm2::SpecId` to `BaseUpgradeExt::into_eth_spec()`. Extend `BaseUpgradeExt::into_eth_spec()` only when the new Base upgrade changes the paired Ethereum EL upgrade:
+`BaseSpecId(BaseUpgrade)` wraps `BaseUpgrade` directly and implements `From<BaseSpecId> for evm2::SpecId`. Update that mapping only when the new Base upgrade changes the paired Ethereum EL upgrade:
 
 ```rust
 BaseUpgrade::Isthmus | BaseUpgrade::Jovian => SpecId::PRAGUE,
@@ -348,5 +348,5 @@ forks.push((BaseUpgrade::Azul.boxed(), self[BaseUpgrade::Azul]));  // <-- add
 
 - [ ] `From<BaseSpecId> for SpecId` mapping updated in `crates/common/evm2/src/spec.rs`
 - [ ] Precompile match arm updated (or new precompile set added)
-- [ ] `BaseForkActivations` updated (`crates/common/evm2/src/transition.rs`)
+- [ ] `UpgradeConfig` / `RollupConfig` activation helper updated (`crates/common/genesis/src/upgrades.rs`)
 - [ ] `to_chain_upgrades` updated (`execution/chainspec/src/upgrades.rs`)

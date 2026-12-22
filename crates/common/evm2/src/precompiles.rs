@@ -94,10 +94,11 @@ mod tests {
     use alloy_primitives::address;
     use base_common_genesis::BaseUpgrade;
     use base_common_precompiles::{
-        ActivationRegistryStorage, GRANITE_MAX_INPUT_SIZE, ISTHMUS_G1_MSM_MAX_INPUT_SIZE,
-        ISTHMUS_G2_MSM_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
-        JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE,
-        JOVIAN_PAIRING_MAX_INPUT_SIZE,
+        ActivationRegistryStorage, BLS12_G1_MSM_ADDRESS, BLS12_G2_MSM_ADDRESS,
+        BLS12_PAIRING_ADDRESS, BN254_PAIR_ADDRESS, GRANITE_MAX_INPUT_SIZE,
+        ISTHMUS_G1_MSM_MAX_INPUT_SIZE, ISTHMUS_G2_MSM_MAX_INPUT_SIZE,
+        ISTHMUS_PAIRING_MAX_INPUT_SIZE, JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE,
+        JOVIAN_MAX_INPUT_SIZE, JOVIAN_PAIRING_MAX_INPUT_SIZE,
     };
     use evm2::{
         Evm,
@@ -112,10 +113,6 @@ mod tests {
     const MODEXP_ADDRESS: Address = address!("0x0000000000000000000000000000000000000005");
     /// The RIP-7212 secp256r1 `P256VERIFY` precompile address.
     const P256_ADDRESS: Address = address!("0x0000000000000000000000000000000000000100");
-    const BN254_PAIR_ADDRESS: Address = address!("0x0000000000000000000000000000000000000008");
-    const BLS12_G1_MSM_ADDRESS: Address = address!("0x000000000000000000000000000000000000000c");
-    const BLS12_G2_MSM_ADDRESS: Address = address!("0x000000000000000000000000000000000000000e");
-    const BLS12_PAIRING_ADDRESS: Address = address!("0x000000000000000000000000000000000000000f");
 
     /// Builds a minimal EVM at `upgrade`, which the precompile fns read their input through.
     fn evm(upgrade: BaseUpgrade) -> Evm<'static, BaseEvmTypes> {

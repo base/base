@@ -458,15 +458,45 @@ fn everest_gas_limit_billing_bills_full_gas_limit_ignores_refunds_and_exempts_de
     assert!(result.is_success());
     // Everest bills the full gas_limit and ignores SSTORE refunds, while reporting metered gas.
     assert_eq!(result.tx_gas_used(), GAS_LIMIT);
-    assert!(
-        result.ext.metered_gas_used.is_some_and(|g| g < GAS_LIMIT),
-        "metered gas must be present and less than full gas_limit",
-    );
+    assert_eq!(result.ext.metered_gas_used, Some(21_206));
+    let expected_l1_fee = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Everest);
+    let expected_op_fee =
+        params.operator_fee_charge(&enveloped(), U256::from(GAS_LIMIT), BaseUpgrade::Everest);
+    let expected_exec_fee = U256::from(u128::from(BASEFEE) + PRIORITY_FEE) * U256::from(GAS_LIMIT);
     assert_eq!(balance(&mut evm, COINBASE), U256::from(PRIORITY_FEE) * U256::from(GAS_LIMIT));
     assert_eq!(
         balance(&mut evm, Predeploys::BASE_FEE_VAULT),
         U256::from(BASEFEE) * U256::from(GAS_LIMIT),
     );
+    assert_eq!(balance(&mut evm, Predeploys::OPERATOR_FEE_VAULT), expected_op_fee);
+    assert_eq!(
+        balance(&mut evm, SENDER),
+        initial - expected_l1_fee - expected_op_fee - expected_exec_fee,
+    );
+
+    // Calldata-heavy tx under Everest: still bills GAS_LIMIT, while metered_gas_used reports the
+    // EIP-7623 calldata floor (21_000 + 1_000 * 40 = 61_000).
+    let calldata_tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce: 1,
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: MAX_FEE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        to: TxKind::Call(TARGET),
+        value: U256::ZERO,
+        input: Bytes::from(vec![0xff; 1_000]),
+        access_list: Default::default(),
+    });
+    let floor_res = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::standard(calldata_tx, enveloped()),
+            SENDER,
+        ))
+        .unwrap()
+        .commit();
+    assert!(floor_res.is_success());
+    assert_eq!(floor_res.tx_gas_used(), GAS_LIMIT);
+    assert_eq!(floor_res.ext.metered_gas_used, Some(61_000));
 
     // Deposits remain exempt from Everest gas-limit billing.
     let deposit = BaseTxEnvelope::Deposit(TxDeposit {

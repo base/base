@@ -201,7 +201,7 @@ impl StandaloneImpersonationQueue {
             TX_BASE_GAS.saturating_add(tokens.saturating_mul(CALLDATA_TOKEN_COST));
         if is_create {
             initial_gas = initial_gas.saturating_add(TX_CREATE_GAS);
-            if !matches!(upgrade, BaseUpgrade::Bedrock | BaseUpgrade::Regolith) {
+            if upgrade >= BaseUpgrade::Canyon {
                 let initcode_words = (input.len() as u64).div_ceil(32);
                 initial_gas =
                     initial_gas.saturating_add(initcode_words.saturating_mul(INITCODE_WORD_COST));
@@ -210,18 +210,7 @@ impl StandaloneImpersonationQueue {
         if initial_gas > gas_limit {
             return Err(ImpersonationError::InitialGasTooLow { gas_limit, initial_gas });
         }
-        if !matches!(
-            upgrade,
-            BaseUpgrade::Bedrock
-                | BaseUpgrade::Regolith
-                | BaseUpgrade::Canyon
-                | BaseUpgrade::Delta
-                | BaseUpgrade::Ecotone
-                | BaseUpgrade::Fjord
-                | BaseUpgrade::Granite
-                | BaseUpgrade::Holocene
-                | BaseUpgrade::PectraBlobSchedule
-        ) {
+        if upgrade >= BaseUpgrade::Isthmus {
             let gas_floor =
                 TX_BASE_GAS.saturating_add(tokens.saturating_mul(CALLDATA_FLOOR_TOKEN_COST));
             if gas_floor > gas_limit {
@@ -322,17 +311,11 @@ mod tests {
     #[test]
     fn impersonation_gas_matches_evm2_across_specs() {
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
-            let spec = match upgrade {
-                BaseUpgrade::Bedrock | BaseUpgrade::Regolith => SpecId::MERGE,
-                BaseUpgrade::Canyon | BaseUpgrade::Delta => SpecId::SHANGHAI,
-                BaseUpgrade::Ecotone
-                | BaseUpgrade::Fjord
-                | BaseUpgrade::Granite
-                | BaseUpgrade::Holocene
-                | BaseUpgrade::PectraBlobSchedule => SpecId::CANCUN,
-                BaseUpgrade::Isthmus | BaseUpgrade::Jovian => SpecId::PRAGUE,
-                _ => SpecId::OSAKA,
-            };
+            let spec = SpecId::from(base_common_evm2::BaseSpecId::new(upgrade));
+            assert_eq!(
+                StandaloneImpersonationQueue::MAX_INITCODE_SIZE,
+                Version::base(spec).max_initcode_size
+            );
             for is_create in [false, true] {
                 for input in [&[][..], &[0u8; 64][..], &[1u8; 65][..], &[0, 1, 2, 0, 3][..]] {
                     let (initial_gas, floor_gas) = intrinsic_and_floor_gas(

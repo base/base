@@ -735,14 +735,55 @@ fn base_tx_warms_coinbase_and_isolates_warmth_across_txs() {
 fn base_tx_estimate_mode_headroom_succeeds_in_call_mode() {
     let sender = eoa_address(&Case::sender_key());
     let balance = U256::from(10u128.pow(18));
-    let mut case = Case::new("estimate", vec![vec![call(STORE), call(LOGGER)]]);
+    let nested_caller = Address::repeat_byte(0x77);
+    // Forward all available gas via `CALL(GAS, STORE, 0, 0, 0, 0, 0)` and revert if the child fails,
+    // exercising the 63/64 EIP-150 headroom rule during estimation.
+    let mut wrapper_code = vec![
+        0x60, 0x00, 0x60, 0x00, // retSize=0, retOffset=0
+        0x60, 0x00, 0x60, 0x00, // argsSize=0, argsOffset=0
+        0x60, 0x00, // value=0
+    ];
+    wrapper_code.push(0x73);
+    wrapper_code.extend_from_slice(STORE.as_slice());
+    wrapper_code.push(0x5a); // GAS
+    wrapper_code.push(0xf1); // CALL
+    let stop_pc = (wrapper_code.len() + 2 + 1 + 5) as u8;
+    wrapper_code.extend_from_slice(&[
+        0x60, stop_pc, // PUSH1 stop_pc
+        0x57,    // JUMPI
+        0x60, 0x00, 0x60, 0x00, 0xfd, // REVERT(0, 0)
+        0x5b, // JUMPDEST
+        0x00, // STOP
+    ]);
+    let wrapper_bytecode = Evm2Bytecode::new_legacy(Bytes::from(wrapper_code));
+
+    let mut case = Case::new("estimate_nested", vec![vec![call(nested_caller)]]);
     case.tx.gas_limit = 500_000;
     let (signed, ..) = case.signed();
 
     let mut evm = build_evm2_with_accounts(
-        &[(sender, evm2::AccountInfo { balance, ..Default::default() })],
+        &[
+            (sender, evm2::AccountInfo { balance, ..Default::default() }),
+            (
+                nested_caller,
+                evm2::AccountInfo {
+                    code_hash: wrapper_bytecode.hash_slow(),
+                    code: Some(wrapper_bytecode),
+                    ..Default::default()
+                },
+            ),
+        ],
         Mode::Estimate,
     );
+    let raw_call_env = BaseTxEnvelope::base_tx_simulation(
+        signed.clone(),
+        encoded(&signed),
+        TxBaseSimulation { mode: TxBaseSimulationMode::Call, unsigned_open_payer: None },
+    );
+    let raw_call_res = evm.call_tx(&Recovered::new_unchecked(raw_call_env, sender)).unwrap();
+    assert!(raw_call_res.status, "call simulation at high gas limit must succeed");
+    let raw_metered_gas = raw_call_res.tx_gas_used();
+
     let est_env = BaseTxEnvelope::base_tx_simulation(
         signed.clone(),
         encoded(&signed),
@@ -751,9 +792,13 @@ fn base_tx_estimate_mode_headroom_succeeds_in_call_mode() {
     let est_res = evm.call_tx(&Recovered::new_unchecked(est_env, sender)).unwrap();
     assert!(est_res.status, "estimate simulation must succeed");
     let estimated_gas = est_res.tx_gas_used();
-    assert!(estimated_gas > 0 && estimated_gas <= 500_000);
+    assert!(
+        estimated_gas > raw_metered_gas && estimated_gas <= 500_000,
+        "estimate ({estimated_gas}) must add EIP-150 63/64 headroom above raw metered gas ({raw_metered_gas})",
+    );
 
-    // Re-running with `Call` mode at the exact estimated gas limit must succeed.
+    // Re-running with `Call` mode at the estimated gas limit must succeed,
+    // while running at raw metered gas (without 63/64 headroom) must fail.
     let mut tight_tx = signed.tx().clone();
     tight_tx.gas_limit = estimated_gas;
     let tight_signed = Case { tx: tight_tx, ..Case::new("tight", vec![]) }.signed().0;
@@ -764,4 +809,164 @@ fn base_tx_estimate_mode_headroom_succeeds_in_call_mode() {
     );
     let call_res = evm.call_tx(&Recovered::new_unchecked(call_env, sender)).unwrap();
     assert!(call_res.status, "call at estimated gas ({estimated_gas}) must succeed");
+
+    let mut under_tx = signed.tx().clone();
+    under_tx.gas_limit = raw_metered_gas;
+    let under_signed = Case { tx: under_tx, ..Case::new("under", vec![]) }.signed().0;
+    let under_env = BaseTxEnvelope::base_tx_simulation(
+        under_signed.clone(),
+        encoded(&under_signed),
+        TxBaseSimulation { mode: TxBaseSimulationMode::Call, unsigned_open_payer: None },
+    );
+    let under_res = evm.call_tx(&Recovered::new_unchecked(under_env, sender));
+    assert!(
+        under_res.is_err() || !under_res.unwrap().status,
+        "call at raw metered gas ({raw_metered_gas}) without EIP-150 headroom must fail",
+    );
+}
+
+#[test]
+fn base_tx_enforces_base_time_millisecond_window() {
+    let sender = eoa_address(&Case::sender_key());
+    let balance = U256::from(10u128.pow(18));
+    let mut evm = build_evm2_with_accounts(
+        &[(sender, evm2::AccountInfo { balance, ..Default::default() })],
+        Mode::Verified { fee_charge: false },
+    );
+
+    let mut in_window = Case::new("in_window", vec![vec![call(STORE)]]);
+    in_window.tx.valid_after = NOW;
+    in_window.tx.valid_before = NOW;
+    let (tx_ok, ..) = in_window.signed();
+    let ok_res = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(tx_ok.clone(), encoded(&tx_ok)),
+            sender,
+        ))
+        .unwrap()
+        .commit();
+    assert!(ok_res.status);
+
+    let mut too_early = Case::new("too_early", vec![vec![call(STORE)]]);
+    too_early.tx.nonce_sequence = 1;
+    too_early.tx.valid_after = NOW + 1;
+    let (tx_early, ..) = too_early.signed();
+    assert!(
+        evm.transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(tx_early.clone(), encoded(&tx_early)),
+            sender,
+        ))
+        .is_err(),
+        "tx with valid_after > current block timestamp must be rejected",
+    );
+
+    let mut expired = Case::new("expired", vec![vec![call(STORE)]]);
+    expired.tx.nonce_sequence = 1;
+    expired.tx.valid_before = NOW - 1;
+    let (tx_expired, ..) = expired.signed();
+    assert!(
+        evm.transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::base_tx(tx_expired.clone(), encoded(&tx_expired)),
+            sender,
+        ))
+        .is_err(),
+        "tx with valid_before < current block timestamp must be rejected",
+    );
+}
+
+#[test]
+fn base_tx_db_error_propagates_as_fatal_during_pre_call_and_call() {
+    #[derive(Debug)]
+    struct FailOnAccountDb {
+        inner: InMemoryDB,
+        fail_account: Address,
+    }
+
+    impl evm2::evm::Database for FailOnAccountDb {
+        type Error = std::io::Error;
+
+        fn get_account(
+            &mut self,
+            address: &Address,
+        ) -> Result<Option<evm2::AccountInfo>, Self::Error> {
+            if *address == self.fail_account {
+                return Err(std::io::Error::other("injected db failure"));
+            }
+            evm2::evm::Database::get_account(&mut self.inner, address)
+                .map_err(|_| std::io::Error::other("infallible"))
+        }
+
+        fn get_code_by_hash(
+            &mut self,
+            code_hash: &alloy_primitives::B256,
+        ) -> Result<Evm2Bytecode, Self::Error> {
+            evm2::evm::Database::get_code_by_hash(&mut self.inner, code_hash)
+                .map_err(|_| std::io::Error::other("infallible"))
+        }
+
+        fn get_storage(&mut self, address: &Address, index: &U256) -> Result<U256, Self::Error> {
+            if *address == self.fail_account {
+                return Err(std::io::Error::other("injected storage failure"));
+            }
+            evm2::evm::Database::get_storage(&mut self.inner, address, index)
+                .map_err(|_| std::io::Error::other("infallible"))
+        }
+
+        fn get_block_hash(&mut self, number: &U256) -> Result<alloy_primitives::B256, Self::Error> {
+            evm2::evm::Database::get_block_hash(&mut self.inner, number)
+                .map_err(|_| std::io::Error::other("infallible"))
+        }
+    }
+
+    let sender = eoa_address(&Case::sender_key());
+    let balance = U256::from(10u128.pow(18));
+    let (signed, ..) = Case::new("db_err", vec![vec![call(STORE)]]).signed();
+
+    for fail_account in [sender, STORE] {
+        let mut inner = InMemoryDB::default();
+        inner.insert_account_info(&sender, evm2::AccountInfo { balance, ..Default::default() });
+        for (address, code) in contracts() {
+            let code = Some(Evm2Bytecode::new_legacy(code));
+            inner.insert_account_info(&address, evm2::AccountInfo { code, ..Default::default() });
+        }
+        for (slot, value) in l1_block_storage() {
+            inner.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+        }
+        let spec = BaseSpecId::new(UPGRADE);
+        let mut version = Version::new(spec.into());
+        version.chain_id = CHAIN_ID;
+        let block = BlockEnv::<BaseEvmTypes> {
+            number: U256::from(1),
+            timestamp: U256::from(NOW),
+            basefee: U256::from(BASE_FEE),
+            beneficiary: COINBASE,
+            ..Default::default()
+        };
+        let mut evm = Evm::new_with_execution_config(
+            ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            evm2::evm::Db::new(FailOnAccountDb { inner, fail_account }),
+            BaseEvmTypes::native_precompiles(spec, None),
+        );
+
+        let err = evm
+            .transact(&Recovered::new_unchecked(
+                BaseTxEnvelope::base_tx(signed.clone(), encoded(&signed)),
+                sender,
+            ))
+            .expect_err("DB failure must abort tx");
+        if fail_account == sender {
+            assert!(
+                matches!(err, evm2::registry::HandlerError::Fatal(_)),
+                "pre-call DB failure on {fail_account} must propagate as Fatal, got {err:?}",
+            );
+        } else {
+            assert!(
+                matches!(err, evm2::registry::HandlerError::Database(ref e) if e.is_fatal()),
+                "call DB failure on {fail_account} must propagate as fatal Database error, got {err:?}",
+            );
+        }
+    }
 }

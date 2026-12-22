@@ -3927,6 +3927,7 @@ dependencies = [
  "backon",
  "base-common-chains",
  "base-common-consensus",
+ "base-common-evm2",
  "base-common-genesis",
  "base-common-network",
  "base-common-rpc-types",
