@@ -70,6 +70,19 @@ pub trait ParkablePayloadTransactions:
     /// iterator charges the validity transactions it pulls to the clock, and offers none once
     /// the clock is spent. The default ignores the clock and keeps offering them.
     fn set_validity_clock(&mut self, _clock: ValidityClock) {}
+
+    /// Reports the `index` the caller assigned to the current validity transaction.
+    fn set_consideration_index(&mut self, _index: u64) {}
+
+    /// Returns the consideration index another stage already assigned to the current transaction,
+    /// which the caller then uses instead of its own count.
+    fn consideration_index(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reports the cumulative gas of the candidates committed so far, after each commit. A source
+    /// that expects a different value can stop before it yields another candidate.
+    fn check_committed_gas(&mut self, _cumulative_gas: u64) {}
 }
 
 impl<T> ParkablePayloadTransactions for NoopPayloadTransactions<Arc<ValidPoolTransaction<T>>>
