@@ -5865,6 +5865,10 @@ mod tests {
             .expect_err("admission must reject a bound passed by the canonical head");
 
         assert!(matches!(error.kind, PoolErrorKind::InvalidTransaction(_)), "{error:?}");
+        assert_eq!(
+            crate::InsertRejectionClass::from_pool_error(&error),
+            crate::InsertRejectionClass::HeadDependentInvalid
+        );
         assert!(in_validity_pool(&pool, victim_hash), "live victim must stay pooled");
         assert!(!in_validity_pool(&pool, attacker_hash), "expired attacker must not enter");
         assert_eq!(pool.validity_pool_occupancy().0, 1);
@@ -15429,6 +15433,10 @@ mod tests {
             .await
             .expect_err("a remembered validity hash must not return without predicates");
         assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+        assert_eq!(
+            crate::InsertRejectionClass::from_pool_error(&error),
+            crate::InsertRejectionClass::Transient
+        );
 
         let predicates = expiry_predicates();
         let unsigned = resubmission().with_validity_predicates(predicates.clone());
@@ -15437,6 +15445,10 @@ mod tests {
             .await
             .expect_err("a remembered validity hash must not return with unsigned predicates");
         assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
+        assert_eq!(
+            crate::InsertRejectionClass::from_pool_error(&error),
+            crate::InsertRejectionClass::Transient
+        );
         assert_gone(pool, hash);
 
         let signing_hash = ValidityAuthorization::signing_hash(test_chain_id(), hash, &predicates);

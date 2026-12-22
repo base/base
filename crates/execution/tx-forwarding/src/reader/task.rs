@@ -7,8 +7,8 @@ use std::{
 
 use alloy_primitives::{Address, TxHash, U256};
 use base_execution_txpool::{
-    BasePooledTx, BestTransactionLane, NoExtensions, UnifiedTipOrdering, UnifiedTipPriority,
-    ValidatedTransaction, ValidatedTransactionExtensions,
+    BasePooledTx, BestTransactionLane, InsertRejectionClass, NoExtensions, UnifiedTipOrdering,
+    UnifiedTipPriority, ValidatedTransaction, ValidatedTransactionExtensions,
 };
 use reth_transaction_pool::{
     BlockInfo, PoolTransaction, Priority, TransactionListenerKind, TransactionOrdering,
@@ -134,8 +134,8 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     pool: P,
     config: ReaderConfig,
     recently_sent: RecentlySent,
-    /// Hashes whose forward to this destination failed, reported by its forwarder.
-    failures: Option<mpsc::Receiver<TxHash>>,
+    /// Rejections and transport failures reported by this destination's forwarder.
+    failures: Option<mpsc::Receiver<(TxHash, InsertRejectionClass)>>,
     /// Highest nonce of each sequence added to the current lanes since the last full read.
     queued: HashMap<BestTransactionLane, u64>,
     /// See [`Self::FULL_READ_INTERVAL`]; a field so tests can pin it.
@@ -206,9 +206,12 @@ where
         }
     }
 
-    /// Puts transactions whose forward failed, as reported on `failures`, back on the standard
-    /// resend schedule. A validity transaction is otherwise never resent on a timer.
-    pub(crate) fn with_failure_reports(mut self, failures: mpsc::Receiver<TxHash>) -> Self {
+    /// Applies rejection and transport failure feedback reported on `failures` to the
+    /// deduplication and backoff schedule.
+    pub(crate) fn with_failure_reports(
+        mut self,
+        failures: mpsc::Receiver<(TxHash, InsertRejectionClass)>,
+    ) -> Self {
         self.failures = Some(failures);
         self
     }
@@ -216,9 +219,10 @@ where
     /// Applies the failures the forwarder has reported since the last call.
     fn drain_failures(&mut self) {
         let Some(failures) = self.failures.as_mut() else { return };
+        let now = Instant::now();
         loop {
             match failures.try_recv() {
-                Ok(hash) => self.recently_sent.mark_failed(&hash),
+                Ok((hash, class)) => self.recently_sent.mark_rejected(&hash, class, now),
                 Err(mpsc::error::TryRecvError::Empty) => return,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     self.failures = None;
@@ -307,9 +311,9 @@ where
     /// Reads the pool into a fresh [`Snapshot`], skipping transactions this destination's queue
     /// accepted recently. Returns `None` if the reader was cancelled while reading.
     fn take_snapshot(&mut self) -> Option<Snapshot<P::Transaction>> {
+        let started = Instant::now();
         let mut txs_read: u64 = 0;
         let mut txs_ignored: u64 = 0;
-        let started = Instant::now();
 
         let base_fee = self.pool.block_info().pending_basefee;
         let ordering = UnifiedTipOrdering::<P::Transaction>::default();
@@ -322,7 +326,7 @@ where
             }
 
             txs_read += 1;
-            if self.recently_sent.was_recently_sent(tx.hash()) {
+            if self.recently_sent.was_recently_sent_at(tx.hash(), started) {
                 txs_ignored += 1;
                 continue;
             }
@@ -367,13 +371,14 @@ where
         lanes: &mut Snapshot<P::Transaction>,
         announced: &mut Vec<TxHash>,
     ) {
+        let now = Instant::now();
         let base_fee = self.pool.block_info().pending_basefee;
         let ordering = UnifiedTipOrdering::<P::Transaction>::default();
         let mut txs: Vec<_> = announced.drain(..).filter_map(|hash| self.pool.get(&hash)).collect();
         txs.sort_unstable_by_key(|tx| (tx.sender(), tx.nonce(), *tx.hash()));
         txs.dedup_by_key(|tx| *tx.hash());
         for tx in txs {
-            if self.recently_sent.was_recently_sent(tx.hash()) {
+            if self.recently_sent.was_recently_sent_at(tx.hash(), now) {
                 continue;
             }
             let sequence = BestTransactionLane::for_transaction(&tx);
@@ -424,13 +429,14 @@ where
     /// empty, alternating lanes per [`LaneMix`]. Returns how many were queued, or `None` if the
     /// forwarder is gone.
     fn fill_queue(&mut self, lanes: &mut Snapshot<P::Transaction>) -> Option<u64> {
+        let now = Instant::now();
         let mut txs_sent: u64 = 0;
         let (mut standard_resent, mut validity_resent) = (0u64, 0u64);
         while self.sender.capacity() > 0 {
             let Some(tx) = lanes.pop(self.lane_mix.next_lane()) else { break };
             let hash = *tx.hash();
             // An announcement can repeat a transaction a full read already put in the lanes.
-            if self.recently_sent.was_recently_sent(&hash) {
+            if self.recently_sent.was_recently_sent_at(&hash, now) {
                 continue;
             }
             match self.try_enqueue(&tx) {
@@ -439,7 +445,7 @@ where
                     if self.recently_sent.was_sent(&hash) {
                         if is_validity { validity_resent += 1 } else { standard_resent += 1 }
                     }
-                    self.recently_sent.mark_sent(hash, is_validity);
+                    self.recently_sent.mark_sent_at(hash, is_validity, now);
                     txs_sent += 1;
                 }
                 // Only this reader produces into the queue, so capacity cannot shrink between the
@@ -1119,7 +1125,7 @@ mod tests {
         assert_eq!(queue.try_recv().unwrap().tx_hash, *standard.hash());
         assert!(queue.try_recv().is_err(), "the validity transaction is held");
 
-        report.try_send(*validity.hash()).unwrap();
+        report.try_send((*validity.hash(), InsertRejectionClass::Transient)).unwrap();
         reader.drain_failures();
         let mut lanes = reader.take_snapshot().unwrap();
         assert_eq!(reader.fill_queue(&mut lanes), Some(2));

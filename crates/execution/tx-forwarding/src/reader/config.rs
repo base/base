@@ -17,8 +17,8 @@ pub(crate) struct ReaderConfig {
     ///
     /// Longer than any validity transaction lives, so in practice one is never resent on a timer:
     /// staying in the pool until its predicates hold is its expected state, and the destination
-    /// keeps it parked until its block expiry. A failed forward puts it on the
-    /// [`Self::resend_after`] schedule instead.
+    /// keeps it parked until its block expiry. A failed forward reschedules it by rejection
+    /// class instead; only a permanent rejection holds it this long again.
     pub(crate) validity_hold: Duration,
 
     /// Bounded per-destination queue capacity for outgoing transactions.

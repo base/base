@@ -5,8 +5,8 @@ mod rpc;
 pub use rpc::MockBuilderHead;
 pub use rpc::{
     BuilderApiImpl, BuilderApiServer, BuilderBuildTarget, BuilderHead, BuilderHeadError,
-    CanonicalBuilderHead, InsertMetering, MAX_VALIDATED_INSERT_BATCH, REJECTED_INSERT_CAPACITY,
-    REJECTED_INSERT_TTL, is_already_imported_rejection,
+    CanonicalBuilderHead, InsertMetering, InsertRejectionClass, MAX_VALIDATED_INSERT_BATCH,
+    REJECTED_INSERT_CAPACITY, REJECTED_INSERT_TTL, is_already_imported_rejection,
 };
 
 mod metrics;
