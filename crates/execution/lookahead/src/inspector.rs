@@ -241,7 +241,7 @@ mod tests {
             if self.stop_on_call_target == Some(inputs.bytecode_address) {
                 self.stop.store(true, Ordering::Relaxed);
             }
-            self.inner.call(context, inputs)
+            Inspector::<CTX, INTR>::call(&mut self.inner, context, inputs)
         }
 
         fn create(
@@ -252,7 +252,7 @@ mod tests {
             if self.stop_on_create {
                 self.stop.store(true, Ordering::Relaxed);
             }
-            self.inner.create(context, inputs)
+            Inspector::<CTX, INTR>::create(&mut self.inner, context, inputs)
         }
     }
 
