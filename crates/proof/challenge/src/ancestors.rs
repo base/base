@@ -443,6 +443,7 @@ impl AncestorResolver {
         &mut self,
         actions: Vec<BondAction>,
         mut owned: HashSet<Address>,
+        unattempted_fallbacks: &[Address],
         now: Duration,
         verifier_client: &dyn AggregateVerifierClient,
     ) -> (Vec<BondAction>, HashMap<Address, Address>) {
@@ -507,30 +508,60 @@ impl AncestorResolver {
         }
         let fallback_slots = Self::MAX_RESOLVES_PER_SCAN.saturating_sub(ordered.len());
         ordered.extend(
-            self.admit_fallbacks(&scan.fallbacks, fallback_slots)
+            self.admit_fallbacks(&scan.fallbacks, unattempted_fallbacks, fallback_slots)
+                .into_iter()
                 .map(|target| scan.fallback_action(target)),
         );
         ordered.extend(others);
         (ordered, scan.dependencies)
     }
 
-    /// Returns up to `slots` of `candidates`, starting at the position where the previous scan
-    /// stopped and wrapping around, and moves that position past the admitted candidates.
-    fn admit_fallbacks<'a>(
+    /// Returns up to `slots` of `candidates`: first retaining any `unattempted` fallbacks from the
+    /// previous scan that still appear in `candidates` (in their queue order, without advancing
+    /// `fallback_cursor`), then rotating `fallback_cursor` across `candidates` (skipping retained
+    /// entries) for the remaining slots.
+    fn admit_fallbacks(
         &mut self,
-        candidates: &'a [Address],
+        candidates: &[Address],
+        unattempted: &[Address],
         slots: usize,
-    ) -> impl Iterator<Item = Address> + 'a {
-        let start = if candidates.is_empty() { 0 } else { self.fallback_cursor % candidates.len() };
-        let admitted = candidates.len().min(slots);
-        self.fallback_cursor = start + admitted;
-        candidates.iter().copied().cycle().skip(start).take(admitted)
-    }
+    ) -> Vec<Address> {
+        if candidates.is_empty() || slots == 0 {
+            return Vec::new();
+        }
+        let candidate_set: HashSet<Address> = candidates.iter().copied().collect();
+        let mut admitted = Vec::with_capacity(candidates.len().min(slots));
+        let mut admitted_set = HashSet::with_capacity(candidates.len().min(slots));
 
-    /// Rewinds the fallback rotation cursor for speculative fallbacks queued in the previous scan
-    /// that were not reached before a refresh.
-    pub(crate) const fn rewind_fallback_cursor(&mut self, unattempted: usize) {
-        self.fallback_cursor = self.fallback_cursor.saturating_sub(unattempted);
+        for &target in unattempted {
+            if admitted.len() == slots {
+                break;
+            }
+            if candidate_set.contains(&target) && admitted_set.insert(target) {
+                admitted.push(target);
+            }
+        }
+        if admitted.len() == slots {
+            return admitted;
+        }
+
+        let len = candidates.len();
+        let start = self.fallback_cursor % len;
+        let mut last_admitted_offset = None;
+        for offset in 0..len {
+            if admitted.len() == slots {
+                break;
+            }
+            let target = candidates[(start + offset) % len];
+            if admitted_set.insert(target) {
+                admitted.push(target);
+                last_admitted_offset = Some(offset);
+            }
+        }
+        if let Some(offset) = last_admitted_offset {
+            self.fallback_cursor = (start + offset + 1) % len;
+        }
+        admitted
     }
 
     /// Queues the resolves of `game_address` and its unresolved ancestors, oldest first, as far
@@ -1017,5 +1048,46 @@ impl AncestorResolver {
         }
         self.resolved_games.insert(game_address, scan.now.saturating_add(Self::RESOLVED_GAME_TTL));
         Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(n: u8) -> Address {
+        Address::with_last_byte(n)
+    }
+
+    #[test]
+    fn admit_fallbacks_retains_non_suffix_unattempted_without_dropping() {
+        let mut resolver = AncestorResolver::new(Address::repeat_byte(0xAA));
+        let (f0, f1, f2, f3) = (addr(0), addr(1), addr(2), addr(3));
+
+        // Scan 1: admits [F1, F2], attempts F1, leaves [F2].
+        assert_eq!(resolver.admit_fallbacks(&[f1, f2, f3], &[], 2), vec![f1, f2]);
+        // Scan 2: F0 appears at index 0; F2 is unattempted -> retains F2 and rotates to F3.
+        assert_eq!(resolver.admit_fallbacks(&[f0, f1, f2, f3], &[f2], 2), vec![f2, f3]);
+        // Scan 3: F2 was attempted, leaving F3 unattempted -> retains F3 and rotates to F0.
+        assert_eq!(resolver.admit_fallbacks(&[f0, f1, f2, f3], &[f3], 2), vec![f3, f0]);
+        // Scan 4: F3 was attempted, leaving F0 unattempted -> retains F0 and rotates to F1.
+        assert_eq!(resolver.admit_fallbacks(&[f0, f1, f2, f3], &[f0], 2), vec![f0, f1]);
+    }
+
+    #[test]
+    fn admit_fallbacks_retains_unattempted_across_wrap_and_candidate_len_changes() {
+        let (f0, f1, f2, f3) = (addr(0), addr(1), addr(2), addr(3));
+
+        // Shrinking candidate list after wrap-around: Scan 2 wraps [F2, F0], attempts F2, F2 resolves.
+        let mut shrinking = AncestorResolver::new(Address::repeat_byte(0xAA));
+        assert_eq!(shrinking.admit_fallbacks(&[f0, f1, f2], &[], 2), vec![f0, f1]);
+        assert_eq!(shrinking.admit_fallbacks(&[f0, f1, f2], &[], 2), vec![f2, f0]);
+        assert_eq!(shrinking.admit_fallbacks(&[f0, f1], &[f0], 1), vec![f0]);
+
+        // Growing candidate list after wrap-around: Scan 2 wraps [F2, F0], attempts F2, F3 joins.
+        let mut growing = AncestorResolver::new(Address::repeat_byte(0xAA));
+        assert_eq!(growing.admit_fallbacks(&[f0, f1, f2], &[], 2), vec![f0, f1]);
+        assert_eq!(growing.admit_fallbacks(&[f0, f1, f2], &[], 2), vec![f2, f0]);
+        assert_eq!(growing.admit_fallbacks(&[f0, f1, f2, f3], &[f0], 1), vec![f0]);
     }
 }
