@@ -396,6 +396,10 @@ where
         (**self).mark_current_committed();
     }
 
+    fn mark_current_skipped(&mut self) {
+        (**self).mark_current_skipped();
+    }
+
     fn promote(&mut self, transaction_hash: TxHash) -> bool {
         (**self).promote(transaction_hash)
     }
@@ -622,6 +626,30 @@ mod tests {
         let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
         let _tx = follower.next(()).expect("first tx");
         follower.mark_current_skipped();
+
+        assert!(follower.is_stopped());
+        assert_eq!(follower.stats().committed, 0);
+        assert_eq!(follower.stats().last_committed_scout_gas, 0);
+        assert_eq!(
+            follower.stats().stop_reason,
+            Some(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::Skipped))
+        );
+    }
+
+    #[test]
+    fn borrowed_follower_mark_current_skipped_diverges_without_committing() {
+        let (feed, rx) = LookaheadChannel::bounded(2);
+        let progress = Arc::new(LookaheadProgress::new());
+        let cancel = CancelOnDrop::default();
+        let (_stop, stop_token) = base_execution_lookahead::LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
+        progress.mark_finished();
+        drop(feed);
+
+        let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
+        let mut borrowed = &mut follower;
+        let _tx = PayloadTransactions::next(&mut borrowed, ()).expect("first tx");
+        ParkablePayloadTransactions::mark_current_skipped(&mut borrowed);
 
         assert!(follower.is_stopped());
         assert_eq!(follower.stats().committed, 0);
