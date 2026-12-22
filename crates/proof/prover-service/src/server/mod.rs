@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use base_prover_service_db::ProofRequestRepo;
+use base_prover_service_db::{ClaimProofJob, ProofRequestRepo};
 use base_prover_service_protocol::{
     CancelProofRequest, DeleteProofRequest, DeleteProofsByTeeSignerRequest,
     DeleteStaleTeeProofsRequest, GetProofRequest, GetProofResponse, ListProofsRequest,
@@ -84,6 +84,33 @@ impl WorkerApiConfig {
         config
     }
 
+    /// Checks the tuning invariants without panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static message describing the violated bound.
+    pub const fn check(&self) -> Result<(), &'static str> {
+        if self.default_lock_duration_seconds == 0 {
+            return Err("default lock duration must be greater than zero");
+        }
+        if self.default_lock_duration_seconds > self.max_lock_duration_seconds {
+            return Err("default lock duration must not exceed max lock duration");
+        }
+        if self.max_tee_claim_age_seconds == 0 {
+            return Err("max TEE claim age must be greater than zero");
+        }
+        if self.max_zk_claim_age_seconds == 0 {
+            return Err("max ZK claim age must be greater than zero");
+        }
+        if self.max_lock_duration_seconds > self.max_tee_claim_age_seconds {
+            return Err("max lock duration must not exceed max TEE claim age");
+        }
+        if self.max_lock_duration_seconds > self.max_zk_claim_age_seconds {
+            return Err("max lock duration must not exceed max ZK claim age");
+        }
+        Ok(())
+    }
+
     /// Checks the tuning invariants.
     ///
     /// # Panics
@@ -93,24 +120,9 @@ impl WorkerApiConfig {
     /// max claim age is zero, or if the max lock duration exceeds either max claim age
     /// (an initial lease would then outlive the claim-age bound).
     pub const fn validate(&self) {
-        assert!(
-            self.default_lock_duration_seconds > 0,
-            "default lock duration must be greater than zero"
-        );
-        assert!(
-            self.default_lock_duration_seconds <= self.max_lock_duration_seconds,
-            "default lock duration must not exceed max lock duration"
-        );
-        assert!(self.max_tee_claim_age_seconds > 0, "max TEE claim age must be greater than zero");
-        assert!(self.max_zk_claim_age_seconds > 0, "max ZK claim age must be greater than zero");
-        assert!(
-            self.max_lock_duration_seconds <= self.max_tee_claim_age_seconds,
-            "max lock duration must not exceed max TEE claim age"
-        );
-        assert!(
-            self.max_lock_duration_seconds <= self.max_zk_claim_age_seconds,
-            "max lock duration must not exceed max ZK claim age"
-        );
+        if let Err(msg) = self.check() {
+            panic!("{}", msg);
+        }
     }
 }
 
@@ -134,6 +146,41 @@ pub struct ServerConfig {
     pub worker: WorkerApiConfig,
     /// Shared worker-claim reclaim budget.
     pub worker_queue: WorkerQueueConfig,
+}
+
+impl ServerConfig {
+    /// Validates server and worker-queue invariants before binding listeners or connecting to the
+    /// database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `max_proof_retries` is negative, [`WorkerApiConfig::check`] fails,
+    /// `worker_queue.reclaim_attempts` or `worker_queue.reaper_batch_size` is zero, or
+    /// `worker_queue.abandon_cooldown_base_seconds` exceeds
+    /// [`ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS`].
+    pub fn validate(&self) -> eyre::Result<()> {
+        if self.max_proof_retries < 0 {
+            eyre::bail!("max_proof_retries must be non-negative");
+        }
+        if let Err(msg) = self.worker.check() {
+            eyre::bail!("{msg}");
+        }
+        if self.worker_queue.reclaim_attempts == 0 {
+            eyre::bail!("worker_queue.reclaim_attempts must be greater than 0");
+        }
+        if self.worker_queue.reaper_batch_size == 0 {
+            eyre::bail!("worker_queue.reaper_batch_size must be greater than 0");
+        }
+        if self.worker_queue.abandon_cooldown_base_seconds
+            > ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS
+        {
+            eyre::bail!(
+                "worker_queue.abandon_cooldown_base_seconds must not exceed {}",
+                ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS
+            );
+        }
+        Ok(())
+    }
 }
 
 /// JSON-RPC server implementing the requester and worker API traits.
@@ -265,7 +312,7 @@ fn record_worker_rpc_result<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::WorkerApiConfig;
+    use super::{ClaimProofJob, ServerConfig, WorkerApiConfig, WorkerQueueConfig};
 
     const VALID: WorkerApiConfig = WorkerApiConfig {
         default_lock_duration_seconds: 300,
@@ -345,5 +392,36 @@ mod tests {
     #[should_panic(expected = "max lock duration must not exceed max ZK claim age")]
     fn worker_api_config_new_validates() {
         let _ = WorkerApiConfig::new(300, 3600, 7200, 1800);
+    }
+
+    #[test]
+    fn server_config_validate_accepts_defaults_and_rejects_invalid_fields() {
+        let valid = ServerConfig {
+            max_proof_retries: 0,
+            worker: WorkerApiConfig::default(),
+            worker_queue: WorkerQueueConfig::default(),
+        };
+        valid.validate().expect("default server config should be valid");
+
+        let mut negative_retries = valid;
+        negative_retries.max_proof_retries = -1;
+        assert!(negative_retries.validate().is_err());
+
+        let mut invalid_worker = valid;
+        invalid_worker.worker.default_lock_duration_seconds = 0;
+        assert!(invalid_worker.validate().is_err());
+
+        let mut zero_reclaim = valid;
+        zero_reclaim.worker_queue.reclaim_attempts = 0;
+        assert!(zero_reclaim.validate().is_err());
+
+        let mut zero_batch = valid;
+        zero_batch.worker_queue.reaper_batch_size = 0;
+        assert!(zero_batch.validate().is_err());
+
+        let mut excessive_cooldown = valid;
+        excessive_cooldown.worker_queue.abandon_cooldown_base_seconds =
+            ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1;
+        assert!(excessive_cooldown.validate().is_err());
     }
 }
