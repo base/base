@@ -13,9 +13,10 @@ use std::{
 use base_health::HealthServer;
 use base_prover_service_db::{DatabaseConfig, ProofRequestRepo};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
-use eyre::{WrapErr as _, eyre};
+use eyre::{WrapErr as _, bail, eyre};
 use jsonrpsee::server::{BatchRequestConfig, Server, ServerConfig as JsonRpcServerConfig};
 use tokio::{
+    sync::oneshot,
     task::{JoinError, JoinHandle},
     time::Instant,
 };
@@ -45,6 +46,37 @@ pub struct ProverServiceConfig {
     pub status_poller_interval_secs: u64,
     /// Timeout in minutes after which an in-progress proof request is considered stuck.
     pub stuck_request_timeout_mins: i32,
+}
+
+impl ProverServiceConfig {
+    /// Validates configuration invariants before binding listeners or connecting to the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any RPC body limit is zero, `status_poller_interval_secs` is zero,
+    /// or `stuck_request_timeout_mins` is not positive.
+    pub fn validate(&self) -> eyre::Result<()> {
+        for (name, value) in [
+            ("requester_max_request_body_bytes", self.requester_max_request_body_bytes),
+            ("requester_max_response_body_bytes", self.requester_max_response_body_bytes),
+            ("worker_max_request_body_bytes", self.worker_max_request_body_bytes),
+            ("worker_max_response_body_bytes", self.worker_max_response_body_bytes),
+        ] {
+            if value == 0 {
+                bail!("{name} must be greater than 0");
+            }
+        }
+
+        if self.status_poller_interval_secs == 0 {
+            bail!("status_poller_interval_secs must be greater than 0");
+        }
+
+        if self.stuck_request_timeout_mins <= 0 {
+            bail!("stuck_request_timeout_mins must be greater than 0");
+        }
+
+        Ok(())
+    }
 }
 
 /// Lifecycle coordinator for the prover-service HTTP servers and background status poller.
@@ -83,16 +115,32 @@ impl ProverService {
         config: ProverServiceConfig,
         cancel: CancellationToken,
     ) -> eyre::Result<()> {
+        config.validate()?;
+
+        if cancel.is_cancelled() {
+            info!("shutdown signal already received before startup; skipping initialization");
+            return Ok(());
+        }
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let health_cancel = CancellationToken::new();
+        let health_server = HealthServer::bind(config.health_listen_addr).await?;
+        let health_addr = health_server.local_addr();
+        info!(addr = %health_addr, "starting prover health HTTP server");
+        let health_handle =
+            tokio::spawn(health_server.serve(Arc::clone(&ready), health_cancel.clone()));
+
         let max_proof_retries = server_config.max_proof_retries;
         let worker_queue = server_config.worker_queue;
         let poller_interval_secs = config.status_poller_interval_secs;
         let stuck_timeout_mins = config.stuck_request_timeout_mins;
 
-        Self::run_with(
+        Self::run_with_health(
             server_config,
             config,
             cancel,
-            move |_health_addr| async move {
+            (ready, health_cancel, health_handle),
+            async move {
                 let pool = db_config
                     .init_pool()
                     .await
@@ -109,7 +157,7 @@ impl ProverService {
                 );
                 tokio::spawn(async move { status_poller.run(poller_cancel).await })
             },
-            |_health_addr, _requester_addr, _worker_addr| {},
+            None,
         )
         .await
     }
@@ -209,38 +257,25 @@ impl ProverService {
         }
     }
 
-    async fn run_with<FInit, InitFut, FPoller, FReady>(
+    async fn run_with_health<InitFut, FPoller>(
         server_config: ServerConfig,
         config: ProverServiceConfig,
         cancel: CancellationToken,
-        init_repo: FInit,
+        health: (Arc<AtomicBool>, CancellationToken, JoinHandle<eyre::Result<()>>),
+        init_repo: InitFut,
         spawn_poller: FPoller,
-        on_ready: FReady,
+        ready_tx: Option<oneshot::Sender<(SocketAddr, SocketAddr)>>,
     ) -> eyre::Result<()>
     where
-        FInit: FnOnce(SocketAddr) -> InitFut,
         InitFut: Future<Output = eyre::Result<ProofRequestRepo>>,
         FPoller: FnOnce(ProofRequestRepo, CancellationToken) -> JoinHandle<()>,
-        FReady: FnOnce(SocketAddr, SocketAddr, SocketAddr),
     {
-        if cancel.is_cancelled() {
-            info!("shutdown signal already received before startup; skipping initialization");
-            return Ok(());
-        }
-
-        let ready = Arc::new(AtomicBool::new(false));
-        let health_cancel = CancellationToken::new();
+        let (ready, health_cancel, mut health_handle) = health;
         let _health_guard = health_cancel.clone().drop_guard();
-        let health_server = HealthServer::bind(config.health_listen_addr).await?;
-        let health_addr = health_server.local_addr();
-        info!(addr = %health_addr, "starting prover health HTTP server");
-        let mut health_handle =
-            tokio::spawn(health_server.serve(Arc::clone(&ready), health_cancel.clone()));
         let mut health_done = false;
         let mut repo_to_close: Option<ProofRequestRepo> = None;
 
         let run_result: eyre::Result<()> = async {
-            let init_fut = init_repo(health_addr);
             let repo = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -251,7 +286,7 @@ impl ProverService {
                     health_done = true;
                     return Self::health_exit_error(res);
                 }
-                res = init_fut => res?,
+                res = init_repo => res?,
             };
             repo_to_close = Some(repo.clone());
 
@@ -298,7 +333,9 @@ impl ProverService {
             let mut status_done = false;
 
             ready.store(true, Ordering::Release);
-            on_ready(health_addr, requester_local_addr, worker_local_addr);
+            if let Some(ready_tx) = ready_tx {
+                let _ = ready_tx.send((requester_local_addr, worker_local_addr));
+            }
 
             let outcome = tokio::select! {
                 biased;
@@ -377,13 +414,16 @@ impl ProverService {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::{num::NonZeroU32, sync::atomic::AtomicBool};
 
     use jsonrpsee::{
         RpcModule,
         types::error::{BATCHES_NOT_SUPPORTED_CODE, OVERSIZED_RESPONSE_CODE},
     };
-    use sqlx::{PgPool, postgres::PgConnectOptions};
+    use sqlx::{
+        PgPool,
+        postgres::{PgConnectOptions, PgSslMode},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -419,6 +459,32 @@ mod tests {
     fn lazy_repo() -> ProofRequestRepo {
         let pool = PgPool::connect_lazy_with(PgConnectOptions::new());
         ProofRequestRepo::new(pool)
+    }
+
+    fn unreachable_db_config() -> DatabaseConfig {
+        DatabaseConfig {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            database: "prover".to_string(),
+            username: "prover".to_string(),
+            password: "prover".to_string(),
+            ssl_mode: PgSslMode::Disable,
+            max_connections: NonZeroU32::new(1).expect("non-zero"),
+            connection_timeout: Duration::from_secs(1),
+        }
+    }
+
+    async fn spawn_test_health()
+    -> (SocketAddr, (Arc<AtomicBool>, CancellationToken, JoinHandle<eyre::Result<()>>)) {
+        let ready = Arc::new(AtomicBool::new(false));
+        let health_cancel = CancellationToken::new();
+        let health_server = HealthServer::bind("127.0.0.1:0".parse().expect("valid loopback addr"))
+            .await
+            .expect("test health server should bind");
+        let health_addr = health_server.local_addr();
+        let health_handle =
+            tokio::spawn(health_server.serve(Arc::clone(&ready), health_cancel.clone()));
+        (health_addr, (ready, health_cancel, health_handle))
     }
 
     async fn try_http_request(addr: SocketAddr, request: &str) -> Option<(u16, String)> {
@@ -480,57 +546,127 @@ mod tests {
             .expect("RPC error response should carry an integer error code")
     }
 
+    #[test]
+    fn config_validate_rejects_zero_limits_and_non_positive_intervals() {
+        ephemeral_config().validate().expect("default test config should be valid");
+
+        for (label, mutate) in [
+            (
+                "requester_max_request_body_bytes",
+                (|c: &mut ProverServiceConfig| c.requester_max_request_body_bytes = 0)
+                    as fn(&mut ProverServiceConfig),
+            ),
+            ("requester_max_response_body_bytes", |c: &mut ProverServiceConfig| {
+                c.requester_max_response_body_bytes = 0
+            }),
+            ("worker_max_request_body_bytes", |c: &mut ProverServiceConfig| {
+                c.worker_max_request_body_bytes = 0
+            }),
+            ("worker_max_response_body_bytes", |c: &mut ProverServiceConfig| {
+                c.worker_max_response_body_bytes = 0
+            }),
+            ("status_poller_interval_secs", |c: &mut ProverServiceConfig| {
+                c.status_poller_interval_secs = 0
+            }),
+            ("stuck_request_timeout_mins", |c: &mut ProverServiceConfig| {
+                c.stuck_request_timeout_mins = 0
+            }),
+            ("stuck_request_timeout_mins", |c: &mut ProverServiceConfig| {
+                c.stuck_request_timeout_mins = -5
+            }),
+        ] {
+            let mut cfg = ephemeral_config();
+            mutate(&mut cfg);
+            let err = cfg.validate().expect_err("invalid config should be rejected");
+            assert!(err.to_string().contains(label), "error should name {label}, got: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_rejects_invalid_config_before_binding_health_port() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied port");
+        let mut config = ephemeral_config();
+        config.health_listen_addr = occupied.local_addr().expect("read occupied addr");
+        config.status_poller_interval_secs = 0;
+
+        let err = ProverService::run(
+            unreachable_db_config(),
+            test_server_config(),
+            config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("invalid config should fail before binding health server");
+        assert!(
+            err.to_string().contains("status_poller_interval_secs"),
+            "expected validation error before bind, got: {err:#}"
+        );
+        drop(occupied);
+    }
+
     #[tokio::test]
     async fn run_returns_immediately_when_pre_cancelled() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied port");
+        let mut config = ephemeral_config();
+        config.health_listen_addr = occupied.local_addr().expect("read occupied addr");
+
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let init_called = Arc::new(AtomicBool::new(false));
-        let init_called_clone = Arc::clone(&init_called);
 
-        let result = ProverService::run_with(
-            test_server_config(),
-            ephemeral_config(),
-            cancel,
-            move |_| async move {
-                init_called_clone.store(true, Ordering::SeqCst);
-                Ok(lazy_repo())
-            },
-            |_repo, _cancel| tokio::spawn(async {}),
-            |_, _, _| {},
-        )
-        .await;
+        let result =
+            ProverService::run(unreachable_db_config(), test_server_config(), config, cancel).await;
 
-        assert!(result.is_ok(), "pre-cancelled run should exit cleanly: {result:?}");
         assert!(
-            !init_called.load(Ordering::SeqCst),
-            "pre-cancelled run should skip database initialization"
+            result.is_ok(),
+            "pre-cancelled run should exit cleanly before binding health or DB: {result:?}"
         );
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn run_returns_error_when_health_port_is_in_use() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.expect("bind occupied port");
+        let mut config = ephemeral_config();
+        config.health_listen_addr = occupied.local_addr().expect("read occupied addr");
+
+        let err = ProverService::run(
+            unreachable_db_config(),
+            test_server_config(),
+            config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("occupied health port should fail startup");
+        assert!(
+            err.to_string().contains("failed to bind health server"),
+            "unexpected bind error: {err:#}"
+        );
+        drop(occupied);
     }
 
     #[tokio::test]
     async fn run_serves_healthz_200_and_readyz_503_during_db_init_and_cancels_cleanly() {
         let cancel = CancellationToken::new();
-        let (health_tx, health_rx) = oneshot::channel();
+        let (health_addr, health) = spawn_test_health().await;
         let (init_started_tx, init_started_rx) = oneshot::channel();
 
         let service_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            ProverService::run_with(
+            ProverService::run_with_health(
                 test_server_config(),
                 ephemeral_config(),
                 service_cancel,
-                move |health_addr| async move {
-                    let _ = health_tx.send(health_addr);
+                health,
+                async move {
                     let _ = init_started_tx.send(());
                     std::future::pending::<eyre::Result<ProofRequestRepo>>().await
                 },
                 |_repo, _cancel| tokio::spawn(async {}),
-                |_, _, _| {},
+                None,
             )
             .await
         });
 
-        let health_addr = health_rx.await.expect("health addr should be reported");
         init_started_rx.await.expect("DB init should have started");
 
         wait_for_health_status(health_addr, "/healthz", 200).await;
@@ -552,28 +688,47 @@ mod tests {
 
     #[tokio::test]
     async fn run_stops_health_when_db_init_fails() {
-        let (health_tx, health_rx) = oneshot::channel();
+        let (health_addr, health) = spawn_test_health().await;
 
-        let result = ProverService::run_with(
+        let result = ProverService::run_with_health(
             test_server_config(),
             ephemeral_config(),
             CancellationToken::new(),
-            move |health_addr| async move {
-                let _ = health_tx.send(health_addr);
-                Err(eyre!("simulated postgres failure"))
-            },
+            health,
+            async { Err(eyre!("simulated postgres failure")) },
             |_repo, _cancel| tokio::spawn(async {}),
-            |_, _, _| {},
+            None,
         )
         .await;
 
         let err = result.expect_err("DB init error should propagate");
         assert!(err.to_string().contains("simulated postgres failure"), "unexpected error: {err}");
-
-        let health_addr = health_rx.await.expect("health addr should be reported");
         assert!(
             TcpStream::connect(health_addr).await.is_err(),
             "health listener should be closed after DB init failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_returns_error_when_health_exits_during_db_init() {
+        let err = ProverService::run_with_health(
+            test_server_config(),
+            ephemeral_config(),
+            CancellationToken::new(),
+            (
+                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+                tokio::spawn(async { Err(eyre!("simulated health accept failure")) }),
+            ),
+            std::future::pending::<eyre::Result<ProofRequestRepo>>(),
+            |_repo, _cancel| tokio::spawn(async {}),
+            None,
+        )
+        .await
+        .expect_err("health failure during DB init should fail startup");
+        assert!(
+            err.to_string().contains("health HTTP server failed: simulated health accept failure"),
+            "unexpected error: {err:#}"
         );
     }
 
@@ -587,18 +742,16 @@ mod tests {
 
         let repo = lazy_repo();
         let repo_for_init = repo.clone();
-        let (health_tx, health_rx) = oneshot::channel();
+        let (health_addr, health) = spawn_test_health().await;
 
-        let result = ProverService::run_with(
+        let result = ProverService::run_with_health(
             test_server_config(),
             config,
             CancellationToken::new(),
-            move |health_addr| async move {
-                let _ = health_tx.send(health_addr);
-                Ok(repo_for_init)
-            },
+            health,
+            async move { Ok(repo_for_init) },
             |_repo, _cancel| tokio::spawn(async {}),
-            |_, _, _| {},
+            None,
         )
         .await;
 
@@ -608,8 +761,6 @@ mod tests {
             "bind error should name the failing RPC server, got: {err:#}"
         );
         assert!(repo.is_closed(), "DB pool should be closed when RPC bind fails after DB init");
-
-        let health_addr = health_rx.await.expect("health addr should be reported");
         assert!(
             TcpStream::connect(health_addr).await.is_err(),
             "health listener should be stopped when RPC bind fails"
@@ -710,6 +861,7 @@ mod tests {
         let repo = lazy_repo();
         let repo_for_init = repo.clone();
         let cancel = CancellationToken::new();
+        let (health_addr, health) = spawn_test_health().await;
 
         let (ready_tx, ready_rx) = oneshot::channel();
         let poller_cancelled = Arc::new(Notify::new());
@@ -722,11 +874,12 @@ mod tests {
 
         let service_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            ProverService::run_with(
+            ProverService::run_with_health(
                 test_server_config(),
                 ephemeral_config(),
                 service_cancel,
-                move |_| async move { Ok(repo_for_init) },
+                health,
+                async move { Ok(repo_for_init) },
                 move |_repo, poller_cancel| {
                     tokio::spawn(async move {
                         poller_cancel.cancelled().await;
@@ -735,14 +888,12 @@ mod tests {
                         poller_finished_task.store(true, Ordering::SeqCst);
                     })
                 },
-                move |health_addr, requester_addr, worker_addr| {
-                    let _ = ready_tx.send((health_addr, requester_addr, worker_addr));
-                },
+                Some(ready_tx),
             )
             .await
         });
 
-        let (health_addr, requester_addr, worker_addr) =
+        let (requester_addr, worker_addr) =
             ready_rx.await.expect("service should report ready addresses");
 
         wait_for_health_status(health_addr, "/readyz", 200).await;
@@ -787,6 +938,7 @@ mod tests {
         let repo = lazy_repo();
         let repo_for_init = repo.clone();
         let cancel = CancellationToken::new();
+        let (_health_addr, health) = spawn_test_health().await;
         let (ready_tx, ready_rx) = oneshot::channel();
         let poller_dropped = Arc::new(AtomicBool::new(false));
         let poller_dropped_task = Arc::clone(&poller_dropped);
@@ -800,25 +952,24 @@ mod tests {
 
         let service_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
-            ProverService::run_with(
+            ProverService::run_with_health(
                 test_server_config(),
                 ephemeral_config(),
                 service_cancel,
-                move |_| async move { Ok(repo_for_init) },
+                health,
+                async move { Ok(repo_for_init) },
                 move |_repo, _poller_cancel| {
                     tokio::spawn(async move {
                         let _flag = DropFlag(poller_dropped_task);
                         std::future::pending::<()>().await;
                     })
                 },
-                move |health_addr, _, _| {
-                    let _ = ready_tx.send(health_addr);
-                },
+                Some(ready_tx),
             )
             .await
         });
 
-        let _health_addr = ready_rx.await.expect("service should report ready");
+        let _addrs = ready_rx.await.expect("service should report ready");
         cancel.cancel();
 
         let result = handle.await.expect("service task should not panic");
@@ -834,24 +985,22 @@ mod tests {
     async fn run_returns_error_and_closes_pool_on_unexpected_poller_exit() {
         let repo = lazy_repo();
         let repo_for_init = repo.clone();
-        let (ready_tx, ready_rx) = oneshot::channel();
+        let (health_addr, health) = spawn_test_health().await;
 
-        let result = ProverService::run_with(
+        let result = ProverService::run_with_health(
             test_server_config(),
             ephemeral_config(),
             CancellationToken::new(),
-            move |_| async move { Ok(repo_for_init) },
+            health,
+            async move { Ok(repo_for_init) },
             |_repo, _poller_cancel| tokio::spawn(async {}),
-            move |health_addr, _, _| {
-                let _ = ready_tx.send(health_addr);
-            },
+            None,
         )
         .await;
 
         let err = result.expect_err("unexpected poller exit should return an error");
         assert!(err.to_string().contains("status poller exited unexpectedly"), "got: {err}");
         assert!(repo.is_closed(), "DB pool should be closed after poller exit");
-        let health_addr = ready_rx.await.expect("health addr should be reported");
         assert!(TcpStream::connect(health_addr).await.is_err(), "health listener should close");
     }
 
@@ -859,28 +1008,84 @@ mod tests {
     async fn run_returns_error_and_closes_pool_on_unexpected_poller_panic() {
         let repo = lazy_repo();
         let repo_for_init = repo.clone();
-        let (ready_tx, ready_rx) = oneshot::channel();
+        let (health_addr, health) = spawn_test_health().await;
 
-        let result = ProverService::run_with(
+        let result = ProverService::run_with_health(
             test_server_config(),
             ephemeral_config(),
             CancellationToken::new(),
-            move |_| async move { Ok(repo_for_init) },
+            health,
+            async move { Ok(repo_for_init) },
             |_repo, _poller_cancel| {
                 tokio::spawn(async {
                     panic!("simulated poller panic");
                 })
             },
-            move |health_addr, _, _| {
-                let _ = ready_tx.send(health_addr);
-            },
+            None,
         )
         .await;
 
         let err = result.expect_err("unexpected poller panic should return an error");
         assert!(err.to_string().contains("status poller task failed"), "got: {err}");
         assert!(repo.is_closed(), "DB pool should be closed after poller panic");
-        let health_addr = ready_rx.await.expect("health addr should be reported");
         assert!(TcpStream::connect(health_addr).await.is_err(), "health listener should close");
+    }
+
+    #[tokio::test]
+    async fn run_drains_and_closes_pool_on_unexpected_health_exit_during_steady_state() {
+        let repo = lazy_repo();
+        let repo_for_init = repo.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let trigger_health_exit = Arc::new(Notify::new());
+        let trigger_health_exit_task = Arc::clone(&trigger_health_exit);
+        let poller_finished = Arc::new(AtomicBool::new(false));
+        let poller_finished_task = Arc::clone(&poller_finished);
+        let (ready_tx, ready_rx) = oneshot::channel();
+
+        let ready_for_service = Arc::clone(&ready);
+        let handle = tokio::spawn(async move {
+            ProverService::run_with_health(
+                test_server_config(),
+                ephemeral_config(),
+                CancellationToken::new(),
+                (
+                    ready_for_service,
+                    CancellationToken::new(),
+                    tokio::spawn(async move {
+                        trigger_health_exit_task.notified().await;
+                        Ok(())
+                    }),
+                ),
+                async move { Ok(repo_for_init) },
+                move |_repo, poller_cancel| {
+                    tokio::spawn(async move {
+                        poller_cancel.cancelled().await;
+                        poller_finished_task.store(true, Ordering::SeqCst);
+                    })
+                },
+                Some(ready_tx),
+            )
+            .await
+        });
+
+        let (requester_addr, worker_addr) = ready_rx.await.expect("service should report ready");
+        assert!(ready.load(Ordering::Acquire));
+
+        trigger_health_exit.notify_one();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("service should shut down promptly after health exit")
+            .expect("service task should not panic")
+            .expect_err("unexpected health exit should return an error");
+        assert!(
+            err.to_string().contains("health HTTP server exited unexpectedly"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!ready.load(Ordering::Acquire), "readiness flag should be cleared on exit");
+        assert!(poller_finished.load(Ordering::SeqCst), "status poller should drain cleanly");
+        assert!(repo.is_closed(), "DB pool should be closed after health exit");
+        assert!(TcpStream::connect(requester_addr).await.is_err(), "requester RPC should close");
+        assert!(TcpStream::connect(worker_addr).await.is_err(), "worker RPC should close");
     }
 }

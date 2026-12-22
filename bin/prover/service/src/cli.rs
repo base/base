@@ -265,6 +265,8 @@ impl ServiceArgs {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory as _;
+
     use super::*;
 
     fn parse(args: &[&str]) -> Result<ServiceArgs, clap::Error> {
@@ -398,19 +400,27 @@ mod tests {
     }
 
     #[test]
-    fn health_args_default_to_wildcard_port_8080() {
-        let args = HealthArgs::try_parse_from(["prover-service"])
-            .expect("default health flags should parse");
-        assert_eq!(args.socket_addr(), "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+    fn cli_parses_default_and_custom_health_args_without_flag_collisions() {
+        Cli::command().debug_assert();
 
-        let custom = HealthArgs::try_parse_from([
+        let cli = Cli::try_parse_from(["prover-service", "--tracing-otlp-protocol", "http"])
+            .expect("default CLI flags should parse");
+        assert_eq!(cli.health.socket_addr(), "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+        let default_cfg = cli.args.service_config(cli.health.socket_addr());
+        assert_eq!(default_cfg.health_listen_addr, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+
+        let custom = Cli::try_parse_from([
             "prover-service",
+            "--tracing-otlp-protocol",
+            "http",
             "--health.addr",
             "127.0.0.1",
             "--health.port",
             "18080",
         ])
-        .expect("custom health flags should parse");
-        assert_eq!(custom.socket_addr(), "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
+        .expect("custom health flags should parse on Cli");
+        assert_eq!(custom.health.socket_addr(), "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
+        let custom_cfg = custom.args.service_config(custom.health.socket_addr());
+        assert_eq!(custom_cfg.health_listen_addr, "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
     }
 }

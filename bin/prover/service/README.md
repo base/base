@@ -31,3 +31,21 @@ rejects reused networks with direct-routing options. Reaching it from another
 host requires putting your own authenticated proxy in front of the loopback
 port, not republishing the port on a public interface. See
 [`docs/guides/STANDALONE_PROVING.md`](../../../docs/guides/STANDALONE_PROVING.md).
+
+## Health Probes and Shutdown
+
+The binary always runs an HTTP health server on `0.0.0.0:8080` by default
+(`--health.addr` / `--health.port`, or `BASE_PROVER_SERVICE_HEALTH_ADDR` /
+`BASE_PROVER_SERVICE_HEALTH_PORT`):
+
+- `GET /healthz` returns `200` while the process is alive, including during database
+  initialization and shutdown drain.
+- `GET /readyz` returns `503` until Postgres connects and both JSON-RPC listeners
+  are bound and serving, `200` while serving, and `503` once shutdown starts.
+
+On `SIGINT` or `SIGTERM`, the service flips `/readyz` to `503`, stops accepting new
+RPC connections, drains in-flight RPCs and `StatusPoller` for up to 15 seconds, and
+then stops the health server and closes the database pool for up to 5 seconds.
+Deployments that rely on load-balancer deregistration before listeners close should
+configure a `preStop` delay and set `terminationGracePeriodSeconds` above `preStop`
+plus 20 seconds.
