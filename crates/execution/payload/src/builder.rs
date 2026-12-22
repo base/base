@@ -742,9 +742,6 @@ where
         info.unpayable_validity_txs = stitched.unpayable_validity_txs;
         info.permanently_rejected_txs = stitched.permanently_rejected_txs;
         info.nonce_too_low_txs = stitched.nonce_too_low_txs;
-        let dormancy = stitched.dormancy;
-        let pool = self.pool.clone();
-        let stale_nonce_pool = self.pool.clone();
         // Keep enforce-mode policy drop / stuck evictions separate from scout-side lists so a
         // strict prefix or diverged state never evicts unrelated transactions.
         if lookahead_config.mode.is_enforce() {
@@ -754,6 +751,9 @@ where
                 let _ = self.pool.remove_transactions(enforce_hashes);
             }
         }
+        let dormancy = stitched.dormancy;
+        let pool = self.pool.clone();
+        let stale_nonce_pool = self.pool.clone();
         apply_post_selection_evictions(
             &ctx,
             &mut info,
