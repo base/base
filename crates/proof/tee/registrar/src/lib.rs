@@ -29,7 +29,7 @@ mod planner;
 pub use planner::{AttestationPlanner, CertManagerKeys, PINNED_ROOT_CERT_HASH};
 
 mod prover;
-pub use prover::ProverClient;
+pub use prover::{DEFAULT_MAX_CACHED_CLIENTS, ProverClient};
 
 mod reconciler;
 pub use reconciler::{CachedInstance, ProtectedSigners, SignerReconciler, SignerReconciliation};
@@ -51,7 +51,8 @@ pub use traits::{EnclaveEndpointClient, InstanceDiscovery};
 
 mod types;
 pub use types::{
-    CertKind, CertPlan, InstanceHealthStatus, ProverInstance, RegistrationHints, RegistrationPlan,
+    CertKind, CertPlan, DiscoveryResult, InstanceHealthStatus, ProverInstance, RegistrationHints,
+    RegistrationPlan,
 };
 
 #[cfg(test)]

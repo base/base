@@ -37,4 +37,4 @@ including cancelled tasks until they are reaped.
 - **`signer_manager`** — [`SignerManager`] signer registration, transaction execution, and orphan cleanup.
 - **`registration_tasks`** — [`RegistrationTaskSet`] bookkeeping and completion handling for registration tasks.
 - **`traits`** — [`InstanceDiscovery`] and [`EnclaveEndpointClient`] abstractions.
-- **`types`** — Core domain types: [`ProverInstance`], [`RegistrationPlan`], [`RegistrationHints`].
+- **`types`** — Core domain types: [`ProverInstance`], [`DiscoveryResult`], [`RegistrationPlan`], [`RegistrationHints`].
