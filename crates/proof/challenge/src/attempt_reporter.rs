@@ -28,14 +28,6 @@ impl AttemptReporter {
                 }
                 AttemptUpdate::Ready(_) => {}
                 AttemptUpdate::NeedsRetry(reason) => Self::retry(game, reason),
-                AttemptUpdate::ZkDecodeError(error) => {
-                    warn!(
-                        target: "base_challenger::proof_manager",
-                        error = %error,
-                        game = %game,
-                        "failed to poll/submit pending proof"
-                    )
-                }
                 AttemptUpdate::TeeSubmitRetry { count, limit, has_zk_fallback, error } => {
                     warn!(
                         target: "base_challenger::proof_manager",
@@ -128,8 +120,7 @@ impl AttemptReporter {
                         "dispute already resolved, dropping pending proof"
                     );
                 }
-                DropReason::RetriesExhausted { retry_count, submission_failure } => {
-                    Self::submission_failure(game, submission_failure.as_ref());
+                DropReason::RetriesExhausted { retry_count } => {
                     warn!(
                         target: "base_challenger::proof_manager",
                         game = %game,
@@ -158,9 +149,15 @@ impl AttemptReporter {
             },
             Action::Ignore(reason) => match reason {
                 IgnoreReason::InvalidParentGame | IgnoreReason::L1OriginTooOld => {
-                    let revert = match reason {
-                        IgnoreReason::InvalidParentGame => KnownRevert::InvalidParentGame,
-                        _ => KnownRevert::L1OriginTooOld,
+                    let (revert, reason_label) = match reason {
+                        IgnoreReason::InvalidParentGame => (
+                            KnownRevert::InvalidParentGame,
+                            ChallengerMetrics::IGNORE_REASON_INVALID_PARENT_GAME,
+                        ),
+                        _ => (
+                            KnownRevert::L1OriginTooOld,
+                            ChallengerMetrics::IGNORE_REASON_L1_ORIGIN_TOO_OLD,
+                        ),
                     };
                     let error = ChallengeSubmitError::KnownRevert(revert);
                     warn!(
@@ -170,6 +167,7 @@ impl AttemptReporter {
                         revert = ?revert,
                         "dispute cannot be resolved, ignoring game"
                     );
+                    ChallengerMetrics::dispute_game_ignored_total(reason_label).increment(1);
                 }
                 IgnoreReason::ZkInvalidProof { invalid_index } => {
                     let error = ChallengeSubmitError::KnownRevert(KnownRevert::InvalidProof);
@@ -184,6 +182,24 @@ impl AttemptReporter {
                          game until restart; it remains unchallenged"
                     );
                     ChallengerMetrics::zk_invalid_proof_total().increment(1);
+                    ChallengerMetrics::dispute_game_ignored_total(
+                        ChallengerMetrics::IGNORE_REASON_INVALID_PROOF,
+                    )
+                    .increment(1);
+                }
+                IgnoreReason::ZkCorruptProof { invalid_index, error } => {
+                    error!(
+                        target: "base_challenger::proof_manager",
+                        game = %game,
+                        invalid_index,
+                        error = ?error,
+                        "ZK proof succeeded with an undecodable or missing payload after session \
+                         reset; ignoring game until restart; it remains unchallenged"
+                    );
+                    ChallengerMetrics::dispute_game_ignored_total(
+                        ChallengerMetrics::IGNORE_REASON_ZK_DECODE_FAILED,
+                    )
+                    .increment(1);
                 }
             },
         }
@@ -227,6 +243,15 @@ impl AttemptReporter {
                     "proof job failed"
                 );
                 ChallengerMetrics::PROOF_FAILURE_FAILED
+            }
+            RetryReason::ZkDecode(error) => {
+                warn!(
+                    target: "base_challenger::pending",
+                    game = %game,
+                    error = %error,
+                    "ZK proof receipt decoding failed, treating as retryable failure"
+                );
+                ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
             }
         };
         ChallengerMetrics::proof_session_failures_total(label).increment(1);
@@ -275,10 +300,7 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             AttemptReporter::action(
                 Address::ZERO,
-                &Action::Drop(DropReason::RetriesExhausted {
-                    retry_count: 4,
-                    submission_failure: None,
-                }),
+                &Action::Drop(DropReason::RetriesExhausted { retry_count: 4 }),
             );
         });
         let count = snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
@@ -291,5 +313,71 @@ mod tests {
             None
         });
         assert_eq!(count, Some(1));
+    }
+
+    #[test]
+    fn ignored_game_and_zk_decode_emit_reason_metrics() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Ignore(IgnoreReason::InvalidParentGame),
+            );
+            AttemptReporter::action(Address::ZERO, &Action::Ignore(IgnoreReason::L1OriginTooOld));
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Ignore(IgnoreReason::ZkInvalidProof { invalid_index: 0 }),
+            );
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Ignore(IgnoreReason::ZkCorruptProof {
+                    invalid_index: 1,
+                    error: Some(eyre::eyre!("bad receipt")),
+                }),
+            );
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Wait(AttemptUpdate::NeedsRetry(RetryReason::ZkDecode(eyre::eyre!(
+                    "bad receipt"
+                )))),
+            );
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        for expected_reason in [
+            ChallengerMetrics::IGNORE_REASON_INVALID_PARENT_GAME,
+            ChallengerMetrics::IGNORE_REASON_L1_ORIGIN_TOO_OLD,
+            ChallengerMetrics::IGNORE_REASON_INVALID_PROOF,
+            ChallengerMetrics::IGNORE_REASON_ZK_DECODE_FAILED,
+        ] {
+            let count = snapshot.iter().find_map(|(key, _, _, value)| {
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.dispute_game_ignored_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "reason" && label.value() == expected_reason)
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            });
+            assert_eq!(count, Some(1), "{expected_reason}");
+        }
+        let decode_failures = snapshot.iter().find_map(|(key, _, _, value)| {
+            if key.kind() == MetricKind::Counter
+                && key.key().name() == "base_challenger.proof_session_failures_total"
+                && key.key().labels().any(|label| {
+                    label.key() == "reason"
+                        && label.value() == ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
+                })
+                && let DebugValue::Counter(count) = value
+            {
+                return Some(*count);
+            }
+            None
+        });
+        assert_eq!(decode_failures, Some(1));
     }
 }

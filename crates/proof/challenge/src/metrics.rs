@@ -67,19 +67,22 @@ base_metrics::define_metrics! {
     proof_retries_total: counter,
 
     #[describe(
-        "Total number of dispute attempts dropped after exceeding the maximum retry count"
+        "Total number of dispute attempts that exhausted their proof retries"
     )]
     proof_retries_exhausted_total: counter,
 
     #[describe("Total number of retryable prover session failures by reason")]
     #[label(
         name = "reason",
-        default = ["timeout", "malformed", "failed", "tee_validation_failed"]
+        default = ["timeout", "malformed", "failed", "tee_validation_failed", "zk_decode_failed"]
     )]
     proof_session_failures_total: counter,
 
     #[describe("Number of active dispute attempts")]
     pending_proofs: gauge,
+
+    #[describe("Number of invalid dispute games waiting in retry backoff")]
+    backed_off_games: gauge,
 
     #[describe(
         "Total number of ZK dispute proofs the onchain verifier rejected with InvalidProof; \
@@ -89,6 +92,13 @@ base_metrics::define_metrics! {
 
     #[describe("Number of games ignored after terminal proof-submission reverts")]
     ignored_games: gauge,
+
+    #[describe("Total number of dispute games ignored by terminal reason")]
+    #[label(
+        name = "reason",
+        default = ["invalid_proof", "invalid_parent_game", "l1_origin_too_old", "zk_decode_failed"]
+    )]
+    dispute_game_ignored_total: counter,
 
     #[describe("Total number of TEE proof attempts")]
     tee_proof_attempts_total: counter,
@@ -219,6 +229,21 @@ impl ChallengerMetrics {
     /// (e.g. signature or root mismatch) and is being retried via the ZK
     /// fallback path.
     pub const PROOF_FAILURE_TEE_VALIDATION: &str = "tee_validation_failed";
+
+    /// Label value for a ZK proof whose `Succeeded` result failed local receipt decoding.
+    pub const PROOF_FAILURE_ZK_DECODE: &str = "zk_decode_failed";
+
+    /// Label value for a game ignored after an onchain `InvalidProof` revert.
+    pub const IGNORE_REASON_INVALID_PROOF: &str = "invalid_proof";
+
+    /// Label value for a game ignored after an onchain `InvalidParentGame` revert.
+    pub const IGNORE_REASON_INVALID_PARENT_GAME: &str = "invalid_parent_game";
+
+    /// Label value for a game ignored after an onchain `L1OriginTooOld` revert.
+    pub const IGNORE_REASON_L1_ORIGIN_TOO_OLD: &str = "l1_origin_too_old";
+
+    /// Label value for a game ignored after a repeated corrupt or missing `Succeeded` ZK proof.
+    pub const IGNORE_REASON_ZK_DECODE_FAILED: &str = "zk_decode_failed";
 
     /// Label value when `starting_block_number >= l2_block_number`.
     pub const STRUCTURAL_ERROR_INVALID_BLOCK_RANGE: &str = "invalid_block_range";

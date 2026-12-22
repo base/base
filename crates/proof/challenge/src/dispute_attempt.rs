@@ -10,8 +10,11 @@
 //! Events that don't match the current phase are inert.
 //! Pass the response time to `apply` for `ReproveStarted`; it starts the new
 //! session's timeout without changing the tick. Other events ignore `apply`'s clock.
-//! A `Reprove` says whether the ZK session's reset is still available. If
-//! executing it spends the reset, apply `ZkSessionReset` before `ReproveStarted`.
+//! A `Reprove` says whether the ZK session's reset is still available and whether
+//! a corrupt `Succeeded` ZK session must be deleted first. If executing the reprove
+//! spends the retry-exhausted reset, apply `ZkSessionReset` before `ReproveStarted`.
+//! If executing the corrupt-session delete succeeds or observes `FAILED_PRECONDITION`,
+//! apply `CorruptZkSessionReset` before calling `prove_block_range`.
 //!
 //! If a `Submit` or `Reprove` result is never applied, the next tick rechecks
 //! the chain before retrying the action. An unapplied reprove spends no retry
@@ -19,9 +22,8 @@
 //!
 //! The attempt requests at most one poll and one chain check per tick. A poll
 //! that obtains a proof or fails proceeds to the chain check in the same tick.
-//! A queued or running prover, a ZK decode error, or a completed chain check
-//! leaves the tick idle. Only a proof obtained in the current tick sets
-//! `Submit.just_obtained`.
+//! A queued or running prover or a completed chain check leaves the tick idle.
+//! Only a proof obtained in the current tick sets `Submit.just_obtained`.
 
 use std::time::{Duration, Instant};
 
@@ -101,6 +103,8 @@ pub enum RetryReason {
     TeeValidation(eyre::Report),
     /// The prover reported failure.
     ProverFailed(Option<String>),
+    /// ZK proof receipt decoding failed.
+    ZkDecode(eyre::Report),
 }
 
 /// Next I/O within a tick, or an indication that the tick is idle.
@@ -139,6 +143,11 @@ pub enum Event {
     /// or while executing a reprove. Apply it before that reprove's
     /// `ReproveStarted`. Accepted in every phase; it returns `Wait(Pending)`.
     ZkSessionReset,
+    /// The corrupt `Succeeded` ZK session's one guarded delete/replay completed
+    /// while starting a reprove. Apply it before calling `prove_block_range` so
+    /// a subsequent prove failure does not delete the newly created session.
+    /// Accepted in every phase; it returns `Wait(Pending)`.
+    CorruptZkSessionReset,
 }
 
 /// Reporting data accompanying a wait; use `need` to determine the next step.
@@ -150,8 +159,6 @@ pub enum AttemptUpdate {
     Ready(AttemptProofSource),
     /// A proof failed.
     NeedsRetry(RetryReason),
-    /// ZK decoding failed without spending a retry or leaving the awaiting state.
-    ZkDecodeError(eyre::Report),
     /// A generic TEE submission failed and remains ready.
     TeeSubmitRetry {
         /// TEE submission retry count.
@@ -203,8 +210,6 @@ pub enum DropReason {
     RetriesExhausted {
         /// Proof failure count before retry handling or its transport failure.
         retry_count: u32,
-        /// TEE submission failure that triggered retry handling, if any.
-        submission_failure: Option<TeeSubmissionFailure>,
     },
     /// TEE failure cannot fall back to ZK.
     NoZkFallback {
@@ -227,6 +232,15 @@ pub enum IgnoreReason {
         /// Index rejected by the verifier.
         invalid_index: u64,
     },
+    /// A `Succeeded` ZK prover session returned an undecodable or missing payload
+    /// even after one guarded session reset and reprove.
+    ZkCorruptProof {
+        /// Index whose ZK proof payload could not be decoded.
+        invalid_index: u64,
+        /// Decode error when a result payload was present, or `None` when the
+        /// `Succeeded` response omitted its result payload.
+        error: Option<eyre::Report>,
+    },
 }
 
 /// Why a TEE submission triggered retry handling.
@@ -247,6 +261,16 @@ pub enum TeeSubmissionFailure {
     },
 }
 
+/// A corrupt `Succeeded` ZK prover session to delete with status and generation
+/// guards before re-submitting `prove_block_range`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptSessionDelete {
+    /// Prover session identifier to delete.
+    pub session_id: String,
+    /// Generation observed in `get_proof`, forwarded as `expected_generation`.
+    pub generation: Option<u64>,
+}
+
 /// Request and reporting data for one reprove, including ZK fallback.
 #[derive(Debug)]
 pub struct AttemptReprove {
@@ -262,6 +286,8 @@ pub struct AttemptReprove {
     pub submission_failure: Option<TeeSubmissionFailure>,
     /// Whether the ZK session may still be reset while starting this reprove.
     pub session_reset: SessionReset,
+    /// Corrupt `Succeeded` ZK session to delete before calling `prove_block_range`.
+    pub corrupt_session_delete: Option<CorruptSessionDelete>,
 }
 
 /// Policy result; the caller performs all effects.
@@ -343,14 +369,20 @@ pub enum AttemptPhase {
     Done,
 }
 
-/// Whether a retry-exhausted prover session may still be deleted and resubmitted.
+/// Whether a prover session reset budget is still available on this attempt.
 ///
-/// The prover service refuses to requeue a failed session once its own retry
-/// budget is spent. Deleting the session lets the same deterministic session id
-/// be proved again after a prover outage. Each session gets one reset per
-/// attempt, spent on the first such refusal whether the session is then deleted,
-/// replayed, or left alone (a cancelled session is never deleted), so a prover that keeps failing falls back to the
-/// attempt's retry policy.
+/// Each dispute attempt holds two independent per-attempt reset budgets:
+///
+/// - **Retry-exhausted failed session reset**: the prover service refuses to requeue a
+///   failed session once its own retry budget is spent. Deleting it lets the same
+///   deterministic session id be proved again after a prover outage. Spent on the first
+///   such refusal whether the session is deleted, replayed, or left alone (cancelled
+///   sessions are never deleted).
+/// - **Corrupt `Succeeded` ZK session reset**: deleting a `Succeeded` ZK session whose
+///   payload is missing or undecodable lets the prover produce a fresh proof instead of
+///   replaying the corrupt terminal row. Spent once the guarded delete succeeds or observes
+///   `FAILED_PRECONDITION`; a second corrupt `Succeeded` payload within the same attempt
+///   ignores the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionReset {
     /// The session has not been reset in this attempt.
@@ -367,6 +399,8 @@ pub struct DisputeAttempt {
     source: AttemptSource,
     phase: AttemptPhase,
     zk_session_reset: SessionReset,
+    corrupt_zk_reset: SessionReset,
+    pending_corrupt_delete: Option<CorruptSessionDelete>,
     tick: Option<Instant>,
     polled: bool,
     checked_chain: bool,
@@ -394,6 +428,8 @@ impl DisputeAttempt {
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
             zk_session_reset: SessionReset::Available,
+            corrupt_zk_reset: SessionReset::Available,
+            pending_corrupt_delete: None,
         }
     }
 
@@ -415,6 +451,8 @@ impl DisputeAttempt {
             checked_chain: false,
             phase: AttemptPhase::Awaiting { session_id, started_at: now },
             zk_session_reset: SessionReset::Available,
+            corrupt_zk_reset: SessionReset::Available,
+            pending_corrupt_delete: None,
         }
     }
 
@@ -471,17 +509,21 @@ impl DisputeAttempt {
     /// `now` starts a successful reprove's timeout; it does not identify the tick.
     pub fn apply(&mut self, event: Event, now: Instant) -> Action {
         match event {
-            Event::ProverStatus(response)
-                if matches!(self.phase, AttemptPhase::Awaiting { .. }) =>
-            {
-                let reason = match response.status {
+            Event::ProverStatus(response) => {
+                let session_id = match &self.phase {
+                    AttemptPhase::Awaiting { session_id, .. } => session_id.clone(),
+                    _ => return Action::Wait(AttemptUpdate::Pending),
+                };
+                let (reason, corrupt_zk_session) = match response.status {
                     ProofStatus::Queued | ProofStatus::Running => {
                         return Action::Wait(AttemptUpdate::Pending);
                     }
-                    ProofStatus::Failed => RetryReason::ProverFailed(response.error_message),
+                    ProofStatus::Failed => {
+                        (RetryReason::ProverFailed(response.error_message), false)
+                    }
                     ProofStatus::Succeeded => {
+                        let (source, _) = self.proof_source();
                         if let Some(result) = response.result {
-                            let (source, _) = self.proof_source();
                             let decoded = match source {
                                 AttemptProofSource::Tee => {
                                     ChallengerProofAdapter::tee_dispute_proof_bytes(
@@ -500,15 +542,35 @@ impl DisputeAttempt {
                                     return Action::Wait(AttemptUpdate::Ready(source));
                                 }
                                 Err(error) if source == AttemptProofSource::Zk => {
-                                    return Action::Wait(AttemptUpdate::ZkDecodeError(error));
+                                    if self.corrupt_zk_reset == SessionReset::Spent {
+                                        self.phase = AttemptPhase::Done;
+                                        return Action::Ignore(IgnoreReason::ZkCorruptProof {
+                                            invalid_index: self.target.invalid_index,
+                                            error: Some(error),
+                                        });
+                                    }
+                                    (RetryReason::ZkDecode(error), true)
                                 }
-                                Err(error) => RetryReason::TeeValidation(error),
+                                Err(error) => (RetryReason::TeeValidation(error), false),
                             }
+                        } else if source == AttemptProofSource::Zk {
+                            if self.corrupt_zk_reset == SessionReset::Spent {
+                                self.phase = AttemptPhase::Done;
+                                return Action::Ignore(IgnoreReason::ZkCorruptProof {
+                                    invalid_index: self.target.invalid_index,
+                                    error: None,
+                                });
+                            }
+                            (RetryReason::Malformed, true)
                         } else {
-                            RetryReason::Malformed
+                            (RetryReason::Malformed, false)
                         }
                     }
                 };
+                if corrupt_zk_session {
+                    self.pending_corrupt_delete =
+                        Some(CorruptSessionDelete { session_id, generation: response.generation });
+                }
                 self.increment_retry();
                 self.phase = AttemptPhase::NeedsRetry;
                 Action::Wait(AttemptUpdate::NeedsRetry(reason))
@@ -638,6 +700,11 @@ impl DisputeAttempt {
                 self.zk_session_reset = SessionReset::Spent;
                 Action::Wait(AttemptUpdate::Pending)
             }
+            Event::CorruptZkSessionReset => {
+                self.corrupt_zk_reset = SessionReset::Spent;
+                self.pending_corrupt_delete = None;
+                Action::Wait(AttemptUpdate::Pending)
+            }
             _ => Action::Wait(AttemptUpdate::Pending),
         }
     }
@@ -663,10 +730,6 @@ impl DisputeAttempt {
 
     fn reprove(&mut self, submission_failure: Option<TeeSubmissionFailure>) -> Action {
         let retry_count = *self.retry_count_mut();
-        if retry_count > self.limits.max_proof_retries {
-            self.phase = AttemptPhase::Done;
-            return Action::Drop(DropReason::RetriesExhausted { retry_count, submission_failure });
-        }
         let fallback = matches!(self.source, AttemptSource::Tee(_));
         let request = match &self.source {
             AttemptSource::Tee(state) => {
@@ -681,7 +744,16 @@ impl DisputeAttempt {
                 });
                 fallback.request
             }
-            AttemptSource::Zk(state) => state.request.clone(),
+            AttemptSource::Zk(state) => {
+                let corrupt_reset_probe = self.pending_corrupt_delete.is_some()
+                    && self.limits.max_proof_retries == 0
+                    && retry_count == 1;
+                if retry_count > self.limits.max_proof_retries && !corrupt_reset_probe {
+                    self.phase = AttemptPhase::Done;
+                    return Action::Drop(DropReason::RetriesExhausted { retry_count });
+                }
+                state.request.clone()
+            }
         };
         self.phase = AttemptPhase::Reproving { retry_count };
         Action::Reprove(AttemptReprove {
@@ -691,6 +763,7 @@ impl DisputeAttempt {
             fallback,
             submission_failure,
             session_reset: self.zk_session_reset,
+            corrupt_session_delete: self.pending_corrupt_delete.clone(),
         })
     }
 }
@@ -847,7 +920,13 @@ mod tests {
         retry.apply(response(ProofStatus::Failed), now);
         let cases = [
             ("running", zk(now), now, vec![response(ProofStatus::Running)], vec!["poll", "idle"]),
-            ("decode error", zk(now), now, vec![success(true)], vec!["poll", "idle"]),
+            (
+                "decode error",
+                zk(now),
+                now,
+                vec![success(true), chain(), Event::ReproveStarted(Ok("next".into()))],
+                vec!["poll", "chain", "reprove", "idle"],
+            ),
             (
                 "tee success",
                 tee(now, true),
@@ -963,7 +1042,12 @@ mod tests {
         let now = Instant::now();
         for (name, mut attempt, events, next) in [
             ("running", zk(now), vec![response(ProofStatus::Running)], "poll"),
-            ("decode error", zk(now), vec![success(true)], "poll"),
+            (
+                "decode error",
+                zk(now),
+                vec![success(true), chain(), Event::ReproveStarted(Ok("next".into()))],
+                "poll",
+            ),
             ("tee retry", tee(now, true), vec![success(true), chain(), submit_failure()], "chain"),
             ("zk retry", zk(now), vec![success(false), chain(), submit_failure()], "chain"),
             (
@@ -1136,15 +1220,16 @@ mod tests {
         let mut attempt = zk(now);
         assert!(matches!(
             attempt.apply(Event::ProverStatus(response), now),
-            Action::Wait(AttemptUpdate::ZkDecodeError(_))
+            Action::Wait(AttemptUpdate::NeedsRetry(RetryReason::ZkDecode(_)))
         ));
-        assert!(matches!(
-            attempt.need(now + Duration::from_secs(11)),
-            Need::CheckChain { timeout: Some(RetryReason::Timeout { .. }) }
-        ));
+        assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
         assert!(matches!(
             attempt.apply(chain(), now),
-            Action::Reprove(AttemptReprove { retry_count: 1, .. })
+            Action::Reprove(AttemptReprove {
+                retry_count: 1,
+                corrupt_session_delete: Some(CorruptSessionDelete { ref session_id, .. }),
+                ..
+            }) if session_id == "first"
         ));
     }
 
@@ -1154,14 +1239,19 @@ mod tests {
         let mut attempt = zk(now);
         assert!(matches!(
             attempt.apply(success(true), now),
-            Action::Wait(AttemptUpdate::ZkDecodeError(_))
+            Action::Wait(AttemptUpdate::NeedsRetry(RetryReason::ZkDecode(_)))
         ));
-        assert!(matches!(attempt.need(now), Need::PollProver(_)));
-        attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
         assert!(matches!(
             attempt.apply(chain(), now),
-            Action::Reprove(AttemptReprove { retry_count: 1, .. })
+            Action::Reprove(AttemptReprove {
+                retry_count: 1,
+                corrupt_session_delete: Some(CorruptSessionDelete { ref session_id, .. }),
+                ..
+            }) if session_id == "first"
         ));
+        attempt.apply(Event::CorruptZkSessionReset, now);
+        attempt.apply(Event::ReproveStarted(Ok("second".into())), now);
 
         for fallback in [false, true] {
             let mut attempt = tee(now, fallback);
@@ -1239,6 +1329,141 @@ mod tests {
         attempt.apply(Event::ZkSessionReset, now);
         attempt.apply(Event::ReproveStarted(Ok("zk".into())), now);
         assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
+    #[test]
+    fn corrupt_zk_session_ignores_on_repeat_after_reset() {
+        let now = Instant::now();
+        for is_decode_error in [true, false] {
+            let mut attempt = zk(now);
+            let corrupt_event = |generation: u64| {
+                let mut event =
+                    if is_decode_error { success(true) } else { response(ProofStatus::Succeeded) };
+                if let Event::ProverStatus(ref mut resp) = event {
+                    resp.generation = Some(generation);
+                }
+                event
+            };
+
+            assert!(matches!(attempt.need(now), Need::PollProver(_)));
+            assert!(matches!(
+                attempt.apply(corrupt_event(7), now),
+                Action::Wait(AttemptUpdate::NeedsRetry(_))
+            ));
+            assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
+            assert!(matches!(
+                attempt.apply(chain(), now),
+                Action::Reprove(AttemptReprove {
+                    corrupt_session_delete: Some(CorruptSessionDelete {
+                        ref session_id,
+                        generation: Some(7),
+                    }),
+                    ..
+                }) if session_id == "first"
+            ));
+            assert!(matches!(
+                attempt.apply(Event::CorruptZkSessionReset, now),
+                Action::Wait(AttemptUpdate::Pending)
+            ));
+            attempt.apply(Event::ReproveStarted(Ok("second".into())), now);
+
+            let next = now + Duration::from_secs(1);
+            assert!(matches!(attempt.need(next), Need::PollProver(ref id) if id == "second"));
+            assert!(matches!(
+                attempt.apply(corrupt_event(8), next),
+                Action::Ignore(IgnoreReason::ZkCorruptProof { invalid_index: 3, ref error })
+                    if error.is_some() == is_decode_error
+            ));
+            assert!(matches!(attempt.need(next), Need::Idle));
+        }
+    }
+
+    #[test]
+    fn corrupt_zk_session_reset_clears_pending_delete_before_reprove_error() {
+        let now = Instant::now();
+        let mut attempt = zk(now);
+        assert!(matches!(attempt.need(now), Need::PollProver(_)));
+        attempt.apply(success(true), now);
+        assert!(matches!(attempt.need(now), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            attempt.apply(chain(), now),
+            Action::Reprove(AttemptReprove { corrupt_session_delete: Some(_), .. })
+        ));
+        attempt.apply(Event::CorruptZkSessionReset, now);
+        attempt.apply(Event::ReproveStarted(Err(eyre::eyre!("prove timed out"))), now);
+
+        let next = now + Duration::from_secs(1);
+        assert!(matches!(attempt.need(next), Need::CheckChain { timeout: None }));
+        assert!(matches!(
+            attempt.apply(chain(), next),
+            Action::Reprove(AttemptReprove { corrupt_session_delete: None, retry_count: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn zero_retry_probe_allows_tee_fallback_and_single_corrupt_reset() {
+        let now = Instant::now();
+        let mut zero_limits = limits();
+        zero_limits.max_proof_retries = 0;
+
+        // Normal ZK failure drops immediately on a zero-retry probe.
+        let mut zk_attempt = DisputeAttempt::awaiting_zk(
+            "first".into(),
+            target(),
+            request(),
+            DisputeIntent::Challenge,
+            zero_limits,
+            now,
+        );
+        zk_attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(
+            zk_attempt.apply(chain(), now),
+            Action::Drop(DropReason::RetriesExhausted { retry_count: 1, .. })
+        ));
+
+        // TEE still falls back to ZK once on a zero-retry probe, then drops on ZK failure.
+        let mut tee_attempt = DisputeAttempt::awaiting_tee(
+            "tee".into(),
+            target(),
+            Some(ZkFallback { request: request(), intent: DisputeIntent::Challenge }),
+            zero_limits,
+            now,
+        );
+        tee_attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(
+            tee_attempt.apply(chain(), now),
+            Action::Reprove(AttemptReprove { fallback: true, .. })
+        ));
+        tee_attempt.apply(Event::ReproveStarted(Ok("zk".into())), now);
+        tee_attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(
+            tee_attempt.apply(chain(), now),
+            Action::Drop(DropReason::RetriesExhausted { retry_count: 1, .. })
+        ));
+
+        // Corrupt Succeeded ZK proof still gets its one guarded delete on a zero-retry probe.
+        let mut corrupt_attempt = DisputeAttempt::awaiting_zk(
+            "corrupt".into(),
+            target(),
+            request(),
+            DisputeIntent::Challenge,
+            zero_limits,
+            now,
+        );
+        corrupt_attempt.apply(success(true), now);
+        assert!(matches!(
+            corrupt_attempt.apply(chain(), now),
+            Action::Reprove(AttemptReprove {
+                corrupt_session_delete: Some(CorruptSessionDelete { ref session_id, .. }),
+                ..
+            }) if session_id == "corrupt"
+        ));
+        // If that delete fails with a transport error, the probe drops instead of looping.
+        corrupt_attempt.apply(Event::ReproveStarted(Err(eyre::eyre!("unavailable"))), now);
+        assert!(matches!(
+            corrupt_attempt.apply(chain(), now),
+            Action::Drop(DropReason::RetriesExhausted { retry_count: 2, .. })
+        ));
     }
 
     fn chain() -> Event {

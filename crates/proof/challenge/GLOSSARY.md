@@ -13,7 +13,7 @@ One proving job on the prover service, identified by its `session_id`. The chall
 _Avoid_: Proof session, job
 
 **Session reset**:
-Recovering a prover session that the prover service refuses to retry: checking its status, deleting it if it is still failed and was not cancelled, and resubmitting the same request once, so its deterministic `session_id` can be proved again after a prover outage. A session another challenger already requeued or finished is replayed instead of deleted, and a cancelled session is left cancelled and not resubmitted. A dispute attempt resets each prover session at most once.
+Recovering a prover session stuck on its deterministic `session_id`. Each dispute attempt has two independent per-attempt reset budgets: at most one reset for a retry-exhausted failed session (checked, deleted if failed and not cancelled, and resubmitted), and at most one guarded reset for a corrupt `Succeeded` ZK session whose payload is missing or undecodable (deleted with status and generation guards and resubmitted). A session another challenger already requeued, replaced, or finished is replayed instead of deleted, and a cancelled session is left cancelled and not resubmitted. A second corrupt `Succeeded` ZK payload within the same attempt ignores the game.
 _Avoid_: Retry
 
 **Proof source**:
@@ -23,3 +23,6 @@ _Avoid_: Proof kind, proof type
 **ZK fallback**:
 The switch of a dispute attempt from a TEE proof source to a ZK proof source after the TEE proof fails or its dispute transaction is rejected.
 _Avoid_: Retry
+
+**Retry backoff**:
+The per-game capped exponential cooldown recorded in `DisputeProofManager` after a dispute attempt drops on `RetriesExhausted`. While the cooldown is active, the driver skips the game without keeping an active attempt, so `BondManager` is not starved. After the cooldown expires, the driver revalidates the game and runs a single retry-free probe (retrying TEE-first when applicable); repeated exhaustions double the cooldown up to `MAX_RETRY_BACKOFF`.

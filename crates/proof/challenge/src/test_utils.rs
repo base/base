@@ -846,6 +846,8 @@ pub struct MockZkProofState {
     /// JSON-RPC error codes returned by successive `delete_proof_request` calls, in order.
     /// Calls succeed once the queue is empty.
     pub delete_error_codes: VecDeque<i32>,
+    /// Replacement proof bytes installed when `delete_proof_request` succeeds.
+    pub proof_after_delete: Option<Vec<u8>>,
     /// Scripted `get_proof` outcomes per session id, consumed in order. `Ok` overrides
     /// [`proof_status`](Self::proof_status) for one call, and `Err` returns that JSON-RPC
     /// error code. Calls fall back to `proof_status` once a session's queue is empty.
@@ -919,6 +921,7 @@ impl Default for MockZkProofState {
             delete_log: Vec::new(),
             delete_requests: Vec::new(),
             delete_error_codes: VecDeque::new(),
+            proof_after_delete: None,
             get_proof_results: HashMap::new(),
             session_requesters: HashMap::new(),
         }
@@ -989,6 +992,16 @@ impl ProofRequesterProvider for MockZkProofProvider {
         state.delete_requests.push(request);
         if let Some(code) = state.delete_error_codes.pop_front() {
             return Err(MockZkProofState::rpc_error(code));
+        }
+        if let Some(proof) = state.proof_after_delete.take() {
+            state.result = None;
+            state.omit_result_on_success = false;
+            state.proof = proof;
+            state.proof_status = ProofStatus::Succeeded;
+            state.error_message = None;
+            if let Some(generation) = state.generation.as_mut() {
+                *generation = generation.saturating_add(1);
+            }
         }
         Ok(())
     }
