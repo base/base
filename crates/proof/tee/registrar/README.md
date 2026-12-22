@@ -29,6 +29,7 @@ including cancelled tasks until they are reaped.
 ## Modules
 
 - **`service`** — [`RegistrarConfig`] runtime config and lifecycle runner.
+- **`crl`** — [`CrlClient`], [`VerifiedCrl`], and [`CertCrlInfo`] for signature-first RFC 5280/5758 AWS Nitro CRL verification.
 - **`error`** — [`RegistrarError`] enum covering all failure modes.
 - **`planner`** — [`AttestationPlanner`] for CertManager-oriented registration plans.
 - **`hints`** — [`P384Hints`] Agora / `nitro-validator` inverse-transcript generator.
