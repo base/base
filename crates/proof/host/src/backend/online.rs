@@ -13,7 +13,8 @@ use crate::{
     HostConfig, HostError, HostProviders, Metrics, PAYLOAD_WITNESS_RPC_TIMEOUT,
     SharedKeyValueStore,
     handler::{
-        L1HeaderCache, L1HeaderPrefetcher, PayloadWitnessPrefetcher, handle_hint_with_prefetchers,
+        L1HeaderCache, L1HeaderPrefetcher, OVERSIZED_RESPONSE_CODE, PayloadWitnessPrefetcher,
+        handle_hint_with_prefetchers,
     },
 };
 
@@ -28,6 +29,25 @@ const INITIAL_HINT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Cap on per-attempt backoff between hint retries.
 const MAX_HINT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// JSON-RPC error code for an unsupported method.
+const METHOD_NOT_FOUND_CODE: i64 = -32601;
+
+/// JSON-RPC error code for invalid method parameters.
+const INVALID_PARAMS_CODE: i64 = -32602;
+
+/// Returns whether a proactive RPC error is deterministic and cannot succeed on retry.
+fn is_terminal_proactive_rpc_error(error: &HostError) -> bool {
+    let HostError::Transport(transport_error) = error else {
+        return false;
+    };
+    transport_error.as_error_resp().is_some_and(|payload| {
+        matches!(
+            payload.code,
+            OVERSIZED_RESPONSE_CODE | METHOD_NOT_FOUND_CODE | INVALID_PARAMS_CODE
+        )
+    })
+}
 
 /// Fetches data from remote sources in response to hints.
 pub struct OnlineHostBackend {
@@ -98,6 +118,17 @@ impl HintRouter for OnlineHostBackend {
             let started = time::Instant::now();
             let mut backoff = INITIAL_HINT_RETRY_BACKOFF;
             for attempt in 1..=MAX_HINT_ATTEMPTS {
+                let remaining_witness_budget =
+                    PAYLOAD_WITNESS_RPC_TIMEOUT.saturating_sub(started.elapsed());
+                if remaining_witness_budget.is_zero() {
+                    warn!(
+                        target: "host_backend",
+                        hint_type = %parsed_hint.ty,
+                        attempt,
+                        "proactive hint fetch budget exhausted, falling back to fine-grained hints",
+                    );
+                    break;
+                }
                 let Err(e) = handle_hint_with_prefetchers(
                     parsed_hint.clone(),
                     &self.cfg,
@@ -105,6 +136,7 @@ impl HintRouter for OnlineHostBackend {
                     Arc::clone(&self.kv),
                     Some(self.payload_witness_prefetcher.clone()),
                     Some(self.l1_header_prefetcher.clone()),
+                    remaining_witness_budget,
                 )
                 .await
                 else {
@@ -117,10 +149,13 @@ impl HintRouter for OnlineHostBackend {
                     return Err(PreimageOracleError::Other(e.to_string()));
                 }
 
-                // Retries stop once they have used one witness RPC deadline in total, so a wedged
-                // or slowly failing endpoint costs about one deadline per block, not
-                // `MAX_HINT_ATTEMPTS` of them.
-                if started.elapsed() >= PAYLOAD_WITNESS_RPC_TIMEOUT || attempt == MAX_HINT_ATTEMPTS
+                // Retries stop once they have used one witness RPC deadline in total or hit a
+                // deterministic RPC failure (oversized response after bytecode-free fallback,
+                // unsupported method, invalid params), so a wedged or unsupported endpoint costs
+                // at most one deadline per block instead of looping across `MAX_HINT_ATTEMPTS`.
+                if is_terminal_proactive_rpc_error(&e)
+                    || started.elapsed() >= PAYLOAD_WITNESS_RPC_TIMEOUT
+                    || attempt == MAX_HINT_ATTEMPTS
                 {
                     warn!(
                         target: "host_backend",
@@ -189,6 +224,7 @@ impl PreimageFetcher for OnlineHostBackend {
                 Arc::clone(&self.kv),
                 Some(self.payload_witness_prefetcher.clone()),
                 Some(self.l1_header_prefetcher.clone()),
+                PAYLOAD_WITNESS_RPC_TIMEOUT,
             )
             .await
             {
@@ -256,6 +292,7 @@ mod tests {
         HintRouter, PreimageFetcher, PreimageKey, errors::PreimageOracleError,
     };
     use base_proof_primitives::ProofRequest;
+    use httpmock::{Method::POST, MockServer};
     use tokio::sync::RwLock;
 
     use super::*;
@@ -456,5 +493,42 @@ mod tests {
             elapsed >= PAYLOAD_WITNESS_RPC_TIMEOUT && elapsed < PAYLOAD_WITNESS_RPC_TIMEOUT * 2,
             "expected exactly one timed-out attempt, took {elapsed:?}",
         );
+    }
+
+    /// When `debug_executePayload` returns `OVERSIZED_RESPONSE_CODE` and the bytecode-free fallback
+    /// is unsupported, proactive hint routing falls back to fine-grained hints after one attempt
+    /// instead of repeating across `MAX_HINT_ATTEMPTS`.
+    #[tokio::test]
+    async fn does_not_retry_oversized_witness_when_fallback_fails_terminally() {
+        let server = MockServer::start_async().await;
+        let full = server
+            .mock_async(|when, then| {
+                when.method(POST).body_excludes("debug_executePayloadWithoutCodes");
+                then.json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "error": { "code": OVERSIZED_RESPONSE_CODE, "message": "Response is too big" }
+                }));
+            })
+            .await;
+        let without_bytecode = server
+            .mock_async(|when, then| {
+                when.method(POST).body_includes("debug_executePayloadWithoutCodes");
+                then.json_body(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": METHOD_NOT_FOUND_CODE, "message": "method not found" }
+                }));
+            })
+            .await;
+        let backend = witness_backend(RootProvider::new_http(server.url("/").parse().unwrap()));
+
+        backend
+            .route_hint(witness_hint())
+            .await
+            .expect("terminal oversized witness failure must fall back cleanly");
+
+        full.assert_calls_async(1).await;
+        without_bytecode.assert_calls_async(1).await;
     }
 }
