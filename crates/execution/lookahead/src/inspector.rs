@@ -28,7 +28,7 @@ use crate::LookaheadLimits;
 /// When triggered, it halts the interpreter with `OutOfGas` (rather than `FatalExternalError`,
 /// which panics in `revm-handler`) and latches interruption so outer frames unwind immediately
 /// instead of catching the halt.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DeadlineInspector {
     check_interval_steps: u32,
     steps_until_check: u32,
