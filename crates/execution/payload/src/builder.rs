@@ -716,12 +716,8 @@ where
         let mut info = ctx.execute_sequencer_transactions(&mut builder)?;
         let pre_pool_gas = info.cumulative_gas_used;
         let mut follower = LookaheadFollower::new(rx, progress, &ctx.cancel, stuck_timeout);
-        let cancelled = ctx.execute_best_transactions(
-            &mut info,
-            &mut builder,
-            &mut follower,
-            None,
-        )?;
+        let cancelled =
+            ctx.execute_best_transactions(&mut info, &mut builder, &mut follower, None)?;
         let pool_gas = info.cumulative_gas_used.saturating_sub(pre_pool_gas);
         let gas_divergence = follower.check_gas_parity(pool_gas);
         let stitched = handle.finish_and_stitch(follower.stats(), gas_divergence, &ctx.cancel);
