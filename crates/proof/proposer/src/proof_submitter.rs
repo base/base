@@ -1384,6 +1384,56 @@ mod tests {
         assert!(matches!(result, Err(SubmitAction::Cancelled)));
     }
 
+    #[tokio::test]
+    async fn submit_cancelled_during_game_already_exists_race_sends_no_second_l1_tx() {
+        let game_address = Address::repeat_byte(0xAA);
+        let output = Arc::new(BlockingOutputProposer::default());
+        *output.result_error.lock().unwrap() =
+            Some(ProposerError::Submission(ProofSubmissionError::GameAlreadyExists));
+        let submitter = submitter_with(
+            Arc::clone(&output) as Arc<dyn OutputProposer>,
+            Arc::new(MockDisputeGameFactory::with_uuid_game_responses([
+                Address::ZERO,
+                game_address,
+            ])),
+            MockAggregateVerifier::default(),
+        );
+        let cancel = CancellationToken::new();
+        let entered = output.entered.notified();
+        let (aggregate_proposal, intermediate_roots) = proof_result(TEST_BLOCK_INTERVAL);
+
+        let submit_task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                submitter
+                    .submit(
+                        &aggregate_proposal,
+                        &intermediate_roots,
+                        0,
+                        TEST_BLOCK_INTERVAL,
+                        Address::ZERO,
+                        &cancel,
+                    )
+                    .await
+            }
+        });
+
+        entered.await;
+        cancel.cancel();
+        output.release.notify_one();
+
+        let result = submit_task.await.expect("submit task should not panic");
+        assert!(
+            matches!(result, Err(SubmitAction::Cancelled)),
+            "expected SubmitAction::Cancelled, got {result:?}"
+        );
+        assert_eq!(
+            output.started.load(Ordering::SeqCst),
+            1,
+            "cancelled proposer must not launch verify_proposal_proof after GameAlreadyExists"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn submit_retries_lookup_recent_game_after_rpc_error_and_cancels_on_backoff() {
         let output = Arc::new(MockOutputProposer::default());

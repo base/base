@@ -46,6 +46,7 @@ use iai_callgrind::{library_benchmark, library_benchmark_group, main};
 use reth_evm::execute::{BlockBuilder, BlockExecutor};
 use reth_payload_util::PayloadTransactions;
 use reth_revm::db::State;
+use revm::database::BundleState;
 
 /// Consecutive blocks built per run.
 const BLOCKS: u64 = 5;
@@ -102,6 +103,10 @@ impl ParkablePayloadTransactions for Counted {
 
     fn wake_by_state(&mut self, state: &revm::state::EvmState) -> bool {
         self.inner.wake_by_state(state)
+    }
+
+    fn set_validity_clock(&mut self, clock: base_execution_txpool::ValidityClock) {
+        self.inner.set_validity_clock(clock);
     }
 
     fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
@@ -162,20 +167,19 @@ fn setup() -> Blocks {
         let mut included = 0;
         let mut finished = Vec::with_capacity(blocks.len());
         for (block, (mut builder, mut info)) in (1..).zip(blocks) {
-            let (inner, mut build, budget) = pool.begin(block);
+            let (inner, mut build) = pool.begin(block);
             let transactions = Counted { inner, lifecycle: Rc::clone(&lifecycle) };
             black_box(
-                ctx.execute_best_transactions_with_budget(
+                ctx.execute_best_transactions(
                     &mut info,
                     &mut builder,
                     transactions,
                     Some(&mut build),
-                    budget.as_ref(),
                 )
                 .expect("in-memory execution cannot fail"),
             );
             included += builder.executor().receipts().len();
-            build.seal(B256::from(U256::from(block)));
+            build.seal(B256::from(U256::from(block)), &BundleState::default());
             finished.push((builder, info));
         }
         let totals = BlockTotals {

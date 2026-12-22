@@ -15,7 +15,7 @@ base_cli_utils::define_log_args!("BASE_CHALLENGER");
 base_cli_utils::define_metrics_args!("BASE_CHALLENGER", 7300);
 base_cli_utils::define_health_args!("BASE_CHALLENGER", 8080);
 base_tx_manager::define_signer_cli!("BASE_CHALLENGER");
-base_tx_manager::define_tx_manager_cli!("BASE_CHALLENGER");
+base_tx_manager::define_tx_manager_cli!("BASE_CHALLENGER", tx_send_timeout_default = "10m");
 
 /// Challenger - ZK-proof dispute game challenger for Base.
 #[derive(Debug, Parser)]
@@ -114,13 +114,32 @@ pub struct ChallengerArgs {
     #[command(flatten)]
     pub tx_manager: TxManagerCli,
 
-    /// Number of recent factory games scanned by each bond discovery pass.
+    /// Deprecated and ignored; use `--bond-discovery-lookback-duration`.
+    ///
+    /// Still accepted so existing deployments keep starting.
     #[arg(
         long = "bond-discovery-lookback-games",
-        env = cli_env!("BOND_DISCOVERY_LOOKBACK_GAMES"),
-        default_value = "1000"
+        env = cli_env!("BOND_DISCOVERY_LOOKBACK_GAMES")
     )]
-    pub bond_discovery_lookback_games: u64,
+    pub bond_discovery_lookback_games: Option<u64>,
+
+    /// How far back, by game creation time, bond discovery scans the factory
+    /// (e.g., "30days", "720h").
+    ///
+    /// Must exceed the longest time a game can still need a bond action after
+    /// it is created: its resolution delay, including any extensions from
+    /// challenges or nullifications, plus the `DelayedWETH` withdrawal delay.
+    /// Games created earlier are not discovered, so their bonds are never
+    /// claimed; one is resolved only as the ancestor of a discovered game. The
+    /// default leaves a wide margin over both delays and over challenger
+    /// downtime.
+    #[arg(
+        long = "bond-discovery-lookback-duration",
+        env = cli_env!("BOND_DISCOVERY_LOOKBACK_DURATION"),
+        default_value = "30days",
+        value_parser = humantime::parse_duration
+    )]
+    pub bond_discovery_lookback_duration: Duration,
 
     /// How often the bond lookback window is scanned from scratch.
     #[arg(

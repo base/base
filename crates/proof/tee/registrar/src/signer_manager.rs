@@ -11,6 +11,7 @@ use std::{
 
 use alloy_primitives::{Address, B256, Bytes, b256, keccak256};
 use alloy_sol_types::SolCall;
+use async_trait::async_trait;
 use base_proof_contracts::{
     CertManagerAuthorizationError, CertManagerClient, ContractError, ITEEProverRegistry,
     TEEProverRegistryClient, decode_cert_manager_authorization_error,
@@ -51,7 +52,8 @@ const DEBUG_MODE_PCR0_HASH: B256 =
 pub struct SignerManagerConfig {
     /// `TEEProverRegistry` contract address.
     pub registry_address: Address,
-    /// Maximum concurrent hint-generation tasks.
+    /// Maximum concurrent hint-generation tasks and maximum concurrent
+    /// attestation-authentication tasks (each bounded by its own semaphore).
     pub max_concurrency: usize,
     /// Maximum number of transaction submission retries for transient errors.
     pub max_tx_retries: u32,
@@ -97,15 +99,25 @@ impl CacheTxAttempt {
     }
 }
 
+/// Resolves the certificate manager to use for one registration attempt.
+#[async_trait]
+pub trait CertManagerResolver<C>: Send + Sync + std::fmt::Debug {
+    /// Read the current binding from the configured registry and validator.
+    async fn resolve(&self, registry: &dyn TEEProverRegistryClient) -> Result<C>;
+}
+
 /// Coordinates signer registration and orphan signer deregistration.
 #[derive(Debug)]
 pub struct SignerManager<R, C, T> {
     registry: R,
-    cert_manager: C,
+    cert_manager_resolver: Box<dyn CertManagerResolver<C>>,
     tx_manager: T,
     hint_semaphore: Arc<Semaphore>,
+    auth_semaphore: Arc<Semaphore>,
     cert_locks: Mutex<HashMap<B256, Weak<AsyncMutex<()>>>>,
     crl_http_client: Option<reqwest::Client>,
+    #[cfg(test)]
+    trusted_root_cert_hash: B256,
     registry_address: Address,
     max_tx_retries: u32,
     tx_retry_delay: Duration,
@@ -114,9 +126,12 @@ pub struct SignerManager<R, C, T> {
 
 impl<R, C, T> SignerManager<R, C, T> {
     /// Creates a signer manager from the signer lifecycle dependencies.
+    ///
+    /// Every registration attempt resolves its certificate manager through
+    /// `cert_manager_resolver`, so a registry or validator upgrade takes effect on the next attempt.
     pub fn new(
         registry: R,
-        cert_manager: C,
+        cert_manager_resolver: impl CertManagerResolver<C> + 'static,
         tx_manager: T,
         config: SignerManagerConfig,
     ) -> Result<Self> {
@@ -132,11 +147,14 @@ impl<R, C, T> SignerManager<R, C, T> {
             .map_err(|e| RegistrarError::Config(format!("failed to build CRL HTTP client: {e}")))?;
         Ok(Self {
             registry,
-            cert_manager,
+            cert_manager_resolver: Box::new(cert_manager_resolver),
             tx_manager,
             hint_semaphore: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
+            auth_semaphore: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
             cert_locks: Mutex::new(HashMap::new()),
             crl_http_client,
+            #[cfg(test)]
+            trusted_root_cert_hash: PINNED_ROOT_CERT_HASH,
             registry_address: config.registry_address,
             max_tx_retries: config.max_tx_retries,
             tx_retry_delay: config.tx_retry_delay,
@@ -207,9 +225,11 @@ impl<R, C, T> SignerManager<R, C, T> {
                 "PCR0 must be a non-debug 48-byte measurement".into(),
             ));
         }
-        if plan.root_cert_hash != PINNED_ROOT_CERT_HASH
-            || keccak256(&plan.root_cert) != PINNED_ROOT_CERT_HASH
-        {
+        #[cfg(test)]
+        let trusted_root = self.trusted_root_cert_hash;
+        #[cfg(not(test))]
+        let trusted_root = PINNED_ROOT_CERT_HASH;
+        if plan.root_cert_hash != trusted_root || keccak256(&plan.root_cert) != trusted_root {
             return Err(RegistrarError::InvalidAttestationProof(
                 "registration plan does not use the pinned Nitro root certificate".into(),
             ));
@@ -289,6 +309,12 @@ where
         attestation_bytes: &[u8],
         signer_cancel: &CancellationToken,
     ) -> Result<()> {
+        #[cfg(test)]
+        let plan = AttestationPlanner::prepare_registration_plan_for_root(
+            attestation_bytes,
+            self.trusted_root_cert_hash,
+        )?;
+        #[cfg(not(test))]
         let plan = AttestationPlanner::prepare_registration_plan(attestation_bytes)?;
         self.register_plan(instance_id, signer_address, plan, None, signer_cancel).await
     }
@@ -305,8 +331,6 @@ where
             .register_plan_attempt(instance_id, signer_address, plan, prepared_hints, signer_cancel)
             .await;
         // `proof_stale` counts registration attempts abandoned because the attestation aged out.
-        // The freshness check itself also runs on the CRL revocation path, which swallows its
-        // error once per revoked certificate, so classify the terminal error here instead.
         if matches!(result, Err(RegistrarError::StaleAttestationProof { .. })) {
             RegistrarMetrics::record_registration_stage(
                 RegistrarMetrics::REGISTRATION_STAGE_PROOF_STALE,
@@ -335,14 +359,29 @@ where
             return Ok(());
         }
 
+        // Pin one binding for every read and write in this attempt.
+        let Some(cert_manager) = signer_cancel
+            .run_until_cancelled(self.cert_manager_resolver.resolve(&self.registry))
+            .await
+            .transpose()?
+        else {
+            return Ok(());
+        };
+        let cert_manager = &cert_manager;
+
         // Keep revocation monitoring active for already-registered signers. Persisting a newly
         // observed CRL entry protects every future registration that shares this certificate chain.
-        if !self.check_revocations(&plan, signer_cancel).await? {
+        if !self.check_revocations(cert_manager, &plan, signer_cancel).await? {
             return Ok(());
         }
-        if !self.check_crls(&plan, signer_cancel).await? {
-            return Ok(());
-        }
+        let authenticated = if let Some(http_client) = &self.crl_http_client {
+            if !self.check_crls(cert_manager, &plan, http_client, signer_cancel).await? {
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
 
         let Some(already_registered) = signer_cancel
             .run_until_cancelled(self.registry.is_registered_signer(signer_address))
@@ -359,11 +398,10 @@ where
             return Ok(());
         }
 
-        if !self.validate_root_cache(&plan, signer_cancel).await? {
+        if !self.validate_root_cache(cert_manager, &plan, signer_cancel).await? {
             return Ok(());
         }
-
-        if !self.authenticate_plan(&plan, signer_cancel).await? {
+        if !authenticated && !self.authenticate_plan(&plan, signer_cancel).await? {
             return Ok(());
         }
 
@@ -438,7 +476,14 @@ where
         );
         for (cert, cert_hints) in plan.certs.iter().zip(&hints.cert_signature_hints) {
             if !self
-                .ensure_cert_cached(cert, cert_hints, signer_address, plan.timestamp, signer_cancel)
+                .ensure_cert_cached(
+                    cert_manager,
+                    cert,
+                    cert_hints,
+                    signer_address,
+                    plan.timestamp,
+                    signer_cancel,
+                )
                 .await?
             {
                 return Ok(());
@@ -454,7 +499,7 @@ where
         signer_cancel: &CancellationToken,
     ) -> Result<bool> {
         let Some(permit) = signer_cancel
-            .run_until_cancelled(Arc::clone(&self.hint_semaphore).acquire_owned())
+            .run_until_cancelled(Arc::clone(&self.auth_semaphore).acquire_owned())
             .await
         else {
             return Ok(false);
@@ -463,9 +508,18 @@ where
             RegistrarError::Service("authentication semaphore closed unexpectedly".into())
         })?;
         let plan = plan.clone();
+        #[cfg(test)]
+        let trusted_root = self.trusted_root_cert_hash;
         let task = task::spawn_blocking(move || {
             let _permit = permit;
-            AttestationPlanner::authenticate_registration_plan(&plan)
+            #[cfg(test)]
+            {
+                AttestationPlanner::authenticate_registration_plan_for_root(&plan, trusted_root)
+            }
+            #[cfg(not(test))]
+            {
+                AttestationPlanner::authenticate_registration_plan(&plan)
+            }
         });
         let Some(result) = signer_cancel.run_until_cancelled(task).await else {
             return Ok(false);
@@ -477,6 +531,7 @@ where
 
     async fn check_revocations(
         &self,
+        cert_manager: &C,
         plan: &RegistrationPlan,
         signer_cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -484,7 +539,9 @@ where
             .chain(plan.certs.iter().map(|cert| (cert.label.as_str(), cert.revocation_id)));
         for (label, cert_id) in checks {
             RegistrarMetrics::onchain_revocation_checks_total().increment(1);
-            let Some(revoked) = self.is_revoked_with_retry(cert_id, signer_cancel).await? else {
+            let Some(revoked) =
+                self.is_revoked_with_retry(cert_manager, cert_id, signer_cancel).await?
+            else {
                 return Ok(false);
             };
             if revoked {
@@ -502,13 +559,14 @@ where
     /// Reads `isRevoked`, retrying transient transport failures; `None` means cancelled.
     async fn is_revoked_with_retry(
         &self,
+        cert_manager: &C,
         cert_id: B256,
         signer_cancel: &CancellationToken,
     ) -> Result<Option<bool>> {
         let mut retry = 0;
         loop {
             let Some(result) =
-                signer_cancel.run_until_cancelled(self.cert_manager.is_revoked(cert_id)).await
+                signer_cancel.run_until_cancelled(cert_manager.is_revoked(cert_id)).await
             else {
                 return Ok(None);
             };
@@ -536,6 +594,7 @@ where
 
     async fn validate_root_cache(
         &self,
+        cert_manager: &C,
         plan: &RegistrationPlan,
         signer_cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -547,7 +606,7 @@ where
             parent_cert_hash: B256::ZERO,
             revocation_id: plan.root_cert_hash,
         };
-        match self.validate_cached_cert(&root, signer_cancel).await? {
+        match self.validate_cached_cert(cert_manager, &root, signer_cancel).await? {
             None => Ok(false),
             Some(true) => Ok(true),
             Some(false) => Err(RegistrarError::InvalidAttestationProof(
@@ -558,12 +617,16 @@ where
 
     async fn check_crls(
         &self,
+        cert_manager: &C,
         plan: &RegistrationPlan,
+        http_client: &reqwest::Client,
         signer_cancel: &CancellationToken,
     ) -> Result<bool> {
-        let Some(http_client) = &self.crl_http_client else {
-            return Ok(true);
-        };
+        // Authenticate the Nitro attestation and certificate chain before any outbound CRL fetches
+        // so untrusted endpoints cannot trigger SSRF/DoS via forged CDP URLs.
+        if !self.authenticate_plan(plan, signer_cancel).await? {
+            return Ok(false);
+        }
         RegistrarMetrics::crl_checks_total().increment(1);
         let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.certs).inspect_err(|_| {
             RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)
@@ -590,12 +653,9 @@ where
         RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_REVOKED)
             .increment(1);
         RegistrarMetrics::crl_revocations_detected().increment(result.revoked.len() as u64);
-        if !self.authenticate_plan(plan, signer_cancel).await? {
-            return Ok(false);
-        }
         for cert in &result.revoked {
             if let Err(e) = self
-                .submit_revocation(cert.revocation_id, plan.signer, plan.timestamp, signer_cancel)
+                .submit_revocation(cert_manager, cert.revocation_id, plan.signer, signer_cancel)
                 .await
             {
                 warn!(
@@ -693,24 +753,23 @@ where
 
     async fn submit_revocation(
         &self,
+        cert_manager: &C,
         cert_id: B256,
         signer: Address,
-        timestamp_ms: u64,
         signer_cancel: &CancellationToken,
     ) -> Result<()> {
         let candidate = TxCandidate {
             tx_data: encode_revoke_cert_calldata(cert_id),
-            to: Some(self.cert_manager.address()),
+            to: Some(cert_manager.address()),
             ..Default::default()
         };
         for retry in 0..=self.max_tx_retries {
             if signer_cancel.is_cancelled() {
                 return Ok(());
             }
-            self.ensure_attestation_fresh(signer, timestamp_ms)?;
             let result = self.tx_manager.send(candidate.clone()).await;
             let observed_revoked = signer_cancel
-                .run_until_cancelled(self.cert_manager.is_revoked(cert_id))
+                .run_until_cancelled(cert_manager.is_revoked(cert_id))
                 .await
                 .transpose();
             if matches!(observed_revoked, Ok(Some(true))) {
@@ -776,6 +835,7 @@ where
 
     async fn ensure_cert_cached(
         &self,
+        cert_manager: &C,
         cert: &CertPlan,
         signature_hints: &[u8],
         signer: Address,
@@ -787,7 +847,7 @@ where
             return Ok(false);
         };
 
-        match self.validate_cached_cert(cert, signer_cancel).await? {
+        match self.validate_cached_cert(cert_manager, cert, signer_cancel).await? {
             None => return Ok(false),
             Some(true) => {
                 RegistrarMetrics::record_cache_lookup(cert.kind, true);
@@ -809,7 +869,7 @@ where
             ),
         };
         let candidate =
-            TxCandidate { tx_data, to: Some(self.cert_manager.address()), ..Default::default() };
+            TxCandidate { tx_data, to: Some(cert_manager.address()), ..Default::default() };
 
         for retry in 0..=self.max_tx_retries {
             if signer_cancel.is_cancelled() {
@@ -817,7 +877,8 @@ where
             }
             self.ensure_attestation_fresh(signer, timestamp_ms)?;
             RegistrarMetrics::record_cache_tx(cert.kind, RegistrarMetrics::TX_OUTCOME_SUBMITTED);
-            let attempt = self.cache_tx_attempt(cert, &candidate, retry, signer_cancel).await;
+            let attempt =
+                self.cache_tx_attempt(cert_manager, cert, &candidate, retry, signer_cancel).await;
             RegistrarMetrics::record_cache_tx(cert.kind, attempt.outcome());
             match attempt {
                 CacheTxAttempt::Cached | CacheTxAttempt::ObservedCached => return Ok(true),
@@ -850,13 +911,14 @@ where
     /// pairs its `submitted` count with exactly one terminal `cert_cache_tx_total` outcome.
     async fn cache_tx_attempt(
         &self,
+        cert_manager: &C,
         cert: &CertPlan,
         candidate: &TxCandidate,
         retry: u32,
         signer_cancel: &CancellationToken,
     ) -> CacheTxAttempt {
         let result = self.tx_manager.send(candidate.clone()).await;
-        let state_error = match self.validate_cached_cert(cert, signer_cancel).await {
+        let state_error = match self.validate_cached_cert(cert_manager, cert, signer_cancel).await {
             Ok(Some(true)) => {
                 return if result.as_ref().is_ok_and(|receipt| receipt.inner.status()) {
                     CacheTxAttempt::Cached
@@ -903,18 +965,19 @@ where
 
     async fn validate_cached_cert(
         &self,
+        cert_manager: &C,
         cert: &CertPlan,
         signer_cancel: &CancellationToken,
     ) -> Result<Option<bool>> {
         let Some(verified) = signer_cancel
-            .run_until_cancelled(self.cert_manager.load_verified(cert.cert_hash))
+            .run_until_cancelled(cert_manager.load_verified(cert.cert_hash))
             .await
             .transpose()?
         else {
             return Ok(None);
         };
         let Some(revoked) = signer_cancel
-            .run_until_cancelled(self.cert_manager.is_revoked(cert.revocation_id))
+            .run_until_cancelled(cert_manager.is_revoked(cert.revocation_id))
             .await
             .transpose()?
         else {
@@ -946,7 +1009,7 @@ where
         let warm_result = match cert.kind {
             CertKind::Ca => {
                 let Some(result) = signer_cancel
-                    .run_until_cancelled(self.cert_manager.verify_ca_cert_with_hints(
+                    .run_until_cancelled(cert_manager.verify_ca_cert_with_hints(
                         Bytes::copy_from_slice(&cert.cert),
                         cert.parent_cert_hash,
                         Bytes::new(),
@@ -959,7 +1022,7 @@ where
             }
             CertKind::Leaf => {
                 let Some(result) = signer_cancel
-                    .run_until_cancelled(self.cert_manager.verify_client_cert_with_hints(
+                    .run_until_cancelled(cert_manager.verify_client_cert_with_hints(
                         Bytes::copy_from_slice(&cert.cert),
                         cert.parent_cert_hash,
                         Bytes::new(),
@@ -1222,13 +1285,15 @@ mod tests {
     use crate::{
         DEFAULT_MAX_CONCURRENCY,
         test_utils::{
-            CrlTestServer, EP1, HARDHAT_KEY_0, HARDHAT_KEY_1, TEST_REGISTRY_ADDRESS,
-            healthy_prover_instance, public_key_from_private, signer_from_private_key,
+            CrlTestServer, EP1, HARDHAT_KEY_0, HARDHAT_KEY_1, StaticCertManagerResolver,
+            TEST_REGISTRY_ADDRESS, TestNitroPki, healthy_prover_instance, public_key_from_private,
+            signer_from_private_key,
         },
     };
 
     const TEST_INSTANCE: &str = "i-registrar-test";
     const TEST_CERT_MANAGER_ADDRESS: Address = Address::repeat_byte(0x22);
+    const REFRESHED_CERT_MANAGER_ADDRESS: Address = Address::repeat_byte(0x44);
     const TEST_MAX_AGE: Duration = Duration::from_secs(3600);
     const TEST_RETRY_DELAY: Duration = Duration::from_secs(1);
     const SIGNER_A: Address = Address::repeat_byte(0xaa);
@@ -1397,6 +1462,26 @@ mod tests {
     #[derive(Clone, Debug)]
     struct MockCertManager {
         chain: MockChain,
+        address: Address,
+    }
+
+    /// Returns one scripted binding per resolution, modelling a proxy upgrade between attempts.
+    #[derive(Debug)]
+    struct MockCertManagerResolver(Mutex<VecDeque<MockCertManager>>);
+
+    #[async_trait]
+    impl CertManagerResolver<MockCertManager> for MockCertManagerResolver {
+        async fn resolve(
+            &self,
+            _registry: &dyn TEEProverRegistryClient,
+        ) -> Result<MockCertManager> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unscripted certificate-manager resolution"))
+        }
     }
 
     impl MockCertManager {
@@ -1434,7 +1519,7 @@ mod tests {
     #[async_trait]
     impl CertManagerClient for MockCertManager {
         fn address(&self) -> Address {
-            TEST_CERT_MANAGER_ADDRESS
+            self.address
         }
 
         async fn verify_ca_cert_with_hints(
@@ -1600,12 +1685,33 @@ mod tests {
         max_attestation_age: Duration,
     ) -> (Arc<TestManager>, MockChain) {
         let chain = MockChain::with_plan(plan);
-        let manager = SignerManager::new(
+        let resolver = StaticCertManagerResolver(MockCertManager {
+            chain: chain.clone(),
+            address: TEST_CERT_MANAGER_ADDRESS,
+        });
+        let manager = manager_with_resolver(
+            &chain,
+            resolver,
+            max_tx_retries,
+            tx_retry_delay,
+            max_attestation_age,
+        );
+        (Arc::new(manager), chain)
+    }
+
+    fn manager_with_resolver(
+        chain: &MockChain,
+        resolver: impl CertManagerResolver<MockCertManager> + 'static,
+        max_tx_retries: u32,
+        tx_retry_delay: Duration,
+        max_attestation_age: Duration,
+    ) -> TestManager {
+        SignerManager::new(
             MockRegistry {
                 chain: chain.clone(),
                 stall_get_registered: Arc::new(AtomicBool::new(false)),
             },
-            MockCertManager { chain: chain.clone() },
+            resolver,
             ChainTxManager { chain: chain.clone() },
             SignerManagerConfig {
                 registry_address: TEST_REGISTRY_ADDRESS,
@@ -1616,15 +1722,69 @@ mod tests {
                 crl_checks_enabled: false,
             },
         )
-        .unwrap();
-        (Arc::new(manager), chain)
+        .unwrap()
+    }
+
+    /// The binding the manager's resolver returns for the next attempt.
+    async fn resolved_binding(manager: &TestManager) -> MockCertManager {
+        manager.cert_manager_resolver.resolve(&manager.registry).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_registration_attempt_uses_the_binding_resolved_for_it() {
+        let plan = synthetic_plan(SIGNER_A);
+        let registry = MockChain::with_plan(&plan);
+        let first = MockChain::with_plan(&plan);
+        let second = MockChain::with_plan(&plan);
+        let manager = manager_with_resolver(
+            &registry,
+            MockCertManagerResolver(Mutex::new(VecDeque::from([
+                MockCertManager { chain: first.clone(), address: Address::repeat_byte(0x66) },
+                MockCertManager { chain: second.clone(), address: Address::repeat_byte(0x77) },
+            ]))),
+            DEFAULT_MAX_TX_RETRIES,
+            TEST_RETRY_DELAY,
+            TEST_MAX_AGE,
+        );
+
+        // The synthetic certificate chain is not signed, so each attempt fails authentication
+        // after its revocation and root-cache reads and before any write.
+        let cancel = CancellationToken::new();
+        let attempt = || {
+            manager.register_plan(
+                TEST_INSTANCE,
+                plan.signer,
+                plan.clone(),
+                Some(synthetic_hints()),
+                &cancel,
+            )
+        };
+        assert!(attempt().await.is_err());
+        let first_reads = first.cert_reads();
+        assert!(first_reads > 0);
+        assert_eq!(second.cert_reads(), 0);
+
+        assert!(attempt().await.is_err());
+        assert_eq!(first.cert_reads(), first_reads, "second attempt reused the first binding");
+        assert!(second.cert_reads() > 0);
+    }
+
+    /// A binding at a different address over the same chain state, as returned after an upgrade.
+    async fn refreshed_binding(manager: &TestManager) -> MockCertManager {
+        MockCertManager {
+            address: REFRESHED_CERT_MANAGER_ADDRESS,
+            ..resolved_binding(manager).await
+        }
     }
 
     async fn cache_and_register(manager: &TestManager, plan: RegistrationPlan) -> Result<()> {
         let cancel = CancellationToken::new();
         let hints = synthetic_hints();
+        let cert_manager = refreshed_binding(manager).await;
         for (cert, hint) in plan.certs.iter().zip(&hints.cert_signature_hints) {
-            if !manager.ensure_cert_cached(cert, hint, plan.signer, plan.timestamp, &cancel).await?
+            if !manager
+                .ensure_cert_cached(&cert_manager, cert, hint, plan.signer, plan.timestamp, &cancel)
+                .await?
             {
                 return Ok(());
             }
@@ -1647,7 +1807,13 @@ mod tests {
                 state.revoked.insert(plan.certs[0].revocation_id);
             }
             chain.set_outcomes([outcome]);
-            let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
+            let result = manager
+                .check_revocations(
+                    &resolved_binding(&manager).await,
+                    &plan,
+                    &CancellationToken::new(),
+                )
+                .await;
             assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
             assert!(!chain.0.lock().unwrap().registered.contains(&plan.signer));
             assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), expected_sends);
@@ -1660,9 +1826,29 @@ mod tests {
         let plan = signed_fixture_plan();
         let (manager, chain) = manager_with_crl(&plan, &server);
         AttestationPlanner::authenticate_registration_plan(&plan).unwrap();
-        assert!(manager.check_crls(&plan, &CancellationToken::new()).await.unwrap());
+        assert!(
+            manager
+                .check_crls(
+                    &resolved_binding(&manager).await,
+                    &plan,
+                    &server.client,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        );
         chain.0.lock().unwrap().registered.insert(plan.signer);
-        assert!(manager.check_crls(&plan, &CancellationToken::new()).await.unwrap());
+        assert!(
+            manager
+                .check_crls(
+                    &resolved_binding(&manager).await,
+                    &plan,
+                    &server.client,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        );
         assert!(chain.sent().is_empty());
     }
 
@@ -1692,7 +1878,14 @@ mod tests {
                     let plan = signed_fixture_plan();
                     let (manager, chain) = manager_with_crl(&plan, &server);
                     chain.0.lock().unwrap().registered.insert(plan.signer);
-                    let _ = manager.check_crls(&plan, &CancellationToken::new()).await;
+                    let _ = manager
+                        .check_crls(
+                            &resolved_binding(&manager).await,
+                            &plan,
+                            &server.client,
+                            &CancellationToken::new(),
+                        )
+                        .await;
                 }
             });
         });
@@ -1788,6 +1981,34 @@ mod tests {
         (manager, chain)
     }
 
+    fn signed_pki_attestation(
+        pki: &TestNitroPki,
+        signer_key: &[u8; 32],
+        timestamp_ms: u64,
+    ) -> (Vec<u8>, RegistrationPlan) {
+        let signer = signer_from_private_key(signer_key);
+        let nonce = TestManager::attestation_nonce_for(TEST_REGISTRY_ADDRESS, signer);
+        pki.signed_attestation(signer_key, Some(&nonce), timestamp_ms)
+    }
+
+    fn manager_with_pki_crl(
+        pki: &TestNitroPki,
+        plan: &RegistrationPlan,
+        server: &CrlTestServer,
+        max_attestation_age: Duration,
+    ) -> (Arc<TestManager>, MockChain) {
+        let (mut manager, chain) = manager_with_config(
+            plan,
+            DEFAULT_MAX_TX_RETRIES,
+            TEST_RETRY_DELAY,
+            max_attestation_age,
+        );
+        let inner = Arc::get_mut(&mut manager).unwrap();
+        inner.trusted_root_cert_hash = pki.root_cert_hash;
+        inner.crl_http_client = Some(server.client.clone());
+        (manager, chain)
+    }
+
     #[tokio::test]
     async fn forged_public_attestation_cannot_deregister_another_signer() {
         for onchain_revoked in [true, false] {
@@ -1825,6 +2046,11 @@ mod tests {
             );
             assert!(chain.0.lock().unwrap().registered.contains(&plan.signer));
             assert!(matches!(result, Err(RegistrarError::Planning(_))));
+            assert_eq!(
+                server.request_count(),
+                0,
+                "unauthenticated attestation must be rejected before any CRL HTTP fetch"
+            );
             let result = manager
                 .register_plan(
                     TEST_INSTANCE,
@@ -1836,7 +2062,97 @@ mod tests {
                 .await;
             assert!(matches!(result, Err(RegistrarError::Planning(_))));
             assert!(chain.sent().is_empty(), "prepared hints must not bypass authentication");
+            assert_eq!(
+                server.request_count(),
+                0,
+                "unauthenticated register_plan must not trigger CRL HTTP fetch"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn already_registered_signer_skips_auth_and_semaphore_when_crl_disabled() {
+        let (attestation, plan) = forged_attestation();
+        let (manager, chain) = manager_with_plan(&plan);
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+
+        // Exhaust both semaphores so any auth or hint attempt would deadlock.
+        let _held_hint_permits =
+            manager.hint_semaphore.acquire_many(DEFAULT_MAX_CONCURRENCY as u32).await.unwrap();
+        let _held_auth_permits =
+            manager.auth_semaphore.acquire_many(DEFAULT_MAX_CONCURRENCY as u32).await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.register_signer(
+                TEST_INSTANCE,
+                plan.signer,
+                &attestation,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect(
+            "already-registered poll with CRLs disabled must not wait on hint or auth semaphores",
+        )
+        .expect("already-registered poll with CRLs disabled must skip authenticate_plan");
+
+        assert!(chain.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn crl_monitoring_does_not_block_behind_hint_generation() {
+        let server = CrlTestServer::new(vec![CrlTestServer::ok(&CrlTestServer::der(None)); 2]);
+        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        let (attestation, plan) =
+            signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+
+        // Saturate hint_semaphore to simulate concurrent P-384 hint generation for new signers.
+        let _held_hint_permits =
+            manager.hint_semaphore.acquire_many(DEFAULT_MAX_CONCURRENCY as u32).await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.register_signer(
+                TEST_INSTANCE,
+                plan.signer,
+                &attestation,
+                &CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("CRL monitoring must not wait on hint_semaphore")
+        .expect("clean CRL check for already-registered signer should succeed");
+
+        assert_eq!(server.request_count(), 2);
+        assert!(chain.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clean_crl_allows_new_signer_registration() {
+        let server = CrlTestServer::new(vec![CrlTestServer::ok(&CrlTestServer::der(None)); 2]);
+        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
+        chain.precache(&plan, plan.certs.len());
+        chain.0.lock().unwrap().final_signer = Some(plan.signer);
+
+        manager
+            .register_plan(
+                TEST_INSTANCE,
+                plan.signer,
+                plan.clone(),
+                Some(synthetic_hints()),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("clean CRL should allow unregistered signer to complete registration");
+
+        assert_eq!(server.request_count(), 2);
+        assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
+        assert!(chain.0.lock().unwrap().registered.contains(&plan.signer));
     }
 
     #[tokio::test]
@@ -1897,8 +2213,10 @@ mod tests {
         for (kind, expected_error, response) in responses {
             let server =
                 CrlTestServer::new(vec![response, CrlTestServer::ok(&CrlTestServer::der(None))]);
-            let (attestation, plan) = forged_attestation();
-            let (manager, chain) = manager_with_crl(&plan, &server);
+            let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+            let (attestation, plan) =
+                signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+            let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
             chain.precache(&plan, plan.certs.len());
             let result = manager
                 .register_plan(
@@ -1964,11 +2282,20 @@ mod tests {
         ]);
         let plan = signed_fixture_plan();
         let (manager, chain) = manager_with_crl(&plan, &server);
-        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        let result = manager
+            .check_crls(
+                &refreshed_binding(&manager).await,
+                &plan,
+                &server.client,
+                &CancellationToken::new(),
+            )
+            .await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
             "expected confirmed revocation, got {result:?}"
         );
+        assert_eq!(chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS), 1);
+        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 0);
         assert_eq!(
             chain.tx_count_to(TEST_REGISTRY_ADDRESS),
             0,
@@ -1981,7 +2308,13 @@ mod tests {
             reason: Some("temporary authorization failure".into()),
         })]);
         for _ in 0..2 {
-            let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
+            let result = manager
+                .check_revocations(
+                    &resolved_binding(&manager).await,
+                    &plan,
+                    &CancellationToken::new(),
+                )
+                .await;
             assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
         }
         assert!(
@@ -2007,7 +2340,14 @@ mod tests {
             data: None,
             reason: Some("not authorized".into()),
         })]);
-        let result = manager.check_crls(&plan, &CancellationToken::new()).await;
+        let result = manager
+            .check_crls(
+                &resolved_binding(&manager).await,
+                &plan,
+                &server.client,
+                &CancellationToken::new(),
+            )
+            .await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
             "partial failure must retain confirmed revocation: {result:?}"
@@ -2020,13 +2360,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn submit_revocation_persists_confirmed_revocation_after_attestation_ages_out() {
+        let plan = signed_fixture_plan();
+        let serial =
+            crl::CertCrlInfo::from_cert_plans(&plan.certs).unwrap()[0].serial_number.clone();
+        let server = CrlTestServer::new(vec![
+            CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
+            CrlTestServer::ok(&CrlTestServer::der(None)),
+        ]);
+        // `signed_fixture_plan()` carries a 2024 timestamp, well past `max_attestation_age`.
+        let (manager, chain) = manager_with_config(
+            &plan,
+            DEFAULT_MAX_TX_RETRIES,
+            Duration::from_millis(10),
+            Duration::from_secs(60),
+        );
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+        chain.set_outcomes([MockTxOutcome::Error(TxManagerError::Rpc("temporary".into()))]);
+
+        let result = manager
+            .check_crls(
+                &resolved_binding(&manager).await,
+                &plan,
+                &server.client,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
+            "expected confirmed revocation, got {result:?}"
+        );
+        assert!(
+            chain.0.lock().unwrap().revoked.contains(&plan.certs[0].revocation_id),
+            "submit_revocation must persist revokeCert across retries after attestation ages out"
+        );
+        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 2);
+        assert!(!chain.0.lock().unwrap().registered.contains(&plan.signer));
+    }
+
+    #[tokio::test]
     async fn cold_chain_submits_four_cache_transactions_then_registration() {
         let plan = synthetic_plan(SIGNER_A);
         let (manager, chain) = manager_with_plan(&plan);
 
         cache_and_register(&manager, plan).await.unwrap();
 
-        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4);
+        assert_eq!(chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS), 4);
+        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 0);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
     }
 
@@ -2039,7 +2419,11 @@ mod tests {
 
             cache_and_register(&manager, plan).await.unwrap();
 
-            assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4 - prefix, "prefix {prefix}");
+            assert_eq!(
+                chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS),
+                4 - prefix,
+                "prefix {prefix}"
+            );
             assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1, "prefix {prefix}");
         }
     }
@@ -2053,7 +2437,7 @@ mod tests {
         cache_and_register(&manager, plan).await.unwrap();
 
         assert_eq!(chain.sent().len(), 2);
-        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 1);
+        assert_eq!(chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS), 1);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
     }
 
@@ -2098,7 +2482,7 @@ mod tests {
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
 
-        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4);
+        assert_eq!(chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS), 4);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 2);
     }
 
@@ -2114,7 +2498,7 @@ mod tests {
 
             cache_and_register(&manager, plan).await.unwrap();
 
-            assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 4);
+            assert_eq!(chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS), 4);
             assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
         }
     }
@@ -2158,7 +2542,13 @@ mod tests {
             let (manager, chain) = manager_with_plan(&plan);
             chain.0.lock().unwrap().revoked.insert(cert_id);
 
-            let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
+            let result = manager
+                .check_revocations(
+                    &resolved_binding(&manager).await,
+                    &plan,
+                    &CancellationToken::new(),
+                )
+                .await;
 
             assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
             assert!(chain.sent().is_empty());
@@ -2205,7 +2595,9 @@ mod tests {
             state.revoked.insert(plan.certs[0].revocation_id);
         }
 
-        let result = manager.check_revocations(&plan, &CancellationToken::new()).await;
+        let result = manager
+            .check_revocations(&resolved_binding(&manager).await, &plan, &CancellationToken::new())
+            .await;
 
         assert!(matches!(result, Err(RegistrarError::RevokedCertificate { .. })));
         assert!(
@@ -2279,6 +2671,30 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn initially_stale_registration_counts_as_proof_stale() {
+        let mut plan = synthetic_plan(SIGNER_A);
+        plan.timestamp = TestManager::now().1 - TEST_MAX_AGE.as_millis() as u64 - 2_000;
+        let (manager, chain) = manager_with_plan(&plan);
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let result = manager
+            .register_plan(TEST_INSTANCE, plan.signer, plan, None, &CancellationToken::new())
+            .await;
+        assert!(matches!(result, Err(RegistrarError::StaleAttestationProof { .. })));
+        assert!(chain.sent().is_empty());
+        assert!(snapshotter.snapshot().into_vec().iter().any(|(key, _, _, value)| {
+            key.key().name() == "base_registrar.registration_stage_total"
+                && key.key().labels().any(|label| {
+                    label.key() == "stage"
+                        && label.value() == RegistrarMetrics::REGISTRATION_STAGE_PROOF_STALE
+                })
+                && matches!(value, DebugValue::Counter(1))
+        }));
+    }
+
     #[test]
     fn same_second_attestation_is_not_rejected_locally() {
         let mut plan = synthetic_plan(SIGNER_A);
@@ -2298,7 +2714,7 @@ mod tests {
         cache_and_register(&manager, plan).await.unwrap();
 
         assert_eq!(start.elapsed(), TEST_RETRY_DELAY);
-        assert_eq!(chain.tx_count_to(TEST_CERT_MANAGER_ADDRESS), 5);
+        assert_eq!(chain.tx_count_to(REFRESHED_CERT_MANAGER_ADDRESS), 5);
         let sent = chain.sent();
         assert_eq!(sent[0], sent[1]);
     }
@@ -2386,6 +2802,7 @@ mod tests {
 
         let cached = manager
             .ensure_cert_cached(
+                &resolved_binding(&manager).await,
                 &plan.certs[0],
                 &synthetic_hints().cert_signature_hints[0],
                 plan.signer,

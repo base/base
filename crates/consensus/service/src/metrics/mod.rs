@@ -134,6 +134,8 @@ base_metrics::define_metrics! {
     sequencer_start_rejected_total: counter,
     #[describe("Deferred stop_sequencer responses due to in-flight seal pipeline")]
     sequencer_stop_deferred_total: counter,
+    #[describe("Sealed payloads dropped after stop_sequencer because the conductor refused the commit")]
+    sequencer_stop_dropped_seals_total: counter,
     #[describe("Blocks sequenced in recovery mode")]
     sequencer_recovery_mode_blocks_total: counter,
     #[describe("Empty blocks produced due to sequencer drift threshold")]

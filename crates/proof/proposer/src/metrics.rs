@@ -17,6 +17,9 @@ base_metrics::define_metrics! {
     #[no_zero]
     last_collected_block: gauge,
 
+    #[describe("Number of proof ranges currently dispatched ahead of the confirmed tip")]
+    in_flight_proofs: gauge,
+
     #[describe("Total proof dispatch outcomes from the prover service")]
     #[label(name = "outcome", default = ["accepted", "failed", "build_failed"])]
     proof_dispatch_total: counter,
@@ -44,6 +47,9 @@ base_metrics::define_metrics! {
 
     #[describe("Total number of TEE proofs skipped due to invalid signer")]
     tee_signer_invalid_total: counter,
+
+    #[describe("Total number of stale TEE proofs deleted after L1OriginTooOld")]
+    stale_tee_proofs_deleted_total: counter,
 
     #[describe("Total errors by type")]
     #[label(

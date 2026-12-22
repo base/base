@@ -61,13 +61,14 @@ async fn v2_bootstrap_consistency() {
         .spawn_node(
             NodeMode::Validator,
             HarnessBuilder::new()
+                .with_reset_recovery_support()
                 .with_initial_safedb([SafeHeadResponse {
                     l1_block: initial_safe.id(),
                     safe_head: initial_safe.id(),
                 }])
                 .with_scripted_el_responses([
                     syncing_fcu(),
-                    syncing_fcu(),
+                    valid_fcu(),
                     valid_fcu(),
                     valid_fcu(),
                     valid_fcu(),
@@ -97,6 +98,8 @@ async fn v2_bootstrap_consistency() {
     }
 
     fake_l1.extend(block(4, hash_for(3), hash_for(4), 4)).await;
+    driver.tick(20).await;
+    fake_l1.extend(block(5, hash_for(4), hash_for(5), 5)).await;
 
     let mut saw_transition_to_derived_progress = false;
     let mut transition_count = 0_u64;
@@ -331,7 +334,9 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
     ));
     driver.tick(200).await;
     assert_eq!(driver.harness(node_id).derivation_state().await, DerivationState::AwaitingL1Data);
-    let accepted = driver.harness(node_id).fake_safedb_handle().latest().await.unwrap();
+    // The reset echo is not a locally derived safe head and the harness configures no L1 block
+    // zero anchor, so the accepted genesis reset leaves SafeDB empty.
+    assert!(driver.harness(node_id).fake_safedb_handle().latest().await.is_none());
 
     let fcu_heads: Vec<B256> = fake_engine_handle
         .calls()
@@ -351,7 +356,6 @@ async fn e2e_invalid_fcu_reset_and_recovery() {
     );
 
     let genesis_head = ConsensusHeader::default().hash_slow();
-    assert_eq!(accepted.safe_head.hash, genesis_head);
     assert_eq!(
         fcu_heads.get(1).copied(),
         Some(genesis_head),

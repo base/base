@@ -7,8 +7,9 @@ use alloy_primitives::B256;
 use base_consensus_rpc::RollupNodeApiClient;
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_prover_service_protocol::{
-    ExecutionStats, GetProofRequest, GetProofResponse, ProofRequest, ProofRequestKind, ProofResult,
-    ProofStatus, ProveBlockRangeRequest, ZkBackend, ZkProofRequest, ZkVm,
+    ClaimPriority, ExecutionStats, GetProofRequest, GetProofResponse, ProofRequest,
+    ProofRequestKind, ProofResult, ProofStatus, ProveBlockRangeRequest, ZkBackend, ZkProofRequest,
+    ZkVm,
 };
 use eyre::{Result, WrapErr, ensure, eyre};
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
@@ -132,6 +133,7 @@ impl ZkDryRun {
                     }),
                 },
                 retry_failed: true,
+                priority: ClaimPriority::Normal,
             })
             .await?;
         self.poll_execution_stats(&client, &response.session_id).await

@@ -24,9 +24,10 @@ pub struct BuilderConfig {
     /// Maximum cumulative uncompressed (EIP-2718 encoded) block size in bytes, if any.
     pub max_uncompressed_block_size: Option<u64>,
 
-    /// Hard cutoff on cumulative validity-predicate work per payload build: evaluating predicates
-    /// and waking validity transactions after a commit. Once the cutoff is exceeded, further validity-gated transactions are deferred to a
-    /// later build rather than evaluated. This is the guardrail backing the
+    /// Hard cutoff on cumulative validity-transaction work per payload build: pulling validity
+    /// candidates from the pool, evaluating and parking them, and waking them at build start and
+    /// after a commit. Once the work done reaches the cutoff, the build considers no more
+    /// validity-gated transactions; they wait for a later build. This is the guardrail backing the
     /// `base_builder_predicate_eval_duration_per_block` metric's P99 SLO.
     pub predicate_eval_hard_cutoff: Duration,
 

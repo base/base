@@ -55,9 +55,11 @@ serde = { workspace = true, features = ["derive", "std"] }
 tracing.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
+rstest.workspace = true
 alloy-provider.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-subscriber = { workspace = true, features = ["json"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 
 [features]
 default = [ "metrics" ]
