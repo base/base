@@ -4,8 +4,8 @@ use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     AssetAccounting, AssetVersions, B20_MAX_SUPPLY_CAP, B20AssetInit, B20AssetStorage,
-    B20AssetToken, B20TokenRole, FakePolicyAccounting, IB20, IB20Asset, NoopPrecompileCallObserver,
-    PolicyVersions, TokenAccounting,
+    B20AssetToken, B20TokenRole, ERC165_INTERFACE_ID, ERC8056_INTERFACE_IDS, FakePolicyAccounting,
+    IB20, IB20Asset, NoopPrecompileCallObserver, PolicyVersions, TokenAccounting,
 };
 use base_precompile_storage::{
     BasePrecompileError, Handler, HashMapStorageProvider, PrecompileResult, StorageCtx,
@@ -470,5 +470,700 @@ impl Suite<AssetVariant> {
             )
             .unwrap_err();
         assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
+    }
+
+    pub(crate) fn golden_update_multiplier_emits_ui_multiplier_updated(&self, expected_root: B256) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, U256::ZERO);
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(2) }
+                    .abi_encode(),
+            )
+            .unwrap();
+        assert!(out.is_empty());
+        self.read(&mut s, |t| assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(2)));
+        assert_eq!(
+            *s.get_events(TOKEN).last().unwrap(),
+            IB20Asset::UIMultiplierUpdated {
+                oldMultiplier: B20AssetStorage::WAD,
+                newMultiplier: B20AssetStorage::WAD * u(2),
+                effectiveAtTimestamp: U256::ZERO,
+            }
+            .encode_log_data()
+        );
+        assert_root("update_multiplier_v2", s, expected_root);
+    }
+
+    pub(crate) fn golden_update_multiplier_unprivileged_requires_role(&self) {
+        let mut s = self.fresh();
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD }
+                    .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
+                account: ALICE,
+                neededRole: operator_role(),
+            })
+        );
+    }
+
+    pub(crate) fn golden_update_multiplier_clears_live_pending_and_emits_cancellation(
+        &self,
+        expected_root: B256,
+    ) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall {
+                newMultiplier: B20AssetStorage::WAD * u(3),
+                effectiveAt: u(1_000),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
+
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateMultiplierCall { newMultiplier: B20AssetStorage::WAD * u(5) }
+                    .abi_encode(),
+            )
+            .unwrap();
+
+        assert!(out.is_empty());
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(5));
+            assert_eq!(t.pending_multiplier().unwrap(), 0);
+            assert_eq!(t.pending_effective_at().unwrap(), 0);
+        });
+        let events = s.get_events(TOKEN);
+        assert_eq!(
+            events[events.len() - 3],
+            IB20Asset::UIMultiplierUpdateCancelled {
+                cancelledMultiplier: B20AssetStorage::WAD * u(3),
+                cancelledEffectiveAt: u(1_000),
+            }
+            .encode_log_data()
+        );
+        assert_eq!(
+            events[events.len() - 2],
+            IB20Asset::MultiplierUpdated { multiplier: B20AssetStorage::WAD * u(5) }
+                .encode_log_data()
+        );
+        assert_eq!(
+            events[events.len() - 1],
+            IB20Asset::UIMultiplierUpdated {
+                oldMultiplier: B20AssetStorage::WAD,
+                newMultiplier: B20AssetStorage::WAD * u(5),
+                effectiveAtTimestamp: u(1),
+            }
+            .encode_log_data()
+        );
+        assert_root("update_multiplier_clears_pending", s, expected_root);
+    }
+
+    // updateUIMultiplier / cancelUIMultiplierUpdate / lazy multiplier reads (new at V2)
+
+    pub(crate) fn golden_update_ui_multiplier_schedules_pending(&self, expected_root: B256) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        let target = B20AssetStorage::WAD * u(3);
+        let effective_at = u(1_000);
+
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: target,
+                    effectiveAt: effective_at,
+                }
+                .abi_encode(),
+            )
+            .unwrap();
+
+        assert!(out.is_empty());
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD);
+            assert_eq!(t.pending_multiplier().unwrap(), target.to::<u128>());
+            assert_eq!(t.pending_effective_at().unwrap(), effective_at.to::<u64>());
+        });
+        assert_eq!(
+            *s.get_events(TOKEN).last().unwrap(),
+            IB20Asset::UIMultiplierUpdated {
+                oldMultiplier: B20AssetStorage::WAD,
+                newMultiplier: target,
+                effectiveAtTimestamp: effective_at,
+            }
+            .encode_log_data()
+        );
+        assert_root("update_ui_multiplier", s, expected_root);
+    }
+
+    pub(crate) fn golden_multiplier_lazily_flips_at_maturity(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        let target = B20AssetStorage::WAD * u(3);
+        let effective_at = u(1_000);
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall { newMultiplier: target, effectiveAt: effective_at }
+                .abi_encode(),
+        )
+        .unwrap();
+
+        warp(&mut s, u(999));
+        let before = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::multiplierCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(before, Bytes::from(B20AssetStorage::WAD.abi_encode()));
+
+        warp(&mut s, effective_at);
+        let after = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::multiplierCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(after, Bytes::from(target.abi_encode()));
+
+        let ui_alias = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::uiMultiplierCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(ui_alias, after);
+    }
+
+    pub(crate) fn golden_new_ui_multiplier_and_effective_at_reads(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+
+        let no_pending = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::newUIMultiplierCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(no_pending, Bytes::from(B20AssetStorage::WAD.abi_encode()));
+        let no_effective_at = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::effectiveAtCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(no_effective_at, Bytes::from(U256::ZERO.abi_encode()));
+
+        let target = B20AssetStorage::WAD * u(3);
+        let effective_at = u(1_000);
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall { newMultiplier: target, effectiveAt: effective_at }
+                .abi_encode(),
+        )
+        .unwrap();
+
+        let pending = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::newUIMultiplierCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(pending, Bytes::from(target.abi_encode()));
+        let effective_at_read = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::effectiveAtCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(effective_at_read, Bytes::from(effective_at.abi_encode()));
+
+        warp(&mut s, effective_at);
+        let matured = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::newUIMultiplierCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(matured, Bytes::from(target.abi_encode()));
+    }
+
+    pub(crate) fn golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| {
+            fund(t, ALICE, u(100));
+            give_role(t, operator_role(), ADMIN);
+        });
+        warp(&mut s, u(1));
+        self.op(
+            &mut s,
+            ADMIN,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall {
+                newMultiplier: B20AssetStorage::WAD * u(2),
+                effectiveAt: u(1_000),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
+
+        let pre_maturity = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::balanceOfUICall { account: ALICE }.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(pre_maturity, Bytes::from(u(100).abi_encode()));
+
+        warp(&mut s, u(1_000));
+        let post_maturity = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::balanceOfUICall { account: ALICE }.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(post_maturity, Bytes::from(u(200).abi_encode()));
+
+        let supply_ui = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::totalSupplyUICall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(supply_ui, Bytes::from(u(200).abi_encode()));
+    }
+
+    pub(crate) fn golden_update_ui_multiplier_reverts_invalid_multiplier(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: U256::ZERO,
+                    effectiveAt: u(1_000),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMultiplier {}));
+    }
+
+    pub(crate) fn golden_update_ui_multiplier_reverts_effective_at_in_past(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1_000));
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: B20AssetStorage::WAD * u(2),
+                    effectiveAt: u(999),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20Asset::EffectiveAtInPast { effectiveAt: u(999) })
+        );
+    }
+
+    pub(crate) fn golden_update_ui_multiplier_reverts_effective_at_too_far(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        let too_far = U256::from(u64::MAX) + U256::ONE;
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: B20AssetStorage::WAD * u(2),
+                    effectiveAt: too_far,
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20Asset::EffectiveAtTooFar { effectiveAt: too_far })
+        );
+    }
+
+    pub(crate) fn golden_update_ui_multiplier_reverts_schedule_overlap(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall {
+                newMultiplier: B20AssetStorage::WAD * u(2),
+                effectiveAt: u(1_000),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
+
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: B20AssetStorage::WAD * u(4),
+                    effectiveAt: u(2_000),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20Asset::UIMultiplierUpdateExists {
+                effectiveAt: u(1_000)
+            })
+        );
+    }
+
+    pub(crate) fn golden_update_ui_multiplier_folds_matured_pending_before_rescheduling(
+        &self,
+        expected_root: B256,
+    ) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall {
+                newMultiplier: B20AssetStorage::WAD * u(2),
+                effectiveAt: u(1_000),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
+
+        // Warp past maturity, then schedule a second update: the matured 2x must fold into
+        // `multiplier` before the new 4x schedule is written.
+        warp(&mut s, u(1_500));
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: B20AssetStorage::WAD * u(4),
+                    effectiveAt: u(2_000),
+                }
+                .abi_encode(),
+            )
+            .unwrap();
+
+        assert!(out.is_empty());
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD * u(2));
+            assert_eq!(t.pending_multiplier().unwrap(), (B20AssetStorage::WAD * u(4)).to::<u128>());
+            assert_eq!(t.pending_effective_at().unwrap(), 2_000);
+        });
+        assert_eq!(
+            *s.get_events(TOKEN).last().unwrap(),
+            IB20Asset::UIMultiplierUpdated {
+                oldMultiplier: B20AssetStorage::WAD * u(2),
+                newMultiplier: B20AssetStorage::WAD * u(4),
+                effectiveAtTimestamp: u(2_000),
+            }
+            .encode_log_data()
+        );
+        assert_root("update_ui_multiplier_folds_matured", s, expected_root);
+    }
+
+    pub(crate) fn golden_update_ui_multiplier_unprivileged_requires_role(&self) {
+        let mut s = self.fresh();
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::updateUIMultiplierCall {
+                    newMultiplier: B20AssetStorage::WAD * u(2),
+                    effectiveAt: u(1_000),
+                }
+                .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
+                account: ALICE,
+                neededRole: operator_role(),
+            })
+        );
+    }
+
+    pub(crate) fn golden_cancel_ui_multiplier_update(&self, expected_root: B256) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall {
+                newMultiplier: B20AssetStorage::WAD * u(2),
+                effectiveAt: u(1_000),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
+
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::cancelUIMultiplierUpdateCall {}.abi_encode(),
+            )
+            .unwrap();
+
+        assert!(out.is_empty());
+        self.read(&mut s, |t| {
+            assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD);
+            assert_eq!(t.pending_multiplier().unwrap(), 0);
+            assert_eq!(t.pending_effective_at().unwrap(), 0);
+        });
+        assert_eq!(
+            *s.get_events(TOKEN).last().unwrap(),
+            IB20Asset::UIMultiplierUpdateCancelled {
+                cancelledMultiplier: B20AssetStorage::WAD * u(2),
+                cancelledEffectiveAt: u(1_000),
+            }
+            .encode_log_data()
+        );
+        assert_root("cancel_ui_multiplier_update", s, expected_root);
+    }
+
+    pub(crate) fn golden_cancel_ui_multiplier_update_reverts_when_none(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::cancelUIMultiplierUpdateCall {}.abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::UIMultiplierUpdateDoesNotExist {}));
+    }
+
+    pub(crate) fn golden_cancel_ui_multiplier_update_reverts_when_already_matured(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| give_role(t, operator_role(), ALICE));
+        warp(&mut s, u(1));
+        self.op(
+            &mut s,
+            ALICE,
+            FakePolicyAccounting::new(),
+            IB20Asset::updateUIMultiplierCall {
+                newMultiplier: B20AssetStorage::WAD * u(2),
+                effectiveAt: u(1_000),
+            }
+            .abi_encode(),
+        )
+        .unwrap();
+
+        warp(&mut s, u(1_000));
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::cancelUIMultiplierUpdateCall {}.abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20Asset::UIMultiplierUpdateDoesNotExist {}));
+    }
+
+    pub(crate) fn golden_cancel_ui_multiplier_update_unprivileged_requires_role(&self) {
+        let mut s = self.fresh();
+        let err = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::cancelUIMultiplierUpdateCall {}.abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
+                account: ALICE,
+                neededRole: operator_role(),
+            })
+        );
+    }
+
+    // supportsInterface (ERC-165 / ERC-8056, new at V2)
+
+    pub(crate) fn golden_supports_interface_true_for_erc165_and_erc8056_ids(&self) {
+        let mut s = self.fresh();
+        for interface_id in
+            core::iter::once(ERC165_INTERFACE_ID).chain(ERC8056_INTERFACE_IDS.iter().copied())
+        {
+            let out = self
+                .op(
+                    &mut s,
+                    ALICE,
+                    FakePolicyAccounting::new(),
+                    IB20Asset::supportsInterfaceCall { interfaceId: interface_id }.abi_encode(),
+                )
+                .unwrap();
+            assert_eq!(
+                out,
+                Bytes::from(true.abi_encode()),
+                "interface {interface_id:?} must be true"
+            );
+        }
+    }
+
+    pub(crate) fn golden_supports_interface_false_for_unrelated_id(&self) {
+        let mut s = self.fresh();
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::supportsInterfaceCall {
+                    interfaceId: alloy_primitives::FixedBytes::new([0xde, 0xad, 0xbe, 0xef]),
+                }
+                .abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(out, Bytes::from(false.abi_encode()));
+    }
+
+    pub(crate) fn golden_supports_interface_true_for_conversion_extension_id(&self) {
+        // The ERC-8056 Conversion extension id (0x57854fc3) is advertised after the interface review.
+        let mut s = self.fresh();
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::supportsInterfaceCall {
+                    interfaceId: alloy_primitives::FixedBytes::new([0x57, 0x85, 0x4f, 0xc3]),
+                }
+                .abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(out, Bytes::from(true.abi_encode()));
+    }
+
+    // ============================================================================
+    // Interface-review additions (BOP-495): toUIAmount / fromUIAmount aliases route
+    // to the same logic as their legacy counterparts; MAX_UI_MULTIPLIER exposes the
+    // setter bound.
+    // ============================================================================
+
+    pub(crate) fn golden_to_ui_amount_and_from_ui_amount_alias_conversions(&self) {
+        // The ERC-8056 Conversion aliases behave exactly like toScaledBalance / toRawBalance.
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| {
+            fund(t, ALICE, u(100));
+            t.set_multiplier(B20AssetStorage::WAD * u(2)).unwrap();
+        });
+        let ui = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::toUIAmountCall { rawAmount: u(100) }.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(ui, Bytes::from(u(200).abi_encode()));
+
+        let raw = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::fromUIAmountCall { uiAmount: u(200) }.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(raw, Bytes::from(u(100).abi_encode()));
+    }
+
+    pub(crate) fn golden_max_ui_multiplier_returns_uint128_max(&self) {
+        let mut s = self.fresh();
+        let out = self
+            .op(
+                &mut s,
+                ALICE,
+                FakePolicyAccounting::new(),
+                IB20Asset::MAX_UI_MULTIPLIERCall {}.abi_encode(),
+            )
+            .unwrap();
+        assert_eq!(out, Bytes::from(U256::from(u128::MAX).abi_encode()));
     }
 }
