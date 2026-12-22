@@ -2465,7 +2465,7 @@ mod tests {
     use std::{
         collections::{HashMap, VecDeque},
         mem::ManuallyDrop,
-        sync::{Arc, Mutex, atomic::AtomicBool},
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
