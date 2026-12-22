@@ -1274,6 +1274,9 @@ where
             u128::from(base_fee),
         );
         let can_finalize_early = self.is_one_shot_building_active();
+        let emits_selection = self.build_role.emits_selection();
+        let emits_inclusion = self.build_role.emits_inclusion();
+        let is_scout = self.build_role == BuildRole::Scout;
         let resource_metering = &self.builder_config.resource_metering;
         let mut resource_throttled = 0u64;
         // Only deposits write the `BaseTime` predeploy, so the millisecond part left in state by
@@ -1324,7 +1327,7 @@ where
             let replay_independent = tx.is_base_tx_nonce_free();
             let has_validity_predicates = !tx.validity_conditions().is_empty();
             if self.builder_config.rejection_cache.is_rejected(&tx_hash) {
-                if self.build_role.emits_selection() {
+                if emits_selection {
                     RejectionCacheMetrics::hits().increment(1);
                     RejectionCacheMetrics::size()
                         .set(self.builder_config.rejection_cache.entry_count() as f64);
@@ -1348,7 +1351,7 @@ where
 
             // Reached only for an iterator that ignores the clock.
             if has_validity_predicates && !validity_open {
-                if self.build_role.emits_selection() {
+                if emits_selection {
                     evaluation_counters.increment(ValidityEvaluationOutcome::BudgetExhausted, 1);
                 }
                 validity_candidates_deferred += 1;
@@ -1379,15 +1382,13 @@ where
                 validity_clock.charge(evaluation_start.elapsed());
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters.increment(ValidityEvaluationOutcome::Matched, 1);
                         }
                     }
                     Ok(ValidityPredicateEvaluation::Unsatisfied { expired: true, .. }) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters.increment(ValidityEvaluationOutcome::Expired, 1);
-                        }
-                        if self.build_role.emits_selection() {
                             emit_native_validity_event!(
                                 self,
                                 TransactionEventType::BuilderExpired,
@@ -1417,7 +1418,7 @@ where
                         predicate,
                         expired: false,
                     }) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters
                                 .increment(ValidityEvaluationOutcome::NotSatisfied, 1);
                         }
@@ -1436,10 +1437,8 @@ where
                         continue;
                     }
                     Err(error) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters.increment(ValidityEvaluationOutcome::ReadError, 1);
-                        }
-                        if self.build_role.emits_selection() {
                             emit_native_validity_event!(
                                 self,
                                 TransactionEventType::BuilderRejected,
@@ -1480,7 +1479,7 @@ where
                     cause = stale.cause(),
                     "skipping Base transaction with a stale admission manifest"
                 );
-                if self.build_role.emits_selection() {
+                if emits_selection {
                     GuardMetrics::record_builder_precheck_drop(&stale);
                 }
                 if has_validity_predicates {
@@ -1702,7 +1701,7 @@ where
             ) {
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
-                    if self.build_role == BuildRole::Scout && executed_decision.is_none() {
+                    if is_scout && executed_decision.is_none() {
                         trace!(
                             target: "payload_builder",
                             tx_hash = %tx_hash,
@@ -1829,7 +1828,7 @@ where
             {
                 if validity_clock.is_spent() {
                     let remaining = state_change_effects.affected_transactions.len() - rescanned;
-                    if self.build_role.emits_selection() {
+                    if emits_selection {
                         evaluation_counters.increment(
                             ValidityEvaluationOutcome::RescanBudgetExhausted,
                             remaining as u64,
@@ -1861,7 +1860,7 @@ where
                 };
                 match evaluation {
                     Ok(ValidityPredicateEvaluation::Matched) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters
                                 .increment(ValidityEvaluationOutcome::RescanMatched, 1);
                         }
@@ -1869,14 +1868,14 @@ where
                         best_txs.promote(parked_hash);
                     }
                     Ok(ValidityPredicateEvaluation::Unsatisfied { predicate, .. }) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters
                                 .increment(ValidityEvaluationOutcome::RescanNotSatisfied, 1);
                         }
                         predicate_index.reindex(parked_hash, predicate);
                     }
                     Err(error) => {
-                        if self.build_role.emits_selection() {
+                        if emits_selection {
                             evaluation_counters
                                 .increment(ValidityEvaluationOutcome::RescanReadError, 1);
                         }
@@ -1892,7 +1891,7 @@ where
                 }
                 validity_clock.charge(evaluation_start.elapsed());
             }
-            if predicates_need_rescan && self.build_role.emits_selection() {
+            if predicates_need_rescan && emits_selection {
                 ValidityMetrics::validity_predicate_rescan_duration()
                     .record(predicate_rescan_start.elapsed().as_secs_f64());
             }
@@ -1919,7 +1918,7 @@ where
                 base_fee,
                 coinbase_tip.unwrap_or_default(),
             );
-            if self.build_role.emits_inclusion() {
+            if emits_inclusion {
                 BuilderMetrics::record_tip_per_gas(
                     has_validity_predicates,
                     has_coinbase_tip,
@@ -1934,7 +1933,7 @@ where
                         "executed transaction published no metered gas"
                     );
                 }
-                if self.build_role.emits_inclusion() {
+                if emits_inclusion {
                     emit_native_validity_event!(
                         self,
                         TransactionEventType::BuilderAccepted,
