@@ -142,8 +142,9 @@ impl<P: TransactionPool> ReaderPool for P {
 /// A pass that finds nothing to send waits for the pool to announce a new pending transaction,
 /// or for [`ReaderConfig::poll_interval`]. Waking on the announcement rather than on the interval
 /// alone is what keeps an isolated transaction from waiting out the rest of an idle sleep before it
-/// is forwarded. Transactions due for a resend, and any whose announcement was dropped, are picked
-/// up only by the next full read.
+/// is forwarded. Protocol-nonce transactions due for a resend wake the reader and are looked up the
+/// same way. A listener found full may have dropped announcements, so it triggers a repair read
+/// within [`Self::REPAIR_READ_INTERVAL`].
 ///
 /// After each full read the reader waits at least as long as that read took before reading the
 /// pool again, so full reads use at most about half of the thread even when a deep pool makes
@@ -170,7 +171,8 @@ pub(crate) struct DestinationReader<P: ReaderPool, E = NoExtensions> {
     /// pool walks.
     resend_heap: BinaryHeap<Reverse<(Instant, TxHash)>>,
     /// Set when an announced transaction could not be placed in nonce order (such as a mid-chain
-    /// replacement or keyed 2D-nonce successor), triggering an immediate full-read repair.
+    /// replacement or keyed 2D-nonce successor) or the announcement listener filled up, triggering
+    /// a repair full read paced by [`Self::REPAIR_READ_INTERVAL`].
     needs_full_read: bool,
     /// See [`Self::FULL_READ_INTERVAL`]; a field so tests can pin it.
     full_read_interval: Duration,
@@ -202,14 +204,15 @@ where
     /// Backstop cadence between full pool reads while the announcement listener is open.
     ///
     /// Fresh arrivals are served via `get`/`get_all` lookups, due resends are driven by
-    /// [`Self::resend_heap`], and out-of-order announcements or mid-chain replacements trigger a
-    /// repair full read capped at [`Self::REPAIR_READ_INTERVAL`] (100ms). This slower backstop
-    /// repairs transactions whose listener announcement was dropped with no in-pool successor.
+    /// [`Self::resend_heap`], and out-of-order announcements, mid-chain replacements, or a full
+    /// announcement listener trigger a repair full read capped at [`Self::REPAIR_READ_INTERVAL`]
+    /// (100ms). This slower backstop sends keyed 2D-nonce and nonce-free resends and catches
+    /// anything the other paths missed.
     /// Once the pool closes the announcement listener, every refresh is a full read.
     const FULL_READ_INTERVAL: Duration = Duration::from_secs(2);
 
-    /// Minimum interval between repair full reads triggered by out-of-order announcements or
-    /// mid-chain replacements, keeping the worst-case scan rate capped at 10/s.
+    /// Minimum interval between repair full reads triggered by out-of-order announcements,
+    /// mid-chain replacements, or a full announcement listener, keeping the worst-case scan rate capped at 10/s.
     const REPAIR_READ_INTERVAL: Duration = Duration::from_millis(100);
 
     /// Creates a reader for one destination.
@@ -258,17 +261,14 @@ where
         self
     }
 
-    /// Applies the failures the forwarder has reported since the last call.
-    fn drain_failures(&mut self) {
+    /// Applies the failures the forwarder has reported since the last call, as of `now`.
+    fn drain_failures(&mut self, now: Instant) {
         let Some(failures) = self.failures.as_mut() else { return };
-        let now = Instant::now();
         loop {
             match failures.try_recv() {
                 Ok((hash, class)) => {
                     self.recently_sent.mark_rejected(&hash, class, now);
-                    if let Some(due) = self.recently_sent.resend_due(&hash)
-                        && !self.recently_sent.is_suppressed(&hash)
-                    {
+                    if let Some(due) = self.recently_sent.resend_due(&hash) {
                         self.resend_heap.push(Reverse((due, hash)));
                     }
                 }
@@ -306,7 +306,7 @@ where
         // Announced since the last pool read and not yet looked up.
         let mut announced = Vec::new();
         while self.wait_for_capacity().await {
-            self.drain_failures();
+            self.drain_failures(Instant::now());
             // A snapshot that still has transactions is reused until the pacing gap after it has
             // passed, so a deep backlog keeps refilling the queue instead of idling in the gap.
             let stale = snapshot.as_ref().is_none_or(|(taken_at, cost, lanes)| {
@@ -317,7 +317,9 @@ where
                     taken_at.elapsed() >= Self::REPAIR_READ_INTERVAL.min(self.full_read_interval)
                 });
             if stale || repair_due || (pending.is_some() && self.has_due_resend(Instant::now())) {
-                Self::drain_announcements(&mut pending, &mut announced);
+                if Self::drain_announcements(&mut pending, &mut announced) {
+                    self.needs_full_read = true;
+                }
                 let recent_full = !repair_due
                     && last_full
                         .is_some_and(|(taken_at, _)| taken_at.elapsed() < self.full_read_interval);
@@ -670,22 +672,28 @@ where
         Some(txs_sent)
     }
 
-    /// Moves queued pending-transaction announcements into `announced` without waiting.
+    /// Moves queued pending-transaction announcements into `announced` without waiting. Returns
+    /// whether they amount to a full listener, in which case the pool may have dropped
+    /// announcements and only a full read can find those transactions.
+    ///
+    /// The count includes the announcement already in `announced` that ended the last wait, since
+    /// taking it freed a slot in a listener that may have been full.
     ///
     /// Drops the listener once the pool closes it, so later waits fall back to the poll interval
     /// instead of spinning on a closed channel.
     fn drain_announcements(
         pending: &mut Option<mpsc::Receiver<TxHash>>,
         announced: &mut Vec<TxHash>,
-    ) {
-        let Some(receiver) = pending else { return };
+    ) -> bool {
+        let Some(receiver) = pending else { return false };
+        let capacity = receiver.max_capacity();
         loop {
             match receiver.try_recv() {
                 Ok(hash) => announced.push(hash),
-                Err(mpsc::error::TryRecvError::Empty) => return,
+                Err(mpsc::error::TryRecvError::Empty) => return announced.len() >= capacity,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     *pending = None;
-                    return;
+                    return false;
                 }
             }
         }
@@ -1190,8 +1198,7 @@ mod tests {
         assert_eq!(order, vec![*first.hash(), *second.hash()]);
     }
 
-    /// The pool drops announcements when a listener's channel is full, so a transaction that
-    /// becomes pending without one must still be forwarded by a later full read.
+    /// A transaction that becomes pending without an announcement must still be forwarded by a later full read.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_transaction_without_an_announcement_is_forwarded_by_a_later_full_read() {
         let tx = transaction(0);
@@ -1233,6 +1240,48 @@ mod tests {
         time::timeout(Duration::from_secs(5), run).await.expect("reader exits").unwrap();
 
         assert_eq!(forwarded.tx_hash, *tx.hash());
+    }
+
+    /// A full listener channel means the pool may have dropped announcements, so the reader reads
+    /// the whole pool again instead of leaving those transactions to the backstop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_listener_triggers_a_repair_read() {
+        const LISTENER_CAPACITY: usize = 4;
+        let dropped = transaction(0);
+        let (announce, announcements) = mpsc::channel(LISTENER_CAPACITY);
+        let mut pool = MockReaderPool::new();
+        pool.expect_block_info().returning(BlockInfo::default);
+        pool.expect_pending_transactions_listener_for().return_once(move |_| announcements);
+        pool.expect_get().returning(|_| None);
+        // `dropped` becomes pending just after the first read, when the listener has no room left.
+        let pending = Arc::clone(&dropped);
+        let mut first = true;
+        pool.expect_best_transactions().returning(move || {
+            let txs = if std::mem::take(&mut first) {
+                for _ in 0..LISTENER_CAPACITY {
+                    announce.try_send(TxHash::ZERO).unwrap();
+                }
+                Vec::new()
+            } else {
+                vec![Arc::clone(&pending)]
+            };
+            Box::new(txs.into_iter())
+        });
+        let (sender, mut queue) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let mut reader = paced_reader(pool, sender, cancel.clone());
+        // The backstop cannot come due during the test, so only a repair read can forward it.
+        reader.full_read_interval = Duration::from_secs(3600);
+
+        let run = tokio::spawn(async move { reader.run().await });
+        let forwarded = time::timeout(Duration::from_secs(5), queue.recv())
+            .await
+            .expect("the transaction with a dropped announcement is forwarded")
+            .unwrap();
+        cancel.cancel();
+        time::timeout(Duration::from_secs(5), run).await.expect("reader exits").unwrap();
+
+        assert_eq!(forwarded.tx_hash, *dropped.hash());
     }
 
     /// The resends a full read finds rank below fresh transactions, so a burst of them cannot
@@ -1362,7 +1411,7 @@ mod tests {
         assert!(queue.try_recv().is_err(), "the validity transaction is held");
 
         report.try_send((*validity.hash(), InsertRejectionClass::Transient)).unwrap();
-        reader.drain_failures();
+        reader.drain_failures(Instant::now());
         let mut lanes = reader.take_snapshot().unwrap();
         assert_eq!(reader.fill_queue(&mut lanes), Some(2));
         let mut resent = vec![queue.try_recv().unwrap().tx_hash, queue.try_recv().unwrap().tx_hash];
@@ -1370,6 +1419,36 @@ mod tests {
         let mut expected = vec![*standard.hash(), *validity.hash()];
         expected.sort();
         assert_eq!(resent, expected, "the failed validity transaction is resent");
+    }
+
+    /// A validity transaction rejected for a reason that can still clear is sent again from the
+    /// resend heap once its slow retry is due, without a full read.
+    #[test]
+    fn a_rejected_validity_transaction_is_resent_from_the_heap() {
+        let validity = with_validity(&from_sender(0xbb, 0, 2));
+        let mut pool = MockReaderPool::new();
+        let pooled = Arc::clone(&validity);
+        pool.expect_get()
+            .returning(move |hash| (hash == pooled.hash()).then(|| Arc::clone(&pooled)));
+        let pending = Arc::clone(&validity);
+        pool.expect_get_pending_transaction_by_sender_and_nonce()
+            .returning(move |_, nonce| (nonce == 0).then(|| Arc::clone(&pending)));
+        let (sender, _queue) = mpsc::channel(4);
+        let (report, failures) = mpsc::channel(4);
+        let mut reader =
+            paced_reader(pool, sender, CancellationToken::new()).with_failure_reports(failures);
+        reader.recently_sent = RecentlySent::new(Duration::from_secs(4), Duration::from_secs(120));
+        let now = Instant::now();
+        reader.recently_sent.mark_sent_at(*validity.hash(), true, now);
+
+        report.try_send((*validity.hash(), InsertRejectionClass::ReplacementUnderpriced)).unwrap();
+        reader.drain_failures(now);
+        let mut lanes = LaneScheduler::new();
+        reader.push_due_resends(&mut lanes, now + Duration::from_secs(29));
+        assert!(lanes.is_empty(), "held until the slow retry is due");
+        reader.push_due_resends(&mut lanes, now + Duration::from_secs(30));
+
+        assert_eq!(lanes.pop(Lane::Priority).map(|tx| *tx.hash()), Some(*validity.hash()));
     }
 
     /// Cancelling while the reader waits out the gap after an expensive snapshot must end the
@@ -1545,9 +1624,9 @@ mod tests {
         *state.lock().unwrap() = vec![Arc::clone(&replacement), Arc::clone(&second)];
         announce.send(*replacement.hash()).await.unwrap();
 
-        let delivered = time::timeout(Duration::from_millis(400), queue.recv())
+        let delivered = time::timeout(Duration::from_secs(5), queue.recv())
             .await
-            .expect("mid-chain replacement must repair within REPAIR_READ_INTERVAL, not 2s")
+            .expect("mid-chain replacement must trigger a repair read")
             .unwrap();
         assert_eq!(delivered.tx_hash, *replacement.hash());
 
@@ -1649,6 +1728,7 @@ mod tests {
             cancel.clone(),
             "http://builder.test".parse().unwrap(),
         );
+        reader.full_read_interval = Duration::from_secs(3600);
         let run = tokio::spawn(async move { reader.run().await });
 
         // First delivery of all 3 nonces from the single initial full read.

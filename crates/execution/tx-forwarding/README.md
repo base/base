@@ -38,8 +38,8 @@ announcement listener is open. In between, newly pending announcements are looke
 pending before re-enqueueing), so steady-state forwarding avoids full-pool walks. Announcements that
 cannot be placed in nonce order (a successor whose predecessor is pooled but unsent, a mid-chain
 replacement behind later nonces, or a keyed 2D-nonce follow-up) trigger a repair full read capped at
-every 100ms. Dropped listener announcements without an in-pool successor are recovered by the 2s
-backstop.
+every 100ms. So does an announcement listener found full, because the pool drops announcements that
+do not fit. The 2s backstop catches anything else.
 
 A slow builder backpressures only its own reader. Transactions are marked as recently sent only
 after that builder's queue accepts them, so another destination cannot suppress their delivery.
