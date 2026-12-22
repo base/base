@@ -621,7 +621,7 @@ mod tests {
             inner,
             policy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some((feed, LookaheadStopHandle::new().token())),
+            Some((feed, LookaheadStopHandle::new().1)),
             Arc::clone(&progress),
             &config,
         );
@@ -679,7 +679,7 @@ mod tests {
             inner,
             AcceptAllPolicy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some((feed, LookaheadStopHandle::new().token())),
+            Some((feed, LookaheadStopHandle::new().1)),
             Arc::clone(&progress),
             &config,
         );
@@ -730,7 +730,7 @@ mod tests {
             inner,
             policy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some((feed, LookaheadStopHandle::new().token())),
+            Some((feed, LookaheadStopHandle::new().1)),
             progress,
             &config,
         );
@@ -763,13 +763,13 @@ mod tests {
         let consumer = Arc::new(RecordingConsumer::default());
         let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
         let progress = Arc::new(LookaheadProgress::new());
-        let stop = LookaheadStopHandle::new();
+        let (_stop, stop_token) = LookaheadStopHandle::new();
 
         let mut adapter = LookaheadBlockBuilder::new(
             inner,
             AcceptAllPolicy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some((feed, stop.token())),
+            Some((feed, stop_token)),
             progress,
             &config,
         );
@@ -799,13 +799,13 @@ mod tests {
             ..Default::default()
         });
         let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
-        let stop = LookaheadStopHandle::new();
+        let (_stop, stop_token) = LookaheadStopHandle::new();
 
         let mut adapter = LookaheadBlockBuilder::new(
             inner,
             AcceptAllPolicy,
             vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
-            Some((feed, stop.token())),
+            Some((feed, stop_token)),
             progress,
             &config,
         )
@@ -840,7 +840,7 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let (feed, _rx) = LookaheadChannel::bounded::<u64>(1);
-        let stop = LookaheadStopHandle::new();
+        let (stop, stop_token) = LookaheadStopHandle::new();
         feed.send_accepted(AcceptedTx {
             tx: 0,
             position: 0,
@@ -854,7 +854,7 @@ mod tests {
             inner,
             AcceptAllPolicy,
             Vec::new(),
-            Some((feed, stop.token())),
+            Some((feed, stop_token)),
             Arc::new(LookaheadProgress::new()),
             &config,
         );
