@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256, Sha512};
 use url::Url;
 use x509_parser::{
     asn1_rs::{Any, BitString, Class, FromDer as Asn1FromDer, Header, Tag},
-    extensions::{ParsedExtension, X509Extension},
+    extensions::X509Extension,
     oid_registry::{
         OID_SIG_ECDSA_WITH_SHA256, OID_SIG_ECDSA_WITH_SHA384, OID_SIG_ECDSA_WITH_SHA512,
         OID_X509_EXT_CRL_NUMBER, OID_X509_EXT_ISSUER_DISTRIBUTION_POINT,
@@ -282,9 +282,7 @@ impl VerifiedCrl {
                         format!("unsupported critical CRL extension {}", ext.oid),
                     ));
                 }
-                if !matches!(ext.parsed_extension(), ParsedExtension::CRLNumber(_)) {
-                    return Err(Self::ext_err(crl_url, "malformed cRLNumber extension"));
-                }
+                Self::validate_crl_number(ext.value, crl_url)?;
                 continue;
             }
             if ext.critical {
@@ -295,6 +293,28 @@ impl VerifiedCrl {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validates `cRLNumber` (RFC 5280 Section 5.2.3) directly over DER: a non-negative minimal
+    /// DER INTEGER of at most 20 octets with no trailing bytes inside the extension value.
+    fn validate_crl_number(raw_value: &[u8], crl_url: &Url) -> Result<(), CrlError> {
+        let malformed = || Self::ext_err(crl_url, "malformed cRLNumber extension");
+        let (rest, int) = Any::from_der(raw_value).map_err(|_| malformed())?;
+        if !rest.is_empty()
+            || int.header.class() != Class::Universal
+            || int.header.is_constructed()
+            || int.header.tag() != Tag::Integer
+        {
+            return Err(malformed());
+        }
+        let data = int.data;
+        if data.is_empty() || data.len() > 20 || (data[0] & 0x80) != 0 {
+            return Err(malformed());
+        }
+        if data.len() > 1 && data[0] == 0x00 && (data[1] & 0x80) == 0 {
+            return Err(malformed());
+        }
         Ok(())
     }
 
@@ -413,8 +433,6 @@ mod tests {
 
     const TEST_NOW: i64 = 1_750_000_000;
     const TEST_CRL_URL_0: &str = "http://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/0.crl";
-    const TEST_CRL_URL_1: &str =
-        "http://crl-us-east-1-aws-nitro-enclaves.s3.us-east-1.amazonaws.com/crl/1.crl";
 
     fn ca_plan(cert: Vec<u8>) -> CertPlan {
         CertPlan {
@@ -443,7 +461,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_wrong_key_and_non_zero_unused_bits_signatures() {
-        let pki = TestNitroPki::new(Some(TEST_CRL_URL_0), Some(TEST_CRL_URL_1));
+        let pki = TestNitroPki::new(Some(TEST_CRL_URL_0), None);
         let infos = CertCrlInfo::from_cert_plans(&pki.root_cert, &pki.cert_plans()).unwrap();
 
         let mut corrupt_opts = TestCrlOptions::valid_at(TEST_NOW);
@@ -460,12 +478,12 @@ mod tests {
         let err = verify_for(&wrong_key_crl, &infos[0], TEST_NOW).unwrap_err();
         assert_eq!(err.kind(), CrlErrorKind::Signature);
 
-        let root_signs_zonal = TestNitroPki::sign_crl(
-            &pki.root_key,
-            &pki.regional_cert,
+        let regional_key_crl = TestNitroPki::sign_crl(
+            &pki.regional_key,
+            &pki.root_cert,
             &TestCrlOptions::valid_at(TEST_NOW),
         );
-        let err = verify_for(&root_signs_zonal, &infos[1], TEST_NOW).unwrap_err();
+        let err = verify_for(&regional_key_crl, &infos[0], TEST_NOW).unwrap_err();
         assert_eq!(err.kind(), CrlErrorKind::Signature);
 
         let mut unused_bits_opts = TestCrlOptions::valid_at(TEST_NOW);
@@ -640,6 +658,25 @@ mod tests {
             verify_for(&pki.sign_regional_crl(&bad_num), &infos[0], TEST_NOW).unwrap_err().kind(),
             CrlErrorKind::Extension
         );
+
+        // Trailing bytes, negative value, non-minimal padding, and >20-octet cRLNumber rejected.
+        for bad_crl_num in [
+            &[0x02, 0x01, 0x01, 0x05, 0x00][..],
+            &[0x02, 0x01, 0x80][..],
+            &[0x02, 0x02, 0x00, 0x01][..],
+            &[
+                0x02, 0x15, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ][..],
+        ] {
+            let mut opts = TestCrlOptions::valid_at(TEST_NOW);
+            opts.extensions_der
+                .push(TestNitroPki::non_critical_extension_der(&[0x55, 0x1d, 0x14], bad_crl_num));
+            assert_eq!(
+                verify_for(&pki.sign_regional_crl(&opts), &infos[0], TEST_NOW).unwrap_err().kind(),
+                CrlErrorKind::Extension
+            );
+        }
 
         let mut crit_num = TestCrlOptions::valid_at(TEST_NOW);
         crit_num

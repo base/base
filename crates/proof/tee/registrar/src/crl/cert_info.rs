@@ -4,12 +4,11 @@ use alloy_primitives::B256;
 use p384::ecdsa::VerifyingKey as P384VerifyingKey;
 use url::Url;
 use x509_parser::{
+    asn1_rs::{Any, Class, FromDer as Asn1FromDer, Tag},
     certificate::X509Certificate,
-    extensions::{DistributionPointName, ParsedExtension},
     oid_registry::{
         OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384, OID_X509_EXT_CRL_DISTRIBUTION_POINTS,
     },
-    prelude::{FromDer, GeneralName},
 };
 
 use super::{CrlClient, CrlError, CrlErrorKind};
@@ -33,46 +32,51 @@ pub struct CertCrlInfo {
 }
 
 impl CertCrlInfo {
-    /// Extracts CRL information and issuing parent CA keys for non-root CA certificates that
-    /// advertise a CRL distribution point in an authenticated registration plan.
+    /// Extracts CRL information and the issuing Root CA key for the Root-issued Regional CA
+    /// (`INTER1`, `certs[0]`) in an authenticated registration plan.
+    ///
+    /// Deeper CAs (`INTER2` Zonal CA, `INTER3` Instance CA) are intentionally skipped: AWS Nitro
+    /// only publicly serves the Root CA CRL (`aws-nitro-enclaves-crl`); Regional CA CRL S3 buckets
+    /// (`crl-<region>-aws-nitro-enclaves`) return HTTP 403 `AccessDenied` even for live, unexpired
+    /// Zonal CA certificates, and AWS Nitro documentation specifies disabling CRL validation.
+    /// Short-lived Zonal CAs (~6 days) remain covered by parent Regional CA revocation and manual
+    /// onchain `CertManager.revokeCert`.
     pub fn from_cert_plans(root_cert: &[u8], certs: &[CertPlan]) -> Result<Vec<Self>, CrlError> {
         let root = Self::parse_cert_der(root_cert, 0)?;
-        let mut infos = Vec::new();
-        let mut parent = Some(root);
-        for (index, cert_plan) in certs.iter().enumerate() {
-            if cert_plan.kind != CertKind::Ca {
-                parent = None;
-                continue;
-            }
-            let Some(parent_cert) = parent.as_ref() else {
+        let Some(regional_plan) = certs.first() else {
+            return Ok(Vec::new());
+        };
+        if regional_plan.kind != CertKind::Ca {
+            if let Some((offset, _)) =
+                certs.iter().enumerate().skip(1).find(|(_, c)| c.kind == CertKind::Ca)
+            {
                 return Err(Self::cert_err(format!(
                     "certificate {}: parent is not a CA certificate",
-                    index + 1
-                )));
-            };
-            let cert = Self::parse_cert_der(&cert_plan.cert, index + 1)?;
-            let cert_issuer = cert.tbs_certificate.issuer().as_raw();
-            if parent_cert.subject().as_raw() != cert_issuer {
-                return Err(Self::cert_err(format!(
-                    "certificate {}: issuer does not match parent subject",
-                    index + 1
+                    offset + 1
                 )));
             }
-            let crl_urls = Self::extract_crl_distribution_points(&cert, index + 1)?;
-            if !crl_urls.is_empty() {
-                let issuer_public_key = Self::extract_parent_crl_signing_key(parent_cert, index)?;
-                infos.push(Self {
-                    index: index + 1,
-                    serial_number: cert.tbs_certificate.serial.to_bytes_be(),
-                    issuer_der: cert_issuer.to_vec(),
-                    issuer_public_key,
-                    crl_urls,
-                    revocation_id: cert_plan.revocation_id,
-                });
-            }
-            parent = Some(cert);
+            return Ok(Vec::new());
         }
-        Ok(infos)
+
+        let cert = Self::parse_cert_der(&regional_plan.cert, 1)?;
+        let cert_issuer = cert.tbs_certificate.issuer().as_raw();
+        if root.subject().as_raw() != cert_issuer {
+            return Err(Self::cert_err("certificate 1: issuer does not match parent subject"));
+        }
+
+        let crl_urls = Self::extract_crl_distribution_points(&cert, 1)?;
+        if crl_urls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let issuer_public_key = Self::extract_parent_crl_signing_key(&root, 0)?;
+        Ok(vec![Self {
+            index: 1,
+            serial_number: cert.tbs_certificate.serial.to_bytes_be(),
+            issuer_der: cert_issuer.to_vec(),
+            issuer_public_key,
+            crl_urls,
+            revocation_id: regional_plan.revocation_id,
+        }])
     }
 
     fn cert_err(detail: impl std::fmt::Display) -> CrlError {
@@ -166,25 +170,8 @@ impl CertCrlInfo {
                     "certificate {cert_index}: duplicate cRLDistributionPoints extension"
                 )));
             }
-            let ParsedExtension::CRLDistributionPoints(cdp) = ext.parsed_extension() else {
-                return Err(Self::cert_err(format!(
-                    "certificate {cert_index}: invalid cRLDistributionPoints extension"
-                )));
-            };
-            for dp in cdp.iter() {
-                if dp.reasons.is_some() || dp.crl_issuer.is_some() {
-                    continue;
-                }
-                let Some(DistributionPointName::FullName(names)) = &dp.distribution_point else {
-                    continue;
-                };
-                for gn in names {
-                    let GeneralName::URI(uri) = gn else { continue };
-                    if let Some(url) = CrlClient::parse_strict_http_url(uri) {
-                        urls.push(url);
-                    }
-                }
-            }
+            let mut ext_urls = Self::parse_crl_distribution_points_der(ext.value, cert_index)?;
+            urls.append(&mut ext_urls);
         }
         if cdp_count > 0 && urls.is_empty() {
             return Err(Self::cert_err(format!(
@@ -193,14 +180,155 @@ impl CertCrlInfo {
         }
         Ok(urls)
     }
+
+    /// Parses `cRLDistributionPoints` (RFC 5280 Section 4.2.1.13) directly over DER because
+    /// `x509-parser` 0.17 parses optional `reasons` and `cRLIssuer` fields with `opt()` inside
+    /// `parse_der_container`, which discards trailing bytes and can silently drop malformed
+    /// scoping fields.
+    fn parse_crl_distribution_points_der(
+        raw_value: &[u8],
+        cert_index: usize,
+    ) -> Result<Vec<Url>, CrlError> {
+        let malformed = || {
+            Self::cert_err(format!(
+                "certificate {cert_index}: invalid cRLDistributionPoints extension"
+            ))
+        };
+
+        let (rest, seq) = Any::from_der(raw_value).map_err(|_| malformed())?;
+        if !rest.is_empty()
+            || seq.header.class() != Class::Universal
+            || !seq.header.is_constructed()
+            || seq.header.tag() != Tag::Sequence
+            || seq.data.is_empty()
+        {
+            return Err(malformed());
+        }
+
+        let mut urls = Vec::new();
+        let mut rem = seq.data;
+        while !rem.is_empty() {
+            let (next, dp) = Any::from_der(rem).map_err(|_| malformed())?;
+            rem = next;
+            if dp.header.class() != Class::Universal
+                || !dp.header.is_constructed()
+                || dp.header.tag() != Tag::Sequence
+            {
+                return Err(malformed());
+            }
+
+            let mut dp_rem = dp.data;
+            let mut last_tag: Option<u32> = None;
+            let mut scoped = false;
+            let mut dp_urls = Vec::new();
+
+            while !dp_rem.is_empty() {
+                let (field_next, field) = Any::from_der(dp_rem).map_err(|_| malformed())?;
+                dp_rem = field_next;
+                let tag = field.header.tag().0;
+                if field.header.class() != Class::ContextSpecific
+                    || last_tag.is_some_and(|prev| tag <= prev)
+                {
+                    return Err(malformed());
+                }
+                last_tag = Some(tag);
+
+                match tag {
+                    // distributionPoint [0] EXPLICIT DistributionPointName
+                    0 if field.header.is_constructed() => {
+                        let (dpn_rest, dpn) = Any::from_der(field.data).map_err(|_| malformed())?;
+                        if !dpn_rest.is_empty()
+                            || dpn.header.class() != Class::ContextSpecific
+                            || !dpn.header.is_constructed()
+                        {
+                            return Err(malformed());
+                        }
+                        match dpn.header.tag().0 {
+                            // fullName [0] IMPLICIT GeneralNames
+                            0 => {
+                                Self::collect_general_name_urls(dpn.data, &mut dp_urls, &malformed)?
+                            }
+                            // nameRelativeToCRLIssuer [1] IMPLICIT RelativeDistinguishedName
+                            1 => {
+                                if dpn.data.is_empty() {
+                                    return Err(malformed());
+                                }
+                                let mut rdn_rem = dpn.data;
+                                while !rdn_rem.is_empty() {
+                                    let (next_atv, atv) =
+                                        Any::from_der(rdn_rem).map_err(|_| malformed())?;
+                                    rdn_rem = next_atv;
+                                    if atv.header.class() != Class::Universal
+                                        || !atv.header.is_constructed()
+                                        || atv.header.tag() != Tag::Sequence
+                                    {
+                                        return Err(malformed());
+                                    }
+                                }
+                            }
+                            _ => return Err(malformed()),
+                        }
+                    }
+                    // reasons [1] IMPLICIT ReasonFlags (BIT STRING)
+                    1 if !field.header.is_constructed() => {
+                        let Some((&unused_bits, bits)) = field.data.split_first() else {
+                            return Err(malformed());
+                        };
+                        if unused_bits > 7 || (bits.is_empty() && unused_bits != 0) {
+                            return Err(malformed());
+                        }
+                        scoped = true;
+                    }
+                    // cRLIssuer [2] IMPLICIT GeneralNames
+                    2 if field.header.is_constructed() => {
+                        Self::collect_general_name_urls(field.data, &mut Vec::new(), &malformed)?;
+                        scoped = true;
+                    }
+                    _ => return Err(malformed()),
+                }
+            }
+
+            if !scoped {
+                urls.append(&mut dp_urls);
+            }
+        }
+
+        Ok(urls)
+    }
+
+    fn collect_general_name_urls(
+        raw_names: &[u8],
+        urls: &mut Vec<Url>,
+        malformed: &impl Fn() -> CrlError,
+    ) -> Result<(), CrlError> {
+        if raw_names.is_empty() {
+            return Err(malformed());
+        }
+        let mut rem = raw_names;
+        while !rem.is_empty() {
+            let (next, gn) = Any::from_der(rem).map_err(|_| malformed())?;
+            rem = next;
+            if gn.header.class() != Class::ContextSpecific || gn.header.tag().0 > 8 {
+                return Err(malformed());
+            }
+            if gn.header.tag().0 == 6 {
+                if gn.header.is_constructed() || !gn.data.is_ascii() {
+                    return Err(malformed());
+                }
+                let uri = std::str::from_utf8(gn.data).map_err(|_| malformed())?;
+                if let Some(url) = CrlClient::parse_strict_http_url(uri) {
+                    urls.push(url);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{
-        INTER1_EXPECTED_CRL_URL, INTER2_EXPECTED_CRL_URL, TestNitroPki, real_nitro_chain,
-    };
+    use crate::test_utils::{INTER1_EXPECTED_CRL_URL, TestNitroPki, real_nitro_chain};
 
     fn ca_plan(cert: Vec<u8>) -> CertPlan {
         CertPlan {
@@ -229,11 +357,9 @@ mod tests {
             })
             .collect();
         let infos = CertCrlInfo::from_cert_plans(&chain[0], &plans).unwrap();
-        assert_eq!(infos.len(), 2);
+        assert_eq!(infos.len(), 1, "only Root-issued Regional CA (INTER1) should be checked");
         assert_eq!(infos[0].index, 1);
         assert_eq!(infos[0].crl_urls, vec![Url::parse(INTER1_EXPECTED_CRL_URL).unwrap()]);
-        assert_eq!(infos[1].index, 2);
-        assert_eq!(infos[1].crl_urls, vec![Url::parse(INTER2_EXPECTED_CRL_URL).unwrap()]);
     }
 
     #[test]
@@ -266,6 +392,29 @@ mod tests {
         let scoped_cert = pki.cert_with_raw_cdp_extension(&scoped_cdp);
         let err =
             CertCrlInfo::from_cert_plans(&pki.root_cert, &[ca_plan(scoped_cert)]).unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Certificate);
+
+        // Malformed optional `reasons [1]` after a valid fullName URI must fail closed instead of
+        // being silently dropped as a full-scope distribution point.
+        let mut bad_reasons_body =
+            TestNitroPki::der_tlv(0xa0, &TestNitroPki::der_tlv(0xa0, &scoped_uri));
+        bad_reasons_body.extend_from_slice(&[0x81, 0x02, 0x09, 0x80]); // invalid unused_bits = 9
+        let bad_reasons_cdp =
+            TestNitroPki::der_sequence(&TestNitroPki::der_sequence(&bad_reasons_body));
+        let bad_reasons_cert = pki.cert_with_raw_cdp_extension(&bad_reasons_cdp);
+        let err =
+            CertCrlInfo::from_cert_plans(&pki.root_cert, &[ca_plan(bad_reasons_cert)]).unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Certificate);
+
+        // Trailing garbage inside DistributionPoint after a valid fullName URI must fail closed.
+        let mut trailing_dp_body =
+            TestNitroPki::der_tlv(0xa0, &TestNitroPki::der_tlv(0xa0, &scoped_uri));
+        trailing_dp_body.extend_from_slice(&[0x05, 0x00]); // unexpected NULL
+        let trailing_cdp =
+            TestNitroPki::der_sequence(&TestNitroPki::der_sequence(&trailing_dp_body));
+        let trailing_cert = pki.cert_with_raw_cdp_extension(&trailing_cdp);
+        let err =
+            CertCrlInfo::from_cert_plans(&pki.root_cert, &[ca_plan(trailing_cert)]).unwrap_err();
         assert_eq!(err.kind(), CrlErrorKind::Certificate);
 
         let dup_cdp =

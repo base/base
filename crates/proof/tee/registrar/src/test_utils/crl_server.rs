@@ -138,10 +138,7 @@ impl CrlTestServer {
         CrlClient::with_resolved_hosts(
             Duration::from_secs(10),
             max_concurrency,
-            &[
-                ("aws-nitro-enclaves-crl.s3.amazonaws.com", addr),
-                ("crl-us-east-1-aws-nitro-enclaves.s3.us-east-1.amazonaws.com", addr),
-            ],
+            &[("aws-nitro-enclaves-crl.s3.amazonaws.com", addr)],
         )
         .unwrap()
     }

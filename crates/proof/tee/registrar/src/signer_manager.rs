@@ -1854,6 +1854,11 @@ mod tests {
                 .unwrap()
         );
         assert!(chain.sent().is_empty());
+        assert_eq!(
+            server.request_count(),
+            2,
+            "only the Root CA CRL (INTER1) should be fetched once per check; INTER2 must be skipped"
+        );
     }
 
     #[cfg(feature = "metrics")]
@@ -1866,26 +1871,27 @@ mod tests {
                 tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async {
                 let now_secs = TestManager::now().0 as i64;
-                for case in 0..4 {
-                    let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
-                    let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+                for case in 0..3 {
+                    let server = CrlTestServer::new(vec![Vec::new()]);
+                    let pki = TestNitroPki::new(
+                        Some(&server.url(0)),
+                        Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
+                    );
                     let clean_opts = TestCrlOptions::valid_at(now_secs);
-                    let mut revoked_zonal = TestCrlOptions::valid_at(now_secs);
-                    revoked_zonal.revoked_serials.push(pki.zonal_serial.clone());
+                    let mut revoked_regional = TestCrlOptions::valid_at(now_secs);
+                    revoked_regional.revoked_serials.push(pki.regional_serial.clone());
 
                     let regional_clean = CrlTestServer::ok(&pki.sign_regional_crl(&clean_opts));
-                    let zonal_clean = CrlTestServer::ok(&pki.sign_zonal_crl(&clean_opts));
-                    let zonal_revoked = CrlTestServer::ok(&pki.sign_zonal_crl(&revoked_zonal));
+                    let regional_revoked =
+                        CrlTestServer::ok(&pki.sign_regional_crl(&revoked_regional));
                     let invalid = CrlTestServer::ok(b"invalid DER");
 
-                    let (r0, r1) = match case {
-                        0 => (regional_clean, zonal_clean),
-                        1 => (invalid, zonal_clean),
-                        2 => (regional_clean, zonal_revoked),
-                        _ => (invalid, zonal_revoked),
+                    let response = match case {
+                        0 => regional_clean,
+                        1 => invalid,
+                        _ => regional_revoked,
                     };
-                    server.set_response(0, CrlTestResponse::Raw(r0));
-                    server.set_response(1, CrlTestResponse::Raw(r1));
+                    server.set_response(0, CrlTestResponse::Raw(response));
 
                     let (_, plan) =
                         signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
@@ -1905,8 +1911,8 @@ mod tests {
         let snapshot = snapshotter.snapshot().into_vec();
         for (outcome, expected) in [
             (RegistrarMetrics::CRL_OUTCOME_CLEAN, 1),
-            (RegistrarMetrics::CRL_OUTCOME_INDETERMINATE, 2),
-            (RegistrarMetrics::CRL_OUTCOME_REVOKED, 2),
+            (RegistrarMetrics::CRL_OUTCOME_INDETERMINATE, 1),
+            (RegistrarMetrics::CRL_OUTCOME_REVOKED, 1),
         ] {
             let count: u64 = snapshot
                 .iter()
@@ -1938,7 +1944,7 @@ mod tests {
                 other => panic!("expected counter, got {other:?}"),
             })
             .sum();
-        assert_eq!(parse_errors, 2, "indeterminate cases must record per-reason crl_errors_total");
+        assert_eq!(parse_errors, 1, "indeterminate case must record per-reason crl_errors_total");
     }
 
     #[cfg(feature = "metrics")]
@@ -2104,14 +2110,16 @@ mod tests {
     }
 
     fn clean_crl_server_and_pki(now_secs: i64) -> (CrlTestServer, TestNitroPki) {
-        let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
-        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        let server = CrlTestServer::new(vec![Vec::new()]);
+        let pki = TestNitroPki::new(
+            Some(&server.url(0)),
+            Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
+        );
         let opts = TestCrlOptions::valid_at(now_secs);
         server.set_response(
             0,
             CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
         );
-        server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
         (server, pki)
     }
 
@@ -2234,7 +2242,7 @@ mod tests {
         .expect("CRL monitoring must not wait on hint_semaphore")
         .expect("clean CRL check for already-registered signer should succeed");
 
-        assert_eq!(server.request_count(), 2);
+        assert_eq!(server.request_count(), 1);
         assert!(chain.sent().is_empty());
     }
 
@@ -2257,7 +2265,7 @@ mod tests {
             .await
             .expect("clean CRL should allow unregistered signer to complete registration");
 
-        assert_eq!(server.request_count(), 2);
+        assert_eq!(server.request_count(), 1);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
         assert!(chain.0.lock().unwrap().registered.contains(&plan.signer));
     }
@@ -2367,14 +2375,12 @@ mod tests {
             ),
         ];
         for (kind, expected_error, make_response) in cases {
-            let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
-            let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
-            let clean_opts = TestCrlOptions::valid_at(now_secs);
-            server.set_response(0, make_response(&pki));
-            server.set_response(
-                1,
-                CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&clean_opts))),
+            let server = CrlTestServer::new(vec![Vec::new()]);
+            let pki = TestNitroPki::new(
+                Some(&server.url(0)),
+                Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
             );
+            server.set_response(0, make_response(&pki));
             let (attestation, plan) =
                 signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
             let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
@@ -2480,16 +2486,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crl_partial_failure_deregisters_registered_signer_even_if_persistence_fails() {
-        let server = CrlTestServer::new(vec![CrlTestServer::ok(b"invalid DER"), Vec::new()]);
-        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
-        let now_secs = TestManager::now().0 as i64;
-        let mut revoked_zonal = TestCrlOptions::valid_at(now_secs);
-        revoked_zonal.revoked_serials.push(pki.zonal_serial.clone());
-        server.set_response(
-            1,
-            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&revoked_zonal))),
-        );
+    async fn crl_revocation_deregisters_registered_signer_even_if_persistence_fails() {
+        let (server, pki) = regional_revoked_crl_server_and_pki(TestManager::now().0 as i64);
         let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
         let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
         chain.0.lock().unwrap().registered.insert(plan.signer);
@@ -2507,7 +2505,7 @@ mod tests {
             .await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
-            "partial failure must retain confirmed revocation: {result:?}"
+            "confirmed revocation must still reject when persistence fails: {result:?}"
         );
         assert!(
             !chain.0.lock().unwrap().registered.contains(&plan.signer),

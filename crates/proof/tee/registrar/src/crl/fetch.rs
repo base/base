@@ -14,8 +14,6 @@ const INITIAL_CRL_BUFFER_CAP: usize = 64 * 1024;
 const DEFAULT_CRL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ROOT_CRL_HOST: &str = "aws-nitro-enclaves-crl.s3.amazonaws.com";
 const ROOT_CRL_REGIONAL_PREFIX: &str = "aws-nitro-enclaves-crl.s3.";
-const REGIONAL_CRL_PREFIX: &str = "crl-";
-const REGIONAL_CRL_MID: &str = "-aws-nitro-enclaves.s3.";
 const AMAZONAWS_SUFFIX: &str = ".amazonaws.com";
 
 /// HTTP client for fetching AWS Nitro CRLs with redirects disabled, streaming size limits, and
@@ -24,16 +22,24 @@ const AMAZONAWS_SUFFIX: &str = ".amazonaws.com";
 pub struct CrlClient {
     http_client: reqwest::Client,
     semaphore: Arc<Semaphore>,
+    enforce_https: bool,
 }
 
 impl CrlClient {
-    /// Builds a CRL HTTP client with redirects disabled so HTTP 3xx responses cannot bypass the
-    /// host allowlist, bounding concurrent CRL fetches and verifications to `max_concurrency`.
+    /// Builds an HTTPS-only CRL client with redirects disabled so HTTP 3xx responses cannot bypass
+    /// the host allowlist, bounding concurrent CRL fetches and verifications to `max_concurrency`.
+    ///
+    /// Plaintext `http://` CDP URLs embedded in AWS Nitro certificates are upgraded to `https://`
+    /// on the wire before sending.
     pub fn new(timeout: Duration, max_concurrency: usize) -> Result<Self, CrlError> {
-        let http_client = Self::client_builder(timeout).build().map_err(|e| {
+        let http_client = Self::client_builder(timeout).https_only(true).build().map_err(|e| {
             CrlError::new(CrlErrorKind::Fetch, format!("failed to build CRL HTTP client: {e}"))
         })?;
-        Ok(Self { http_client, semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))) })
+        Ok(Self {
+            http_client,
+            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            enforce_https: true,
+        })
     }
 
     fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
@@ -58,7 +64,11 @@ impl CrlClient {
         let http_client = builder.build().map_err(|e| {
             CrlError::new(CrlErrorKind::Fetch, format!("failed to build CRL HTTP client: {e}"))
         })?;
-        Ok(Self { http_client, semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))) })
+        Ok(Self {
+            http_client,
+            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            enforce_https: false,
+        })
     }
 
     /// Parses `raw` as a strict ASCII HTTP(S) URL without control characters, whitespace, or
@@ -71,8 +81,7 @@ impl CrlClient {
     }
 
     /// Returns whether a parsed `url` uses HTTP(S) on a default port and an allowlisted AWS Nitro
-    /// CRL S3 hostname (`aws-nitro-enclaves-crl.s3[.region].amazonaws.com` or
-    /// `crl-<region>-aws-nitro-enclaves.s3.<region>.amazonaws.com`).
+    /// Root CA CRL S3 hostname (`aws-nitro-enclaves-crl.s3[.region].amazonaws.com`).
     pub fn is_allowed_url(url: &Url) -> bool {
         matches!(url.scheme(), "http" | "https")
             && url.username().is_empty()
@@ -106,6 +115,26 @@ impl CrlClient {
         ))
     }
 
+    /// Validates `crl_url` against the AWS Nitro Root CA CRL host allowlist and returns the
+    /// `https://` transport URL used for production fetches.
+    pub fn transport_url(crl_url: &Url) -> Result<Url, CrlError> {
+        if !Self::is_allowed_url(crl_url) {
+            return Err(Self::host_not_allowed_err(crl_url));
+        }
+        let mut url = crl_url.clone();
+        if url.scheme() == "http" {
+            let _ = url.set_scheme("https");
+        }
+        Ok(url)
+    }
+
+    fn host_not_allowed_err(crl_url: &Url) -> CrlError {
+        CrlError::new(
+            CrlErrorKind::HostNotAllowed,
+            format!("CRL fetch error: {crl_url}: URL is not an allowlisted AWS Nitro CRL endpoint"),
+        )
+    }
+
     pub(super) async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit, CrlError> {
         Arc::clone(&self.semaphore)
             .acquire_owned()
@@ -114,16 +143,16 @@ impl CrlClient {
     }
 
     pub(super) async fn fetch_bytes(&self, crl_url: &Url) -> Result<Vec<u8>, CrlError> {
-        if !Self::is_allowed_url(crl_url) {
-            return Err(CrlError::new(
-                CrlErrorKind::HostNotAllowed,
-                format!(
-                    "CRL fetch error: {crl_url}: URL is not an allowlisted AWS Nitro CRL endpoint"
-                ),
-            ));
-        }
+        let fetch_url = if self.enforce_https {
+            Self::transport_url(crl_url)?
+        } else {
+            if !Self::is_allowed_url(crl_url) {
+                return Err(Self::host_not_allowed_err(crl_url));
+            }
+            crl_url.clone()
+        };
 
-        let mut response = self.http_client.get(crl_url.clone()).send().await.map_err(|e| {
+        let mut response = self.http_client.get(fetch_url).send().await.map_err(|e| {
             CrlError::new(CrlErrorKind::Fetch, format!("CRL fetch error: {crl_url}: {e}"))
         })?;
 
@@ -177,14 +206,6 @@ impl CrlClient {
         {
             return true;
         }
-        if let Some(rest) = host.strip_prefix(REGIONAL_CRL_PREFIX)
-            && let Some(rest) = rest.strip_suffix(AMAZONAWS_SUFFIX)
-            && let Some((bucket_region, s3_region)) = rest.split_once(REGIONAL_CRL_MID)
-            && bucket_region == s3_region
-            && Self::is_valid_aws_region_label(bucket_region)
-        {
-            return true;
-        }
         false
     }
 
@@ -230,13 +251,11 @@ mod tests {
                 "http://aws-nitro-enclaves-crl.s3.us-east-1.amazonaws.com/crl/ab4960cc-7d63-42bd-9e9f-59338cb67f84.crl",
                 true,
             ),
-            (
-                "http://crl-us-east-1-aws-nitro-enclaves.s3.us-east-1.amazonaws.com/crl/06d48f8e-2c08-4781-a645-b1de402aefb8.crl",
-                true,
-            ),
+            // Regional CA CRL buckets return HTTP 403 AccessDenied on live certs and are not allowlisted.
+            (crate::test_utils::INTER2_EXPECTED_CRL_URL, false),
             (
                 "http://crl-ap-southeast-2-aws-nitro-enclaves.s3.ap-southeast-2.amazonaws.com/crl/test.crl",
-                true,
+                false,
             ),
             ("http://AWS-NITRO-ENCLAVES-CRL.S3.AMAZONAWS.COM/crl/test.crl", true),
             ("https://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/test.crl", true),
@@ -303,5 +322,25 @@ mod tests {
         assert_eq!(err.kind(), CrlErrorKind::HostNotAllowed);
         let empty_err = CrlClient::select_crl_url(&[]).unwrap_err();
         assert_eq!(empty_err.kind(), CrlErrorKind::Certificate);
+    }
+
+    #[test]
+    fn transport_url_upgrades_http_to_https_and_rejects_disallowed() {
+        let http = Url::parse(crate::test_utils::INTER1_EXPECTED_CRL_URL).unwrap();
+        let upgraded = CrlClient::transport_url(&http).unwrap();
+        assert_eq!(upgraded.scheme(), "https");
+        assert_eq!(upgraded.host_str(), http.host_str());
+        assert_eq!(upgraded.path(), http.path());
+
+        let https =
+            Url::parse("https://aws-nitro-enclaves-crl.s3.us-east-1.amazonaws.com/crl/test.crl")
+                .unwrap();
+        assert_eq!(CrlClient::transport_url(&https).unwrap(), https);
+
+        let regional = Url::parse(crate::test_utils::INTER2_EXPECTED_CRL_URL).unwrap();
+        assert_eq!(
+            CrlClient::transport_url(&regional).unwrap_err().kind(),
+            CrlErrorKind::HostNotAllowed
+        );
     }
 }

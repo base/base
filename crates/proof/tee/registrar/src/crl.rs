@@ -1,11 +1,11 @@
-//! CRL (Certificate Revocation List) checking for AWS Nitro intermediate
-//! certificates.
+//! CRL (Certificate Revocation List) checking for the AWS Nitro Root-issued Regional CA
+//! (`INTER1`) certificate.
 //!
-//! Enabled checks authenticate each fetched CRL per RFC 5280 (P-384 ECDSA with
-//! SHA-256, SHA-384, or SHA-512 against the issuing parent CA public key, issuer match,
+//! Enabled checks authenticate each fetched CRL over HTTPS per RFC 5280 (P-384 ECDSA with
+//! SHA-256, SHA-384, or SHA-512 against the issuing Root CA public key, issuer match,
 //! `thisUpdate`/`nextUpdate` validity, and extension scoping), bound streaming HTTP reads,
 //! and fail closed on fetch, parse, signature, issuer, or expiry errors while retaining
-//! confirmed revocations from other certificates in the chain.
+//! confirmed revocations from other certificates in a checked slice.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -241,7 +241,15 @@ mod tests {
     fn test_pki_and_infos(server: &CrlTestServer) -> (TestNitroPki, Vec<CertCrlInfo>) {
         let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
         let cert_plans = pki.cert_plans();
-        let infos = CertCrlInfo::from_cert_plans(&pki.root_cert, &cert_plans).unwrap();
+        let mut infos = CertCrlInfo::from_cert_plans(&pki.root_cert, &cert_plans).unwrap();
+        // Append a second entry (zonal CA backed by regional CA) directly so `check_chain`
+        // multi-entry concurrency, partial-failure, and panic tests exercise 2-element slices
+        // even though `from_cert_plans` scopes production checks to the Root-issued Regional CA.
+        let zonal_infos =
+            CertCrlInfo::from_cert_plans(&pki.regional_cert, &cert_plans[1..2]).unwrap();
+        let mut second = zonal_infos.into_iter().next().unwrap();
+        second.index = 2;
+        infos.push(second);
         (pki, infos)
     }
 
