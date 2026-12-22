@@ -5,7 +5,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use alloy_primitives::{Address, map::HashMap};
 use base_common_evm2::BaseEvmTypes;
 use evm2::{
-    Inspector,
+    Inspector, InspectorConfig, OpcodeSet,
     interpreter::{
         InstrStop, Interpreter, Message, MessageKind, MessageResult,
         opcode::{OpCode, op},
@@ -58,6 +58,7 @@ pub(crate) struct MeteringInspector {
     opcode_gas: HashMap<(Address, OpCode), OpcodeGasUsage>,
     precompile_gas: HashMap<Address, PrecompileGasUsage>,
     metered_opcodes: Arc<MeteredOpcodes>,
+    step_opcodes: OpcodeSet,
     /// Metered opcodes awaiting `step_end`, innermost frame last. A call or create opcode stays
     /// pending while its child frame runs.
     pending: Vec<OpcodeFrame>,
@@ -66,10 +67,12 @@ pub(crate) struct MeteringInspector {
 impl MeteringInspector {
     /// Creates a new inspector that tracks the configured precompiles and opcodes.
     pub(crate) fn new(metered_opcodes: Arc<MeteredOpcodes>) -> Self {
+        let step_opcodes = metered_opcodes.opcodes.iter().map(|op| op.get()).collect();
         Self {
             opcode_gas: HashMap::default(),
             precompile_gas: HashMap::default(),
             metered_opcodes,
+            step_opcodes,
             pending: Vec::new(),
         }
     }
@@ -101,6 +104,10 @@ impl MeteringInspector {
 }
 
 impl Inspector<BaseEvmTypes> for MeteringInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        InspectorConfig::without_steps().with_steps(self.step_opcodes)
+    }
+
     fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         if self.metered_opcodes.opcodes.is_empty() {
             return;
@@ -148,6 +155,8 @@ impl Inspector<BaseEvmTypes> for MeteringInspector {
         message: &Message<BaseEvmTypes>,
         result: &mut MessageResult<BaseEvmTypes>,
     ) {
+        let gas_used = if result.stop.is_halt() { result.gas.limit() } else { result.gas.spent() };
+
         // The top-level call has no parent opcode to exclude its gas from.
         if message.depth != interp.host().initial_call_depth() {
             let opcode = match message.kind {
@@ -157,7 +166,7 @@ impl Inspector<BaseEvmTypes> for MeteringInspector {
                 MessageKind::StaticCall => op::STATICCALL,
                 _ => return,
             };
-            self.exclude_child_gas(interp.message().depth, opcode, result.gas.spent());
+            self.exclude_child_gas(interp.message().depth, opcode, gas_used);
         }
 
         if !self.metered_opcodes.meters_any_precompile() {
@@ -168,7 +177,7 @@ impl Inspector<BaseEvmTypes> for MeteringInspector {
         if self.metered_opcodes.meters_precompile(target) {
             let entry = self.precompile_gas.entry(target).or_default();
             entry.count = entry.count.saturating_add(1);
-            entry.gas_used = entry.gas_used.saturating_add(result.gas.spent());
+            entry.gas_used = entry.gas_used.saturating_add(gas_used);
         }
     }
 
@@ -187,7 +196,8 @@ impl Inspector<BaseEvmTypes> for MeteringInspector {
             MessageKind::Create2 => op::CREATE2,
             _ => return,
         };
-        self.exclude_child_gas(interp.message().depth, opcode, result.gas.spent());
+        let gas_used = if result.stop.is_halt() { result.gas.limit() } else { result.gas.spent() };
+        self.exclude_child_gas(interp.message().depth, opcode, gas_used);
     }
 }
 
@@ -197,6 +207,10 @@ impl Inspector<BaseEvmTypes> for MeteringInspector {
 pub(crate) struct SharedMeteringInspector(pub(crate) Rc<RefCell<MeteringInspector>>);
 
 impl Inspector<BaseEvmTypes> for SharedMeteringInspector {
+    fn inspector_config(&self) -> InspectorConfig {
+        self.0.borrow().inspector_config()
+    }
+
     fn step(&mut self, interp: &mut Interpreter<'_, '_, BaseEvmTypes>) {
         self.0.borrow_mut().step(interp);
     }
@@ -305,5 +319,144 @@ mod tests {
         let opcode_gas = meter(&["SSTORE"]);
 
         assert_eq!(opcode_gas.len(), 1);
+    }
+
+    #[test]
+    fn inspector_config_restricts_step_hooks_to_metered_opcodes() {
+        let empty = MeteringInspector::new(Arc::new(MeteredOpcodes::parse(&[]).unwrap()));
+        assert_eq!(empty.inspector_config(), InspectorConfig::without_steps());
+
+        let sstore_only = MeteringInspector::new(Arc::new(
+            MeteredOpcodes::parse(&["SSTORE".to_string()]).unwrap(),
+        ));
+        let mut expected_steps = OpcodeSet::EMPTY;
+        expected_steps.insert(op::SSTORE);
+        let expected = InspectorConfig::without_steps().with_steps(expected_steps);
+        assert_eq!(sstore_only.inspector_config(), expected);
+        let shared = SharedMeteringInspector(Rc::new(RefCell::new(sstore_only)));
+        assert_eq!(shared.inspector_config(), expected);
+    }
+
+    #[test]
+    fn halting_child_frame_excludes_full_forwarded_gas_from_parent_call() {
+        let halting_callee = Address::repeat_byte(0x44);
+        // Caller forwards 10_000 gas to a callee that immediately halts via INVALID (0xfe).
+        let mut caller_code = vec![0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00];
+        caller_code.push(0x73);
+        caller_code.extend_from_slice(halting_callee.as_slice());
+        caller_code.extend_from_slice(&[0x61, 0x27, 0x10, 0xf1, 0x50, 0x00]);
+
+        let metered = Arc::new(MeteredOpcodes::parse(&["CALL".to_string()]).unwrap());
+        let inspector = Rc::new(RefCell::new(MeteringInspector::new(metered)));
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            &CONTRACT,
+            AccountInfo::default().with_nonce(1).with_code(Bytecode::new_raw(caller_code.into())),
+        );
+        db.insert_account_info(
+            &halting_callee,
+            AccountInfo::default()
+                .with_nonce(1)
+                .with_code(Bytecode::new_raw(Bytes::from_static(&[0xfe]))),
+        );
+
+        let evm_config =
+            BaseEvmConfig::base(Arc::new(BaseChainSpecBuilder::base_mainnet().build()));
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let evm_env = evm_config.evm_env(&header).unwrap();
+        let mut evm = evm_config.evm_with_env(db, evm_env);
+        evm.set_inspector(SharedMeteringInspector(Rc::clone(&inspector)));
+
+        let tx = TxLegacy { gas_limit: 200_000, to: TxKind::Call(CONTRACT), ..Default::default() };
+        let tx = BaseTxEnvelope::Legacy(Signed::new_unchecked(
+            tx,
+            Signature::test_signature(),
+            Default::default(),
+        ));
+        let tx = Recovered::new_unchecked(tx, SENDER);
+        let tx = Recovered::new_unchecked(BaseTxEnv::from_recovered_tx(tx), SENDER);
+        let result = evm.transact(&tx).unwrap().discard();
+        assert!(result.is_success());
+
+        let opcode_gas = inspector.borrow_mut().take_opcode_gas();
+        let call = opcode_gas[&(CONTRACT, OpCode::new(op::CALL).unwrap())];
+        assert_eq!(
+            (call.count, call.gas_used),
+            (1, 2_600),
+            "halted child's burned gas must not be attributed to parent CALL",
+        );
+    }
+
+    #[test]
+    fn halting_precompile_records_full_forwarded_gas() {
+        let bn254_add = Address::with_last_byte(0x06);
+        let forwarded_gas: u16 = 5_000;
+        // Write a non-curve point (x = 1, y = 1) to memory[0..64] and CALL bn254_add with 5_000 gas.
+        let mut caller_code = vec![
+            0x60, 0x01, 0x60, 0x00, 0x52, // MSTORE(0, 1)
+            0x60, 0x01, 0x60, 0x20, 0x52, // MSTORE(32, 1)
+            0x60, 0x00, 0x60, 0x00, // retSize=0, retOffset=0
+            0x60, 0x40, 0x60, 0x00, // argsSize=64, argsOffset=0
+            0x60, 0x00, // value=0
+        ];
+        caller_code.push(0x73);
+        caller_code.extend_from_slice(bn254_add.as_slice());
+        caller_code.push(0x61);
+        caller_code.extend_from_slice(&forwarded_gas.to_be_bytes());
+        caller_code.extend_from_slice(&[0xf1, 0x50, 0x00]); // CALL, POP, STOP
+
+        let metered = Arc::new(
+            MeteredOpcodes::parse(&["CALL".to_string(), "BN254_ADD".to_string()]).unwrap(),
+        );
+        let inspector = Rc::new(RefCell::new(MeteringInspector::new(metered)));
+
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            AccountInfo::default().with_balance(U256::from(1_000_000_000_000_000_000u128)),
+        );
+        db.insert_account_info(
+            &CONTRACT,
+            AccountInfo::default().with_nonce(1).with_code(Bytecode::new_raw(caller_code.into())),
+        );
+
+        let evm_config =
+            BaseEvmConfig::base(Arc::new(BaseChainSpecBuilder::base_mainnet().build()));
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let evm_env = evm_config.evm_env(&header).unwrap();
+        let mut evm = evm_config.evm_with_env(db, evm_env);
+        evm.set_inspector(SharedMeteringInspector(Rc::clone(&inspector)));
+
+        let tx = TxLegacy { gas_limit: 200_000, to: TxKind::Call(CONTRACT), ..Default::default() };
+        let tx = BaseTxEnvelope::Legacy(Signed::new_unchecked(
+            tx,
+            Signature::test_signature(),
+            Default::default(),
+        ));
+        let tx = Recovered::new_unchecked(tx, SENDER);
+        let tx = Recovered::new_unchecked(BaseTxEnv::from_recovered_tx(tx), SENDER);
+        let result = evm.transact(&tx).unwrap().discard();
+        assert!(result.is_success());
+
+        let precompile_gas = inspector.borrow_mut().take_precompile_gas();
+        let entry = precompile_gas[&bn254_add];
+        assert_eq!(
+            (entry.count, entry.gas_used),
+            (1, u64::from(forwarded_gas)),
+            "halting precompile must record its full forwarded gas",
+        );
+
+        let opcode_gas = inspector.borrow_mut().take_opcode_gas();
+        let call = opcode_gas[&(CONTRACT, OpCode::new(op::CALL).unwrap())];
+        assert_eq!(
+            (call.count, call.gas_used),
+            (1, 100),
+            "warm CALL to halting precompile must charge only its own 100 gas",
+        );
     }
 }

@@ -479,7 +479,6 @@ sp1-cluster-common = { git = "https://github.com/succinctlabs/sp1-cluster", tag 
 sp1-cluster-artifact = { git = "https://github.com/succinctlabs/sp1-cluster", tag = "v2.9.0" }
 
 # crypto
-sha3 = "0.10"
 k256 = "0.13"
 p384 = "0.13"
 blake3 = "1.8"
