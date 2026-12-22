@@ -2,10 +2,7 @@
 use std::{
     marker::PhantomData,
     ops::DerefMut,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -806,7 +803,7 @@ where
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
         self.build_payload(
             args,
-            |_, _, _| {
+            |_, _| {
                 NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
             },
             |_, _, _, _| None,
