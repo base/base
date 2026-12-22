@@ -314,11 +314,10 @@ where
     ) -> bool {
         if self.ty() == BASE_TX_TYPE_ID || replacement.ty() == BASE_TX_TYPE_ID {
             // Base transactions require both fee fields to rise by the bump, including
-            // when the replacement's priority fee is zero (which the default
-            // check exempts) and when both sides carry validity predicates. The
-            // bump is keyed on the existing transaction's type, as in the
-            // default check, so a non-Base transaction replaced by a Base transaction
-            // uses the non-Base bump.
+            // when the replacement's priority fee is zero and when both sides carry
+            // validity predicates. The bump is keyed on the existing transaction's
+            // type, as in the default check, so a non-Base transaction replaced by a
+            // Base transaction uses the non-Base bump.
             let bump = price_bumps.price_bump(self.ty());
             let bumped = |fee: u128| fee.saturating_mul(100 + bump).div_ceil(100);
             return replacement.max_fee_per_gas() < bumped(self.max_fee_per_gas())

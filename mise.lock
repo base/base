@@ -218,19 +218,6 @@ backend = "github:ethereum/solidity"
 specifiers = ["0.8.33"]
 
 [tools.solidity.options]
-asset_pattern = "solc-static-linux-arm"
-
-[tools.solidity."platforms.linux-arm64"]
-checksum = "sha256:9e34cfb916a75bdd641b1e706d538afe9fb4471ae6105a9077e7908a058df959"
-url = "https://github.com/ethereum/solidity/releases/download/v0.8.33/solc-static-linux-arm"
-url_api = "https://api.github.com/repos/ethereum/solidity/releases/assets/330320937"
-
-[[tools.solidity]]
-version = "0.8.33"
-backend = "github:ethereum/solidity"
-specifiers = ["0.8.33"]
-
-[tools.solidity.options]
 asset_pattern = "solc-static-linux"
 
 [tools.solidity."platforms.linux-x64"]
@@ -241,12 +228,13 @@ url_api = "https://api.github.com/repos/ethereum/solidity/releases/assets/330320
 [[tools.solidity]]
 version = "0.8.33"
 backend = "github:ethereum/solidity"
-specifiers = ["0.8.33"]
+
+[tools.solidity.options]
+asset_pattern = "solc-static-linux-arm"
+
+[[tools.solidity]]
+version = "0.8.33"
+backend = "github:ethereum/solidity"
 
 [tools.solidity.options]
 asset_pattern = "solc-macos"
-
-[tools.solidity."platforms.macos-arm64"]
-checksum = "sha256:8324280591ce398d7e2722846bc10ecf1779b13a328ef97b687c92cd9c70801a"
-url = "https://github.com/ethereum/solidity/releases/download/v0.8.33/solc-macos"
-url_api = "https://api.github.com/repos/ethereum/solidity/releases/assets/330320979"

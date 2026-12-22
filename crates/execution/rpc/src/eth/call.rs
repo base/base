@@ -1289,4 +1289,139 @@ mod tests {
         assert!(!warm.is_warm(&identity));
         assert!(warm.is_warm(&dest));
     }
+
+    #[test]
+    fn validate_base_precompile_moves_rejects_base_native_and_dynamic_precompiles() {
+        let spec = Arc::new(BaseChainSpecBuilder::base_mainnet().beryl_activated().build());
+        let evm_config = BaseEvmConfig::base(spec);
+        let mut db = evm2::evm::EmptyDB::default();
+        let evm_env = evm_config.evm_env(&Header::default()).unwrap();
+        let evm = evm_config.evm_with_env(&mut db, evm_env);
+
+        let native = evm
+            .precompiles()
+            .precompile_ids()
+            .into_iter()
+            .find_map(|(addr, id)| matches!(id, PrecompileId::Custom(_)).then_some(addr))
+            .expect("beryl activates at least one Base native precompile");
+        let dynamic: Address = "0xb200000000000000000000000000000000000001".parse().unwrap();
+        let dest = Address::with_last_byte(0x99);
+
+        let mut native_override = StateOverride::default();
+        native_override.insert(
+            native,
+            alloy_rpc_types_eth::state::AccountOverride {
+                move_precompile_to: Some(dest),
+                ..Default::default()
+            },
+        );
+        let err = evm.validate_base_precompile_moves(&native_override).unwrap_err();
+        assert!(
+            matches!(err, EthApiError::InvalidParams(ref msg) if msg.contains("Base native precompile")),
+            "expected Base native precompile rejection, got {err:?}",
+        );
+
+        let mut dynamic_override = StateOverride::default();
+        dynamic_override.insert(
+            dynamic,
+            alloy_rpc_types_eth::state::AccountOverride {
+                move_precompile_to: Some(dest),
+                ..Default::default()
+            },
+        );
+        let err = evm.validate_base_precompile_moves(&dynamic_override).unwrap_err();
+        assert!(
+            matches!(err, EthApiError::InvalidParams(ref msg) if msg.contains("dynamic precompile")),
+            "expected dynamic precompile rejection, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn validate_base_precompile_moves_rejects_batch_atomically() {
+        let spec = Arc::new(BaseChainSpecBuilder::base_mainnet().beryl_activated().build());
+        let evm_config = BaseEvmConfig::base(spec);
+        let mut db = evm2::evm::EmptyDB::default();
+        let evm_env = evm_config.evm_env(&Header::default()).unwrap();
+        let evm = evm_config.evm_with_env(&mut db, evm_env);
+
+        let identity = Address::with_last_byte(0x04);
+        let valid_dest = Address::with_last_byte(0x98);
+        let native = evm
+            .precompiles()
+            .precompile_ids()
+            .into_iter()
+            .find_map(|(addr, id)| matches!(id, PrecompileId::Custom(_)).then_some(addr))
+            .expect("beryl activates at least one Base native precompile");
+        let invalid_dest = Address::with_last_byte(0x99);
+
+        let mut overrides = StateOverride::default();
+        overrides.insert(
+            identity,
+            alloy_rpc_types_eth::state::AccountOverride {
+                move_precompile_to: Some(valid_dest),
+                ..Default::default()
+            },
+        );
+        overrides.insert(
+            native,
+            alloy_rpc_types_eth::state::AccountOverride {
+                move_precompile_to: Some(invalid_dest),
+                ..Default::default()
+            },
+        );
+
+        assert!(evm.validate_base_precompile_moves(&overrides).is_err());
+        assert!(evm.precompiles().contains(&identity));
+        assert!(!evm.precompiles().contains(&valid_dest));
+    }
+
+    #[test]
+    fn validate_base_precompile_moves_allows_self_move_for_reth_error_reporting() {
+        let spec = Arc::new(BaseChainSpecBuilder::base_mainnet().beryl_activated().build());
+        let evm_config = BaseEvmConfig::base(spec);
+        let mut db = evm2::evm::EmptyDB::default();
+        let evm_env = evm_config.evm_env(&Header::default()).unwrap();
+        let mut evm = evm_config.evm_with_env(&mut db, evm_env);
+
+        let native = evm
+            .precompiles()
+            .precompile_ids()
+            .into_iter()
+            .find_map(|(addr, id)| matches!(id, PrecompileId::Custom(_)).then_some(addr))
+            .expect("beryl activates at least one Base native precompile");
+        let dynamic: Address = "0xb200000000000000000000000000000000000001".parse().unwrap();
+
+        for addr in [native, dynamic] {
+            let mut overrides = StateOverride::default();
+            overrides.insert(
+                addr,
+                alloy_rpc_types_eth::state::AccountOverride {
+                    move_precompile_to: Some(addr),
+                    ..Default::default()
+                },
+            );
+            evm.validate_base_precompile_moves(&overrides)
+                .expect("self-move must pass validation so reth reports -38022");
+            assert!(
+                simulate::apply_precompile_overrides(&overrides, &mut evm).is_err(),
+                "reth must reject self-move for {addr}",
+            );
+        }
+    }
+
+    #[test]
+    fn masked_precompiles_masks_dynamic_precompile_with_code_override() {
+        let spec = Arc::new(BaseChainSpecBuilder::base_mainnet().beryl_activated().build());
+        let evm_config = BaseEvmConfig::base(spec);
+        let mut db = evm2::evm::EmptyDB::default();
+        let evm_env = evm_config.evm_env(&Header::default()).unwrap();
+        let mut evm = evm_config.evm_with_env(&mut db, evm_env);
+
+        let dynamic: Address = "0xb200000000000000000000000000000000000001".parse().unwrap();
+        assert!(evm.precompiles().contains(&dynamic));
+
+        evm.mask_precompiles(AddressSet::from_iter([dynamic]));
+        assert!(!evm.precompiles().contains(&dynamic));
+        assert!(!evm.precompiles().addresses().contains(&dynamic));
+    }
 }

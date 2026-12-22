@@ -236,6 +236,6 @@ Access-list data pricing must match the [EIP-7976 calldata floor](#calldata-floo
 - [Reth v2.12.1 BAL storage and pruning](https://github.com/paradigmxyz/reth/blob/v2.12.1/crates/storage/provider/src/bal/rocksdb.rs)
 - [Reth v2.12.1 release notes](https://github.com/paradigmxyz/reth/releases/tag/v2.12.1)
 - [v2.12.1 source and pinned dependencies](https://github.com/paradigmxyz/reth/tree/v2.12.1)
-- [revm's Amsterdam gas rules](https://docs.rs/revm-context-interface/43.0.2/src/revm_context_interface/cfg/gas_params.rs.html)
+- [evm2's Amsterdam gas rules](https://github.com/alloy-rs/evm2)
 - [Reth networking implementations](https://github.com/paradigmxyz/reth/tree/v2.12.1/crates/net)
 - [BAL-based synchronization](https://github.com/paradigmxyz/reth/tree/v2.12.1/crates/snap-sync)
