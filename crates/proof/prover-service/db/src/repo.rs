@@ -40,11 +40,6 @@ impl ProofRequestRepo {
         self.pool.close().await;
     }
 
-    /// Returns `true` if the underlying database connection pool has been closed.
-    pub fn is_closed(&self) -> bool {
-        self.pool.is_closed()
-    }
-
     /// Atomically create or replay a proof request, requeueing a failed row
     /// only when `retry_failed` explicitly allows it.
     pub async fn create_for_worker_queue(

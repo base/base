@@ -44,8 +44,13 @@ The binary always runs an HTTP health server on `0.0.0.0:8080` by default
   are bound and serving, `200` while serving, and `503` once shutdown starts.
 
 On `SIGINT` or `SIGTERM`, the service flips `/readyz` to `503`, stops accepting new
-RPC connections, drains in-flight RPCs and `StatusPoller` for up to 15 seconds, and
-then stops the health server and closes the database pool for up to 5 seconds.
-Deployments that rely on load-balancer deregistration before listeners close should
-configure a `preStop` delay and set `terminationGracePeriodSeconds` above `preStop`
-plus 20 seconds.
+RPC connections immediately, drains in-flight RPCs and `StatusPoller` for up to 15
+seconds, and then stops the health server and closes the database pool for up to 5
+seconds.
+
+In Kubernetes, configure a `preStop` sleep long enough for `EndpointSlice` removal to
+propagate to load balancers before `SIGTERM` closes the RPC listeners, and set
+`terminationGracePeriodSeconds` above `preStop` plus 20 seconds. Because `preStop`
+runs before `SIGTERM` (while `/readyz` still returns `200`), deployments whose load
+balancers deregister solely by polling `/readyz` need a proxy or termination hook in
+front of the service.
