@@ -6024,7 +6024,7 @@ mod tests {
             TxEip1559 {
                 chain_id: 8_453,
                 nonce,
-                gas_limit: 20_000_000,
+                gas_limit: 16_000_000,
                 max_fee_per_gas: 2_000_000_000,
                 max_priority_fee_per_gas: 1,
                 to: TxKind::Call(to),
@@ -6170,7 +6170,14 @@ mod tests {
         let _ = scout_release_tx.send(());
         let _ = evict_release_tx.send(());
         seal_thread.join().expect("seal thread joins");
-        assert!(payload_tx_hashes(outcome).is_empty(), "strict prefix seals smaller on-time block");
+        assert!(
+            matches!(outcome, BuildOutcome::Cancelled),
+            "mid-build finalization cancels without blocking on scout or eviction"
+        );
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !pool.dormancy_dropped() && Instant::now() < wait_until {
+            std::thread::yield_now();
+        }
         assert!(pool.dormancy_dropped(), "strict prefix must discard dormancy unsealed");
         assert!(pool.dormancy_sealed().is_none());
     }
