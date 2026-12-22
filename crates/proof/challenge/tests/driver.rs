@@ -117,6 +117,7 @@ fn test_driver_with_timeout(
         Arc::clone(&factory),
         Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
         Arc::clone(&anchor_registry),
+        vec![1],
     );
     let validator = OutputValidator::new(Arc::clone(&l2_provider));
     let submitter = ChallengeSubmitter::new(tx_manager);
@@ -134,7 +135,7 @@ fn test_driver_with_timeout(
             anchor_registry,
             l2_provider as Arc<dyn base_proof_rpc::L2Provider>,
             Address::repeat_byte(0xAA),
-            1,
+            vec![1],
         ),
         poll_interval: Duration::from_millis(10),
         max_proof_duration,

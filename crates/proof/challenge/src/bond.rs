@@ -4157,13 +4157,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4249,13 +4249,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4315,13 +4315,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4377,13 +4377,13 @@ mod tests {
         let mut mgr = BondManager::new(
             BondManagerConfig {
                 claim_addresses: vec![claim_addr],
-                l1_rpc_url: "http://localhost:8545".parse().unwrap(),
                 lookback_duration: LOOKBACK_DURATION,
                 discovery_interval: TEST_DISCOVERY_INTERVAL,
                 metrics_enabled: false,
                 anchor_state_registry: registry_addr(),
             },
             factory,
+            Arc::new(MockDelayedWETHClient::new()),
             Arc::new(MockL2Provider::default()),
             StepClock(Arc::clone(&clock_secs)),
         );
@@ -4411,5 +4411,43 @@ mod tests {
         expected.push(Some(addr(101)));
         expected.push(Some(addr(200)));
         assert_eq!(targets, expected);
+    }
+
+    #[tokio::test]
+    async fn scan_claims_owned_bonds_across_multiple_game_types() {
+        let claim_addr = claim_addr();
+        let ready = game_state(claim_addr, Address::ZERO, 2_000_000_000, false);
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+            (addr(0), ready.clone()),
+            (addr(1), ready.clone()),
+            (addr(2), ready),
+        ])));
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            GameAtIndex { game_type: 1, timestamp: 1_000, proxy: addr(0) },
+            GameAtIndex { game_type: 99, timestamp: 1_001, proxy: addr(1) },
+            GameAtIndex { game_type: 2, timestamp: 1_002, proxy: addr(2) },
+        ]));
+        let (submitter, tx_manager) = bond_submitter(vec![
+            Ok(MockTxManager::receipt_with_status(true, B256::ZERO)),
+            Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x01))),
+            Ok(MockTxManager::receipt_with_status(true, B256::repeat_byte(0x02))),
+        ]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr],
+                lookback_duration: LOOKBACK_DURATION,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+                anchor_state_registry: registry_addr(),
+            },
+            factory,
+            Arc::new(MockDelayedWETHClient::new()),
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(1_010),
+        );
+
+        scan_until_drained(&mut mgr, &*verifier, &submitter).await;
+        let targets: Vec<_> = tx_manager.recorded_calls().iter().filter_map(|c| c.to).collect();
+        assert_eq!(targets, vec![addr(0), addr(1), addr(2)]);
     }
 }

@@ -5,20 +5,21 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use alloy_primitives::Address;
 use alloy_provider::{Provider, ProviderBuilder, RootProvider};
 use base_balance_monitor::BalanceMonitorLayer;
 use base_cli_utils::RuntimeManager;
 use base_health::HealthServer;
 use base_proof_contracts::{
-    AggregateVerifierClient, AggregateVerifierContractClient, AnchorStateRegistryClient,
-    AnchorStateRegistryContractClient, DelayedWETHClient, DelayedWETHContractClient,
-    DisputeGameFactoryClient, DisputeGameFactoryContractClient, resolve_intervals,
+    AggregateVerifierClient, AggregateVerifierContractClient, AnchorSnapshot,
+    AnchorStateRegistryClient, AnchorStateRegistryContractClient, DelayedWETHClient,
+    DelayedWETHContractClient, DisputeGameFactoryClient, DisputeGameFactoryContractClient,
 };
 use base_proof_rpc::{L1Client, L1Provider, L2Client, L2Provider, RpcClientConfig};
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_runtime::TokioRuntime;
 use base_tx_manager::{BaseTxMetrics, NonceMode, SignerConfig, SimpleTxManager, TxManagerConfig};
-use eyre::Result;
+use eyre::{Result, WrapErr, ensure};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -120,17 +121,9 @@ impl ChallengerService {
             address = %config.anchor_state_registry_addr,
             "AnchorStateRegistry client initialized"
         );
-        let anchor_block =
-            anchor_registry_client.anchor_snapshot().await?.anchor_root.l2_block_number;
-        let (block_interval, intermediate_block_interval) =
-            resolve_intervals(&factory_client, &verifier_client, config.game_type, anchor_block)
-                .await?;
-        info!(
-            anchor_block,
-            block_interval,
-            intermediate_block_interval,
-            "resolved proposal intervals at anchor block"
-        );
+        let anchor = anchor_registry_client.anchor_snapshot().await?;
+        Self::validate_game_types(&factory_client, &verifier_client, &config.game_types, anchor)
+            .await?;
 
         let factory_client: Arc<dyn DisputeGameFactoryClient> = Arc::new(factory_client);
         let verifier_client: Arc<dyn AggregateVerifierClient> = Arc::new(verifier_client);
@@ -153,6 +146,7 @@ impl ChallengerService {
             Arc::clone(&factory_client),
             Arc::clone(&verifier_client),
             Arc::clone(&anchor_registry_client),
+            config.game_types.clone(),
         );
 
         let anchor_updater = AnchorUpdater::new(
@@ -160,7 +154,7 @@ impl ChallengerService {
             Arc::clone(&anchor_registry_client),
             Arc::clone(&l2_client) as Arc<dyn L2Provider>,
             config.anchor_state_registry_addr,
-            config.game_type,
+            config.game_types.clone(),
         );
 
         if let Some(lookback_games) = config.bond_discovery_lookback_games {
@@ -243,19 +237,109 @@ impl ChallengerService {
         info!("Service stopped");
         Ok(())
     }
+
+    /// Validates configured game types against the factory at startup.
+    ///
+    /// Logs a warning for game types that currently have no registered implementation (for
+    /// example, a retired type with in-flight clones or a new type pre-configured ahead of
+    /// registration) and fails when a registered implementation cannot resolve proposal intervals
+    /// or when no configured type resolves (unless the current anchor game is a retired clone of
+    /// a configured type whose intervals resolve).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `game_types` is empty, an RPC call fails, a registered implementation
+    /// cannot resolve proposal intervals, or none of `game_types` resolves.
+    pub async fn validate_game_types(
+        factory_client: &dyn DisputeGameFactoryClient,
+        verifier_client: &dyn AggregateVerifierClient,
+        game_types: &[u32],
+        anchor: AnchorSnapshot,
+    ) -> Result<()> {
+        ensure!(!game_types.is_empty(), "game-type must contain at least one game type");
+        let anchor_block = anchor.anchor_root.l2_block_number;
+        let mut resolved = 0usize;
+        for &game_type in game_types {
+            let impl_address = factory_client.game_impls(game_type).await.with_context(|| {
+                format!("failed to read game implementation for game type {game_type}")
+            })?;
+            if impl_address.is_zero() {
+                warn!(
+                    game_type,
+                    "no AggregateVerifier implementation registered for game type; \
+                     monitoring existing clones and awaiting registration"
+                );
+                continue;
+            }
+            let (block_interval, intermediate_block_interval) = verifier_client
+                .read_intervals_for_starting_block(impl_address, anchor_block)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to resolve proposal intervals for game type {game_type} \
+                         (implementation {impl_address})"
+                    )
+                })?;
+            info!(
+                game_type,
+                anchor_block,
+                block_interval,
+                intermediate_block_interval,
+                "resolved proposal intervals at anchor block"
+            );
+            resolved += 1;
+        }
+
+        if resolved == 0 && anchor.anchor_game != Address::ZERO {
+            let anchor_game_type =
+                verifier_client.game_type(anchor.anchor_game).await.with_context(|| {
+                    format!("failed to read game type from anchor game {}", anchor.anchor_game)
+                })?;
+            if game_types.contains(&anchor_game_type) {
+                let (block_interval, intermediate_block_interval) = verifier_client
+                    .read_intervals_for_starting_block(anchor.anchor_game, anchor_block)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to resolve proposal intervals for retired game type \
+                             {anchor_game_type} from anchor game {}",
+                            anchor.anchor_game,
+                        )
+                    })?;
+                warn!(
+                    game_type = anchor_game_type,
+                    anchor_game = %anchor.anchor_game,
+                    anchor_block,
+                    block_interval,
+                    intermediate_block_interval,
+                    "all configured game types are unregistered; continuing using retired anchor game"
+                );
+                resolved += 1;
+            }
+        }
+
+        ensure!(
+            resolved > 0,
+            "none of the configured game types ({game_types:?}) has a registered \
+             AggregateVerifier implementation"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
 
     use alloy_primitives::Address;
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_rpc_types_eth::Block;
     use alloy_signer_local::PrivateKeySigner;
+    use base_proof_contracts::{AnchorRoot, AnchorSnapshot, GameStatus};
     use base_tx_manager::{SignerConfig, TxCandidate, TxManager, TxManagerConfig, TxManagerError};
 
     use super::ChallengerService;
+    use crate::test_utils::{MockAggregateVerifier, MockDisputeGameFactory, addr, mock_state};
 
     #[tokio::test]
     async fn tx_manager_reprices_initial_replacement_underpriced() {
@@ -303,5 +387,115 @@ mod tests {
 
         assert_eq!(err, TxManagerError::InsufficientFunds);
         assert!(asserter.read_q().is_empty(), "every mocked reprice response should be consumed");
+    }
+
+    #[tokio::test]
+    async fn validate_game_types_succeeds_when_all_registered() {
+        let factory = MockDisputeGameFactory::new(vec![]);
+        let verifier = MockAggregateVerifier::new(HashMap::new()).with_intervals(100, 50);
+        let anchor = AnchorSnapshot {
+            anchor_root: AnchorRoot { root: Default::default(), l2_block_number: 0 },
+            anchor_game: Address::ZERO,
+        };
+
+        ChallengerService::validate_game_types(&factory, &verifier, &[1, 2], anchor).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_game_types_allows_retired_or_pending_types_alongside_active_type() {
+        let factory = MockDisputeGameFactory::new(vec![]);
+        factory.set_game_impl(1, Address::ZERO);
+        factory.set_game_impl(2, Address::repeat_byte(0x22));
+        factory.set_game_impl(3, Address::ZERO);
+        let verifier = MockAggregateVerifier::new(HashMap::new()).with_intervals(100, 50);
+        let anchor = AnchorSnapshot {
+            anchor_root: AnchorRoot { root: Default::default(), l2_block_number: 0 },
+            anchor_game: Address::ZERO,
+        };
+
+        ChallengerService::validate_game_types(&factory, &verifier, &[1, 2, 3], anchor)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_game_types_allows_all_retired_when_anchor_game_matches_configured_type() {
+        let anchor_game = addr(10);
+        let factory = MockDisputeGameFactory::new(vec![]);
+        factory.set_game_impl(1, Address::ZERO);
+        let mut state = mock_state(GameStatus::DefenderWins, Address::ZERO, 100);
+        state.game_type = 1;
+        let verifier = MockAggregateVerifier::new(HashMap::from([(anchor_game, state)]))
+            .with_intervals(100, 50);
+        let anchor = AnchorSnapshot {
+            anchor_root: AnchorRoot { root: Default::default(), l2_block_number: 100 },
+            anchor_game,
+        };
+
+        ChallengerService::validate_game_types(&factory, &verifier, &[1], anchor).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn validate_game_types_rejects_when_no_type_resolves() {
+        let anchor_game = addr(10);
+        let factory = MockDisputeGameFactory::new(vec![]);
+        factory.set_game_impl(99, Address::ZERO);
+        let mut state = mock_state(GameStatus::DefenderWins, Address::ZERO, 100);
+        state.game_type = 1;
+        let verifier = MockAggregateVerifier::new(HashMap::from([(anchor_game, state)]))
+            .with_intervals(100, 50);
+        let anchor = AnchorSnapshot {
+            anchor_root: AnchorRoot { root: Default::default(), l2_block_number: 100 },
+            anchor_game,
+        };
+
+        let err = ChallengerService::validate_game_types(&factory, &verifier, &[99], anchor)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("none of the configured game types"));
+    }
+
+    #[tokio::test]
+    async fn validate_game_types_rejects_when_registered_impl_fails_interval_read() {
+        let bad_impl = Address::repeat_byte(0x99);
+        let factory = MockDisputeGameFactory::new(vec![]);
+        factory.set_game_impl(1, Address::repeat_byte(0x11));
+        factory.set_game_impl(2, bad_impl);
+        let verifier = MockAggregateVerifier::new(HashMap::new()).with_intervals(100, 50);
+        verifier.fail_intervals_for(bad_impl);
+        let anchor = AnchorSnapshot {
+            anchor_root: AnchorRoot { root: Default::default(), l2_block_number: 0 },
+            anchor_game: Address::ZERO,
+        };
+
+        let err = ChallengerService::validate_game_types(&factory, &verifier, &[1, 2], anchor)
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("game type 2"), "unexpected error: {message}");
+        assert!(message.contains(&bad_impl.to_string()), "unexpected error: {message}");
+    }
+
+    #[tokio::test]
+    async fn validate_game_types_propagates_anchor_game_type_read_error() {
+        let anchor_game = addr(10);
+        let factory = MockDisputeGameFactory::new(vec![]);
+        factory.set_game_impl(1, Address::ZERO);
+        // Absent from MockAggregateVerifier so `game_type(anchor_game)` returns an RPC/read error.
+        let verifier = MockAggregateVerifier::new(HashMap::new()).with_intervals(100, 50);
+        let anchor = AnchorSnapshot {
+            anchor_root: AnchorRoot { root: Default::default(), l2_block_number: 100 },
+            anchor_game,
+        };
+
+        let err = ChallengerService::validate_game_types(&factory, &verifier, &[1], anchor)
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("failed to read game type from anchor game"),
+            "unexpected error: {message}"
+        );
+        assert!(message.contains(&anchor_game.to_string()), "unexpected error: {message}");
     }
 }
