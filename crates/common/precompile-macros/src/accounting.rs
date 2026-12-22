@@ -76,6 +76,15 @@ fn expand_token(input: DeriveInput) -> syn::Result<TokenStream> {
                 self.b20.set_balance(account, balance)
             }
 
+            fn move_balance(
+                &mut self,
+                from: ::alloy_primitives::Address,
+                to: ::alloy_primitives::Address,
+                amount: ::alloy_primitives::U256,
+            ) -> ::base_precompile_storage::Result<()> {
+                self.b20.move_balance(from, to, amount)
+            }
+
             fn allowance(
                 &self,
                 owner: ::alloy_primitives::Address,
