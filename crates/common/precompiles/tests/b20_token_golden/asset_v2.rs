@@ -3,7 +3,6 @@
 //! `cancelUIMultiplierUpdate`, ERC-165 advertisement) and `seizeWithMemo`.
 //! See the crate docs for storage features and how to refresh intentional changes.
 
-use IB20Asset::IB20AssetCalls as SC;
 use alloy_primitives::{B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_genesis::BaseUpgrade;

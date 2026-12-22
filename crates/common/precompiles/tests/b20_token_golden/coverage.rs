@@ -368,7 +368,8 @@ pub(crate) use token_v3;
 /// Check the asset extension selectors and the optional Denim batch recipient case.
 macro_rules! asset_v2_plus {
     ($($recipient:ident)?) => {
-        const _: fn(SC) = |ext| {
+        const _: fn(base_common_precompiles::IB20Asset::IB20AssetCalls) = |ext| {
+            use base_common_precompiles::IB20Asset::IB20AssetCalls as SC;
             match ext {
                 // asset-specific reads
                 SC::OPERATOR_ROLE(_) | SC::WAD_PRECISION(_) => {

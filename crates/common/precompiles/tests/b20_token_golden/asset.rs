@@ -425,28 +425,6 @@ impl Suite<AssetVariant> {
         );
     }
 
-    // seizeWithMemo (new at V2)
-
-    pub(crate) fn golden_seize_reverts_zero_from(&self) {
-        let mut s = self.fresh();
-        self.seed(&mut s, |t| {
-            give_role(t, B20TokenRole::Seize.id(), ADMIN);
-            // A non-default `SeizeExempt` treats the zero address as seizable; the `from != 0` guard
-            // still rejects a zero-amount seize that would otherwise emit a mint-like Transfer(0x0,..).
-            make_seizable(t);
-        });
-        let err = self
-            .op(
-                &mut s,
-                ADMIN,
-                FakePolicyAccounting::new(),
-                IB20::seizeWithMemoCall { from: Address::ZERO, to: BOB, amount: u(0), memo: MEMO }
-                    .abi_encode(),
-            )
-            .unwrap_err();
-        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
-    }
-
     pub(crate) fn golden_update_extra_metadata_remove(&self, expected_root: B256) {
         let mut s = self.fresh();
         self.seed(&mut s, |t| {
@@ -470,5 +448,27 @@ impl Suite<AssetVariant> {
                 .encode_log_data()
         );
         assert_root("update_extra_metadata_remove", s, expected_root);
+    }
+
+    // seizeWithMemo (new at V2)
+
+    pub(crate) fn golden_seize_reverts_zero_from(&self) {
+        let mut s = self.fresh();
+        self.seed(&mut s, |t| {
+            give_role(t, B20TokenRole::Seize.id(), ADMIN);
+            // A non-default `SeizeExempt` treats the zero address as seizable; the `from != 0` guard
+            // still rejects a zero-amount seize that would otherwise emit a mint-like Transfer(0x0,..).
+            make_seizable(t);
+        });
+        let err = self
+            .op(
+                &mut s,
+                ADMIN,
+                FakePolicyAccounting::new(),
+                IB20::seizeWithMemoCall { from: Address::ZERO, to: BOB, amount: u(0), memo: MEMO }
+                    .abi_encode(),
+            )
+            .unwrap_err();
+        assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
     }
 }
