@@ -3,15 +3,18 @@
 use std::time::Instant;
 
 use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::B256;
+use alloy_provider::Network;
 use base_common_genesis::RollupConfig;
-use base_protocol::L2BlockInfo;
+use base_common_network::Base;
+use base_protocol::{FromBlockError, L2BlockInfo};
 
 mod forkchoice;
 pub use forkchoice::L2ForkchoiceState;
 
 mod error;
 pub use error::SyncStartError;
-use tracing::info;
+use tracing::{info, warn};
 
 mod checkpoint;
 pub use checkpoint::{
@@ -171,6 +174,9 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
     // Search for the highest `safe` block that's L1 origin is at least older than the sequencing
     // window, relative to the L1 origin of the `unsafe` block.
     let mut safe_cursor = current_fc.un_safe;
+    // Whether the walk has reached the EL safe label from the rewound unsafe head. Only then is
+    // that label known to be an ancestor of the rewound chain and usable as a pruned fallback.
+    let mut reached_safe_label = false;
     let safe_walk_started = Instant::now();
     let mut safe_walked_blocks = 0_u64;
     let safe_walk_result = async {
@@ -181,19 +187,18 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
                 l2_safe = %safe_cursor.block_info.number,
                 "Searching for L2 safe block beyond sequencing window"
             );
+            reached_safe_label |= safe_cursor.block_info.hash == current_fc.safe.block_info.hash;
 
             let is_behind_sequence_window =
                 current_fc.un_safe.l1_origin.number.saturating_sub(cfg.seq_window_size)
                     > safe_cursor.l1_origin.number;
-            let is_labeled_safe = safe_cursor.block_info.hash == current_fc.safe.block_info.hash;
             let is_finalized = safe_cursor.block_info.hash == current_fc.finalized.block_info.hash;
             let is_genesis = safe_cursor.block_info.hash == cfg.genesis.l2.hash;
-            if is_behind_sequence_window || is_labeled_safe || is_finalized || is_genesis {
+            if is_behind_sequence_window || is_finalized || is_genesis {
                 info!(
                     target: "sync_start",
                     l2_safe = %safe_cursor.block_info.number,
                     is_behind_sequence_window,
-                    is_labeled_safe,
                     is_finalized,
                     is_genesis,
                     "Found suitable L2 safe block"
@@ -211,19 +216,42 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
                 safe_walked_blocks = safe_walked_blocks.saturating_add(1);
                 continue;
             }
-            let block = engine_client
-                .get_l2_block(safe_cursor.block_info.parent_hash.into())
-                .full()
-                .await?
-                .ok_or(SyncStartError::BlockNotFound(safe_cursor.block_info.parent_hash.into()))?;
-            safe_cursor = L2BlockInfo::from_block_and_genesis(
-                &block
-                    .map_header(|header| header.into_inner())
-                    .into_consensus()
-                    .map_transactions(|tx| tx.inner.inner.into_inner()),
-                &cfg.genesis,
-            )?;
-            safe_walked_blocks = safe_walked_blocks.saturating_add(1);
+            let parent_hash = safe_cursor.block_info.parent_hash;
+            // A pruned parent is reported either as no body (`Ok(None)`: `null` or EIP-4444) or as a
+            // header with an empty body (`MissingL1InfoDeposit`). Both take the same fallback-or-error path.
+            let pruned_err = match safe_walk_parent(engine_client, parent_hash).await {
+                Ok(Some(block)) => match L2BlockInfo::from_block_and_genesis(
+                    &block
+                        .map_header(|header| header.into_inner())
+                        .into_consensus()
+                        .map_transactions(|tx| tx.inner.inner.into_inner()),
+                    &cfg.genesis,
+                ) {
+                    Ok(info) => {
+                        safe_cursor = info;
+                        safe_walked_blocks = safe_walked_blocks.saturating_add(1);
+                        continue;
+                    }
+                    Err(err @ FromBlockError::MissingL1InfoDeposit(_)) => SyncStartError::from(err),
+                    Err(err) => break Err(err.into()),
+                },
+                Ok(None) => SyncStartError::BlockNotFound(parent_hash.into()),
+                Err(err) => break Err(err),
+            };
+            match pruned_walk_fallback(cfg, &current_fc, reached_safe_label) {
+                Some(fallback) => {
+                    warn!(
+                        target: "sync_start",
+                        pruned_parent = %parent_hash,
+                        l2_safe = %fallback.block_info.number,
+                        "Safe-head walk hit pruned parent block; falling back to a head \
+                         derivation can reset from"
+                    );
+                    current_fc.safe = fallback;
+                    break Ok::<(), SyncStartError>(());
+                }
+                None => break Err(pruned_err),
+            }
         }
     }
     .await;
@@ -234,6 +262,54 @@ pub async fn find_starting_forkchoice_with_checkpoint_reader<
 
     // Leave the finalized block as-is, and return the current forkchoice.
     Ok(current_fc)
+}
+
+/// Selects the safe head to use when the safe-head walk reaches a pruned block, or returns `None`
+/// when no head on the rewound chain is known to be derivable.
+///
+/// The EL safe label is only reused when `reached_safe_label` is set, meaning the walk reached it
+/// from the rewound unsafe head and it is an ancestor of that head. If the unsafe walk rewound past
+/// an orphaned safe label, reusing it would return a safe head above (or off) the unsafe chain.
+///
+/// Pruning is monotonic, so a non-genesis finalized head below the pruned block has no body on the
+/// EL and is only known from the checkpoint DB. The derivation pipeline's `initial_reset` must load
+/// that block's parents and system config from full bodies, so resetting to it would leave
+/// derivation stuck. The genesis block is always derivable, so it is used when finalized is genesis.
+/// Otherwise this keeps the EL safe label (the pre-walk-fix behavior), whose channel-timeout
+/// lookback is the shallowest and most likely to still be available.
+///
+/// Residual exposure: in that case the node cannot re-derive the sequencing window, so a shallow L1
+/// reorg that moved a batch across the window deadline without orphaning the L1 origin can still
+/// leave a pruned node on a stale safe label. Closing that requires restoring the pruned history.
+fn pruned_walk_fallback(
+    cfg: &RollupConfig,
+    current_fc: &L2ForkchoiceState,
+    reached_safe_label: bool,
+) -> Option<L2BlockInfo> {
+    if current_fc.finalized.block_info.hash == cfg.genesis.l2.hash {
+        Some(current_fc.finalized)
+    } else if reached_safe_label {
+        Some(current_fc.safe)
+    } else {
+        None
+    }
+}
+
+/// Fetches a safe-walk parent by hash. Returns `Ok(None)` when the EL has no body for the block: a
+/// `null` response or an EIP-4444 pruned-history error. Any other RPC error (including reth's
+/// `Unknown block` string) is not evidence of pruning and is propagated so the reset is retried
+/// instead of keeping a possibly stale safe label. Callers only treat `Ok(None)` as pruning once
+/// the walk has reached a head known to be on the rewound chain (see [`pruned_walk_fallback`]).
+async fn safe_walk_parent<EngineClient_: EngineClient>(
+    engine_client: &EngineClient_,
+    parent_hash: B256,
+) -> Result<Option<<Base as Network>::BlockResponse>, SyncStartError> {
+    match engine_client.get_l2_block(parent_hash.into()).full().await {
+        Ok(Some(block)) => Ok(Some(block)),
+        Ok(None) => Ok(None),
+        Err(err) if err.as_error_resp().is_some_and(|resp| resp.code == 4444) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]
@@ -660,5 +736,334 @@ mod tests {
         let storage = client.storage();
         let storage = storage.read().await;
         assert_eq!(storage.l1_block_calls_by_id.get("number:latest"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn reset_walks_past_labeled_safe_within_sequencing_window() {
+        let origin_10 = BlockNumHash {
+            number: 10,
+            hash: b256!("1010101010101010101010101010101010101010101010101010101010101010"),
+        };
+        let origin_11 = BlockNumHash {
+            number: 11,
+            hash: b256!("1111111111111111111111111111111111111111111111111111111111111111"),
+        };
+        let origin_13 = BlockNumHash {
+            number: 13,
+            hash: b256!("1313131313131313131313131313131313131313131313131313131313131313"),
+        };
+        let genesis = l2_block_with_l1_info(0, B256::ZERO, origin_10);
+        let genesis_hash = genesis.clone().into_consensus().hash_slow();
+        let b1 = l2_block_with_l1_info(1, genesis_hash, origin_11);
+        let b1_hash = b1.clone().into_consensus().hash_slow();
+        let b2 = l2_block_with_l1_info(2, b1_hash, origin_13);
+        let b2_hash = b2.clone().into_consensus().hash_slow();
+
+        let rollup_config = base_common_genesis::RollupConfig {
+            genesis: ChainGenesis {
+                l1: origin_10,
+                l2: BlockNumHash { number: 0, hash: genesis_hash },
+                ..Default::default()
+            },
+            seq_window_size: 2,
+            ..Default::default()
+        };
+
+        let mut canonical_l1_13 = RpcBlock::<EthTransaction>::default();
+        canonical_l1_13.header.hash = origin_13.hash;
+        canonical_l1_13.header.inner.number = origin_13.number;
+
+        // Safe label is at b2 (origin 13, within seq_window_size=2 of unsafe origin 13); finalized
+        // is at genesis (origin 10, behind seq window: 13 - 2 > 10). Reset must walk past the
+        // labeled safe head instead of stopping at b2.
+        let client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b2.clone())
+            .with_l2_block(BlockNumberOrTag::Safe.into(), b2)
+            .with_l2_block(BlockNumberOrTag::Finalized.into(), genesis.clone())
+            .with_l2_block(b1_hash.into(), b1)
+            .with_l2_block(genesis_hash.into(), genesis)
+            .with_l1_block(BlockNumberOrTag::Number(13).into(), canonical_l1_13)
+            .build();
+
+        let forkchoice = super::find_starting_forkchoice(&rollup_config, &client)
+            .await
+            .expect("reset should walk past labeled safe head");
+
+        assert_eq!(forkchoice.un_safe.block_info.hash, b2_hash);
+        assert_eq!(forkchoice.safe.block_info.hash, genesis_hash);
+        assert_eq!(forkchoice.finalized.block_info.hash, genesis_hash);
+    }
+
+    #[tokio::test]
+    async fn reset_falls_back_to_finalized_when_parent_below_safe_is_pruned() {
+        let origin_10 = BlockNumHash {
+            number: 10,
+            hash: b256!("1010101010101010101010101010101010101010101010101010101010101010"),
+        };
+        let origin_13 = BlockNumHash {
+            number: 13,
+            hash: b256!("1313131313131313131313131313131313131313131313131313131313131313"),
+        };
+        let genesis = l2_block_with_l1_info(0, B256::ZERO, origin_10);
+        let genesis_hash = genesis.clone().into_consensus().hash_slow();
+        // Pruned intermediate block (header present, empty body => MissingL1InfoDeposit).
+        let mut pruned_b1 = RpcBlock::<BaseTransaction>::default();
+        pruned_b1.header.inner.number = 1;
+        pruned_b1.header.inner.parent_hash = genesis_hash;
+        pruned_b1.header.inner.timestamp = 1;
+        let pruned_b1_hash = pruned_b1.clone().into_consensus().hash_slow();
+        let b2 = l2_block_with_l1_info(2, pruned_b1_hash, origin_13);
+        let b2_hash = b2.clone().into_consensus().hash_slow();
+
+        let rollup_config = base_common_genesis::RollupConfig {
+            genesis: ChainGenesis {
+                l1: origin_10,
+                l2: BlockNumHash { number: 0, hash: genesis_hash },
+                ..Default::default()
+            },
+            seq_window_size: 2,
+            ..Default::default()
+        };
+
+        let mut canonical_l1_13 = RpcBlock::<EthTransaction>::default();
+        canonical_l1_13.header.hash = origin_13.hash;
+        canonical_l1_13.header.inner.number = origin_13.number;
+
+        let client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b2.clone())
+            .with_l2_block(BlockNumberOrTag::Safe.into(), b2)
+            .with_l2_block(BlockNumberOrTag::Finalized.into(), genesis.clone())
+            .with_l2_block(pruned_b1_hash.into(), pruned_b1)
+            .with_l1_block(BlockNumberOrTag::Number(13).into(), canonical_l1_13)
+            .build();
+
+        let forkchoice = super::find_starting_forkchoice(&rollup_config, &client)
+            .await
+            .expect("pruned parent below safe must fall back to finalized instead of crashing");
+
+        assert_eq!(forkchoice.un_safe.block_info.hash, b2_hash);
+        assert_eq!(forkchoice.safe.block_info.hash, genesis_hash);
+        assert_eq!(forkchoice.finalized.block_info.hash, genesis_hash);
+    }
+
+    #[derive(Debug)]
+    struct StaticCheckpointReader {
+        finalized: L2BlockInfo,
+    }
+
+    #[async_trait::async_trait]
+    impl super::ForkchoiceCheckpointReader for StaticCheckpointReader {
+        async fn checkpoint(
+            &self,
+            label: super::ForkchoiceCheckpointLabel,
+        ) -> Result<Option<L2BlockInfo>, super::ForkchoiceCheckpointError> {
+            Ok(matches!(label, super::ForkchoiceCheckpointLabel::Finalized)
+                .then_some(self.finalized))
+        }
+    }
+
+    fn pruned_l2_block(number: u64, parent_hash: B256) -> RpcBlock<BaseTransaction> {
+        let mut block = RpcBlock::<BaseTransaction>::default();
+        block.header.inner.number = number;
+        block.header.inner.parent_hash = parent_hash;
+        block.header.inner.timestamp = number;
+        block
+    }
+
+    #[tokio::test]
+    async fn reset_falls_back_to_labeled_safe_when_finalized_is_checkpoint_only() {
+        let origin_10 = BlockNumHash {
+            number: 10,
+            hash: b256!("1010101010101010101010101010101010101010101010101010101010101010"),
+        };
+        let origin_11 = BlockNumHash {
+            number: 11,
+            hash: b256!("1111111111111111111111111111111111111111111111111111111111111111"),
+        };
+        let origin_13 = BlockNumHash {
+            number: 13,
+            hash: b256!("1313131313131313131313131313131313131313131313131313131313131313"),
+        };
+        let genesis = l2_block_with_l1_info(0, B256::ZERO, origin_10);
+        let genesis_hash = genesis.clone().into_consensus().hash_slow();
+        // Finalized block with a pruned body, known only from the checkpoint DB.
+        let pruned_f1 = pruned_l2_block(1, genesis_hash);
+        let pruned_f1_hash = pruned_f1.clone().into_consensus().hash_slow();
+        let checkpointed_f1 =
+            L2BlockInfo::new(BlockInfo::new(pruned_f1_hash, 1, genesis_hash, 1), origin_11, 0);
+        // Pruned block between finalized and the safe label.
+        let pruned_b2 = pruned_l2_block(2, pruned_f1_hash);
+        let pruned_b2_hash = pruned_b2.clone().into_consensus().hash_slow();
+        let b3 = l2_block_with_l1_info(3, pruned_b2_hash, origin_13);
+        let b3_hash = b3.clone().into_consensus().hash_slow();
+
+        let rollup_config = base_common_genesis::RollupConfig {
+            genesis: ChainGenesis {
+                l1: origin_10,
+                l2: BlockNumHash { number: 0, hash: genesis_hash },
+                ..Default::default()
+            },
+            seq_window_size: 2,
+            ..Default::default()
+        };
+
+        let mut canonical_l1_13 = RpcBlock::<EthTransaction>::default();
+        canonical_l1_13.header.hash = origin_13.hash;
+        canonical_l1_13.header.inner.number = origin_13.number;
+
+        let client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b3.clone())
+            .with_l2_block(BlockNumberOrTag::Safe.into(), b3)
+            .with_l2_block(BlockNumberOrTag::Finalized.into(), pruned_f1.clone())
+            .with_l2_block(pruned_f1_hash.into(), pruned_f1)
+            .with_l2_block(pruned_b2_hash.into(), pruned_b2)
+            .with_l1_block(BlockNumberOrTag::Number(13).into(), canonical_l1_13)
+            .build();
+
+        let forkchoice = super::find_starting_forkchoice_with_checkpoint_reader(
+            &rollup_config,
+            &client,
+            &StaticCheckpointReader { finalized: checkpointed_f1 },
+        )
+        .await
+        .expect("pruned walk with a checkpoint-only finalized head must not fail");
+
+        // Derivation cannot reset from the body-less finalized block, so the walk keeps the
+        // EL safe label instead.
+        assert_eq!(forkchoice.un_safe.block_info.hash, b3_hash);
+        assert_eq!(forkchoice.safe.block_info.hash, b3_hash);
+        assert_eq!(forkchoice.finalized.block_info.hash, pruned_f1_hash);
+    }
+
+    fn test_origin(number: u64) -> BlockNumHash {
+        BlockNumHash { number, hash: B256::with_last_byte(number as u8) }
+    }
+
+    fn canonical_l1(number: u64) -> RpcBlock<EthTransaction> {
+        let mut block = RpcBlock::<EthTransaction>::default();
+        block.header.inner.number = number;
+        block.header.hash = test_origin(number).hash;
+        block
+    }
+
+    fn test_rollup_config() -> super::RollupConfig {
+        let genesis = l2_block_with_l1_info(0, B256::ZERO, test_origin(10));
+        super::RollupConfig {
+            genesis: ChainGenesis {
+                l1: test_origin(10),
+                l2: BlockNumHash { number: 0, hash: genesis.into_consensus().hash_slow() },
+                ..Default::default()
+            },
+            seq_window_size: 4,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_errors_when_pruned_walk_never_reached_orphaned_safe_label() {
+        let cfg = test_rollup_config();
+        let f1 = pruned_l2_block(1, cfg.genesis.l2.hash);
+        let h1 = f1.clone().into_consensus().hash_slow();
+        let reader = StaticCheckpointReader {
+            finalized: L2BlockInfo::new(
+                BlockInfo::new(h1, 1, cfg.genesis.l2.hash, 1),
+                test_origin(11),
+                0,
+            ),
+        };
+        let b2 = pruned_l2_block(2, h1);
+        let h2 = b2.clone().into_consensus().hash_slow();
+        let b3 = l2_block_with_l1_info(3, h2, test_origin(13));
+        let h3 = b3.clone().into_consensus().hash_slow();
+        // Only L1 #14 changed. The unsafe walk must rewind from L2 #4 to #3.
+        let orphan = BlockNumHash { number: 14, hash: B256::repeat_byte(0xff) };
+        let b4 = l2_block_with_l1_info(4, h3, orphan);
+        let client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b4.clone())
+            .with_l2_block(BlockNumberOrTag::Safe.into(), b4)
+            .with_l2_block(BlockNumberOrTag::Finalized.into(), f1.clone())
+            .with_l2_block(h1.into(), f1)
+            .with_l2_block(h2.into(), b2)
+            .with_l2_block(h3.into(), b3)
+            .with_l1_block(BlockNumberOrTag::Number(13).into(), canonical_l1(13))
+            .with_l1_block(BlockNumberOrTag::Number(14).into(), canonical_l1(14))
+            .build();
+        // The rewound unsafe head never reached the orphaned safe label and finalized is
+        // checkpoint-only, so no derivable fallback exists and the pruned parent is reported.
+        let err = super::find_starting_forkchoice_with_checkpoint_reader(&cfg, &client, &reader)
+            .await
+            .expect_err(
+                "reset must not reuse an orphaned safe label above the rewound unsafe head",
+            );
+        assert!(
+            matches!(
+                err,
+                super::SyncStartError::FromBlock(super::FromBlockError::MissingL1InfoDeposit(hash))
+                    if hash == h2
+            ),
+            "unexpected reset error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_propagates_unknown_parent_instead_of_treating_it_as_pruned() {
+        let cfg = test_rollup_config();
+        let f1 = l2_block_with_l1_info(1, cfg.genesis.l2.hash, test_origin(11));
+        let h1 = f1.clone().into_consensus().hash_slow();
+        let b2 = l2_block_with_l1_info(2, h1, test_origin(12));
+        let h2 = b2.clone().into_consensus().hash_slow();
+        let b3 = l2_block_with_l1_info(3, h2, test_origin(13));
+        // Both surrounding bodies exist. Only the by-hash RPC for #2 fails.
+        let client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b3.clone())
+            .with_l2_block(BlockNumberOrTag::Safe.into(), b3)
+            .with_l2_block(BlockNumberOrTag::Finalized.into(), f1.clone())
+            .with_l2_block(h1.into(), f1)
+            .with_l2_block(BlockNumberOrTag::Number(2).into(), b2)
+            .with_l2_block_error(
+                h2.into(),
+                crate::test_utils::MockL2BlockError::Custom("Unknown block".into()),
+            )
+            .with_l1_block(BlockNumberOrTag::Number(13).into(), canonical_l1(13))
+            .build();
+        // "Unknown block" is not a pruning signal, so the RPC error is propagated.
+        let err = super::find_starting_forkchoice(&cfg, &client)
+            .await
+            .expect_err("unknown parent must not keep the safe label");
+        assert!(
+            matches!(&err, super::SyncStartError::RpcError(e) if e.to_string().contains("Unknown block")),
+            "unexpected reset error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_treats_eip4444_parent_as_pruned_and_falls_back_to_genesis() {
+        let cfg = test_rollup_config();
+        let genesis = l2_block_with_l1_info(0, B256::ZERO, test_origin(10));
+        let b1 = l2_block_with_l1_info(1, cfg.genesis.l2.hash, test_origin(11));
+        let h1 = b1.into_consensus().hash_slow();
+        let b2 = l2_block_with_l1_info(2, h1, test_origin(12));
+        let h2 = b2.clone().into_consensus().hash_slow();
+        // The by-hash lookup for #1 reports EIP-4444 pruned history.
+        let client = test_engine_client_builder()
+            .with_l2_block(BlockNumberOrTag::Latest.into(), b2.clone())
+            .with_l2_block(BlockNumberOrTag::Safe.into(), b2)
+            .with_l2_block(BlockNumberOrTag::Finalized.into(), genesis)
+            .with_l2_block_error(
+                h1.into(),
+                crate::test_utils::MockL2BlockError::ErrorResp(alloy_json_rpc::ErrorPayload {
+                    code: 4444,
+                    message: "history unavailable".into(),
+                    data: None,
+                }),
+            )
+            .with_l1_block(BlockNumberOrTag::Number(12).into(), canonical_l1(12))
+            .build();
+
+        let fc = super::find_starting_forkchoice(&cfg, &client)
+            .await
+            .expect("EIP-4444 parent must fall back to genesis");
+        assert_eq!(fc.un_safe.block_info.hash, h2);
+        assert_eq!(fc.safe.block_info.hash, cfg.genesis.l2.hash);
     }
 }

@@ -33,7 +33,9 @@ mod proof_recovery;
 pub use proof_recovery::{ProofRecovery, ProofRecoveryCache, ProofRecoveryConfig};
 
 mod proof_collector;
-pub use proof_collector::{CollectorOutcome, CollectorTick, ProofCollector, SubmitOutcome};
+pub use proof_collector::{
+    CollectorOutcome, CollectorTick, PollOutcome, ProofCollector, SubmitOutcome,
+};
 
 mod proof_dispatcher;
 pub use proof_dispatcher::{DispatcherCursor, ProofDispatcher};

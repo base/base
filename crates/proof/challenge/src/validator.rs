@@ -513,7 +513,7 @@ mod tests {
     /// Creates a mock L2 provider with multiple blocks and returns a vec of
     /// expected output roots (one per block).
     fn mock_with_blocks(block_numbers: &[u64]) -> (MockL2Provider, Vec<B256>) {
-        let mut provider = MockL2Provider::default();
+        let provider = MockL2Provider::default();
         let mut roots = Vec::new();
 
         for &block_number in block_numbers {
@@ -881,11 +881,11 @@ mod tests {
         let (header_100, _) = build_test_header_and_account(100, storage_hash);
         let hash_100 = header_100.hash_slow();
 
-        let mut provider = MockL2Provider::default();
+        let provider = MockL2Provider::default();
         provider.insert_block(95, header_95, account_95);
         // Insert header for block 100 but omit the proof so get_proof fails.
         let rpc_header_100 = RpcHeader { hash: hash_100, inner: header_100, ..Default::default() };
-        provider.headers.insert(100, rpc_header_100);
+        provider.headers.lock().unwrap().insert(100, rpc_header_100);
 
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x0E);
@@ -916,7 +916,7 @@ mod tests {
         let (consensus_header, account) = build_test_header_and_account(100, storage_hash);
         let correct_hash = consensus_header.hash_slow();
 
-        let mut provider = MockL2Provider::default();
+        let provider = MockL2Provider::default();
         // Insert block normally first, then tamper with the header hash
         provider.insert_block(100, consensus_header.clone(), account);
         // Overwrite the header with a mismatched hash
@@ -925,7 +925,7 @@ mod tests {
             inner: consensus_header,
             ..Default::default()
         };
-        provider.headers.insert(100, tampered_header);
+        provider.headers.lock().unwrap().insert(100, tampered_header);
 
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x0B);
@@ -958,14 +958,14 @@ mod tests {
             ..Default::default()
         };
 
-        let mut provider = MockL2Provider::default();
+        let provider = MockL2Provider::default();
         // Insert the wrong-root header but the account proof built for a
         // different state root.
         let block_hash = header_wrong_root.hash_slow();
         let rpc_header =
             RpcHeader { hash: block_hash, inner: header_wrong_root, ..Default::default() };
-        provider.headers.insert(100, rpc_header);
-        provider.proofs.insert(block_hash, account);
+        provider.headers.lock().unwrap().insert(100, rpc_header);
+        provider.proofs.lock().unwrap().insert(block_hash, account);
 
         let validator = OutputValidator::new(Arc::new(provider));
         let game_address = Address::repeat_byte(0x0F);
@@ -991,7 +991,7 @@ mod tests {
         let substituted_root =
             OutputRoot::from_parts(header.state_root, storage_hash, header.hash_slow()).hash();
 
-        let mut provider = MockL2Provider::default();
+        let provider = MockL2Provider::default();
         provider.insert_block(100, header, account);
 
         let validator = OutputValidator::new(Arc::new(provider));

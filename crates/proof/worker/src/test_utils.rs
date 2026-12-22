@@ -101,6 +101,7 @@ impl MockWorkerClient {
                 }),
             },
             attempt: 1,
+            retry_count: 0,
             lock_id: Some("lock-1".into()),
             worker_id: Some("worker-1".into()),
             lock_expires_at: None,

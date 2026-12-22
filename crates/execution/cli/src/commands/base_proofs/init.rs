@@ -5,8 +5,8 @@ use std::{path::PathBuf, sync::Arc};
 use base_common_consensus::BasePrimitives;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_trie::{
-    BaseProofsInitialStateStore, BaseProofsStore, InitializationJob, MdbxProofsStorage,
-    RethTrieStorageLayout, RocksdbProofsStorage,
+    BaseProofsInitialStateStore, BaseProofsStore, InitializationJob, RethTrieStorageLayout,
+    RocksdbProofsStorage,
 };
 use base_node_core::args::{ProofsHistoryDbBackend, ProofsHistoryRocksdbArgs};
 use clap::Parser;
@@ -43,7 +43,7 @@ pub struct InitCommand<C: ChainSpecParser> {
         long = "proofs-history.db",
         visible_alias = "proofs.db",
         value_name = "PROOFS_HISTORY_DB",
-        default_value = "mdbx"
+        default_value = "rocksdb"
     )]
     pub proofs_history_db: ProofsHistoryDbBackend,
 
@@ -67,32 +67,21 @@ impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> InitCommand<C> {
             backend = ?proofs_history_db,
             "Initializing Base proofs storage"
         );
-        proofs_history_db.ensure_storage_path_matches(&storage_path)?;
+        RocksdbProofsStorage::ensure_storage_path_matches(&storage_path)?;
 
         // Initialize the environment with read-only access
         let Environment { provider_factory, .. } = env.init::<N>(AccessRights::RO, runtime)?;
 
         // The store is not wrapped in the metrics layer: it records one histogram entry per
         // written item, which a chain-sized init cannot afford.
-        match proofs_history_db {
-            ProofsHistoryDbBackend::Rocksdb => {
-                let storage = Arc::new(
-                    RocksdbProofsStorage::new_with_options(
-                        &storage_path,
-                        proofs_history_rocksdb.storage_options()?,
-                    )
-                    .map_err(|e| eyre::eyre!("Failed to create RocksdbProofsStorage: {e}"))?,
-                );
-                Self::initialize_storage(storage, &provider_factory)?;
-            }
-            ProofsHistoryDbBackend::Mdbx => {
-                let storage = Arc::new(
-                    MdbxProofsStorage::new(&storage_path)
-                        .map_err(|e| eyre::eyre!("Failed to create MdbxProofsStorage: {e}"))?,
-                );
-                Self::initialize_storage(storage, &provider_factory)?;
-            }
-        }
+        let storage = Arc::new(
+            RocksdbProofsStorage::new_with_options(
+                &storage_path,
+                proofs_history_rocksdb.storage_options()?,
+            )
+            .map_err(|e| eyre::eyre!("Failed to create RocksdbProofsStorage: {e}"))?,
+        );
+        Self::initialize_storage(storage, &provider_factory)?;
 
         Ok(())
     }

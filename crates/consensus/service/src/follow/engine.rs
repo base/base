@@ -1,23 +1,32 @@
 use std::{fmt::Debug, sync::Arc};
 
+use alloy_rpc_types_engine::PayloadStatusEnum;
 use async_trait::async_trait;
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BaseExecutionPayloadEnvelope;
 use base_consensus_engine::{
-    EngineClient, EngineState, EngineSyncStateUpdate, EngineTask, EngineTaskExt, InsertTask,
-    SynchronizeTask,
+    EngineClient, EngineState, EngineSyncStateUpdate, EngineTask, EngineTaskErrorSeverity,
+    EngineTaskExt, InsertTask, InsertTaskError, SynchronizeTask,
 };
 use base_protocol::L2BlockInfo;
 use tokio::sync::Mutex;
 
 use crate::follow::error::FollowError;
 
+#[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub(super) trait FollowEngine: Debug + Send + Sync {
     async fn insert_payload(
         &self,
         envelope: BaseExecutionPayloadEnvelope,
     ) -> Result<(), FollowError>;
+
+    async fn replace_unsafe_payload(
+        &self,
+        envelope: BaseExecutionPayloadEnvelope,
+    ) -> Result<(), FollowError>;
+
+    async fn adopt_reconciled_head(&self, head: L2BlockInfo);
 
     async fn update_safe_finalized_blocks(
         &self,
@@ -58,15 +67,52 @@ impl<E: EngineClient + Debug + 'static> FollowEngine for EngineApiFollowEngine<E
         &self,
         envelope: BaseExecutionPayloadEnvelope,
     ) -> Result<(), FollowError> {
+        let hash = envelope.execution_payload.block_hash();
         let task = InsertTask::unsafe_payload(
             Arc::clone(&self.client),
             Arc::clone(&self.rollup_config),
             envelope,
         );
+        let mut state = self.state.lock().await;
         EngineTask::Insert(Box::new(task))
-            .execute(&mut *self.state.lock().await)
+            .execute(&mut state)
             .await
-            .map_err(FollowError::engine_task)
+            .map_err(FollowError::engine_task)?;
+        if state.sync_state.unsafe_head().block_info.hash != hash {
+            return Err(FollowError::InsertNotConfirmed(hash));
+        }
+        Ok(())
+    }
+
+    async fn replace_unsafe_payload(
+        &self,
+        envelope: BaseExecutionPayloadEnvelope,
+    ) -> Result<(), FollowError> {
+        let task = InsertTask::authoritative_payload(
+            Arc::clone(&self.client),
+            Arc::clone(&self.rollup_config),
+            envelope,
+        );
+        task.execute_with_result(&mut *self.state.lock().await).await.map(|_| ()).map_err(|error| {
+            match error {
+                // The shared insert task retries this status for ordinary unsafe gossip.
+                // An explicitly invalid authoritative replacement cannot become valid on retry.
+                InsertTaskError::UnexpectedPayloadStatus(PayloadStatusEnum::Invalid { .. }) => {
+                    FollowError::EngineTask {
+                        severity: EngineTaskErrorSeverity::Critical,
+                        error: error.to_string(),
+                    }
+                }
+                error => FollowError::engine_task(error),
+            }
+        })
+    }
+
+    async fn adopt_reconciled_head(&self, head: L2BlockInfo) {
+        let mut state = self.state.lock().await;
+        state.sync_state = state
+            .sync_state
+            .apply_update(EngineSyncStateUpdate { unsafe_head: Some(head), ..Default::default() });
     }
 
     async fn update_safe_finalized_blocks(
@@ -104,11 +150,12 @@ mod tests {
     use base_common_consensus::{BaseTxEnvelope, TxDeposit};
     use base_common_genesis::RollupConfig;
     use base_common_rpc_types_engine::{BaseExecutionPayload, BaseExecutionPayloadEnvelope};
-    use base_consensus_engine::test_utils::test_engine_client_builder;
+    use base_consensus_engine::{EngineTaskErrorSeverity, test_utils::test_engine_client_builder};
     use base_protocol::{BlockInfo, L1BlockInfoBedrock, L2BlockInfo};
     use tokio::time::{self, Instant};
 
     use super::{EngineApiFollowEngine, FollowEngine};
+    use crate::follow::error::FollowError;
 
     fn valid_payload_status() -> PayloadStatus {
         PayloadStatus { status: PayloadStatusEnum::Valid, latest_valid_hash: Some(B256::ZERO) }
@@ -138,7 +185,7 @@ mod tests {
     }
 
     fn payload(number: u64) -> BaseExecutionPayloadEnvelope {
-        BaseExecutionPayloadEnvelope {
+        let mut envelope = BaseExecutionPayloadEnvelope {
             parent_beacon_block_root: None,
             execution_payload: BaseExecutionPayload::V1(ExecutionPayloadV1 {
                 parent_hash: B256::with_last_byte(number.saturating_sub(1) as u8),
@@ -153,10 +200,98 @@ mod tests {
                 timestamp: 1,
                 extra_data: Default::default(),
                 base_fee_per_gas: U256::ZERO,
-                block_hash: B256::with_last_byte(number as u8),
+                block_hash: B256::ZERO,
                 transactions: vec![l1_info_deposit_tx().into()],
             }),
+        };
+        let hash = envelope
+            .execution_payload
+            .clone()
+            .try_into_block::<BaseTxEnvelope>()
+            .expect("valid payload fixture")
+            .header
+            .hash_slow();
+        if let BaseExecutionPayload::V1(payload) = &mut envelope.execution_payload {
+            payload.block_hash = hash;
         }
+        envelope
+    }
+
+    #[tokio::test]
+    async fn accepted_payload_without_confirmed_forkchoice_leaves_head_unchanged() {
+        let rollup_config = Arc::new(RollupConfig::default());
+        let client = Arc::new(
+            test_engine_client_builder()
+                .with_config(Arc::clone(&rollup_config))
+                .with_new_payload_v2_response(valid_payload_status())
+                .with_fork_choice_updated_v3_response(ForkchoiceUpdated {
+                    payload_status: PayloadStatus {
+                        status: PayloadStatusEnum::Syncing,
+                        latest_valid_hash: None,
+                    },
+                    payload_id: None,
+                })
+                .build(),
+        );
+        let genesis = l2_block_info(0);
+        let engine = EngineApiFollowEngine::new(
+            Arc::clone(&client),
+            rollup_config,
+            genesis,
+            genesis,
+            genesis,
+        );
+        let payload = payload(1);
+        let hash = payload.execution_payload.block_hash();
+
+        assert!(matches!(
+            engine.insert_payload(payload).await,
+            Err(FollowError::InsertNotConfirmed(actual)) if actual == hash
+        ));
+        assert!(client.last_new_payload_v2().await.is_some());
+        assert_eq!(engine.state.lock().await.sync_state.unsafe_head(), genesis);
+    }
+
+    #[tokio::test]
+    async fn same_height_payload_does_not_confirm_a_different_unsafe_hash() {
+        let genesis = l2_block_info(0);
+        let existing = l2_block_info(1);
+        let engine = EngineApiFollowEngine::new(
+            Arc::new(test_engine_client_builder().build()),
+            Arc::new(RollupConfig::default()),
+            existing,
+            genesis,
+            genesis,
+        );
+        let payload = payload(1);
+        let hash = payload.execution_payload.block_hash();
+        assert_ne!(hash, existing.block_info.hash);
+
+        assert!(matches!(
+            engine.insert_payload(payload).await,
+            Err(FollowError::InsertNotConfirmed(actual)) if actual == hash
+        ));
+        assert_eq!(engine.state.lock().await.sync_state.unsafe_head(), existing);
+    }
+
+    #[tokio::test]
+    async fn invalid_authoritative_payload_is_terminal() {
+        let rollup = Arc::new(RollupConfig::default());
+        let client = test_engine_client_builder()
+            .with_config(Arc::clone(&rollup))
+            .with_new_payload_v2_response(PayloadStatus {
+                status: PayloadStatusEnum::Invalid { validation_error: "invalid fixture".into() },
+                latest_valid_hash: None,
+            })
+            .build();
+        let genesis = l2_block_info(0);
+        let engine =
+            EngineApiFollowEngine::new(Arc::new(client), rollup, genesis, genesis, genesis);
+
+        assert!(matches!(
+            engine.replace_unsafe_payload(payload(1)).await,
+            Err(FollowError::EngineTask { severity: EngineTaskErrorSeverity::Critical, .. })
+        ));
     }
 
     #[tokio::test]

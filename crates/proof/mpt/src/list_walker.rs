@@ -89,14 +89,14 @@ where
         fetcher: &F,
     ) -> OrderedListWalkerResult<VecDeque<(Bytes, Bytes)>> {
         match trie_node {
-            TrieNode::Branch { stack } => {
-                let mut leaf_values = VecDeque::with_capacity(stack.len());
-                for item in stack {
+            TrieNode::Branch(branch) => {
+                let mut leaf_values = VecDeque::with_capacity(branch.len());
+                for item in branch.children() {
                     match item {
-                        TrieNode::Blinded { commitment } => {
+                        TrieNode::Blinded(blinded) => {
                             // If the string is a hash, we need to grab the preimage for it and
                             // continue recursing.
-                            let trie_node = Self::get_trie_node(commitment.as_ref(), fetcher)?;
+                            let trie_node = Self::get_trie_node(blinded.commitment(), fetcher)?;
                             leaf_values.append(&mut Self::fetch_leaves(&trie_node, fetcher)?);
                         }
                         TrieNode::Empty => { /* Skip over empty nodes, we're looking for values. */
@@ -109,15 +109,15 @@ where
                 }
                 Ok(leaf_values)
             }
-            TrieNode::Leaf { prefix, value } => {
-                Ok(vec![(prefix.to_vec().into(), value.clone())].into())
+            TrieNode::Leaf(leaf) => {
+                Ok(vec![(leaf.prefix.to_vec().into(), leaf.value.clone())].into())
             }
-            TrieNode::Extension { node, .. } => {
+            TrieNode::Extension(ext) => {
                 // If the node is a hash, we need to grab the preimage for it and continue
                 // recursing. If it is already retrieved, recurse on it.
-                match node.as_ref() {
-                    TrieNode::Blinded { commitment } => {
-                        let trie_node = Self::get_trie_node(commitment.as_ref(), fetcher)?;
+                match &ext.node {
+                    TrieNode::Blinded(blinded) => {
+                        let trie_node = Self::get_trie_node(blinded.commitment(), fetcher)?;
                         Ok(Self::fetch_leaves(&trie_node, fetcher)?)
                     }
                     node => Ok(Self::fetch_leaves(node, fetcher)?),
