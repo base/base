@@ -5119,7 +5119,7 @@ mod tests {
         );
         let direct_outcome = Builder::new(|_, _| direct_txs)
             .build(
-                StateProviderDatabase::new(direct_provider.into_evm_state_provider()),
+                StateProviderDatabase::new((&direct_provider).into_evm_state_provider()),
                 &direct_provider,
                 Some(state_root_handle()),
                 direct_ctx,
@@ -5234,7 +5234,9 @@ mod tests {
             LookaheadFollower::new(rx, progress, &job_cancel, config.stuck_timeout())
                 .with_poll_interval(Duration::from_millis(1));
         let mut follower_db = State::builder()
-            .with_database(StateProviderDatabase::new(follower_provider.into_evm_state_provider()))
+            .with_database(StateProviderDatabase::new(
+                (&follower_provider).into_evm_state_provider(),
+            ))
             .with_bundle_update()
             .build();
         follower_db.load_cache_account(Predeploys::L1_BLOCK_INFO).expect("load L1 info");
@@ -5279,7 +5281,9 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (_feed, rx) = LookaheadChannel::bounded(config.queue_capacity);
+        let (_feed, rx) = LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTx>>>(
+            config.queue_capacity,
+        );
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
@@ -5333,7 +5337,9 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (feed, rx) = LookaheadChannel::bounded(config.queue_capacity);
+        let (feed, rx) = LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTx>>>(
+            config.queue_capacity,
+        );
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         let epoch = runtime.decide_path().epoch;
@@ -5377,7 +5383,9 @@ mod tests {
             ..LookaheadConfig::default()
         };
         let runtime = Arc::new(LookaheadRuntime::new(config));
-        let (_feed, rx) = LookaheadChannel::bounded(config.queue_capacity);
+        let (_feed, rx) = LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTx>>>(
+            config.queue_capacity,
+        );
         let progress = Arc::new(LookaheadProgress::new());
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
         let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
