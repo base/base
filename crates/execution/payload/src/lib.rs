@@ -56,7 +56,7 @@ pub use base_execution_lookahead::{
 };
 pub use lookahead_build::{
     DEFAULT_EVICTION_QUEUE_CAPACITY, DEFAULT_UNBOUNDED_SCOUT_WAIT, LookaheadBuildHandle,
-    LookaheadCurrentSlot, LookaheadEvictionCounters, LookaheadEvictionQueue,
+    LookaheadCurrentSlot, LookaheadEvictionCounters, LookaheadEvictionJob, LookaheadEvictionQueue,
     LookaheadEvictionStats, LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError,
     LookaheadScoutOutput, LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts,
     SlotRecordingTransactions,

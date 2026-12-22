@@ -87,10 +87,13 @@ impl LookaheadEvictionCounters {
 ///
 /// Dropping this queue closes the channel so the worker exits after draining queued work, without
 /// joining so shutdown cannot hang on a wedged pool lock.
+/// Boxed eviction job queued on [`LookaheadEvictionQueue`].
+pub type LookaheadEvictionJob = Box<dyn FnOnce() + Send + 'static>;
+
 #[derive(Debug)]
 pub struct LookaheadEvictionQueue {
     capacity: usize,
-    sender: Mutex<Option<Sender<Box<dyn FnOnce() + Send + 'static>>>>,
+    sender: Mutex<Option<Sender<LookaheadEvictionJob>>>,
     stopped: AtomicBool,
     counters: Arc<LookaheadEvictionCounters>,
 }
