@@ -1048,14 +1048,14 @@ where
 
     /// Closes the iterator's current candidate.
     ///
-    /// Replay-ID entries are independent, so they are committed rather than
+    /// Replay-ID entries are independent, so they are skipped rather than
     /// invalidating the sender's nonce lane.
     fn skip_current<B>(best_txs: &mut B, sender: Address, nonce: u64, replay_independent: bool)
     where
         B: ParkablePayloadTransactions,
     {
         if replay_independent {
-            best_txs.mark_current_committed();
+            best_txs.mark_current_skipped();
         } else {
             best_txs.mark_invalid(sender, nonce);
         }
@@ -1765,7 +1765,7 @@ where
                                 true,
                             );
                         }
-                        best_txs.mark_current_committed();
+                        best_txs.mark_current_skipped();
                     } else {
                         trace!(target: "payload_builder", %error, ?tx, "skipping invalid transaction and its descendants");
                         if has_validity_predicates {
