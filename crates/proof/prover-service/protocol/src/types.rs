@@ -24,6 +24,17 @@ impl ProofRequestIdCollisionMessage {
     }
 }
 
+/// Default JSON-RPC body size limits for the prover service protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcBodyLimits;
+
+impl RpcBodyLimits {
+    /// Default maximum body size for metadata-only JSON-RPC payloads (1 `MiB`).
+    pub const DEFAULT_METADATA_MAX_BODY_BYTES: u32 = 1024 * 1024;
+    /// Default maximum body size for proof-bearing JSON-RPC payloads (32 `MiB`).
+    pub const DEFAULT_PROOF_MAX_BODY_BYTES: u32 = 32 * 1024 * 1024;
+}
+
 /// Type of proof requested from the prover service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
