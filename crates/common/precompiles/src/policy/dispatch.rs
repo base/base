@@ -4,7 +4,7 @@ use base_common_genesis::BaseUpgrade;
 use base_precompile_storage::{BasePrecompileError, PrecompileResult, StorageCtx};
 
 use crate::{
-    ActivationFeature, ActivationRegistryStorage,
+    ActivationFeature, ActivationRegistryStorage, CalldataGas,
     IPolicyRegistry::{self, IPolicyRegistryCalls as C},
     NoopPrecompileCallObserver, PolicyRegistryStorage, PolicyRegistryV2, PolicyVersion,
     PolicyVersions, PrecompileAuxiliaryMetrics, PrecompileCallObserver, PrecompileCallRecorder,
@@ -40,13 +40,18 @@ impl PolicyRegistryStorage<'_> {
             observer.clone(),
             PrecompileMetricLabels::policy_call(calldata),
         );
+        // Charge the per-call base cost before any other work, so from Everest every call that
+        // reaches the recorder pays it, including calls that revert on attached value.
+        if let Err(error) = recorder.deduct_call_base_gas(ctx, upgrade) {
+            return recorder.record_base_error_result(ctx, error);
+        }
         if !ctx.call_value().is_zero() {
             return recorder.record_base_error_result(
                 ctx,
                 BasePrecompileError::revert(IPolicyRegistry::NonPayable {}),
             );
         }
-        if let Err(error) = recorder.deduct_calldata_gas(ctx, calldata) {
+        if let Err(error) = CalldataGas::deduct(ctx, calldata) {
             return recorder.record_base_error_result(ctx, error);
         }
         // Gate by hardfork: resolve the active version once. `None` is unreachable in
@@ -218,8 +223,8 @@ mod tests {
 
     use crate::{
         ActivationAdminConfig, ActivationFeature, ActivationRegistryStorage, IPolicyRegistry,
-        PolicyRegistryStorage, PolicyRegistryV1, PrecompileCallMetric, PrecompileCallObserver,
-        PrecompileCallOutcome, PrecompileCallStatus, PrecompileErrorKind,
+        PRECOMPILE_CALL_BASE_GAS, PolicyRegistryStorage, PolicyRegistryV1, PrecompileCallMetric,
+        PrecompileCallObserver, PrecompileCallOutcome, PrecompileCallStatus, PrecompileErrorKind,
     };
 
     const ACTIVATION_ADMIN: Address = address!("0xcb00000000000000000000000000000000000000");
@@ -889,5 +894,40 @@ mod tests {
 
         assert!(out.is_revert());
         assert_eq!(out.bytes, Bytes::from(IPolicyRegistry::NonPayable {}.abi_encode()));
+    }
+
+    /// Everest charges the fixed per-call base cost even on empty calldata; earlier forks do not.
+    #[test]
+    fn dispatch_charges_call_base_gas_from_everest() {
+        let gas_charged_at = |upgrade| {
+            let mut storage = HashMapStorageProvider::new(1);
+            activate_policy_registry(&mut storage);
+            let before = storage.gas_deducted();
+            assert!(run_at(&mut storage, &[], upgrade).is_revert());
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
+    }
+
+    /// From Everest the per-call base cost is charged before the value check, so a call that
+    /// reverts `NonPayable` still pays it; earlier forks charge nothing.
+    #[test]
+    fn nonpayable_revert_charges_call_base_gas_from_everest() {
+        let calldata =
+            IPolicyRegistry::policyExistsCall { policyId: PolicyRegistryV1::ALWAYS_ALLOW_ID }
+                .abi_encode();
+        let gas_charged_at = |upgrade| {
+            let mut storage = HashMapStorageProvider::new(1);
+            storage.set_call_value(alloy_primitives::U256::from(1u64));
+            let before = storage.gas_deducted();
+            let out = run_at(&mut storage, &calldata, upgrade);
+            assert_eq!(out.bytes, Bytes::from(IPolicyRegistry::NonPayable {}.abi_encode()));
+            storage.gas_deducted() - before
+        };
+
+        assert_eq!(gas_charged_at(BaseUpgrade::Denim), 0);
+        assert_eq!(gas_charged_at(BaseUpgrade::Everest), PRECOMPILE_CALL_BASE_GAS);
     }
 }

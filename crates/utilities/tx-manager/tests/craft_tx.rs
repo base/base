@@ -6,16 +6,18 @@ use std::sync::Arc;
 
 #[cfg(feature = "kzg")]
 use alloy_consensus::TxEip4844Variant;
-use alloy_consensus::{TxEip1559, TxEnvelope};
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
 use alloy_eips::eip4844::Blob;
 #[cfg(feature = "kzg")]
 use alloy_eips::{BlockNumberOrTag, eip7594::CELLS_PER_EXT_BLOB};
+use alloy_network::{EthereumWallet, TxSigner};
 use alloy_node_bindings::Anvil;
-use alloy_primitives::{Bytes, TxKind, U256};
+use alloy_primitives::{Address, Bytes, Signature, TxKind, U256};
 #[cfg(feature = "kzg")]
 use alloy_provider::Provider;
 use alloy_provider::RootProvider;
 use alloy_signer_local::PrivateKeySigner;
+use async_trait::async_trait;
 use base_tx_manager::{
     FeeCalculator, FeeOverride, NoopTxMetrics, PreparedTx, SignerConfig, SimpleTxManager,
     TxCandidate, TxManager, TxManagerConfig, TxManagerError,
@@ -51,6 +53,8 @@ async fn craft_tx_produces_valid_signed_eip1559_transaction() {
     let candidate = value_transfer(1_000_000_000);
 
     let prepared = manager.craft_tx(&candidate, None).await.expect("should craft tx");
+    let envelope = prepared.to_envelope().expect("should decode TxEnvelope");
+    assert_eq!(prepared.tx_hash, *envelope.tx_hash(), "PreparedTx tx_hash should match envelope");
     let tx = decode_eip1559(&prepared);
 
     assert_eq!(tx.to, TxKind::Call(TEST_RECIPIENT));
@@ -137,6 +141,7 @@ async fn craft_tx_produces_valid_signed_blob_transaction() {
 
     let prepared = manager.craft_tx(&candidate, None).await.expect("should craft blob tx");
     let envelope = prepared.to_envelope().expect("should decode TxEnvelope");
+    assert_eq!(prepared.tx_hash, *envelope.tx_hash(), "PreparedTx tx_hash should match envelope");
     assert!(envelope.is_eip4844(), "expected EIP-4844 transaction, got {envelope:?}");
 
     let signed = envelope.as_eip4844().expect("should be EIP-4844");
@@ -468,6 +473,59 @@ async fn craft_tx_rolls_back_nonce_on_sign_failure() {
 
     let guard = failing_manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
     assert_eq!(guard.nonce(), 0, "nonce should be 0 — rollback must have restored it");
+}
+
+#[derive(Debug)]
+struct BlockingSigner {
+    address: Address,
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl TxSigner<Signature> for BlockingSigner {
+    fn address(&self) -> Address {
+        self.address
+    }
+
+    async fn sign_transaction(
+        &self,
+        _tx: &mut dyn SignableTransaction<Signature>,
+    ) -> alloy_signer::Result<Signature> {
+        self.started.notify_one();
+        std::future::pending::<()>().await;
+        unreachable!()
+    }
+}
+
+/// Verifies that dropping `craft_tx` while awaiting an asynchronous signer rolls back
+/// the reserved nonce synchronously instead of leaking a nonce gap.
+#[tokio::test]
+async fn craft_tx_rolls_back_nonce_when_dropped_mid_sign() {
+    let (provider, _wallet, anvil) = setup_anvil();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signer = BlockingSigner { address: anvil.addresses()[0], started: Arc::clone(&started) };
+    let manager = SimpleTxManager::from_wallet(
+        provider,
+        EthereumWallet::from(signer),
+        TxManagerConfig::default(),
+        anvil.chain_id(),
+        Arc::new(NoopTxMetrics),
+    )
+    .await
+    .expect("should create manager");
+
+    let candidate = value_transfer(1);
+    {
+        let craft = manager.craft_tx(&candidate, None);
+        tokio::pin!(craft);
+        tokio::select! {
+            _ = &mut craft => panic!("blocking signer should never complete"),
+            () = started.notified() => {}
+        }
+    }
+
+    let guard = manager.nonce_manager().next_nonce().await.expect("should reserve nonce");
+    assert_eq!(guard.nonce(), 0, "dropping craft_tx mid-sign must roll back nonce 0");
 }
 
 /// When fee overrides are above network fees, the [`PreparedTx`] must use the

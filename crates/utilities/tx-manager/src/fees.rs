@@ -1,7 +1,7 @@
 //! Fee calculation and bumping logic for EIP-1559 and EIP-4844 transactions.
 //!
 //! All arithmetic uses `u128` with saturating operations to avoid overflow
-//! panics. Geth's tx-replacement rules (10 % bump for regular, 100 % for blob)
+//! panics. Geth and Reth tx-replacement rules (10 % bump for regular, 100 % for blob)
 //! are encoded in [`FeeCalculator::calc_threshold_value`].
 
 use crate::TxManagerError;
@@ -51,19 +51,19 @@ impl FeeCalculator {
         blob_base_fee.saturating_mul(2)
     }
 
-    /// Returns the minimum replacement value that satisfies geth's
-    /// tx-replacement rules.
+    /// Returns the minimum replacement value that satisfies both geth's
+    /// (floored) and reth's (ceiling) tx-replacement rules.
     ///
-    /// * **Regular transactions** (`is_blob = false`): 10 % bump → `x + x / 10`.
+    /// * **Regular transactions** (`is_blob = false`): 10 % bump rounded up → `x + x.div_ceil(10)`.
     /// * **Blob transactions** (`is_blob = true`): 100 % bump → `x + x`.
     ///
-    /// The result is always at least `x + 1`, since geth requires strictly higher fees.
+    /// The result is always at least `x + 1`, since mempools require strictly higher fees.
     ///
     /// Uses saturating arithmetic — the result is capped at [`u128::MAX`]
     /// rather than panicking on overflow.
     #[must_use]
     pub const fn calc_threshold_value(x: u128, is_blob: bool) -> u128 {
-        let bump = if is_blob { x } else { x / 10 };
+        let bump = if is_blob { x } else { x.div_ceil(10) };
         x.saturating_add(if bump > 0 { bump } else { 1 })
     }
 
@@ -140,6 +140,34 @@ impl FeeCalculator {
             return Err(TxManagerError::FeeLimitExceeded { fee, ceiling });
         }
 
+        Ok(())
+    }
+
+    /// Enforces a fee ceiling that applies at any suggested fee:
+    /// `max(fee_limit_threshold, fee_limit_multiplier × suggested)`.
+    ///
+    /// Unlike [`check_limits`](Self::check_limits), the check is never skipped,
+    /// so fees bumped repeatedly from an earlier price, such as one carried over
+    /// from a send that timed out, cannot grow without bound while the suggested
+    /// fee stays below `fee_limit_threshold`. At or above the threshold, the
+    /// ceiling equals that of [`check_limits`](Self::check_limits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TxManagerError::FeeLimitExceeded`] when the proposed fee
+    /// exceeds the ceiling.
+    pub const fn check_hard_limit(
+        fee: u128,
+        suggested: u128,
+        fee_limit_multiplier: u64,
+        fee_limit_threshold: u128,
+    ) -> Result<(), TxManagerError> {
+        let multiplied = (fee_limit_multiplier as u128).saturating_mul(suggested);
+        let ceiling =
+            if multiplied > fee_limit_threshold { multiplied } else { fee_limit_threshold };
+        if fee > ceiling {
+            return Err(TxManagerError::FeeLimitExceeded { fee, ceiling });
+        }
         Ok(())
     }
 }
@@ -236,8 +264,9 @@ pub struct GasPriceCaps {
     /// Gas fee cap computed from the raw provider values before enforcing
     /// configured minimums (`min_tip_cap`, `min_basefee`).
     ///
-    /// Used as the `suggested` baseline in [`FeeCalculator::check_limits`]
-    /// so the fee ceiling reflects inflation caused by our enforced minimums.
+    /// Used as the `suggested` baseline in [`FeeCalculator::check_limits`] and
+    /// [`FeeCalculator::check_hard_limit`] so the fee ceiling reflects
+    /// inflation caused by our enforced minimums.
     pub raw_gas_fee_cap: u128,
 }
 
@@ -307,7 +336,8 @@ mod tests {
     #[case::one_regular(1, false, 2)]
     #[case::nine_regular(9, false, 10)]
     #[case::ten_regular(10, false, 11)]
-    #[case::eleven_regular(11, false, 12)]
+    #[case::eleven_regular(11, false, 13)]
+    #[case::non_multiple_of_ten_regular(1_000_000_007, false, 1_100_000_008)]
     #[case::hundred_regular(100, false, 110)]
     #[case::thousand_regular(1000, false, 1100)]
     #[case::small_value_ensures_plus_one(5, false, 6)]
@@ -321,6 +351,25 @@ mod tests {
     #[case::half_max_blob(u128::MAX / 2 + 1, true, u128::MAX)]
     fn calc_threshold_value(#[case] x: u128, #[case] is_blob: bool, #[case] expected: u128) {
         assert_eq!(FeeCalculator::calc_threshold_value(x, is_blob), expected);
+    }
+
+    #[test]
+    fn calc_threshold_value_clears_reth_replacement_rule() {
+        for x in (0..=1_000u128).chain([1_000_000_007, 1_000_000_010, 1_000_000_019]) {
+            let regular = FeeCalculator::calc_threshold_value(x, false);
+            assert!(regular > x, "regular bump must strictly exceed {x}, got {regular}");
+            assert!(
+                regular >= x.saturating_mul(110).div_ceil(100),
+                "regular bump {regular} below reth 110% ceiling for {x}",
+            );
+
+            let blob = FeeCalculator::calc_threshold_value(x, true);
+            assert!(blob > x, "blob bump must strictly exceed {x}, got {blob}");
+            assert!(
+                blob >= x.saturating_mul(200).div_ceil(100),
+                "blob bump {blob} below reth 200% ceiling for {x}",
+            );
+        }
     }
 
     // ── update_fees ─────────────────────────────────────────────────────
@@ -390,6 +439,41 @@ mod tests {
         if !should_pass {
             assert!(matches!(result.unwrap_err(), TxManagerError::FeeLimitExceeded { .. }));
         }
+    }
+
+    // ── check_hard_limit ────────────────────────────────────────────────
+
+    #[rstest]
+    // Below the threshold, the threshold is the ceiling.
+    #[case::below_threshold_within(100, 10, 5, 100, Ok(()))]
+    #[case::below_threshold_over(
+        101,
+        10,
+        5,
+        100,
+        Err(TxManagerError::FeeLimitExceeded { fee: 101, ceiling: 100 })
+    )]
+    // At or above the threshold, the multiplied suggested fee is the ceiling.
+    #[case::above_threshold_within(500, 100, 5, 100, Ok(()))]
+    #[case::above_threshold_over(
+        501,
+        100,
+        5,
+        100,
+        Err(TxManagerError::FeeLimitExceeded { fee: 501, ceiling: 500 })
+    )]
+    #[case::saturating(u128::MAX, u128::MAX, u64::MAX, 0, Ok(()))]
+    fn check_hard_limit(
+        #[case] fee: u128,
+        #[case] suggested: u128,
+        #[case] multiplier: u64,
+        #[case] threshold: u128,
+        #[case] expected: Result<(), TxManagerError>,
+    ) {
+        assert_eq!(
+            FeeCalculator::check_hard_limit(fee, suggested, multiplier, threshold),
+            expected
+        );
     }
 
     // ── calc_gas_fee_cap roundtrip ───────────────────────────────────────

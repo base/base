@@ -549,6 +549,7 @@ mod tests {
             status: ProofJobStatus::Claimed,
             request: ProofRequest { session_id, request },
             attempt: 1,
+            retry_count: 0,
             lock_id: Some("lock-1".to_string()),
             worker_id: Some("worker-1".to_string()),
             lock_expires_at: None,

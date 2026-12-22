@@ -5,7 +5,7 @@ use std::{
     num::NonZeroU64,
     path::Path,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use alloy_consensus::Transaction as _;
@@ -58,6 +58,16 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 /// uses the 300s default; the bonds phase would wait that long per step.
 const BOND_DISCOVERY_INTERVAL: &str = "5s";
 
+/// Added to the age of the oldest game under test to size the challenger's
+/// bond scan.
+///
+/// The scan's cutoff is the challenger's wall clock minus the lookback, so it
+/// moves forward as the run goes on. The margin keeps the oldest game inside
+/// the scan for the whole run, which with the default budgets lasts hours, not
+/// a day. The harness never warps fork time (see [`BondStorage`]), so nothing
+/// else moves the cutoff.
+const BOND_LOOKBACK_MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Counters that must stay at zero for as long as every game on the fork is
 /// valid. Checked absolutely at the baseline and as a delta over the window.
 const DISPUTE_COUNTERS: [&str; 3] = [
@@ -81,11 +91,15 @@ const VALIDATIONS: &str = "base_challenger_validation_latency_seconds_count";
 /// challenger actually validated.
 const VALIDATION_ERRORS: &str = "base_challenger_validation_errors_total";
 
+/// Structural validation errors emitted when a game fails parameter or root-claim checks.
+const STRUCTURAL_VALIDATION_ERRORS: &str = "base_challenger_structural_validation_errors_total";
+
 /// A game the challenger has been observed to accept, plus its root count.
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     address: Address,
-    /// Factory index; the bond scan's lookback is sized to reach it.
+    /// Factory index; the bond scan's lookback is sized to reach its creation
+    /// time.
     index: u64,
     root_count: u64,
 }
@@ -411,10 +425,14 @@ impl ChallengerE2e {
             setup_steps,
             "releasing the challenger and waiting for its first scan",
         );
-        // The bond scan covers every game from the oldest one under test to
-        // the newest, so the bonds phase finds the game the challenger won.
-        let bond_lookback = factory.game_count().await?
-            - games.iter().map(|game| game.index).min().unwrap_or_default();
+        // The bond scan covers every game created since the oldest one under
+        // test, so the bonds phase finds the game the challenger won. The
+        // challenger's cutoff follows its system clock, not fork time.
+        let oldest = games.iter().map(|game| game.index).min().unwrap_or_default();
+        let oldest_created_at = factory.game_at_index(oldest).await?.timestamp;
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs();
+        let bond_lookback =
+            Duration::from_secs(now.saturating_sub(oldest_created_at)) + BOND_LOOKBACK_MARGIN;
         // Set first: a failure from here on can be the challenger's.
         *challenger_released = true;
         Self::release_challenger(
@@ -655,9 +673,9 @@ impl ChallengerE2e {
     /// The deadlines are moved to now instead of waited out (see
     /// [`BondStorage`] for why time is not warped). Every patch is read back
     /// through the contract before the run relies on it. The parent is set
-    /// to `DEFENDER_WINS` because `resolve` requires a resolved parent and
-    /// the challenger, claiming for its own key only, never resolves a game
-    /// whose bond is someone else's.
+    /// to `DEFENDER_WINS` because `resolve` requires a resolved parent: the
+    /// fixture supplies one so the bond scenario doesn't depend on whether
+    /// or when the parent becomes resolvable.
     async fn run_bonds(
         config: &Config,
         fork_url: &Url,
@@ -696,14 +714,18 @@ impl ChallengerE2e {
                 provider,
                 parent,
                 BondStorage::STATUS_SLOT,
-                BondStorage::with_status(word, GameStatus::DefenderWins),
+                BondStorage::with_resolved_at(
+                    BondStorage::with_status(word, GameStatus::DefenderWins),
+                    due,
+                ),
             )
             .await?;
             ensure!(
-                verifier.status(parent).await? == GameStatus::DefenderWins,
-                "patched the status of game {game}'s parent {parent}, but it does not read as \
-                 DEFENDER_WINS; the AggregateVerifier storage layout has drifted from the bonds \
-                 module"
+                verifier.status(parent).await? == GameStatus::DefenderWins
+                    && verifier.resolved_at(parent).await? == due,
+                "patched the status and resolvedAt of game {game}'s parent {parent}, but it does \
+                 not read as DEFENDER_WINS resolved at {due}; the AggregateVerifier storage layout \
+                 has drifted from the bonds module"
             );
         }
         info!(phase = %Phase::Bonds, game = %game, parent = %parent, "the won game is due");
@@ -1751,16 +1773,15 @@ impl ChallengerE2e {
     /// Written via a rename so the sidecar can never source a partial file.
     ///
     /// The challenger claims bonds for its own key only, as production claims
-    /// for its own. The scan interval is short so the bonds phase takes
-    /// seconds. The scan then reads every game in the lookback window on each
-    /// challenger step, in every scenario, and acts only once a game it can
-    /// claim is over.
+    /// for its own. Bond discovery runs every `BOND_DISCOVERY_INTERVAL` so the
+    /// bonds phase takes seconds, and covers games created within
+    /// `bond_lookback`.
     fn release_challenger(
         path: &Path,
         fork_url: &Url,
         zk_rpc_url: &Url,
         signer: &PrivateKeySigner,
-        bond_lookback: u64,
+        bond_lookback: Duration,
     ) -> Result<()> {
         // Sourced after /envmapper/mapping.env, so these override the
         // config-service values for the run.
@@ -1777,13 +1798,13 @@ impl ChallengerE2e {
              export BASE_CHALLENGER_PRIVATE_KEY={}\n\
              export BASE_CHALLENGER_BOND_CLAIM_ADDRESSES={}\n\
              export BASE_CHALLENGER_BOND_DISCOVERY_INTERVAL={}\n\
-             export BASE_CHALLENGER_BOND_DISCOVERY_LOOKBACK_GAMES={}\n",
+             export BASE_CHALLENGER_BOND_DISCOVERY_LOOKBACK_DURATION={}s\n",
             shell_quote(fork_url.as_str()),
             shell_quote(zk_rpc_url.as_str()),
             shell_quote(&hex::encode_prefixed(signer.to_bytes())),
             signer.address(),
             BOND_DISCOVERY_INTERVAL,
-            bond_lookback.max(1),
+            bond_lookback.as_secs(),
         );
 
         let staging = path.with_extension("tmp");
@@ -1859,6 +1880,12 @@ impl ChallengerE2e {
                  carries a genuinely invalid game"
             );
         }
+        let structural_before = before.sum(STRUCTURAL_VALIDATION_ERRORS);
+        ensure!(
+            structural_before == 0.0,
+            "{STRUCTURAL_VALIDATION_ERRORS} is already {structural_before} on the first completed \
+             scan; the challenger rejected a valid game as structurally malformed"
+        );
 
         Self::observe(config.quiet_window, "the challenger against an unmodified fork").await;
         let after = Scrape::fetch(&config.challenger_metrics_url).await?;
@@ -1871,6 +1898,13 @@ impl ChallengerE2e {
         // counter leaves the validations that actually computed a root.
         let attempted = after.sum(VALIDATIONS) - before.sum(VALIDATIONS);
         let failed = after.sum(VALIDATION_ERRORS) - before.sum(VALIDATION_ERRORS);
+        let structural_errors =
+            after.sum(STRUCTURAL_VALIDATION_ERRORS) - before.sum(STRUCTURAL_VALIDATION_ERRORS);
+        ensure!(
+            structural_errors == 0.0,
+            "{STRUCTURAL_VALIDATION_ERRORS} advanced by {structural_errors} while every game on \
+             the fork was valid"
+        );
         let validated = attempted - failed;
         let scanned = after.sum("base_challenger_games_scanned_total")
             - before.sum("base_challenger_games_scanned_total");
@@ -2451,10 +2485,11 @@ impl ChallengerE2e {
         };
         error.wrap_err(format!(
             "challenger counters at timeout: invalid={} validation_errors={} \
-             nullify_submitted={} nullify_reverted={} challenge_submitted={} \
-             challenge_reverted={} pending_proofs={}",
+             structural_validation_errors={} nullify_submitted={} nullify_reverted={} \
+             challenge_submitted={} challenge_reverted={} pending_proofs={}",
             scrape.sum("base_challenger_games_invalid_total"),
             scrape.sum("base_challenger_validation_errors_total"),
+            scrape.sum(STRUCTURAL_VALIDATION_ERRORS),
             scrape.sum("base_challenger_nullify_tx_submitted_total"),
             scrape.label_sum("base_challenger_nullify_tx_outcome_total", "reverted"),
             scrape.sum("base_challenger_challenge_tx_submitted_total"),

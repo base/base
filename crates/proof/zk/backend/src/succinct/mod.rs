@@ -5,7 +5,7 @@
 //! under `utils`.
 
 mod provider;
-pub use provider::{OpSuccinctWitnessProvider, WitnessError};
+pub use provider::{OpSuccinctWitnessProvider, RollupConfigHashError, WitnessError};
 
 mod builder;
 pub use builder::{

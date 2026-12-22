@@ -142,6 +142,17 @@ where
                         )));
                     }
                     EngineActorRequest::ProcessFinalizedL2BlockNumberRequest(block_number) => {
+                        let safe_head_number =
+                            self.processor.engine_state().sync_state.safe_head().block_info.number;
+                        if *block_number > safe_head_number {
+                            warn!(
+                                target: "engine",
+                                block_number = *block_number,
+                                safe_head_number,
+                                "Skipping stale finalize request above current safe head"
+                            );
+                            continue;
+                        }
                         self.processor.enqueue(EngineTask::Finalize(Box::new(FinalizeTask::new(
                             Arc::clone(self.processor.client()),
                             Arc::clone(self.processor.rollup()),

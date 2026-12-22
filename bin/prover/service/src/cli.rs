@@ -7,16 +7,16 @@ use base_prover_service::{
     ProverServiceServer, ServerConfig, StatusPoller, WorkerApiConfig, WorkerQueueConfig,
 };
 use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProofRequestRepo};
-use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
+use base_prover_service_protocol::{
+    ProverRequesterApiServer, ProverWorkerApiServer, RpcBodyLimits,
+};
 use clap::Parser;
 use eyre::eyre;
-use jsonrpsee::server::{Server, ServerConfig as JsonRpcServerConfig};
+use jsonrpsee::server::{BatchRequestConfig, Server, ServerConfig as JsonRpcServerConfig};
 use tracing::info;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
 base_cli_utils::define_metrics_args!("BASE_PROVER_SERVICE", 7302);
-
-const DEFAULT_RPC_MAX_BODY_BYTES: u32 = 32 * 1024 * 1024;
 
 /// Prover service binary.
 #[derive(Parser)]
@@ -136,21 +136,41 @@ struct ServiceArgs {
     #[arg(long, env = "WORKER_RPC_LISTEN_ADDR", default_value = "127.0.0.1:9001")]
     worker_rpc_listen_addr: SocketAddr,
 
+    /// Maximum JSON-RPC request body size (bytes) for the requester server.
     #[arg(
         long,
         env = "RPC_MAX_REQUEST_BODY_BYTES",
-        default_value_t = DEFAULT_RPC_MAX_BODY_BYTES,
+        default_value_t = RpcBodyLimits::DEFAULT_METADATA_MAX_BODY_BYTES,
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     rpc_max_request_body_bytes: u32,
 
+    /// Maximum JSON-RPC response body size (bytes) for the requester server.
     #[arg(
         long,
         env = "RPC_MAX_RESPONSE_BODY_BYTES",
-        default_value_t = DEFAULT_RPC_MAX_BODY_BYTES,
+        default_value_t = RpcBodyLimits::DEFAULT_PROOF_MAX_BODY_BYTES,
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     rpc_max_response_body_bytes: u32,
+
+    /// Maximum JSON-RPC request body size (bytes) for the worker server.
+    #[arg(
+        long,
+        env = "WORKER_RPC_MAX_REQUEST_BODY_BYTES",
+        default_value_t = RpcBodyLimits::DEFAULT_PROOF_MAX_BODY_BYTES,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    worker_rpc_max_request_body_bytes: u32,
+
+    /// Maximum JSON-RPC response body size (bytes) for the worker server.
+    #[arg(
+        long,
+        env = "WORKER_RPC_MAX_RESPONSE_BODY_BYTES",
+        default_value_t = RpcBodyLimits::DEFAULT_METADATA_MAX_BODY_BYTES,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    worker_rpc_max_response_body_bytes: u32,
 }
 
 impl Cli {
@@ -174,8 +194,8 @@ impl ServiceArgs {
         self.validate_config()?;
 
         info!("initializing database connection");
-        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!(e))?;
-        let pool = db_config.init_pool().await.map_err(|e| eyre!(e))?;
+        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
+        let pool = db_config.init_pool().await.map_err(|e| eyre!("{e:#}"))?;
         let repo = ProofRequestRepo::new(pool);
         info!("database connection initialized");
 
@@ -208,16 +228,14 @@ impl ServiceArgs {
 
         let prover_server = ProverServiceServer::new(repo, server_config);
 
-        let json_rpc_config = JsonRpcServerConfig::builder()
-            .max_request_body_size(self.rpc_max_request_body_bytes)
-            .max_response_body_size(self.rpc_max_response_body_bytes)
-            .build();
+        let requester_json_rpc_config = self.requester_json_rpc_config();
+        let worker_json_rpc_config = self.worker_json_rpc_config();
 
         let requester_rpc_module = ProverRequesterApiServer::into_rpc(prover_server.clone());
         // SECURITY: This unauthenticated requester API is internal.
         // Deployments must restrict it to trusted clients on a private network.
         let requester_rpc_server = Server::builder()
-            .set_config(json_rpc_config.clone())
+            .set_config(requester_json_rpc_config)
             .build(self.requester_rpc_listen_addr)
             .await
             .map_err(|e| eyre!("failed to bind requester RPC server: {e}"))?;
@@ -236,7 +254,7 @@ impl ServiceArgs {
         // SECURITY: This unauthenticated worker API is internal.
         // Deployments must restrict it to trusted workers on a private network.
         let worker_rpc_server = Server::builder()
-            .set_config(json_rpc_config)
+            .set_config(worker_json_rpc_config)
             .build(self.worker_rpc_listen_addr)
             .await
             .map_err(|e| eyre!("failed to bind worker RPC server: {e}"))?;
@@ -245,8 +263,8 @@ impl ServiceArgs {
             .map_err(|e| eyre!("failed to read worker RPC server address: {e}"))?;
         info!(
             addr = %worker_local_addr,
-            max_request_body_bytes = self.rpc_max_request_body_bytes,
-            max_response_body_bytes = self.rpc_max_response_body_bytes,
+            max_request_body_bytes = self.worker_rpc_max_request_body_bytes,
+            max_response_body_bytes = self.worker_rpc_max_response_body_bytes,
             "starting prover worker JSON-RPC service"
         );
         let worker_server_handle = worker_rpc_server.start(worker_rpc_module);
@@ -267,6 +285,22 @@ impl ServiceArgs {
         status_handle.abort();
 
         result
+    }
+
+    fn requester_json_rpc_config(&self) -> JsonRpcServerConfig {
+        JsonRpcServerConfig::builder()
+            .max_request_body_size(self.rpc_max_request_body_bytes)
+            .max_response_body_size(self.rpc_max_response_body_bytes)
+            .set_batch_request_config(BatchRequestConfig::Disabled)
+            .build()
+    }
+
+    fn worker_json_rpc_config(&self) -> JsonRpcServerConfig {
+        JsonRpcServerConfig::builder()
+            .max_request_body_size(self.worker_rpc_max_request_body_bytes)
+            .max_response_body_size(self.worker_rpc_max_response_body_bytes)
+            .set_batch_request_config(BatchRequestConfig::Disabled)
+            .build()
     }
 
     fn validate_config(&self) -> eyre::Result<()> {
@@ -298,6 +332,15 @@ impl ServiceArgs {
 
 #[cfg(test)]
 mod tests {
+    use jsonrpsee::{
+        RpcModule,
+        types::error::{BATCHES_NOT_SUPPORTED_CODE, OVERSIZED_RESPONSE_CODE},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
     use super::*;
 
     fn parse(args: &[&str]) -> Result<ServiceArgs, clap::Error> {
@@ -392,5 +435,139 @@ mod tests {
     fn abandon_cooldown_base_rejects_values_above_cap() {
         let above_cap = (ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1).to_string();
         assert!(parse(&["--worker-queue-abandon-cooldown-base-seconds", &above_cap]).is_err());
+    }
+
+    #[test]
+    fn split_rpc_body_limits_have_asymmetric_defaults_and_reject_zero() {
+        let args = parse_valid(&[]);
+        assert_eq!(args.rpc_max_request_body_bytes, 1024 * 1024);
+        assert_eq!(args.rpc_max_response_body_bytes, 32 * 1024 * 1024);
+        assert_eq!(args.worker_rpc_max_request_body_bytes, 32 * 1024 * 1024);
+        assert_eq!(args.worker_rpc_max_response_body_bytes, 1024 * 1024);
+
+        let custom = parse_valid(&[
+            "--rpc-max-request-body-bytes",
+            "2048",
+            "--rpc-max-response-body-bytes",
+            "4096",
+            "--worker-rpc-max-request-body-bytes",
+            "8192",
+            "--worker-rpc-max-response-body-bytes",
+            "1024",
+        ]);
+        assert_eq!(custom.rpc_max_request_body_bytes, 2048);
+        assert_eq!(custom.rpc_max_response_body_bytes, 4096);
+        assert_eq!(custom.worker_rpc_max_request_body_bytes, 8192);
+        assert_eq!(custom.worker_rpc_max_response_body_bytes, 1024);
+
+        for flag in [
+            "--rpc-max-request-body-bytes",
+            "--rpc-max-response-body-bytes",
+            "--worker-rpc-max-request-body-bytes",
+            "--worker-rpc-max-response-body-bytes",
+        ] {
+            assert!(parse(&[flag, "0"]).is_err(), "{flag} should reject zero");
+        }
+    }
+
+    async fn send_raw_rpc(addr: SocketAddr, body: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("should connect to RPC server");
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.expect("should write HTTP request");
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.expect("should read HTTP response");
+        response
+    }
+
+    fn echo_module() -> RpcModule<()> {
+        let mut module = RpcModule::new(());
+        module
+            .register_method("test_echo", |params, _, _| {
+                let (resp_len, _payload): (usize, String) = params.parse()?;
+                Ok::<String, jsonrpsee::types::ErrorObjectOwned>("x".repeat(resp_len))
+            })
+            .expect("test_echo method should register");
+        module
+    }
+
+    #[tokio::test]
+    async fn requester_and_worker_servers_enforce_asymmetric_limits_and_disable_batches() {
+        let args = parse_valid(&[
+            "--rpc-max-request-body-bytes",
+            "256",
+            "--rpc-max-response-body-bytes",
+            "2048",
+            "--worker-rpc-max-request-body-bytes",
+            "2048",
+            "--worker-rpc-max-response-body-bytes",
+            "256",
+        ]);
+
+        let requester_server = Server::builder()
+            .set_config(args.requester_json_rpc_config())
+            .build("127.0.0.1:0")
+            .await
+            .expect("requester server should bind");
+        let requester_addr = requester_server.local_addr().expect("requester addr");
+        let requester_handle = requester_server.start(echo_module());
+
+        let worker_server = Server::builder()
+            .set_config(args.worker_json_rpc_config())
+            .build("127.0.0.1:0")
+            .await
+            .expect("worker server should bind");
+        let worker_addr = worker_server.local_addr().expect("worker addr");
+        let worker_handle = worker_server.start(echo_module());
+
+        // ~512-byte request body: rejected by requester (256 B cap), accepted by worker (2048 B cap).
+        let large_req = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"test_echo","params":[1,"{}"]}}"#,
+            "a".repeat(512)
+        );
+        let requester_large_req = send_raw_rpc(requester_addr, &large_req).await;
+        assert!(
+            requester_large_req.starts_with("HTTP/1.1 413"),
+            "requester should reject oversized request: {requester_large_req}"
+        );
+        let worker_large_req = send_raw_rpc(worker_addr, &large_req).await;
+        assert!(
+            worker_large_req.starts_with("HTTP/1.1 200")
+                && worker_large_req.contains(r#""result":"x""#),
+            "worker should accept request within its limit: {worker_large_req}"
+        );
+
+        // ~512-byte response body: accepted by requester (2048 B cap), rejected by worker (256 B cap).
+        let large_resp_req = r#"{"jsonrpc":"2.0","id":2,"method":"test_echo","params":[512,""]}"#;
+        let requester_large_resp = send_raw_rpc(requester_addr, large_resp_req).await;
+        assert!(
+            requester_large_resp.starts_with("HTTP/1.1 200")
+                && requester_large_resp.contains(r#""result":""#),
+            "requester should return response within its limit: {requester_large_resp}"
+        );
+        let worker_large_resp = send_raw_rpc(worker_addr, large_resp_req).await;
+        assert!(
+            worker_large_resp.contains(&format!(r#""code":{OVERSIZED_RESPONSE_CODE}"#))
+                && !worker_large_resp.contains(r#""result""#),
+            "worker should reject oversized response: {worker_large_resp}"
+        );
+
+        // Batch requests are disabled on both servers.
+        let batch_req = r#"[{"jsonrpc":"2.0","id":3,"method":"test_echo","params":[1,""]}]"#;
+        for (role, addr) in [("requester", requester_addr), ("worker", worker_addr)] {
+            let resp = send_raw_rpc(addr, batch_req).await;
+            assert!(
+                resp.contains(&format!(r#""code":{BATCHES_NOT_SUPPORTED_CODE}"#))
+                    && !resp.contains(r#""result""#),
+                "{role} server should reject JSON-RPC batch requests: {resp}"
+            );
+        }
+
+        requester_handle.stop().expect("requester server should stop");
+        worker_handle.stop().expect("worker server should stop");
+        requester_handle.stopped().await;
+        worker_handle.stopped().await;
     }
 }

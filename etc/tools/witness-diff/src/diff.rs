@@ -99,8 +99,8 @@ pub fn resolve_address(
 pub fn extract_leaves(items: &[Bytes]) -> Vec<DecodedLeaf> {
     let mut leaves = Vec::new();
     for data in items {
-        if let Ok(TrieNode::Leaf { prefix, value }) = TrieNode::decode(&mut data.as_ref()) {
-            leaves.push(DecodedLeaf { prefix, value });
+        if let Ok(TrieNode::Leaf(leaf)) = TrieNode::decode(&mut data.as_ref()) {
+            leaves.push(DecodedLeaf { prefix: leaf.prefix, value: leaf.value });
         }
     }
     leaves
