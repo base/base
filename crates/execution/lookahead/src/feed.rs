@@ -16,9 +16,11 @@ pub struct AcceptedTx<T> {
     pub tx: T,
     /// Zero-based position among accepted pool transactions.
     pub position: u64,
-    /// Cumulative block gas used after this transaction on the scout.
+    /// Cumulative gas used relative to the builder's configured baseline after this transaction
+    /// on the scout (`(0, 0)` baseline tracks pool-only totals).
     pub cumulative_gas_used: u64,
-    /// Cumulative block DA bytes after this transaction on the scout.
+    /// Cumulative DA bytes relative to the builder's configured baseline after this transaction
+    /// on the scout (`(0, 0)` baseline tracks pool-only totals).
     pub cumulative_da_bytes: u64,
 }
 
@@ -40,14 +42,6 @@ pub struct LookaheadFeed<T> {
 }
 
 impl<T> LookaheadFeed<T> {
-    /// Sends an accepted transaction to the follower, failing if the receiver was dropped.
-    ///
-    /// Blocks indefinitely if the bounded queue is full; worker threads should use
-    /// [`Self::send_accepted_with_stop`] instead.
-    pub fn send_accepted(&self, item: AcceptedTx<T>) -> Result<(), AcceptedTx<T>> {
-        self.tx.send(item).map_err(|err| err.0)
-    }
-
     /// Sends an accepted transaction while checking `stop` if the bounded queue is full.
     pub fn send_accepted_with_stop(
         &self,
@@ -126,7 +120,8 @@ mod tests {
     #[test]
     fn preserves_fifo_order_and_clamps_zero_capacity() {
         let (feed, rx) = LookaheadChannel::bounded(0);
-        feed.send_accepted(sample(0)).expect("send 0");
+        let (_stop_handle, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(sample(0), &stop_token).expect("send 0");
         assert_eq!(rx.len(), 1);
         assert!(!rx.is_empty());
 
@@ -140,7 +135,7 @@ mod tests {
         let (feed, _rx) = LookaheadChannel::bounded(1);
         let (stop_handle, stop_token) = LookaheadStopHandle::new();
 
-        feed.send_accepted(sample(0)).expect("fill queue");
+        feed.send_accepted_with_stop(sample(0), &stop_token).expect("fill queue");
         stop_handle.stop();
 
         assert_eq!(

@@ -28,7 +28,7 @@ use crate::LookaheadLimits;
 /// When triggered, it halts the interpreter with `OutOfGas` (rather than `FatalExternalError`,
 /// which panics in `revm-handler`) and latches interruption so outer frames unwind immediately
 /// instead of catching the halt.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DeadlineInspector {
     check_interval_steps: u32,
     steps_until_check: u32,
@@ -287,6 +287,95 @@ mod tests {
         let result = evm.inspect_one_tx(tx_env(10_000_000)).expect("evm executes");
 
         assert!(inspector.was_interrupted());
+        assert!(!result.is_success());
+    }
+
+    struct MidExecutionTriggerInspector {
+        inner: DeadlineInspector,
+        trigger_at_step: u32,
+        steps_seen: u32,
+        expire_deadline: bool,
+        stop: Option<Arc<AtomicBool>>,
+        triggered: bool,
+    }
+
+    impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for MidExecutionTriggerInspector {
+        fn initialize_interp(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+            self.inner.initialize_interp(interp, context);
+        }
+
+        fn step(&mut self, interp: &mut Interpreter<INTR>, context: &mut CTX) {
+            self.steps_seen = self.steps_seen.saturating_add(1);
+            if !self.triggered && self.steps_seen == self.trigger_at_step {
+                self.triggered = true;
+                if self.expire_deadline {
+                    self.inner.arm_at(Instant::now() - Duration::from_millis(1));
+                }
+                if let Some(stop) = &self.stop {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }
+            self.inner.step(interp, context);
+        }
+
+        fn call(&mut self, context: &mut CTX, inputs: &mut CallInputs) -> Option<CallOutcome> {
+            Inspector::<CTX, INTR>::call(&mut self.inner, context, inputs)
+        }
+
+        fn create(
+            &mut self,
+            context: &mut CTX,
+            inputs: &mut CreateInputs,
+        ) -> Option<CreateOutcome> {
+            Inspector::<CTX, INTR>::create(&mut self.inner, context, inputs)
+        }
+    }
+
+    #[test]
+    fn halts_single_frame_loop_when_deadline_expires_mid_execution() {
+        let db = setup_db(&[(TARGET, &INFINITE_LOOP)]);
+        let mut inner = DeadlineInspector::new(16);
+        // Start with an unexpired deadline so entry call() does not interrupt.
+        inner.arm_at(Instant::now() + Duration::from_secs(60));
+        let mut inspector = MidExecutionTriggerInspector {
+            inner,
+            trigger_at_step: 100,
+            steps_seen: 0,
+            expire_deadline: true,
+            stop: None,
+            triggered: false,
+        };
+
+        let mut evm = Context::mainnet().with_db(db).build_mainnet_with_inspector(&mut inspector);
+        let result = evm.inspect_one_tx(tx_env(10_000_000)).expect("evm executes");
+
+        assert!(inspector.triggered);
+        assert!(inspector.steps_seen >= 100);
+        assert!(inspector.inner.was_interrupted());
+        assert!(!result.is_success());
+    }
+
+    #[test]
+    fn halts_single_frame_loop_when_stop_signal_flips_mid_execution() {
+        let db = setup_db(&[(TARGET, &INFINITE_LOOP)]);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut inner = DeadlineInspector::new(16).with_stop_signal(Arc::clone(&stop));
+        inner.arm_at(Instant::now() + Duration::from_secs(60));
+        let mut inspector = MidExecutionTriggerInspector {
+            inner,
+            trigger_at_step: 100,
+            steps_seen: 0,
+            expire_deadline: false,
+            stop: Some(stop),
+            triggered: false,
+        };
+
+        let mut evm = Context::mainnet().with_db(db).build_mainnet_with_inspector(&mut inspector);
+        let result = evm.inspect_one_tx(tx_env(10_000_000)).expect("evm executes");
+
+        assert!(inspector.triggered);
+        assert!(inspector.steps_seen >= 100);
+        assert!(inspector.inner.was_interrupted());
         assert!(!result.is_success());
     }
 
