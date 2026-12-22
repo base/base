@@ -15407,22 +15407,32 @@ mod tests {
         assert_eq!(pool.validity_readmission.read().tier_of(&hash), Some(crate::Tier::Abandoned));
     }
 
-    /// Flushes a pooled validity transaction for `cause`, then resubmits the
-    /// identical transaction without predicates, with unsigned predicates, and
-    /// with sender-signed predicates.
+    /// Flushes a pooled validity transaction for `cause`, then checks which
+    /// resubmissions of it the pool readmits.
     async fn assert_flush_readmits_only_signed_resubmission(cause: InvalidationCause) {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
         assert_eq!(pool.invalidate_all_tracked_transactions(cause).len(), 1);
-        assert_gone(&pool, hash);
+        assert_readmits_only_signed_resubmission(&pool, &signer, hash).await;
+    }
 
-        let resubmission = || signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+    /// Resubmits the remembered validity transaction `hash`, which the pool no
+    /// longer holds, without predicates, with unsigned predicates, and with
+    /// sender-signed predicates. Only the last is readmitted.
+    async fn assert_readmits_only_signed_resubmission(
+        pool: &IntegrationPool,
+        signer: &PrivateKeySigner,
+        hash: TxHash,
+    ) {
+        assert_gone(pool, hash);
+
+        let resubmission = || signed_1559_with_fees(signer, 0, 1_000, 1_000);
         assert_eq!(*resubmission().hash(), hash);
         let error = pool
             .add_transaction(TransactionOrigin::External, resubmission())
             .await
-            .expect_err("a flushed validity hash must not return without predicates");
+            .expect_err("a remembered validity hash must not return without predicates");
         assert!(error.to_string().contains("resubmission refused"), "{error:?}");
 
         let predicates = expiry_predicates();
@@ -15430,17 +15440,17 @@ mod tests {
         let error = pool
             .add_transaction(TransactionOrigin::External, unsigned)
             .await
-            .expect_err("a flushed validity hash must not return with unsigned predicates");
+            .expect_err("a remembered validity hash must not return with unsigned predicates");
         assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
-        assert_gone(&pool, hash);
+        assert_gone(pool, hash);
 
         let signing_hash = ValidityAuthorization::signing_hash(test_chain_id(), hash, &predicates);
         let signed = resubmission().with_validity(TransactionValidity {
             validity: predicates,
             validity_signature: Some(signer.sign_hash_sync(&signing_hash).unwrap()),
         });
-        assert_eq!(add(&pool, signed).await, hash);
-        assert_store(&pool, hash, PoolStore::Validity);
+        assert_eq!(add(pool, signed).await, hash);
+        assert_store(pool, hash, PoolStore::Validity);
     }
 
     #[tokio::test]
@@ -15451,6 +15461,19 @@ mod tests {
     #[tokio::test]
     async fn reorg_flush_readmits_only_signed_resubmission() {
         assert_flush_readmits_only_signed_resubmission(InvalidationCause::Reorg).await;
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_commit_then_expiry_readmits_only_signed_resubmission() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        // A non-contiguous commit remembers the transaction while it stays pooled.
+        canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert_store(&pool, hash, PoolStore::Validity);
+        // The pool then drops the transaction on its own.
+        pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
+        assert_readmits_only_signed_resubmission(&pool, &signer, hash).await;
     }
 
     #[tokio::test]

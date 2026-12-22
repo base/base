@@ -222,11 +222,14 @@ removed explicitly, and every validity transaction flushed after a reorg or a ga
 canonical-state feed (`InvalidationCause`). Dropping a transaction on its own (expiry, replacement,
 capacity eviction) does not make the pool remember it.
 
-The pool also records validity transactions it still holds when one canonical update advances the
-chain by several blocks at once. It records each of them as possibly mined by those blocks and
-keeps it in the pool. One that was not mined and later leaves the pool, including by expiry,
-replacement or capacity eviction, stays remembered, and its resubmission follows the rules below
-until finality reaches its validity bound.
+The pool also records validity transactions it still holds when a canonical update does not
+directly follow the last block the pool saw: the update advances the chain by several blocks at
+once, or by one block onto a parent the pool did not see. It records each of them as possibly
+mined by the blocks it did not see and keeps it in the pool. One that was not mined and later
+leaves the pool, including by expiry, replacement or capacity eviction, stays remembered, and its
+resubmission follows the rules below. The pool forgets it once finality has reached both the
+update's last block and the transaction's validity bound. If that block turns out not to be
+canonical, the hash has no such time limit, like one remembered after a feed gap.
 
 While a hash is remembered, the identical transaction is readmitted only when its sender signed
 the predicates it carries:
