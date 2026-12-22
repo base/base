@@ -195,24 +195,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloy-evm"
-version = "0.39.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b6bd5f7e5ce9858bac99275e3f548c3b63bb3e5806da0142dc0b2f518d3ec4a"
-dependencies = [
- "alloy-consensus",
- "alloy-eips",
- "alloy-hardforks",
- "alloy-primitives",
- "alloy-sol-types",
- "auto_impl",
- "derive_more",
- "revm",
- "thiserror",
- "tracing",
-]
-
-[[package]]
 name = "alloy-genesis"
 version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -662,7 +644,6 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-genesis",
  "alloy-primitives",
  "alloy-rlp",
@@ -678,22 +659,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-common-evm"
+name = "base-common-evm2"
 version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-primitives",
- "auto_impl",
- "base-common-chains",
+ "base-common-base-tx",
  "base-common-consensus",
  "base-common-flz",
  "base-common-genesis",
  "base-common-l1-fees",
  "base-common-precompiles",
- "revm",
- "thiserror",
+ "base-precompile-storage",
+ "evm2",
 ]
 
 [[package]]
@@ -730,16 +709,14 @@ dependencies = [
 name = "base-common-precompiles"
 version = "0.0.0"
 dependencies = [
- "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
  "base-common-base-tx",
- "base-common-chains",
  "base-common-genesis",
  "base-precompile-abi",
  "base-precompile-macros",
  "base-precompile-storage",
- "revm",
+ "evm2",
 ]
 
 [[package]]
@@ -815,12 +792,11 @@ dependencies = [
 name = "base-precompile-storage"
 version = "0.0.0"
 dependencies = [
- "alloy-evm",
  "alloy-primitives",
  "alloy-sol-types",
  "base-precompile-macros",
  "derive_more",
- "revm",
+ "evm2",
  "thiserror",
  "tracing",
 ]
@@ -831,7 +807,6 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-genesis",
  "alloy-primitives",
  "alloy-rlp",
@@ -841,7 +816,6 @@ dependencies = [
  "async-trait",
  "base-common-chains",
  "base-common-consensus",
- "base-common-evm",
  "base-common-genesis",
  "base-common-rpc-types-engine",
  "base-consensus-derive",
@@ -882,18 +856,17 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-primitives",
  "alloy-rlp",
  "alloy-trie",
  "base-common-consensus",
- "base-common-evm",
+ "base-common-evm2",
  "base-common-genesis",
  "base-common-rpc-types-engine",
  "base-proof-mpt",
  "base-protocol",
+ "evm2",
  "getrandom 0.2.17",
- "revm",
  "thiserror",
  "tracing",
 ]
@@ -951,13 +924,12 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
- "alloy-evm",
  "alloy-genesis",
  "alloy-primitives",
  "alloy-sol-types",
  "anyhow",
  "async-trait",
- "base-common-evm",
+ "base-common-evm2",
  "base-common-genesis",
  "base-common-precompiles",
  "base-consensus-derive",
@@ -968,9 +940,10 @@ dependencies = [
  "base-proof-primitives",
  "base-protocol",
  "cfg-if",
+ "evm2",
+ "k256 0.13.4",
  "kzg-rs",
- "revm",
- "revm-precompile",
+ "p256 0.13.2",
  "rkyv",
  "serde",
  "serde_json",
@@ -1603,6 +1576,7 @@ dependencies = [
  "rfc6979 0.4.0 (git+https://github.com/sp1-patches/signatures?tag=sp1-skip-verify-on-recovery)",
  "serdect 0.2.0",
  "signature 2.2.0",
+ "spki 0.7.3",
 ]
 
 [[package]]
@@ -1760,6 +1734,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "sha2 0.11.0",
+ "substrate-bn",
  "thiserror",
  "triomphe",
  "typeid",
@@ -2095,8 +2070,10 @@ dependencies = [
  "ecdsa 0.16.9 (git+https://github.com/sp1-patches/signatures?tag=sp1-skip-verify-on-recovery)",
  "elliptic-curve 0.13.8",
  "hex",
+ "once_cell",
  "serdect 0.2.0",
  "sha2 0.10.9",
+ "signature 2.2.0",
  "sp1-lib",
 ]
 
@@ -2927,8 +2904,8 @@ dependencies = [
  "base-proof-preimage",
  "base-proof-succinct-range-utils",
  "base-proof-zk-utils",
+ "evm2",
  "foldhash",
- "revm-precompile",
  "rkyv",
  "sp1-zkvm",
  "tracing-subscriber",
@@ -3177,7 +3154,6 @@ dependencies = [
  "revm-primitives",
  "ripemd",
  "sha2 0.11.0",
- "substrate-bn",
 ]
 
 [[package]]

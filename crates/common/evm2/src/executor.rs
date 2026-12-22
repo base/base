@@ -16,7 +16,7 @@ use evm2::{
 
 use crate::{
     BaseBlockState, BaseEvmTypes, BaseForkActivations, BaseTime, Canyon, Everest, IntrinsicGas,
-    L1Block, TxBaseEnv, transaction::BaseTxEnvelope,
+    L1Block, NonceOverflow, TxBaseEnv, transaction::BaseTxEnvelope,
 };
 
 /// Error returned when a read-only Base transaction simulation is passed to block execution.
@@ -239,6 +239,36 @@ impl<'a> BaseBlockExecutor<'a> {
     /// [`BlockStateAccumulator`].
     pub fn new(evm: Evm<'a, BaseEvmTypes>, ctx: BaseBlockExecutionCtx) -> Self {
         Self::with_block_state(evm, ctx, BlockStateAccumulator::new())
+    }
+
+    /// Returns whether `error` is a per-transaction validation or block-limit error, rather than
+    /// a database, fatal, pre-execution, transition-hook, or internal executor error.
+    pub fn is_tx_validation_error(error: &HandlerError) -> bool {
+        match error {
+            HandlerError::Database(_)
+            | HandlerError::Fatal(_)
+            | HandlerError::WrongTransactionType { .. } => false,
+            HandlerError::External(_) => {
+                let is_base_tx_invalid = {
+                    #[cfg(feature = "std")]
+                    {
+                        matches!(
+                            error.external_ref::<base_execution_base_tx::TxBaseError>(),
+                            Some(base_execution_base_tx::TxBaseError::Invalid(_))
+                        )
+                    }
+                    #[cfg(not(feature = "std"))]
+                    {
+                        false
+                    }
+                };
+                is_base_tx_invalid
+                    || error.external_ref::<BlockGasLimitExceeded>().is_some()
+                    || error.external_ref::<DaFootprintAboveGasLimit>().is_some()
+                    || error.external_ref::<NonceOverflow>().is_some()
+            }
+            _ => true,
+        }
     }
 }
 
@@ -507,5 +537,46 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
             blob_gas_used: self.da_footprint_used,
         };
         (self.evm, result, self.block_state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BaseTimeTransitionError;
+
+    #[test]
+    fn tx_validation_error_classification() {
+        assert!(BaseBlockExecutor::is_tx_validation_error(&HandlerError::MissingChainId));
+        assert!(BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            BlockGasLimitExceeded { transaction_gas_limit: 100, block_available_gas: 50 }
+        )));
+        assert!(BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            DaFootprintAboveGasLimit {
+                transaction_da_footprint: 100,
+                available_block_da_footprint: 50,
+            }
+        )));
+        assert!(BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(NonceOverflow)));
+        #[cfg(feature = "std")]
+        assert!(BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            base_execution_base_tx::TxBaseError::invalid("bad payer signature"),
+        )));
+
+        assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::WrongTransactionType {
+            expected: 2,
+        }));
+        assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            PreExecutionError::MissingParentBeaconBlockRoot
+        )));
+        assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            CumulativeGasOverflow
+        )));
+        assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            BaseTxSimulationInBlock
+        )));
+        assert!(!BaseBlockExecutor::is_tx_validation_error(&HandlerError::external(
+            BaseTimeTransitionError::MissingProxy
+        )));
     }
 }

@@ -6,11 +6,11 @@
 
 use alloc::string::String;
 
-use alloy_evm::block::BlockExecutionError;
 use alloy_primitives::Address;
 use base_common_consensus::EIP1559ParamError;
+use base_common_evm2::BaseBlockExecutor;
 use base_proof_mpt::TrieNodeError;
-use revm::context::DBErrorMarker;
+use evm2::registry::HandlerError;
 use thiserror::Error;
 
 /// Errors that can occur when validating EIP-1559 parameters from block header extra data.
@@ -136,11 +136,11 @@ pub enum ExecutorError {
     TrieDBError(#[from] TrieDBError),
     /// Block execution failed at the EVM level.
     ///
-    /// This error wraps [`BlockExecutionError`] variants that occur during
+    /// This error wraps [`HandlerError`] variants that occur during
     /// the actual execution of transactions within the block, including
     /// transaction failures, state conflicts, and EVM-level errors.
     #[error("Execution error: {0}")]
-    ExecutionError(#[from] BlockExecutionError),
+    ExecutionError(#[from] HandlerError),
     /// Cryptographic signature recovery failed.
     ///
     /// This error occurs when attempting to recover the sender address from
@@ -176,14 +176,14 @@ impl ExecutorError {
     /// non-deposit transactions cannot rescue a block whose header/attribute fields are
     /// themselves invalid (e.g. `InvalidExtraData`, `MissingEIP1559Params`), so those
     /// propagate as a hard halt instead.
-    pub const fn is_deposit_only_retryable(&self) -> bool {
-        matches!(
-            self,
+    pub fn is_deposit_only_retryable(&self) -> bool {
+        match self {
+            Self::ExecutionError(error) => BaseBlockExecutor::is_tx_validation_error(error),
             Self::BlockGasLimitExceeded
-                | Self::UnsupportedTransactionType(_)
-                | Self::ExecutionError(BlockExecutionError::Validation(_))
-                | Self::Recovery(_)
-        )
+            | Self::UnsupportedTransactionType(_)
+            | Self::Recovery(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -233,8 +233,6 @@ pub enum TrieDBError {
     Provider(String),
 }
 
-impl DBErrorMarker for TrieDBError {}
-
 impl From<EIP1559ParamError> for ExecutorError {
     fn from(err: EIP1559ParamError) -> Self {
         Self::InvalidExtraData(Eip1559ValidationError::Decode(err))
@@ -243,8 +241,9 @@ impl From<EIP1559ParamError> for ExecutorError {
 
 #[cfg(test)]
 mod tests {
-    use alloy_evm::block::{
-        BlockExecutionError, BlockValidationError, InternalBlockExecutionError,
+    use base_common_evm2::{
+        BaseTimeTransitionError, BaseTxSimulationInBlock, BlockGasLimitExceeded,
+        CumulativeGasOverflow, DaFootprintAboveGasLimit, NonceOverflow, PreExecutionError,
     };
 
     use super::*;
@@ -254,9 +253,16 @@ mod tests {
         let errors = [
             ExecutorError::BlockGasLimitExceeded,
             ExecutorError::UnsupportedTransactionType(0xff),
-            ExecutorError::ExecutionError(BlockExecutionError::Validation(
-                BlockValidationError::msg("invalid payload"),
-            )),
+            ExecutorError::ExecutionError(HandlerError::MissingChainId),
+            ExecutorError::ExecutionError(HandlerError::external(BlockGasLimitExceeded {
+                transaction_gas_limit: 100,
+                block_available_gas: 50,
+            })),
+            ExecutorError::ExecutionError(HandlerError::external(DaFootprintAboveGasLimit {
+                transaction_da_footprint: 100,
+                available_block_da_footprint: 50,
+            })),
+            ExecutorError::ExecutionError(HandlerError::external(NonceOverflow)),
             ExecutorError::Recovery(Default::default()),
         ];
 
@@ -274,8 +280,15 @@ mod tests {
             ExecutorError::InvalidExtraData(Eip1559ValidationError::ZeroDenominator),
             // Witness-level / prover-influenced — must not trigger silent recovery.
             ExecutorError::TrieDBError(TrieDBError::Provider("missing preimage".to_string())),
-            ExecutorError::ExecutionError(BlockExecutionError::Internal(
-                InternalBlockExecutionError::msg("internal executor error"),
+            ExecutorError::ExecutionError(HandlerError::external(TrieDBError::MissingAccountInfo)),
+            // Block-level and internal executor errors — not per-tx validity issues.
+            ExecutorError::ExecutionError(HandlerError::external(
+                PreExecutionError::MissingParentBeaconBlockRoot,
+            )),
+            ExecutorError::ExecutionError(HandlerError::external(CumulativeGasOverflow)),
+            ExecutorError::ExecutionError(HandlerError::external(BaseTxSimulationInBlock)),
+            ExecutorError::ExecutionError(HandlerError::external(
+                BaseTimeTransitionError::MissingProxy,
             )),
             // Executor lifecycle issues are not per-tx-validity issues.
             ExecutorError::MissingExecutor,
