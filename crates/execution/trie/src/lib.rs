@@ -28,12 +28,11 @@ pub use in_memory::{
 
 pub mod db;
 pub use db::{
-    MdbxAccountCursor, MdbxBatchSession, MdbxProofsStorage, MdbxProofsStorageOptions,
-    MdbxStorageCursor, MdbxTrieCursor, ProofWindowValue, RocksDbHistoryTable,
-    RocksDbLatestVersionResult, RocksdbAccountCursor, RocksdbBatchSession,
-    RocksdbHistoryDeleteBatch, RocksdbHistoryIterator, RocksdbPreparedHistoryDeletes,
-    RocksdbPreparedPrune, RocksdbProofsStorage, RocksdbProofsStorageOptions, RocksdbPrunePlan,
-    RocksdbReadSnapshot, RocksdbStorageCursor, RocksdbTrieCursor, RocksdbVersionedCursor,
+    ProofWindowValue, RocksDbHistoryTable, RocksDbLatestVersionResult, RocksdbAccountCursor,
+    RocksdbBatchSession, RocksdbHistoryDeleteBatch, RocksdbHistoryIterator,
+    RocksdbPreparedHistoryDeletes, RocksdbPreparedPrune, RocksdbProofsStorage,
+    RocksdbProofsStorageOptions, RocksdbPrunePlan, RocksdbReadSnapshot, RocksdbStorageCursor,
+    RocksdbTrieCursor, RocksdbVersionedCursor,
 };
 
 pub mod metrics;
@@ -73,6 +72,9 @@ pub use cursor_cache::{
     CachedHashedCursor, CachedHashedCursorFactory, CachedTrieCursor, CachedTrieCursorFactory,
     CursorMemo, CursorOp, CursorResultCache, CursorResultMap,
 };
+
+mod scoped_storage;
+pub use scoped_storage::{ScopedStorageHashedCursor, ScopedStorageHashedCursorFactory};
 
 pub mod error;
 pub use error::{BaseProofsStorageError, BaseProofsStorageResult};

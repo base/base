@@ -1,6 +1,9 @@
 //! Discovery Module.
 
-use std::net::SocketAddr;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+};
 
 use backon::{ExponentialBuilder, RetryableWithContext};
 use base_consensus_peers::{
@@ -12,6 +15,7 @@ use enr::NodeId;
 use libp2p::{Multiaddr, multiaddr::Protocol};
 use tokio::{
     sync::mpsc::{Sender, channel, error::TrySendError},
+    task::{Id as TaskId, JoinSet},
     time::{Duration, sleep},
 };
 
@@ -33,6 +37,82 @@ fn try_forward_enr(enr_sender: &Sender<Enr>, enr: Enr) -> bool {
             debug!(target: "discovery", "dropping enr because receiver is closed");
             false
         }
+    }
+}
+
+/// Default maximum number of concurrent `UnverifiableEnr` verification pings across all peers.
+pub const MAX_IN_FLIGHT_VERIFICATION_PINGS: usize = 64;
+
+/// Default maximum number of concurrent `UnverifiableEnr` verification pings per canonical peer IP.
+pub const MAX_IN_FLIGHT_VERIFICATION_PINGS_PER_IP: usize = 4;
+
+/// Tracks in-flight verification pings triggered by `discv5::Event::UnverifiableEnr` events.
+///
+/// Deduplicates by [`NodeId`] and bounds concurrency both per canonical peer IP and globally
+/// so an unauthenticated sender cannot accumulate queued `discv5` requests and tasks behind a
+/// kept-open `WHOAREYOU` challenge.
+#[derive(Debug, Clone)]
+pub struct VerificationPingLimiter {
+    max_total: usize,
+    max_per_ip: usize,
+    in_flight_nodes: HashMap<NodeId, IpAddr>,
+    in_flight_by_ip: HashMap<IpAddr, usize>,
+}
+
+impl Default for VerificationPingLimiter {
+    fn default() -> Self {
+        Self::new(MAX_IN_FLIGHT_VERIFICATION_PINGS, MAX_IN_FLIGHT_VERIFICATION_PINGS_PER_IP)
+    }
+}
+
+impl VerificationPingLimiter {
+    /// Creates a new [`VerificationPingLimiter`] with explicit global and per-IP caps.
+    pub fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            max_total,
+            max_per_ip,
+            in_flight_nodes: HashMap::new(),
+            in_flight_by_ip: HashMap::new(),
+        }
+    }
+
+    /// Reserves a verification-ping slot for `node_id` at `ip`.
+    ///
+    /// Returns `false` if a ping for `node_id` is already in flight, or if either the global or
+    /// per-IP concurrency cap would be exceeded.
+    pub fn try_acquire(&mut self, node_id: NodeId, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        if self.in_flight_nodes.contains_key(&node_id)
+            || self.in_flight_nodes.len() >= self.max_total
+            || self.in_flight_by_ip.get(&ip).copied().unwrap_or(0) >= self.max_per_ip
+        {
+            return false;
+        }
+        self.in_flight_nodes.insert(node_id, ip);
+        *self.in_flight_by_ip.entry(ip).or_insert(0) += 1;
+        true
+    }
+
+    /// Releases the verification-ping slot held by `node_id`, removing empty per-IP entries.
+    pub fn release(&mut self, node_id: &NodeId) {
+        if let Some(ip) = self.in_flight_nodes.remove(node_id)
+            && let Some(count) = self.in_flight_by_ip.get_mut(&ip)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.in_flight_by_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Returns the number of verification pings currently in flight.
+    pub fn len(&self) -> usize {
+        self.in_flight_nodes.len()
+    }
+
+    /// Returns `true` if no verification pings are currently in flight.
+    pub fn is_empty(&self) -> bool {
+        self.in_flight_nodes.is_empty()
     }
 }
 
@@ -212,6 +292,9 @@ impl Discv5Driver {
             let mut removal_interval = tokio::time::interval(remove_dur);
             let mut interval = tokio::time::interval(self.interval);
             let mut store_interval = tokio::time::interval(self.store_interval);
+            let mut verification_limiter = VerificationPingLimiter::default();
+            let mut verification_pings = JoinSet::<NodeId>::new();
+            let mut verification_ping_tasks = HashMap::<TaskId, NodeId>::new();
 
             // Step 1: Start the discovery service.
             let Ok(s) = self.init().await else {
@@ -267,6 +350,12 @@ impl Discv5Driver {
                                     let peers = self.disc.connected_peers();
                                     if let Err(e) = tx.send(peers) {
                                         warn!(target: "discovery", error = ?e, "Failed to send peer count");
+                                    }
+                                }
+                                HandlerRequest::TableSize(tx) => {
+                                    let size = self.disc.table_entries_id().len();
+                                    if let Err(e) = tx.send(size) {
+                                        warn!(target: "discovery", error = ?e, "Failed to send table size");
                                     }
                                 }
                                 HandlerRequest::LocalEnr(tx) => {
@@ -344,18 +433,31 @@ impl Discv5Driver {
                                 // Ping the advertised socket instead: if it answers, discv5 sets up a
                                 // verified session and adds the node to the table.
                                 if Self::should_verify_advertised_socket(self.disc.ip_mode(), &enr, socket) {
-                                    let ping = self.disc.send_ping(enr.clone());
-                                    tokio::spawn(async move {
-                                        match ping.await {
-                                            Ok(_) => {
-                                                debug!(target: "discovery", observed = %socket, "Unverifiable ENR answered ping at its advertised socket");
-                                                Metrics::discovery_event("unverifiable_enr_verified").increment(1.0);
+                                    let node_id = enr.node_id();
+                                    if verification_limiter.try_acquire(node_id, socket.ip()) {
+                                        let ping = self.disc.send_ping(enr.clone());
+                                        let handle = verification_pings.spawn(async move {
+                                            match ping.await {
+                                                Ok(_) => {
+                                                    debug!(target: "discovery", observed = %socket, "Unverifiable ENR answered ping at its advertised socket");
+                                                    Metrics::discovery_event("unverifiable_enr_verified").increment(1.0);
+                                                }
+                                                Err(err) => {
+                                                    debug!(target: "discovery", observed = %socket, error = ?err, "Unverifiable ENR did not answer ping at its advertised socket");
+                                                }
                                             }
-                                            Err(err) => {
-                                                debug!(target: "discovery", observed = %socket, error = ?err, "Unverifiable ENR did not answer ping at its advertised socket");
-                                            }
-                                        }
-                                    });
+                                            node_id
+                                        });
+                                        verification_ping_tasks.insert(handle.id(), node_id);
+                                    } else {
+                                        debug!(
+                                            target: "discovery",
+                                            %node_id,
+                                            observed = %socket,
+                                            in_flight = verification_limiter.len(),
+                                            "Skipping verification ping for unverifiable ENR: in-flight limit reached"
+                                        );
+                                    }
                                 }
 
                                 if try_forward_enr(&enr_sender, enr.clone()) {
@@ -363,6 +465,20 @@ impl Discv5Driver {
                                 }
                             }
                             _ => {}
+                        }
+                    }
+                    Some(result) = verification_pings.join_next_with_id(), if !verification_pings.is_empty() => {
+                        match result {
+                            Ok((task_id, node_id)) => {
+                                verification_ping_tasks.remove(&task_id);
+                                verification_limiter.release(&node_id);
+                            }
+                            Err(err) => {
+                                if let Some(node_id) = verification_ping_tasks.remove(&err.id()) {
+                                    verification_limiter.release(&node_id);
+                                }
+                                warn!(target: "discovery", error = %err, "Verification ping task failed");
+                            }
                         }
                     }
                     _ = interval.tick() => {
@@ -814,5 +930,56 @@ mod tests {
             assert!(Instant::now() < deadline, "peer never entered the observer's table");
             sleep(Duration::from_millis(200)).await;
         }
+    }
+
+    #[test]
+    fn verification_limiter_deduplicates_in_flight_node_and_releases() {
+        let mut limiter = VerificationPingLimiter::new(4, 2);
+        let node = NodeId::random();
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+        assert!(limiter.try_acquire(node, ip));
+        assert!(!limiter.try_acquire(node, ip));
+        assert_eq!(limiter.len(), 1);
+
+        limiter.release(&node);
+        assert!(limiter.is_empty());
+        assert!(limiter.try_acquire(node, ip));
+    }
+
+    #[test]
+    fn verification_limiter_enforces_per_ip_cap_across_canonical_forms() {
+        let mut limiter = VerificationPingLimiter::new(10, 2);
+        let ipv4 = Ipv4Addr::new(192, 0, 2, 10);
+        let mapped_v6 = IpAddr::V6(ipv4.to_ipv6_mapped());
+        let other_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+
+        let n1 = NodeId::random();
+        let n2 = NodeId::random();
+        let n3 = NodeId::random();
+        let n4 = NodeId::random();
+
+        assert!(limiter.try_acquire(n1, IpAddr::V4(ipv4)));
+        assert!(limiter.try_acquire(n2, mapped_v6));
+        assert!(!limiter.try_acquire(n3, IpAddr::V4(ipv4)));
+        assert!(limiter.try_acquire(n4, other_ip));
+
+        limiter.release(&n1);
+        assert!(limiter.try_acquire(n3, mapped_v6));
+    }
+
+    #[test]
+    fn verification_limiter_enforces_global_cap() {
+        let mut limiter = VerificationPingLimiter::new(2, 4);
+        let n1 = NodeId::random();
+        let n2 = NodeId::random();
+        let n3 = NodeId::random();
+
+        assert!(limiter.try_acquire(n1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(limiter.try_acquire(n2, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))));
+        assert!(!limiter.try_acquire(n3, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))));
+
+        limiter.release(&n1);
+        assert!(limiter.try_acquire(n3, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3))));
     }
 }

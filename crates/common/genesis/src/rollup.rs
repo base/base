@@ -699,7 +699,10 @@ mod tests {
                 BaseFeature::TxBase
                 | BaseFeature::Eip8430
                 | BaseFeature::NativeNonceManager
-                | BaseFeature::GasLimitBilling => BaseUpgrade::Everest,
+                | BaseFeature::GasLimitBilling
+                | BaseFeature::CheckGasBeforePrecompileRead
+                | BaseFeature::ChargeB20DecodedCalldata
+                | BaseFeature::PrecompileCallBaseGas => BaseUpgrade::Everest,
             };
             assert_eq!(feature.activation_upgrade(), upgrade, "{feature:?}");
             let mut cfg = RollupConfig::default();

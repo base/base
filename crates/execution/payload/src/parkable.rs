@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash};
-use base_execution_txpool::{BasePooledTx, ParkableBestTransactions};
+use base_execution_txpool::{BasePooledTx, ParkableBestTransactions, ValidityClock};
 pub use reth_payload_util::NoopPayloadTransactions;
 use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::{
@@ -58,6 +58,11 @@ pub trait ParkablePayloadTransactions:
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }
+
+    /// Bounds the iterator's work on validity transactions by the build's validity `clock`: the
+    /// iterator charges the validity transactions it pulls to the clock, and offers none once
+    /// the clock is spent. The default ignores the clock and keeps offering them.
+    fn set_validity_clock(&mut self, _clock: ValidityClock) {}
 }
 
 impl<T> ParkablePayloadTransactions for NoopPayloadTransactions<Arc<ValidPoolTransaction<T>>>
@@ -174,5 +179,9 @@ where
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
         self.inner.wake_by_state(state)
+    }
+
+    fn set_validity_clock(&mut self, clock: ValidityClock) {
+        self.inner.set_validity_clock(clock);
     }
 }

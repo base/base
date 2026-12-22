@@ -332,7 +332,7 @@ impl<E: EngineClient + 'static> StandaloneSequencerNode<E> {
             shadow_funding: None,
             recovery_mode,
             rollup_config: Arc::clone(&self.rollup_config),
-            unsafe_payload_gossip_client: QueuedUnsafePayloadGossipClient::private(),
+            unsafe_payload_gossip_client: Arc::new(QueuedUnsafePayloadGossipClient::private()),
             sealer: None,
             pending_stop: None,
             payload_ready: None,
