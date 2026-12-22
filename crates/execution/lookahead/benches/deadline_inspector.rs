@@ -5,7 +5,7 @@ use std::{hint::black_box, time::Duration};
 use base_execution_lookahead::{DeadlineInspector, LookaheadLimits};
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use revm::{
-    Context, InspectEvm, MainBuilder, MainContext,
+    Context, ExecuteEvm, InspectEvm, MainBuilder, MainContext,
     bytecode::Bytecode,
     context::TxEnv,
     database::InMemoryDB,
@@ -13,8 +13,8 @@ use revm::{
     state::AccountInfo,
 };
 
-const CALLER: Address = address!("0000000000000000000000000000000000000001");
-const TARGET: Address = address!("0000000000000000000000000000000000000002");
+const CALLER: Address = address!("0000000000000000000000000000000000001000");
+const TARGET: Address = address!("0000000000000000000000000000000000002000");
 const ITERATIONS: u16 = 10_000;
 const INTERVALS: [u32; 4] = [16, 64, 256, 1024];
 
@@ -53,6 +53,14 @@ fn deadline_inspector_benches(c: &mut Criterion) {
     let db = setup_db();
     let tx = tx_env();
     let mut group = c.benchmark_group("deadline_inspector");
+
+    group.bench_function("baseline_no_inspector", |b| {
+        let mut evm = Context::mainnet().with_db(db.clone()).build_mainnet();
+        b.iter(|| {
+            let result = evm.transact(tx.clone()).expect("evm executes");
+            black_box(result.result.is_success())
+        });
+    });
 
     group.bench_function("unarmed", |b| {
         let mut inspector = DeadlineInspector::new(64);
