@@ -416,6 +416,7 @@ mod tests {
     use alloy_primitives::{Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
     use base_execution_lookahead::LookaheadChannel;
+    use base_execution_lookahead::LookaheadStopHandle;
     use base_execution_txpool::BasePooledTransaction;
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
@@ -468,8 +469,9 @@ mod tests {
         let progress = Arc::new(LookaheadProgress::new());
         let cancel = CancelOnDrop::default();
 
-        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
-        feed.send_accepted(accepted(1, 42_000)).expect("send 1");
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
+        feed.send_accepted_with_stop(accepted(1, 42_000), &stop_token).expect("send 1");
         progress.mark_finished();
         drop(feed);
 
@@ -563,8 +565,9 @@ mod tests {
             let (feed, rx) = LookaheadChannel::bounded(2);
             let progress = Arc::new(LookaheadProgress::new());
             let cancel = CancelOnDrop::default();
-            feed.send_accepted(accepted(0, 21_000)).expect("send 0");
-            feed.send_accepted(accepted(1, 42_000)).expect("send 1");
+            let (_stop, stop_token) = LookaheadStopHandle::new();
+            feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
+            feed.send_accepted_with_stop(accepted(1, 42_000), &stop_token).expect("send 1");
 
             let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
             let tx = follower.next(()).expect("first tx");
@@ -619,7 +622,8 @@ mod tests {
         let (feed, rx) = LookaheadChannel::bounded(2);
         let progress = Arc::new(LookaheadProgress::new());
         let cancel = CancelOnDrop::default();
-        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
         progress.mark_finished();
         drop(feed);
 
@@ -665,7 +669,8 @@ mod tests {
         let (feed, rx) = LookaheadChannel::bounded(2);
         let progress = Arc::new(LookaheadProgress::new());
         let cancel = CancelOnDrop::default();
-        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(accepted(0, 21_000), &stop_token).expect("send 0");
         progress.mark_finished();
         drop(feed);
 
