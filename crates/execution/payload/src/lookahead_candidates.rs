@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash};
+use base_execution_txpool::ValidityClock;
 use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::ValidPoolTransaction;
 use revm::state::EvmState;
-
-use base_execution_txpool::ValidityClock;
 
 use crate::ParkablePayloadTransactions;
 
