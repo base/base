@@ -3,7 +3,7 @@
 //! `cancelUIMultiplierUpdate`, ERC-165 advertisement) and `seizeWithMemo`.
 //! See the crate docs for storage features and how to refresh intentional changes.
 
-use alloy_primitives::{Address, B256, Bytes, U256, b256};
+use alloy_primitives::{B256, Bytes, U256, b256};
 use alloy_sol_types::{SolCall, SolEvent, SolValue};
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
@@ -11,7 +11,7 @@ use base_common_precompiles::{
     B20AssetStorage, B20AssetToken, B20PolicyType, B20TokenRole, ERC165_INTERFACE_ID,
     ERC8056_INTERFACE_IDS, FakePolicyAccounting, IB20, IB20Asset, PolicyVersion, TokenAccounting,
 };
-use base_precompile_storage::{BasePrecompileError, Handler, HashMapStorageProvider, StorageCtx};
+use base_precompile_storage::{BasePrecompileError, HashMapStorageProvider, StorageCtx};
 
 use crate::{
     asset::{AssetVariant, operator_role, warp},
@@ -70,6 +70,76 @@ const SUITE: Suite<AssetVariant> = Suite {
     roots: ROOTS,
 };
 
+crate::coverage::token_v2!();
+
+#[test]
+fn golden_read_operator_role_and_wad() {
+    SUITE.golden_read_operator_role_and_wad();
+}
+
+#[test]
+fn golden_fresh_multiplier_slot_is_physical_zero() {
+    SUITE.golden_fresh_multiplier_slot_is_physical_zero();
+}
+
+#[test]
+fn golden_update_multiplier_reverts_zero() {
+    SUITE.golden_update_multiplier_reverts_zero();
+}
+
+#[test]
+fn golden_batch_mint_reverts_length_mismatch() {
+    SUITE.golden_batch_mint_reverts_length_mismatch();
+}
+
+#[test]
+fn golden_batch_mint_reverts_empty() {
+    SUITE.golden_batch_mint_reverts_empty();
+}
+
+#[test]
+fn golden_batch_mint_reverts_when_paused() {
+    SUITE.golden_batch_mint_reverts_when_paused();
+}
+
+#[test]
+fn golden_batch_mint_unprivileged_requires_role() {
+    SUITE.golden_batch_mint_unprivileged_requires_role();
+}
+
+#[test]
+fn golden_update_extra_metadata_reverts_empty_key() {
+    SUITE.golden_update_extra_metadata_reverts_empty_key();
+}
+
+#[test]
+fn golden_update_extra_metadata_unprivileged_requires_role() {
+    SUITE.golden_update_extra_metadata_unprivileged_requires_role();
+}
+#[test]
+fn golden_read_multiplier_and_scaled_balances() {
+    SUITE.golden_read_multiplier_and_scaled_balances(ROOT_MULTIPLIER_SCALED);
+}
+
+#[test]
+fn golden_read_is_announcement_id_used() {
+    SUITE.golden_read_is_announcement_id_used(ROOT_ANNOUNCE_ID_USED);
+}
+
+#[test]
+fn golden_read_extra_metadata() {
+    SUITE.golden_read_extra_metadata(ROOT_EXTRA_METADATA_READ);
+}
+
+#[test]
+fn golden_batch_mint() {
+    SUITE.golden_batch_mint(ROOT_BATCH_MINT);
+}
+
+#[test]
+fn golden_update_extra_metadata_set() {
+    SUITE.golden_update_extra_metadata_set(ROOT_METADATA_SET);
+}
 #[test]
 fn golden_transfer_privileged() {
     SUITE.golden_transfer_privileged();
@@ -415,8 +485,22 @@ fn golden_revoke_role_noop_when_not_held() {
     SUITE.golden_revoke_role_noop_when_not_held();
 }
 #[test]
+fn golden_seize_reverts_zero_from() {
+    SUITE.golden_seize_reverts_zero_from();
+}
+
+#[test]
+fn golden_permit_charges_recovery_gas() {
+    SUITE.golden_permit_charges_recovery_gas();
+}
+#[test]
 fn golden_seize_moves_balance_emits_transfer_memo_seized() {
     SUITE.golden_seize_moves_balance_emits_transfer_memo_seized(ROOT_SEIZE);
+}
+
+#[test]
+fn golden_update_extra_metadata_remove() {
+    SUITE.golden_update_extra_metadata_remove(ROOT_METADATA_REMOVE);
 }
 #[test]
 fn golden_seize_reverts_missing_role() {
@@ -501,7 +585,6 @@ const LOGIC: AssetV2 = AssetV2;
 // suite runs Legacy, so an op that triggers Cobalt dynamic tail cleanup can diverge from its V1
 // pin. Re-blessing reflects the true Cobalt snapshot for each.
 
-const ROOT_FRESH: B256 = b256!("e29cabf2f5d0e0eedebf4697b61ad93a4a24fa2d911d4004d641bb0b123fa091");
 const ROOT_MULTIPLIER_SCALED: B256 =
     b256!("686201a1ea687d57677c2b0bbf82da29be8e43b7028935651294f77cbd4e32e2");
 const ROOT_ANNOUNCE_ID_USED: B256 =
@@ -576,20 +659,6 @@ fn domain_separator(storage: &mut HashMapStorageProvider) -> B256 {
     })
 }
 
-/// Asserts an unprivileged metadata/admin op reverts for a caller lacking `role`.
-#[track_caller]
-fn assert_unprivileged_requires_role(calldata: Vec<u8>, role: B256) {
-    let mut s = fresh();
-    let err = op(&mut s, ALICE, FakePolicyAccounting::new(), calldata).unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::AccessControlUnauthorizedAccount {
-            account: ALICE,
-            neededRole: role,
-        })
-    );
-}
-
 // ============================================================================
 // version resolver / dispatch envelope
 // ============================================================================
@@ -600,321 +669,8 @@ fn resolver_resolves_v2_at_cobalt() {
 }
 
 // ============================================================================
-// seizeWithMemo (new at V2)
+// updateMultiplier (V2 semantics: emits UIMultiplierUpdated; clears a live pending)
 // ============================================================================
-
-#[test]
-fn golden_seize_reverts_zero_from() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        give_role(t, B20TokenRole::Seize.id(), ADMIN);
-        // A non-default `SeizeExempt` treats the zero address as seizable; the `from != 0` guard
-        // still rejects a zero-amount seize that would otherwise emit a mint-like Transfer(0x0,..).
-        make_seizable(t);
-    });
-    let err = op(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::seizeWithMemoCall { from: Address::ZERO, to: BOB, amount: u(0), memo: MEMO }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20::InvalidSender { sender: Address::ZERO }));
-}
-
-// ============================================================================
-// permit (behavior-preserving: V1 roots reused)
-// ============================================================================
-
-#[test]
-fn golden_permit_charges_recovery_gas() {
-    SUITE.golden_permit_charges_recovery_gas();
-}
-
-// ============================================================================
-// computed + direct + constant reads (behavior-preserving: V1 roots reused)
-// ============================================================================
-
-#[test]
-fn golden_read_operator_role_and_wad() {
-    let mut s = fresh();
-    let role = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::OPERATOR_ROLECall {}.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(role, Bytes::from(operator_role().abi_encode()));
-    let wad = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::WAD_PRECISIONCall {}.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(wad, Bytes::from(B20AssetStorage::WAD.abi_encode()));
-    assert_root("read_operator_wad", s, ROOT_FRESH);
-}
-
-#[test]
-fn golden_read_multiplier_and_scaled_balances() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        fund(t, ALICE, u(100));
-        t.set_multiplier(B20AssetStorage::WAD * u(2)).unwrap();
-    });
-    let m =
-        op(&mut s, ALICE, FakePolicyAccounting::new(), IB20Asset::multiplierCall {}.abi_encode())
-            .unwrap();
-    assert_eq!(m, Bytes::from((B20AssetStorage::WAD * u(2)).abi_encode()));
-
-    let scaled = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::toScaledBalanceCall { rawBalance: u(100) }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(scaled, Bytes::from(u(200).abi_encode()));
-
-    let raw = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::toRawBalanceCall { scaledBalance: u(200) }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(raw, Bytes::from(u(100).abi_encode()));
-
-    let sbo = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::scaledBalanceOfCall { account: ALICE }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(sbo, Bytes::from(u(200).abi_encode()));
-
-    assert_root("read_multiplier_scaled", s, ROOT_MULTIPLIER_SCALED);
-}
-
-#[test]
-fn golden_read_is_announcement_id_used() {
-    let mut s = fresh();
-    let unused = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::isAnnouncementIdUsedCall { id: "evt-1".into() }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(unused, Bytes::from(false.abi_encode()));
-
-    seed(&mut s, |t| t.mark_announcement_id_used("evt-1").unwrap());
-    let used = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::isAnnouncementIdUsedCall { id: "evt-1".into() }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(used, Bytes::from(true.abi_encode()));
-    assert_root("read_announcement_id_used", s, ROOT_ANNOUNCE_ID_USED);
-}
-
-#[test]
-fn golden_read_extra_metadata() {
-    let mut s = fresh();
-    let empty = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::extraMetadataCall { key: "category".into() }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(empty, Bytes::from(String::new().abi_encode()));
-
-    seed(&mut s, |t| t.set_extra_metadata_value("category", "commodity".into()).unwrap());
-    let set = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::extraMetadataCall { key: "category".into() }.abi_encode(),
-    )
-    .unwrap();
-    assert_eq!(set, Bytes::from("commodity".abi_encode()));
-    assert_root("read_extra_metadata", s, ROOT_EXTRA_METADATA_READ);
-}
-
-// ============================================================================
-// batchMint / updateExtraMetadata (behavior-preserving: V1 roots reused)
-// ============================================================================
-
-#[test]
-fn golden_batch_mint() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let mut policy = FakePolicyAccounting::new();
-    policy.allow(0, BOB);
-    policy.allow(0, CAROL);
-    let out = op(
-        &mut s,
-        ALICE,
-        policy,
-        IB20Asset::batchMintCall { recipients: vec![BOB, CAROL], amounts: vec![u(30), u(70)] }
-            .abi_encode(),
-    )
-    .unwrap();
-    assert!(out.is_empty());
-    read(&mut s, |t| {
-        assert_eq!(t.balance_of(BOB).unwrap(), u(30));
-        assert_eq!(t.balance_of(CAROL).unwrap(), u(70));
-        assert_eq!(t.total_supply().unwrap(), u(100));
-    });
-    assert_root("batch_mint", s, ROOT_BATCH_MINT);
-}
-
-#[test]
-fn golden_batch_mint_reverts_length_mismatch() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::batchMintCall { recipients: vec![BOB, CAROL], amounts: vec![u(30)] }
-            .abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20Asset::LengthMismatch { leftLen: u(2), rightLen: u(1) })
-    );
-}
-
-#[test]
-fn golden_batch_mint_reverts_empty() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::batchMintCall { recipients: vec![], amounts: vec![] }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20Asset::EmptyBatch {}));
-}
-
-#[test]
-fn golden_batch_mint_reverts_when_paused() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Mint.id(), ALICE));
-    op_privileged(
-        &mut s,
-        ADMIN,
-        FakePolicyAccounting::new(),
-        IB20::pauseCall { features: vec![IB20::PausableFeature::MINT] }.abi_encode(),
-    )
-    .unwrap();
-    let err = op(
-        &mut s,
-        ALICE,
-        allow0(BOB),
-        IB20Asset::batchMintCall { recipients: vec![BOB], amounts: vec![u(1)] }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(
-        err,
-        BasePrecompileError::revert(IB20::ContractPaused { feature: IB20::PausableFeature::MINT })
-    );
-}
-
-#[test]
-fn golden_batch_mint_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20Asset::batchMintCall { recipients: vec![BOB], amounts: vec![u(1)] }.abi_encode(),
-        B20TokenRole::Mint.id(),
-    );
-}
-
-#[test]
-fn golden_update_extra_metadata_set() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::updateExtraMetadataCall { key: "category".into(), value: "commodity".into() }
-            .abi_encode(),
-    )
-    .unwrap();
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), "commodity"));
-    assert_eq!(
-        *s.get_events(TOKEN).last().unwrap(),
-        IB20Asset::ExtraMetadataUpdated { key: "category".into(), value: "commodity".into() }
-            .encode_log_data()
-    );
-    assert_root("update_extra_metadata_set", s, ROOT_METADATA_SET);
-}
-
-#[test]
-fn golden_update_extra_metadata_remove() {
-    let mut s = fresh();
-    seed(&mut s, |t| {
-        give_role(t, B20TokenRole::Metadata.id(), ALICE);
-        t.set_extra_metadata_value("category", "commodity".into()).unwrap();
-    });
-    let out = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::updateExtraMetadataCall { key: "category".into(), value: String::new() }
-            .abi_encode(),
-    )
-    .unwrap();
-    assert!(out.is_empty());
-    read(&mut s, |t| assert_eq!(t.extra_metadata("category").unwrap(), ""));
-    assert_root("update_extra_metadata_remove", s, ROOT_METADATA_REMOVE);
-}
-
-#[test]
-fn golden_update_extra_metadata_reverts_empty_key() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, B20TokenRole::Metadata.id(), ALICE));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::updateExtraMetadataCall { key: String::new(), value: "x".into() }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMetadataKey {}));
-}
-
-#[test]
-fn golden_update_extra_metadata_unprivileged_requires_role() {
-    assert_unprivileged_requires_role(
-        IB20Asset::updateExtraMetadataCall { key: "category".into(), value: "x".into() }
-            .abi_encode(),
-        B20TokenRole::Metadata.id(),
-    );
-}
-
-// Guards `fresh()` against drifting back to a physical-WAD prestate: a factory-bootstrapped
-// token leaves the multiplier slot physically zero, and the getter normalizes it to WAD.
-#[test]
-fn golden_fresh_multiplier_slot_is_physical_zero() {
-    let mut s = fresh();
-    read(&mut s, |t| {
-        assert_eq!(t.asset.multiplier.read().unwrap(), U256::ZERO); // raw slot
-        assert_eq!(t.multiplier().unwrap(), B20AssetStorage::WAD); // normalized getter
-    });
-}
 
 #[test]
 fn golden_update_multiplier_emits_ui_multiplier_updated() {
@@ -940,20 +696,6 @@ fn golden_update_multiplier_emits_ui_multiplier_updated() {
         .encode_log_data()
     );
     assert_root("update_multiplier_v2", s, ROOT_UPDATE_MULTIPLIER_V2);
-}
-
-#[test]
-fn golden_update_multiplier_reverts_zero() {
-    let mut s = fresh();
-    seed(&mut s, |t| give_role(t, operator_role(), ALICE));
-    let err = op(
-        &mut s,
-        ALICE,
-        FakePolicyAccounting::new(),
-        IB20Asset::updateMultiplierCall { newMultiplier: U256::ZERO }.abi_encode(),
-    )
-    .unwrap_err();
-    assert_eq!(err, BasePrecompileError::revert(IB20Asset::InvalidMultiplier {}));
 }
 
 #[test]
@@ -2115,262 +1857,4 @@ fn golden_gas_footprints() {
     bless_or_assert_gas(&actual, expected);
 }
 
-// ============================================================================
-// meta: op coverage checklist
-// ============================================================================
-
-/// Compile-time coverage checklist — never called; it exists only for its two
-/// exhaustive `match`es (no `_` arm), each arm naming the golden `#[test]` fn(s) that
-/// pin the op via [`covered`].
-///
-/// This gives two compile-time guarantees:
-///   * add an op to the ABI (a new `IB20Calls` / `IB20AssetCalls` variant) → the
-///     wildcard-free match fails to build until an arm (and thus a golden) is added;
-///   * rename or remove a golden `#[test]` fn → the `covered(&[...])` reference fails
-///     to build.
-///
-/// Unlike V1's frozen checklist, V2 is the live version: new selectors are expected to
-/// land here over time, each pulling in a new golden test.
-#[allow(dead_code)]
-fn v2_op_coverage_checklist(call: IB20::IB20Calls, ext: IB20Asset::IB20AssetCalls) {
-    use IB20::IB20Calls as C;
-    use IB20Asset::IB20AssetCalls as SC;
-
-    // No-op: forces each arm to name real golden `#[test]` fns by path.
-    fn covered(_goldens: &[fn()]) {}
-
-    match call {
-        // ERC-20 core
-        C::transfer(_) => covered(&[
-            golden_transfer_privileged,
-            golden_transfer_unprivileged_allowed,
-            golden_transfer_unprivileged_blocked_sender_reverts,
-            golden_transfer_reverts_zero_receiver,
-            golden_transfer_unprivileged_zero_receiver_storage_access,
-            golden_transfer_reverts_insufficient_balance,
-            golden_transfer_reverts_when_paused,
-            golden_transfer_reverts_zero_sender,
-        ]),
-        C::transferFrom(_) => covered(&[
-            golden_transfer_from_finite_allowance_decrements,
-            golden_transfer_from_infinite_allowance_not_decremented,
-            golden_transfer_from_reverts_insufficient_allowance,
-            golden_transfer_from_unprivileged_enforces_executor_policy,
-            golden_transfer_from_reverts_zero_receiver,
-            golden_transfer_from_reverts_zero_sender,
-        ]),
-        C::approve(_) => covered(&[
-            golden_approve_sets_allowance_and_emits,
-            golden_approve_reverts_zero_spender,
-            golden_approve_reverts_zero_approver,
-        ]),
-        C::transferWithMemo(_) => covered(&[golden_transfer_with_memo_emits_transfer_then_memo]),
-        C::transferFromWithMemo(_) => covered(&[golden_transfer_from_with_memo]),
-
-        // mint / burn
-        C::mint(_) => covered(&[
-            golden_mint_privileged_still_enforces_receiver_policy,
-            golden_mint_unprivileged_requires_role_and_policy,
-            golden_mint_reverts_over_supply_cap,
-            golden_mint_reverts_zero_receiver,
-        ]),
-        C::mintWithMemo(_) => covered(&[golden_mint_with_memo]),
-        C::burn(_) => covered(&[
-            golden_burn_requires_role_then_reduces_supply,
-            golden_burn_reverts_insufficient_balance,
-        ]),
-        C::burnWithMemo(_) => covered(&[golden_burn_with_memo]),
-        C::burnBlocked(_) => covered(&[
-            golden_burn_blocked_destroys_from_blocked_account,
-            golden_burn_blocked_reverts_when_not_blocked,
-            golden_burn_blocked_unprivileged_requires_role,
-        ]),
-
-        // seize (new at V2)
-        C::seizeWithMemo(_) => covered(&[
-            golden_seize_moves_balance_emits_transfer_memo_seized,
-            golden_seize_reverts_missing_role,
-            golden_seize_reverts_zero_receiver,
-            golden_seize_reverts_account_not_seizable,
-            golden_seize_reverts_insufficient_balance,
-            golden_seize_reverts_when_paused,
-            golden_seize_enforces_receiver_policy,
-            golden_seize_privileged_still_enforces_role_and_seizable,
-        ]),
-        C::SEIZE_ROLE(_) | C::SEIZE_EXEMPT_POLICY(_) | C::SEIZE_RECEIVER_POLICY(_) => {
-            covered(&[golden_read_seize_role_and_policy_constants])
-        }
-
-        // pause / config / roles / policy / permit
-        C::pause(_) => covered(&[
-            golden_pause_sets_feature_bit,
-            golden_pause_reverts_empty_feature_set,
-            golden_pause_unprivileged_requires_role,
-        ]),
-        C::unpause(_) => covered(&[
-            golden_unpause_clears_feature_bit,
-            golden_unpause_reverts_empty_feature_set,
-            golden_unpause_unprivileged_requires_role,
-        ]),
-        C::updateSupplyCap(_) => covered(&[
-            golden_update_supply_cap,
-            golden_update_supply_cap_reverts_below_supply,
-            golden_update_supply_cap_unprivileged_requires_role,
-        ]),
-        C::updateName(_) => covered(&[
-            golden_update_name_emits_name_and_domain_changed,
-            golden_update_name_unprivileged_requires_role,
-        ]),
-        C::updateSymbol(_) => {
-            covered(&[golden_update_symbol, golden_update_symbol_unprivileged_requires_role])
-        }
-        C::updateContractURI(_) => covered(&[
-            golden_update_contract_uri,
-            golden_update_contract_uri_unprivileged_requires_role,
-        ]),
-        C::grantRole(_) => covered(&[
-            golden_grant_role,
-            golden_grant_role_unprivileged_no_admin_reverts,
-            golden_grant_role_unprivileged_non_admin_caller_reverts,
-            golden_grant_default_admin_bumps_member_count,
-            golden_grant_role_idempotent_when_already_held,
-        ]),
-        C::revokeRole(_) => covered(&[
-            golden_revoke_role,
-            golden_revoke_last_admin_rejected,
-            golden_revoke_role_unprivileged_non_admin_caller_reverts,
-            golden_revoke_role_noop_when_not_held,
-        ]),
-        C::renounceRole(_) => covered(&[
-            golden_renounce_role,
-            golden_renounce_role_bad_confirmation,
-            golden_renounce_role_reverts_last_admin,
-        ]),
-        C::renounceLastAdmin(_) => {
-            covered(&[golden_renounce_last_admin, golden_renounce_last_admin_reverts_when_not_sole])
-        }
-        C::setRoleAdmin(_) => covered(&[
-            golden_set_role_admin,
-            golden_set_role_admin_unprivileged_non_admin_caller_reverts,
-        ]),
-        C::updatePolicy(_) => covered(&[
-            golden_update_policy,
-            golden_update_policy_reverts_missing_policy,
-            golden_update_policy_unprivileged_requires_role,
-        ]),
-        C::permit(_) => covered(&[
-            golden_permit_sets_allowance_and_increments_nonce,
-            golden_permit_reverts_when_expired,
-        ]),
-
-        // computed reads
-        C::isPaused(_) | C::pausedFeatures(_) => {
-            covered(&[golden_read_is_paused_and_paused_features_includes_seize])
-        }
-        C::policyId(_) => covered(&[golden_read_policy_id_and_unsupported_scope]),
-        C::DOMAIN_SEPARATOR(_) => covered(&[golden_read_domain_separator]),
-        C::eip712Domain(_) => covered(&[golden_read_eip712_domain]),
-
-        // direct reads
-        C::name(_)
-        | C::symbol(_)
-        | C::decimals(_)
-        | C::totalSupply(_)
-        | C::balanceOf(_)
-        | C::allowance(_)
-        | C::supplyCap(_)
-        | C::nonces(_)
-        | C::contractURI(_)
-        | C::hasRole(_)
-        | C::getRoleAdmin(_) => covered(&[golden_read_metadata_and_supply]),
-
-        // role / policy-id constants
-        C::DEFAULT_ADMIN_ROLE(_)
-        | C::MINT_ROLE(_)
-        | C::BURN_ROLE(_)
-        | C::BURN_BLOCKED_ROLE(_)
-        | C::PAUSE_ROLE(_)
-        | C::UNPAUSE_ROLE(_)
-        | C::METADATA_ROLE(_)
-        | C::TRANSFER_SENDER_POLICY(_)
-        | C::TRANSFER_RECEIVER_POLICY(_)
-        | C::TRANSFER_EXECUTOR_POLICY(_)
-        | C::MINT_RECEIVER_POLICY(_) => covered(&[golden_read_role_and_policy_constants]),
-    }
-
-    match ext {
-        // asset-specific reads
-        SC::OPERATOR_ROLE(_) | SC::WAD_PRECISION(_) => {
-            covered(&[golden_read_operator_role_and_wad])
-        }
-        SC::multiplier(_)
-        | SC::toScaledBalance(_)
-        | SC::toRawBalance(_)
-        | SC::scaledBalanceOf(_) => covered(&[golden_read_multiplier_and_scaled_balances]),
-        // ERC-8056 Conversion extension aliases of toScaledBalance / toRawBalance.
-        SC::toUIAmount(_) | SC::fromUIAmount(_) => {
-            covered(&[golden_to_ui_amount_and_from_ui_amount_alias_conversions])
-        }
-        SC::MAX_UI_MULTIPLIER(_) => covered(&[golden_max_ui_multiplier_returns_uint128_max]),
-        SC::isAnnouncementIdUsed(_) => covered(&[golden_read_is_announcement_id_used]),
-        SC::extraMetadata(_) => covered(&[golden_read_extra_metadata]),
-
-        // asset-specific mutations
-        SC::updateMultiplier(_) => covered(&[
-            golden_update_multiplier_emits_ui_multiplier_updated,
-            golden_update_multiplier_reverts_zero,
-            golden_update_multiplier_unprivileged_requires_role,
-            golden_update_multiplier_clears_live_pending_and_emits_cancellation,
-        ]),
-        SC::batchMint(_) => covered(&[
-            golden_batch_mint,
-            golden_batch_mint_reverts_length_mismatch,
-            golden_batch_mint_reverts_empty,
-            golden_batch_mint_reverts_when_paused,
-            golden_batch_mint_unprivileged_requires_role,
-        ]),
-        SC::updateExtraMetadata(_) => covered(&[
-            golden_update_extra_metadata_set,
-            golden_update_extra_metadata_remove,
-            golden_update_extra_metadata_reverts_empty_key,
-            golden_update_extra_metadata_unprivileged_requires_role,
-        ]),
-        SC::announce(_) => covered(&[
-            golden_announce_emits_and_runs_internal_calls,
-            golden_announce_reverts_id_already_used,
-            golden_announce_reverts_internal_call_malformed,
-            golden_announce_reverts_nested_announce,
-            golden_announce_reverts_internal_call_failed,
-            golden_announce_unprivileged_requires_role,
-        ]),
-
-        // ERC-8056 scheduled-multiplier surface: introduced at V2 (Cobalt).
-        SC::uiMultiplier(_) => covered(&[golden_multiplier_lazily_flips_at_maturity]),
-        SC::newUIMultiplier(_) | SC::effectiveAt(_) => {
-            covered(&[golden_new_ui_multiplier_and_effective_at_reads])
-        }
-        SC::balanceOfUI(_) | SC::totalSupplyUI(_) => {
-            covered(&[golden_balance_of_ui_and_total_supply_ui_scale_by_effective_multiplier])
-        }
-        SC::updateUIMultiplier(_) => covered(&[
-            golden_update_ui_multiplier_schedules_pending,
-            golden_update_ui_multiplier_reverts_invalid_multiplier,
-            golden_update_ui_multiplier_reverts_effective_at_in_past,
-            golden_update_ui_multiplier_reverts_effective_at_too_far,
-            golden_update_ui_multiplier_reverts_schedule_overlap,
-            golden_update_ui_multiplier_folds_matured_pending_before_rescheduling,
-            golden_update_ui_multiplier_unprivileged_requires_role,
-        ]),
-        SC::cancelUIMultiplierUpdate(_) => covered(&[
-            golden_cancel_ui_multiplier_update,
-            golden_cancel_ui_multiplier_update_reverts_when_none,
-            golden_cancel_ui_multiplier_update_reverts_when_already_matured,
-            golden_cancel_ui_multiplier_update_unprivileged_requires_role,
-        ]),
-        SC::supportsInterface(_) => covered(&[
-            golden_supports_interface_true_for_erc165_and_erc8056_ids,
-            golden_supports_interface_false_for_unrelated_id,
-            golden_supports_interface_true_for_conversion_extension_id,
-        ]),
-    }
-}
+crate::coverage::asset_v2_plus!();
