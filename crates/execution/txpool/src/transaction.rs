@@ -568,6 +568,12 @@ pub trait BasePooledTx: PoolTransaction + DataAvailabilitySized {
     /// predicates that are not enforced.
     fn validity_conditions(&self) -> &crate::ValidityConditions;
 
+    /// Returns the sender's authorization signature for attached validity
+    /// predicates, if any.
+    fn validity_signature(&self) -> Option<Signature> {
+        None
+    }
+
     /// Returns whether a pool-full rejection of this transaction must carry its diagnosed
     /// [`crate::ValidityPoolFullReason`]. Defaults to `false`.
     fn pool_full_diagnosis(&self) -> bool {
@@ -685,6 +691,10 @@ where
 
     fn validity_conditions(&self) -> &crate::ValidityConditions {
         self.validity_conditions.as_deref().unwrap_or_else(|| crate::ValidityConditions::empty())
+    }
+
+    fn validity_signature(&self) -> Option<Signature> {
+        self.validity_signature
     }
 
     fn pool_full_diagnosis(&self) -> bool {

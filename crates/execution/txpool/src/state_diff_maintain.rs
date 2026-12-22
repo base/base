@@ -51,7 +51,8 @@ impl InvalidationCause {
 /// Applies canonical state diffs to a pool's Base transaction invalidation guard.
 pub trait StateDiffInvalidation: Clone + Send + Sync + 'static {
     /// Invalidates guarded transactions affected by an executed state diff.
-    fn invalidate_from_state_diff(&self, diffs: &[AccountStateDiff]) -> usize;
+    fn invalidate_from_state_diff(&self, diffs: &[AccountStateDiff], committed_block: u64)
+    -> usize;
 
     /// Invalidates every guarded transaction and the validity pool, attributing
     /// the flush to `cause`.
@@ -111,20 +112,21 @@ pub async fn maintain_state_diff_invalidation<P, N>(
         }
 
         let committed = notification.committed();
+        let committed_tip = committed.tip();
+        let committed_block = committed_tip.header().number();
         if committed.len() > DEEP_COMMIT_BLOCKS && pool.deep_feed_active() {
             for (&number, block) in committed.blocks() {
                 let tx_hashes =
                     block.body().transactions_iter().map(|transaction| transaction.tx_hash());
                 pool.record_deep_commit_mined(number, block.hash(), tx_hashes);
             }
-            let tip = committed.tip();
-            pool.note_deep_commit_tip(tip.header().number(), tip.hash());
+            pool.note_deep_commit_tip(committed_block, committed_tip.hash());
         }
         let diffs = AccountStateDiff::collect(&committed.execution_outcome().bundle);
         if diffs.is_empty() {
             continue;
         }
-        let removed = pool.invalidate_from_state_diff(&diffs);
+        let removed = pool.invalidate_from_state_diff(&diffs, committed_block);
         if removed > 0 {
             debug!(
                 removed = removed,

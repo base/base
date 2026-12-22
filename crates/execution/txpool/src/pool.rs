@@ -27,7 +27,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
-use reth_storage_api::StateProviderFactory;
+use reth_storage_api::{BlockIdReader, StateProviderFactory};
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlobStore, BlobStoreError, BlockInfo, FullTransactionEvent,
@@ -54,8 +54,8 @@ use crate::{
     DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause,
     InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
     ParkableTransactionPool, ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis,
-    ValidityClock, ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics,
-    ValidityReadmissionGuard, WokenLane,
+    ValidityAuthorization, ValidityClock, ValidityPoolFullReason, ValidityPoolLimits,
+    ValidityPoolMetrics, ValidityReadmissionGuard, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -65,21 +65,40 @@ use crate::{
 
 const SIDE_CAR_EVENT_CHANNEL_SIZE: usize = 1024;
 
-/// Guard records checked per canonical block by the rolling reconcile sweep, so
-/// per-block cost stays bounded however many Base transactions are resident.
-const GUARD_RECONCILE_BATCH: usize = 1024;
-
 /// Canonical tip jump beyond which the pool snapshots live validity hashes
 /// into the isolated unverified-jump tier.
 const DEEP_UPDATE_DEPTH: u64 = 64;
 
-/// Which bounded tier records non-mined validity departures from a removal.
+/// Fastest supported block cadence used to convert a millisecond validity
+/// deadline into a finite block horizon for the readmission guard.
+const MIN_BLOCK_INTERVAL_MILLIS: u64 = 200;
+/// Finite block horizon used when a validity transaction has neither a block
+/// bound nor a timestamp deadline.
+const DEFAULT_VALIDITY_HORIZON_BLOCKS: u64 =
+    crate::DEFAULT_MAX_VALIDITY_EXPIRY_SECS.saturating_mul(1_000) / MIN_BLOCK_INTERVAL_MILLIS;
+
+/// Selects how the readmission guard records validity transactions removed by
+/// a pool operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValidityDeparture {
+pub enum ValidityDeparture {
+    /// Do not record the removal in the guard.
     None,
+    /// Record the removal in the pending canonical-update tier.
     PendingMinedRace,
-    Tier2Unmined,
+    /// The pool removed the transaction on its own (expiry, replacement, or
+    /// capacity eviction). The guard remembers nothing new; a hash it already
+    /// remembers keeps the later of its horizons.
+    Local,
 }
+
+/// Guard records checked per canonical block by the rolling reconcile sweep, so
+/// per-block cost stays bounded however many Base transactions are resident.
+const GUARD_RECONCILE_BATCH: usize = 1024;
+
+/// Error returned when a remembered validity hash is resubmitted without a
+/// verified sender signature.
+const VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE: &str =
+    "validity transaction resubmission requires a sender signature";
 
 /// A per-account canonical state delta used for mempool invalidation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -623,6 +642,14 @@ where
         &self,
         diffs: &[AccountStateDiff],
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        self.apply_state_diff_at(diffs, None)
+    }
+
+    fn apply_state_diff_at(
+        &self,
+        diffs: &[AccountStateDiff],
+        committed_block: Option<u64>,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         // Keep classification-generation changes atomic with protocol admission.
         let _admission_guard = self.protocol_admission_lock.lock();
         // Advance validator classification generation before dropping guard records.
@@ -664,7 +691,7 @@ where
             InvalidationKey::ProtocolNonce(account) => Some(((*account, U256::ZERO), Some(*nonce))),
             _ => None,
         }));
-        removed.extend(self.sync_validity_lanes(validity_lanes, false));
+        removed.extend(self.sync_validity_lanes_at(validity_lanes, false, committed_block));
         // An account's code changes when it gains or loses an EIP-7702
         // delegation. Delegated senders may not hold validity transactions, so a
         // sender delegated after admission (for example through an authorization
@@ -699,10 +726,11 @@ where
             dropped.extend(unaffordable);
             dropped
         };
-        removed.extend(self.remove_from_stores(
+        removed.extend(self.remove_from_stores_at(
             dropped,
             RemoveMode::Exact,
             ValidityDeparture::PendingMinedRace,
+            committed_block,
         ));
         GuardMetrics::record_state_diff_invalidations(removed.len());
         if !removed.is_empty() {
@@ -727,6 +755,12 @@ where
     /// Clears every guarded transaction and the validity pool, attributing the
     /// flush to `cause` for metrics. Used for the two fail-safe bulk paths
     /// (reorg and feed gap).
+    ///
+    /// The readmission guard remembers every validity transaction the flush
+    /// removes, as it does after any other removal the chain causes. An
+    /// identical resubmission that carries the same sender-signed predicates is
+    /// readmitted. One with unsigned predicates is refused until the sender
+    /// signs them, and one without predicates is refused.
     pub fn invalidate_all_tracked_transactions(
         &self,
         cause: InvalidationCause,
@@ -735,11 +769,7 @@ where
         let _admission_guard = self.protocol_admission_lock.lock();
         self.validator().validator().clear_limit_classes();
         if cause == InvalidationCause::FeedGap {
-            let info = self.protocol_pool.block_info();
-            self.snapshot_validity_jump(BlockNumHash::new(
-                info.last_seen_block_number,
-                info.last_seen_block_hash,
-            ));
+            self.snapshot_validity_feed_gap();
         }
         // The skipped updates may have changed balances.
         for store in self.lane_stores() {
@@ -863,6 +893,15 @@ where
         lanes: impl IntoIterator<Item = (LaneId, Option<u64>)>,
         authoritative_account_nonces: bool,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        self.sync_validity_lanes_at(lanes, authoritative_account_nonces, None)
+    }
+
+    fn sync_validity_lanes_at(
+        &self,
+        lanes: impl IntoIterator<Item = (LaneId, Option<u64>)>,
+        authoritative_account_nonces: bool,
+        departure_block: Option<u64>,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         debug_assert!(
             self.protocol_admission_lock.is_locked(),
             "validity lanes are re-anchored under the admission lock"
@@ -912,7 +951,8 @@ where
             let update = validity.set_lane_cursor(lane_id, target);
             self.publish_lane_update(&self.validity, &update);
             if !update.discarded.is_empty() {
-                let current_best = self.protocol_pool.block_info().last_seen_block_number;
+                let current_best = departure_block
+                    .unwrap_or_else(|| self.protocol_pool.block_info().last_seen_block_number);
                 self.record_validity_departures(
                     &update.discarded,
                     ValidityDeparture::PendingMinedRace,
@@ -1008,6 +1048,16 @@ where
         mode: RemoveMode,
         departure: ValidityDeparture,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
+        self.remove_from_stores_at(hashes, mode, departure, None)
+    }
+
+    fn remove_from_stores_at(
+        &self,
+        hashes: Vec<TxHash>,
+        mode: RemoveMode,
+        departure: ValidityDeparture,
+        committed_block: Option<u64>,
+    ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         if hashes.is_empty() {
             return Vec::new();
         }
@@ -1016,7 +1066,8 @@ where
         let current_best = if validity_hashes.is_empty() {
             0
         } else {
-            self.protocol_pool.block_info().last_seen_block_number
+            committed_block
+                .unwrap_or_else(|| self.protocol_pool.block_info().last_seen_block_number)
         };
         let mut removed = if protocol_hashes.is_empty() {
             Vec::new()
@@ -1052,15 +1103,11 @@ where
         // `prune_transactions` names no block, and the pool's tip may not have reached the block
         // that mined them yet. The canonical update that carries them promotes them to `Mined`
         // with the real block hash.
-        let validity_departure = match mode {
-            RemoveMode::Mined => ValidityDeparture::PendingMinedRace,
-            _ => departure,
-        };
         let validity_removed = self.remove_from_lane_store(
             &self.validity,
             &validity_hashes,
             mode,
-            validity_departure,
+            departure,
             current_best,
         );
         if mode == RemoveMode::Mined {
@@ -1073,7 +1120,7 @@ where
         }
         removed.extend(validity_removed);
         self.release_from_guard(&removed);
-        removed.extend(self.sync_validity_lanes(touched_lanes, false));
+        removed.extend(self.sync_validity_lanes_at(touched_lanes, false, committed_block));
         removed
     }
 
@@ -1119,22 +1166,87 @@ where
         }
     }
 
-    fn release_from_guard(&self, removed: &[Arc<ValidPoolTransaction<T>>]) {
-        if removed.is_empty() {
-            return;
-        }
-        let mut guard = self.guard.write();
-        for transaction in removed {
-            guard.release(transaction.hash());
+    fn validity_horizon_at(
+        block_bound: Option<u64>,
+        deadline_ms: Option<u64>,
+        now_ms: u64,
+        current_block: u64,
+    ) -> u64 {
+        let timestamp_horizon = deadline_ms.map(|deadline| {
+            let remaining_ms = deadline.saturating_sub(now_ms);
+            let remaining_blocks = remaining_ms.div_ceil(MIN_BLOCK_INTERVAL_MILLIS);
+            current_block.saturating_add(remaining_blocks)
+        });
+        match (block_bound, timestamp_horizon) {
+            (Some(block), Some(timestamp)) => block.min(timestamp),
+            (Some(block), None) => block,
+            (None, Some(timestamp)) => timestamp,
+            (None, None) => current_block.saturating_add(DEFAULT_VALIDITY_HORIZON_BLOCKS),
         }
     }
 
-    fn validity_horizon(transaction: &Arc<ValidPoolTransaction<T>>) -> u64 {
-        transaction.transaction.validity_conditions().block().expiry_bound().unwrap_or(u64::MAX)
+    /// Returns whether a previously remembered validity hash carries a valid
+    /// sender authorization for its current predicates.
+    ///
+    /// A remembered hash may return to the validity store only when the sender
+    /// re-authorized the attached predicates; this closes the unsigned
+    /// resubmission path regardless of the node's ingress signature policy.
+    fn has_verified_validity_signature(transaction: &T, hash: TxHash) -> bool {
+        let Some(signature) = transaction.validity_signature() else {
+            return false;
+        };
+        let predicates: Vec<_> = transaction.validity_conditions().submitted().cloned().collect();
+        ValidityAuthorization::verify_signature(
+            transaction.sender(),
+            alloy_consensus::Transaction::chain_id(transaction),
+            hash,
+            &predicates,
+            &signature,
+        )
+        .is_ok()
     }
 
-    /// Records validity departures into the requested non-mined tier while the
-    /// caller holds the validity pool lock, so admission cannot observe a gap.
+    /// Returns whether `validated` is a remembered validity hash whose sender
+    /// signature covers its current predicates.
+    ///
+    /// Validity admissions call this before they take `protocol_fee_update_lock`
+    /// and `protocol_admission_lock`: it hashes the predicates and recovers the
+    /// signer, and neither fee maintenance nor other admissions may wait on that
+    /// work. Hashes the guard does not remember skip the recovery. A hash first
+    /// remembered after this check is refused under the admission lock, and its
+    /// retry is verified here.
+    fn verified_validity_resubmission(&self, validated: &TransactionValidationOutcome<T>) -> bool {
+        self.validity_readmission_non_empty.load(Ordering::Acquire)
+            && validated.as_valid_transaction().is_some_and(|transaction| {
+                let hash = *transaction.transaction().hash();
+                // Bind the lookup so the guard's read lock is released before
+                // the signer is recovered.
+                let remembered = self.validity_readmission.read().contains(&hash);
+                remembered && Self::has_verified_validity_signature(transaction.transaction(), hash)
+            })
+    }
+
+    fn validity_horizon(
+        &self,
+        transaction: &Arc<ValidPoolTransaction<T>>,
+        current_block: u64,
+    ) -> u64 {
+        let block_bound = transaction.transaction.validity_conditions().block().expiry_bound();
+        let deadline_ms =
+            transaction.transaction.as_base_tx().and_then(|signed| signed.tx().last_valid_ms());
+        Self::validity_horizon_at(
+            block_bound,
+            deadline_ms,
+            self.validator().validator().block_timestamp_ms(),
+            current_block,
+        )
+    }
+
+    /// Records validity departures in the guard while the caller holds the
+    /// validity pool lock, so admission cannot observe a gap.
+    ///
+    /// A [`ValidityDeparture::Local`] departure only updates hashes the guard
+    /// already remembers, so it skips the guard while nothing is remembered.
     fn record_validity_departures(
         &self,
         transactions: &[Arc<ValidPoolTransaction<T>>],
@@ -1144,25 +1256,28 @@ where
         if transactions.is_empty() || departure == ValidityDeparture::None {
             return;
         }
+        let local = departure == ValidityDeparture::Local;
+        if local && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            return;
+        }
         let mut guard = self.validity_readmission.write();
         for transaction in transactions {
             let hash = *transaction.hash();
-            let horizon = Self::validity_horizon(transaction);
-            match departure {
-                ValidityDeparture::PendingMinedRace => {
-                    guard.insert_pending_mined_race(hash, horizon, current_best);
-                }
-                ValidityDeparture::Tier2Unmined => {
-                    guard.insert_tier2_unmined(hash, horizon);
-                }
-                ValidityDeparture::None => {}
+            if local && !guard.contains(&hash) {
+                continue;
+            }
+            let horizon = self.validity_horizon(transaction, current_best);
+            if local {
+                guard.extend_horizon(hash, horizon);
+            } else {
+                guard.insert_pending_mined_race(hash, horizon, current_best);
             }
         }
         self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
     }
 
     /// Snapshots live validity transactions and pending race entries into the
-    /// isolated unverified-jump tier on a deep jump or feed gap.
+    /// isolated unverified-jump tier on a deep jump.
     fn snapshot_validity_jump(&self, jump_tip: BlockNumHash) {
         let validity = self.validity.pool.read();
         if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
@@ -1171,12 +1286,47 @@ where
         let mut guard = self.validity_readmission.write();
         guard.snapshot_unverified_jump(
             jump_tip,
-            validity
-                .all_transactions_iter()
-                .map(|transaction| (*transaction.hash(), Self::validity_horizon(transaction))),
+            validity.all_transactions_iter().map(|transaction| {
+                (*transaction.hash(), self.validity_horizon(transaction, jump_tip.number))
+            }),
         );
         guard.reset_headers_to_tip(Some(jump_tip));
         self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+    }
+
+    /// Fails closed after a canonical-state feed gap: live validity transactions
+    /// and unsettled guard entries are remembered as abandoned rather than
+    /// anchored to the pre-gap tip.
+    ///
+    /// The pool cannot tell which of them the skipped blocks mined, so their
+    /// hashes stay remembered until they are seen mined or the tier's cap
+    /// evicts them, not only until a horizon finalizes.
+    fn snapshot_validity_feed_gap(&self) {
+        let current_block = self.protocol_pool.block_info().last_seen_block_number;
+        let validity = self.validity.pool.read();
+        if validity.is_empty() && !self.validity_readmission_non_empty.load(Ordering::Acquire) {
+            return;
+        }
+        let live: Vec<_> = validity
+            .all_transactions_iter()
+            .map(|transaction| {
+                (*transaction.hash(), self.validity_horizon(transaction, current_block))
+            })
+            .collect();
+        drop(validity);
+        let mut guard = self.validity_readmission.write();
+        guard.abandon_unsettled(live.into_iter());
+        self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+    }
+
+    fn release_from_guard(&self, removed: &[Arc<ValidPoolTransaction<T>>]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut guard = self.guard.write();
+        for transaction in removed {
+            guard.release(transaction.hash());
+        }
     }
 
     /// Invalidates guarded transactions whose effective expiry has passed at
@@ -1193,11 +1343,7 @@ where
         let _admission_guard = self.protocol_admission_lock.lock();
         let (dropped, deadline_count) = self.guard.write().invalidate_expired(now);
         GuardMetrics::expiry_buckets_fired().increment(deadline_count as u64);
-        let removed = self.remove_from_stores(
-            dropped,
-            RemoveMode::Exact,
-            ValidityDeparture::PendingMinedRace,
-        );
+        let removed = self.remove_from_stores(dropped, RemoveMode::Exact, ValidityDeparture::Local);
         GuardMetrics::record_expiry_invalidations(removed.len());
         if !removed.is_empty() {
             debug!(count = removed.len(), "Base transactions invalidated by expiry");
@@ -1291,8 +1437,7 @@ where
         // deferring to the reconciliation sweep: a Base transaction may
         // carry block_number validity predicates, so an evicted tx can also
         // hold guard capacity.
-        let removed =
-            self.remove_from_stores(expired, RemoveMode::Exact, ValidityDeparture::Tier2Unmined);
+        let removed = self.remove_from_stores(expired, RemoveMode::Exact, ValidityDeparture::Local);
         if !removed.is_empty() {
             GuardMetrics::record_block_expiry_invalidations(removed.len());
             debug!(
@@ -1437,9 +1582,14 @@ where
                 if self.validity_readmission_non_empty.load(Ordering::Acquire)
                     && self.validity_readmission.read().contains(&hash)
                 {
+                    // A remembered hash the validity pool still holds is a
+                    // duplicate submission, not a resubmission.
+                    if validity.contains(&hash) {
+                        return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                    }
                     return Err(PoolError::other(
                         hash,
-                        "validity transaction resubmitted without its predicates",
+                        "validity transaction resubmission refused",
                     ));
                 }
                 if target == PoolStore::Protocol {
@@ -1498,7 +1648,12 @@ where
                 let removed = pool.remove_transactions(&[hash]);
                 store.listeners.write().on_replaced(&removed, replaced_by);
                 if cross.store == PoolStore::Validity {
-                    self.record_validity_departures(&removed, ValidityDeparture::Tier2Unmined, 0);
+                    let current_best = self.protocol_pool.block_info().last_seen_block_number;
+                    self.record_validity_departures(
+                        &removed,
+                        ValidityDeparture::Local,
+                        current_best,
+                    );
                 }
             }
         }
@@ -1750,15 +1905,18 @@ where
         };
         let validated = self.validator().validate_transaction(origin, transaction).await;
         if store != PoolStore::Validity {
-            return self
-                .add_validated_lane_transaction_guarded(store, validated, origin, snapshot, None);
+            return self.add_validated_lane_transaction_guarded(
+                store, validated, origin, snapshot, false, None,
+            );
         }
+        let validity_signature_verified = self.verified_validity_resubmission(&validated);
         let fee_guard = self.lock_protocol_fee_update().await;
         let result = self.add_validated_lane_transaction_guarded(
             store,
             validated,
             origin,
             snapshot,
+            validity_signature_verified,
             Some(fee_guard),
         );
         self.protocol_fee_update_released.notify_waiters();
@@ -1940,10 +2098,18 @@ where
         // Validity admissions take the fee lock before the admission lock, so
         // waiting for reth's fee update never stalls other admissions. Sidecar
         // admissions do not read the protocol fee snapshot and skip it.
+        let validity_signature_verified =
+            store == PoolStore::Validity && self.verified_validity_resubmission(&validated);
         let fee_guard =
             (store == PoolStore::Validity).then(|| self.protocol_fee_update_lock.lock());
-        let result = self
-            .add_validated_lane_transaction_guarded(store, validated, origin, snapshot, fee_guard);
+        let result = self.add_validated_lane_transaction_guarded(
+            store,
+            validated,
+            origin,
+            snapshot,
+            validity_signature_verified,
+            fee_guard,
+        );
         if store == PoolStore::Validity {
             self.protocol_fee_update_released.notify_waiters();
         }
@@ -1952,12 +2118,17 @@ where
 
     /// Inserts a validated lane transaction while the caller holds the fee lock
     /// for validity admissions.
+    ///
+    /// `validity_signature_verified` is the caller's
+    /// [`Self::verified_validity_resubmission`] result, computed before the fee
+    /// lock was taken.
     fn add_validated_lane_transaction_guarded(
         &self,
         store: PoolStore,
         validated: TransactionValidationOutcome<T>,
         origin: TransactionOrigin,
         snapshot: ValidationSnapshot,
+        validity_signature_verified: bool,
         fee_guard: Option<MutexGuard<'_, ()>>,
     ) -> PoolResult<AddedTransactionOutcome>
     where
@@ -1977,6 +2148,21 @@ where
             // not finished, so this validation may predate the block.
             if admission_guard.contains(&hash) {
                 return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+            }
+            if store == PoolStore::Validity
+                && !validity_signature_verified
+                && self.validity_readmission_non_empty.load(Ordering::Acquire)
+            {
+                // Lock order: validity pool before the readmission guard.
+                let validity = self.validity.pool.read();
+                if self.validity_readmission.read().contains(&hash) {
+                    // A remembered hash the validity pool still holds is a
+                    // duplicate submission, not a resubmission.
+                    if validity.contains(&hash) {
+                        return Err(PoolError::new(hash, PoolErrorKind::AlreadyImported));
+                    }
+                    return Err(PoolError::other(hash, VALIDITY_RESUBMISSION_REQUIRES_SIGNATURE));
+                }
             }
             if let Some(bound) = block_expiry_bound {
                 let canonical_head = self
@@ -2238,28 +2424,16 @@ where
                     }
                 }
                 drop(guard);
-                if store == PoolStore::Validity {
-                    let mut validity_guard = self.validity_readmission.write();
-                    let mut changed = false;
-                    for transaction in &evicted {
-                        if *transaction.hash() != inserted_hash {
-                            validity_guard.insert_tier2_unmined(
-                                *transaction.hash(),
-                                Self::validity_horizon(transaction),
-                            );
-                            changed = true;
-                        }
-                    }
-                    if let Some(replaced) = &outcome.replaced {
-                        validity_guard.insert_tier2_unmined(
-                            *replaced.hash(),
-                            Self::validity_horizon(replaced),
+                if store == PoolStore::Validity
+                    && self.validity_readmission_non_empty.load(Ordering::Acquire)
+                {
+                    let current_best = self.protocol_pool.block_info().last_seen_block_number;
+                    for departed in [evicted.as_slice(), outcome.replaced.as_slice()] {
+                        self.record_validity_departures(
+                            departed,
+                            ValidityDeparture::Local,
+                            current_best,
                         );
-                        changed = true;
-                    }
-                    if changed {
-                        self.validity_readmission_non_empty
-                            .store(!validity_guard.is_empty(), Ordering::Release);
                     }
                 }
                 let survived = |moved: &Arc<ValidPoolTransaction<T>>| {
@@ -2641,7 +2815,7 @@ where
 
 impl<Client, S, Evm, T, O> BaseTransactionPool<Client, S, Evm, T, O>
 where
-    Client: StateProviderFactory + 'static,
+    Client: BlockIdReader + 'static,
     Evm: 'static,
     BaseTransactionValidator<Client, T, Evm>: TransactionValidator<Transaction = T>,
     T: BasePooledTx + reth_transaction_pool::EthPoolTransaction + 'static,
@@ -2657,19 +2831,31 @@ where
         let Ok(Some(finalized)) = client.finalized_block_num_hash() else {
             return;
         };
-        let outcome = {
+        let (outcome, tip, lookups, safe_finalized) = {
             let mut guard = self.validity_readmission.write();
             let outcome = guard.settle_fast(finalized);
+            let tip = guard.tip();
+            let lookups = if outcome.applied && !outcome.pending {
+                Vec::new()
+            } else {
+                guard.fallback_block_numbers(finalized.number)
+            };
+            let safe_finalized = guard.safe_finalized();
             self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
-            outcome
+            drop(guard);
+            (outcome, tip, lookups, safe_finalized)
         };
         if outcome.applied && !outcome.pending {
             return;
         }
-        let (tip, lookups) = {
-            let guard = self.validity_readmission.read();
-            (guard.tip(), guard.fallback_block_numbers(finalized.number))
-        };
+        if lookups.is_empty() {
+            if safe_finalized.is_none_or(|safe| finalized.number > safe) {
+                let mut guard = self.validity_readmission.write();
+                guard.apply_fallback_lookups(finalized.number, &[]);
+                self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
+            }
+            return;
+        }
         let Some(tip) = tip else {
             return;
         };
@@ -2715,8 +2901,12 @@ where
     O: reth_transaction_pool::TransactionOrdering<Transaction = T> + Clone,
     S: BlobStore + Clone,
 {
-    fn invalidate_from_state_diff(&self, diffs: &[AccountStateDiff]) -> usize {
-        self.apply_state_diff(diffs).len()
+    fn invalidate_from_state_diff(
+        &self,
+        diffs: &[AccountStateDiff],
+        committed_block: u64,
+    ) -> usize {
+        self.apply_state_diff_at(diffs, Some(committed_block)).len()
     }
 
     fn invalidate_all_tracked(&self, cause: InvalidationCause) -> usize {
@@ -2753,6 +2943,9 @@ where
 
     fn note_deep_commit_tip(&self, block_number: u64, block_hash: B256) {
         let mut guard = self.validity_readmission.write();
+        if guard.tip().is_some_and(|tip| block_number <= tip.number) {
+            return;
+        }
         guard.reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
         guard.demote_pending_through(block_number);
         self.validity_readmission_non_empty.store(!guard.is_empty(), Ordering::Release);
@@ -3196,7 +3389,7 @@ where
         hashes: Vec<TxHash>,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
         let _admission_guard = self.protocol_admission_lock.lock();
-        self.remove_from_stores(hashes, RemoveMode::Mined, ValidityDeparture::None)
+        self.remove_from_stores(hashes, RemoveMode::Mined, ValidityDeparture::PendingMinedRace)
     }
 
     fn retain_unknown<A>(&self, announcement: &mut A)
@@ -3579,14 +3772,15 @@ where
     type Block = <TransactionValidationTaskExecutor<BaseTransactionValidator<Client, T, Evm>> as TransactionValidator>::Block;
 
     fn set_block_info(&self, info: BlockInfo) {
+        let fee_guard = self.protocol_fee_update_lock.lock();
         let previous = self.protocol_pool.block_info();
         let jump = info.last_seen_block_number.abs_diff(previous.last_seen_block_number)
             > DEEP_UPDATE_DEPTH;
         let jump_tip = BlockNumHash::new(info.last_seen_block_number, info.last_seen_block_hash);
-        let fee_guard = self.protocol_fee_update_lock.lock();
+        let pending_basefee = info.pending_basefee;
         {
             let _admission_guard = self.protocol_admission_lock.lock();
-            self.sync_base_fee(info.pending_basefee);
+            self.sync_base_fee(pending_basefee);
         }
         #[cfg(test)]
         self.fee_sync_boundary_pause.wait_if_armed();
@@ -3613,6 +3807,13 @@ where
         let parent_hash = alloy_consensus::BlockHeader::parent_hash(update.new_tip.header());
         let mined_transactions = update.mined_transactions.clone();
         let reorg = update.update_kind == PoolUpdateKind::Reorg;
+        let previous_block = self.protocol_pool.block_info();
+        let non_contiguous_commit = !reorg
+            && block_number > previous_block.last_seen_block_number
+            && block_number.saturating_sub(previous_block.last_seen_block_number)
+                <= DEEP_UPDATE_DEPTH
+            && (block_number != previous_block.last_seen_block_number.saturating_add(1)
+                || parent_hash != previous_block.last_seen_block_hash);
         let changed_nonces: Vec<(Address, u64)> = update
             .changed_accounts
             .iter()
@@ -3647,18 +3848,23 @@ where
                     && (!pruned.removed.is_empty() || !pruned.lanes.discarded.is_empty())
                 {
                     let mut validity_guard = self.validity_readmission.write();
+                    let mut changed = false;
                     for transaction in &pruned.removed {
                         validity_guard.insert_mined(*transaction.hash(), block_number, block_hash);
+                        changed = true;
                     }
                     for transaction in &pruned.lanes.discarded {
                         validity_guard.insert_pending_mined_race(
                             *transaction.hash(),
-                            Self::validity_horizon(transaction),
+                            self.validity_horizon(transaction, block_number),
                             block_number,
                         );
+                        changed = true;
                     }
-                    self.validity_readmission_non_empty
-                        .store(!validity_guard.is_empty(), Ordering::Release);
+                    if changed {
+                        self.validity_readmission_non_empty
+                            .store(!validity_guard.is_empty(), Ordering::Release);
+                    }
                 }
                 // Lane-store maintenance lock order is pool -> listeners -> guard.
                 // Mined hashes are released from the guard below.
@@ -3672,23 +3878,6 @@ where
                     Self::lane_id_of(&transaction.transaction)
                         .map(|lane_id| (lane_id, Some(transaction.nonce().saturating_add(1))))
                 }));
-            }
-            if self.validity_readmission_non_empty.load(Ordering::Acquire) {
-                let mut validity_guard = self.validity_readmission.write();
-                if reorg {
-                    validity_guard
-                        .reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
-                } else {
-                    validity_guard.note_commit_header(block_number, block_hash, parent_hash);
-                }
-                for hash in &mined_transactions {
-                    if validity_guard.contains(hash) {
-                        validity_guard.insert_mined(*hash, block_number, block_hash);
-                    }
-                }
-                validity_guard.demote_pending_through(block_number);
-                self.validity_readmission_non_empty
-                    .store(!validity_guard.is_empty(), Ordering::Release);
             }
             // A reorg skips the state-diff listener, so its balances reach the
             // lane stores only here, before any admission can use the old ones.
@@ -3745,6 +3934,44 @@ where
             // `protocol_pool.on_canonical_state_change` has already advanced the
             // validator's head clock to this block.
             let now_ms = self.validator().validator().block_timestamp_ms();
+            // Collect the live snapshot under admission serialization so a
+            // concurrent admission cannot land between the snapshot and the
+            // guard update.
+            let validity_live = self.validity.pool.read();
+            let has_live_snapshot = non_contiguous_commit && !validity_live.is_empty();
+            if self.validity_readmission_non_empty.load(Ordering::Acquire) || has_live_snapshot {
+                let mut validity_guard = self.validity_readmission.write();
+                if reorg {
+                    validity_guard
+                        .reset_headers_to_tip(Some(BlockNumHash::new(block_number, block_hash)));
+                } else if non_contiguous_commit {
+                    // The snapshotted transactions stay pooled. One that later
+                    // leaves on its own stays remembered, because a local
+                    // departure keeps an existing entry.
+                    let jump_tip = BlockNumHash::new(block_number, block_hash);
+                    validity_guard.snapshot_unverified_jump(
+                        jump_tip,
+                        validity_live.all_transactions_iter().map(|transaction| {
+                            (*transaction.hash(), self.validity_horizon(transaction, block_number))
+                        }),
+                    );
+                    validity_guard.reset_headers_to_tip(Some(jump_tip));
+                } else {
+                    validity_guard.note_commit_header(block_number, block_hash, parent_hash);
+                }
+                for hash in &mined_transactions {
+                    if validity_guard.contains(hash) {
+                        validity_guard.insert_mined(*hash, block_number, block_hash);
+                    }
+                }
+                validity_guard.demote_pending_through(block_number);
+                self.validity_readmission_non_empty
+                    .store(!validity_guard.is_empty(), Ordering::Release);
+            }
+            drop(validity_live);
+            // Expire nonce-free transactions only after the snapshot above, so a
+            // non-contiguous commit remembers the validity transactions it
+            // expires, as it does those `expire_due` and `expire_by_block` drop.
             for store in self.lane_stores() {
                 let mut pool = store.pool.write();
                 let expired = pool.remove_expired_nonce_free(now_ms);
@@ -3755,7 +3982,7 @@ where
                 if std::ptr::eq(store, &self.validity) {
                     self.record_validity_departures(
                         &expired,
-                        ValidityDeparture::PendingMinedRace,
+                        ValidityDeparture::Local,
                         block_number,
                     );
                 }
@@ -4130,6 +4357,9 @@ fn pooled_element<T: BasePooledTx>(
 }
 
 #[cfg(test)]
+pub use tests::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
+
+#[cfg(test)]
 mod tests {
     use std::{
         collections::HashSet,
@@ -4170,12 +4400,13 @@ mod tests {
         transaction::error::InvalidTransactionError,
     };
     use reth_provider::{
-        BlockBodyIndicesProvider, BlockHashReader, BlockIdReader, BlockReader, BlockReaderIdExt,
-        BlockSource, ChainSpecProvider, HeaderProvider, ProviderResult, ReceiptProvider,
-        ReceiptProviderIdExt, StateProviderBox, TransactionVariant, TransactionsProvider,
+        BlockBodyIndicesProvider, BlockHashReader, BlockIdReader, BlockNumReader, BlockReader,
+        BlockReaderIdExt, BlockSource, ChainSpecProvider, HeaderProvider, ProviderResult,
+        ReceiptProvider, ReceiptProviderIdExt, StateProviderBox, StateProviderFactory,
+        TransactionVariant, TransactionsProvider,
         test_utils::{ExtendedAccount, MockEthProvider},
     };
-    use reth_storage_api::{AccountReader, BlockNumReader};
+    use reth_storage_api::AccountReader;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         BatchTxProcessor, BatchTxRequest, CanonicalStateUpdate, PoolConfig, PoolUpdateKind,
@@ -4573,19 +4804,25 @@ mod tests {
         (BaseTransactionPool::new(pool, ordering).with_guard_limits(GuardLimits::default()), client)
     }
 
-    type MockProvider = MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>;
+    /// Mock execution provider backing integration test fixtures.
+    pub type MockProvider = MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>;
 
     /// [`MockEthProvider`] with a configurable finalized block for testing hash-anchored
     /// finality settlement through the pool's public canonical-update path.
     #[derive(Clone, Debug)]
-    struct FinalizedMockProvider {
+    pub struct FinalizedMockProvider {
         inner: MockProvider,
         finalized: Arc<parking_lot::RwLock<Option<BlockNumHash>>>,
+        block_hash_lookups: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FinalizedMockProvider {
         fn new(inner: MockProvider) -> Self {
-            Self { inner, finalized: Arc::new(parking_lot::RwLock::new(None)) }
+            Self {
+                inner,
+                finalized: Arc::new(parking_lot::RwLock::new(None)),
+                block_hash_lookups: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
         }
 
         fn inner(&self) -> &MockProvider {
@@ -4595,10 +4832,15 @@ mod tests {
         fn set_finalized(&self, finalized: BlockNumHash) {
             *self.finalized.write() = Some(finalized);
         }
+
+        fn block_hash_lookups(&self) -> usize {
+            self.block_hash_lookups.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     impl BlockHashReader for FinalizedMockProvider {
         fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+            self.block_hash_lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner.block_hash(number)
         }
 
@@ -4916,7 +5158,8 @@ mod tests {
         }
     }
 
-    type FinalizedIntegrationPool =
+    /// Pool fixture backed by [`FinalizedMockProvider`] for canonical-update tests.
+    pub type FinalizedIntegrationPool =
         BaseTransactionPool<FinalizedMockProvider, InMemoryBlobStore, BaseEvmConfig>;
 
     fn build_finalized_integration_pool() -> (FinalizedIntegrationPool, FinalizedMockProvider) {
@@ -12404,6 +12647,28 @@ mod tests {
             )
         }
 
+        /// Attaches valid predicates and a sender signature so the transaction
+        /// can return after a departure.
+        fn signed_gated(
+            signer: &PrivateKeySigner,
+            transaction: BasePooledTransaction,
+            blocker: ValidityPredicate,
+        ) -> BasePooledTransaction {
+            let predicates: Vec<_> = expiry_predicates().into_iter().chain([blocker]).collect();
+            let unsigned = transaction.with_validity_predicates(predicates.clone());
+            let signature = signer
+                .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                    unsigned.chain_id().unwrap(),
+                    *unsigned.hash(),
+                    &predicates,
+                ))
+                .unwrap();
+            unsigned.with_validity(TransactionValidity {
+                validity: predicates,
+                validity_signature: Some(signature),
+            })
+        }
+
         /// The hash this node gives block `number`.
         fn block_hash(number: u64) -> B256 {
             B256::from(U256::from(number))
@@ -12777,7 +13042,7 @@ mod tests {
         async fn a_removed_dormant_transaction_leaves_the_index() {
             let (pool, client) = build_integration_pool();
             let signer = funded_signer(&client);
-            let transaction = gated(signed_1559(&signer, 0), slot_is_one());
+            let transaction = signed_gated(&signer, signed_1559(&signer, 0), slot_is_one());
             let parked = add(&pool, transaction.clone()).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
@@ -14765,7 +15030,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorg_reinjected_stripped_validity_transaction_is_refused() {
+    async fn reorg_reinjected_validity_transaction_is_refused() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = validity_1559(&signer, 0, 1_000);
@@ -14776,15 +15041,15 @@ mod tests {
         assert!(!in_validity_pool(&pool, hash));
         canonical_update(&pool, 1, Vec::new(), Vec::new(), PoolUpdateKind::Reorg);
 
-        let stripped = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*stripped.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, stripped).await;
-        assert!(result.is_err(), "stripped validity tx {hash} was admitted after reorg");
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after reorg");
         assert!(pool.get(&hash).is_none());
     }
 
     #[tokio::test]
-    async fn state_diff_discarded_validity_transaction_refuses_stripped_copy() {
+    async fn state_diff_discarded_validity_transaction_refuses_resubmission() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = validity_1559(&signer, 0, 1_000);
@@ -14799,15 +15064,15 @@ mod tests {
         assert_eq!(removed.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![hash]);
         assert!(pool.get(&hash).is_none());
 
-        let stripped = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*stripped.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, stripped).await;
-        assert!(result.is_err(), "stripped validity tx {hash} was admitted after state diff");
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after state diff");
         assert!(pool.get(&hash).is_none());
     }
 
     #[tokio::test]
-    async fn jump_snapshot_survives_replacement_and_blocks_stripped_copy() {
+    async fn jump_snapshot_survives_replacement_and_refuses_resubmission() {
         let (pool, client) = build_integration_pool();
         let signer = funded_signer(&client);
         let validity = validity_1559(&signer, 0, 1_000);
@@ -14828,15 +15093,15 @@ mod tests {
         commit_block(&pool, 101, Vec::new(), vec![replacement_hash]);
         assert!(pool.get(&replacement_hash).is_none());
 
-        let stripped = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*stripped.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, stripped).await;
-        assert!(result.is_err(), "stripped validity tx {hash} was admitted after jump");
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after jump");
         assert!(pool.get(&hash).is_none());
     }
 
     #[tokio::test]
-    async fn jump_snapshot_settles_to_tier2_then_competing_mining_refuses_stripped_copy() {
+    async fn jump_snapshot_settles_to_tier2_then_competing_mining_refuses_resubmission() {
         let (pool, client) = build_finalized_integration_pool();
         let signer = signer();
         fund(client.inner(), signer.address());
@@ -14874,11 +15139,11 @@ mod tests {
             PoolUpdateKind::Commit,
         );
 
-        let stripped = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*stripped.hash(), hash);
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
         assert!(
-            pool.add_transaction(TransactionOrigin::External, stripped).await.is_err(),
-            "stripped validity tx {hash} was admitted after jump settlement"
+            pool.add_transaction(TransactionOrigin::External, resubmission).await.is_err(),
+            "validity tx {hash} was admitted after jump settlement"
         );
         assert!(pool.get(&hash).is_none());
 
@@ -14900,11 +15165,11 @@ mod tests {
             PoolUpdateKind::Reorg,
         );
 
-        let stripped = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
-        assert_eq!(*stripped.hash(), hash);
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission.hash(), hash);
         assert!(
-            pool.add_transaction(TransactionOrigin::External, stripped).await.is_err(),
-            "stripped validity tx {hash} was admitted after reorg"
+            pool.add_transaction(TransactionOrigin::External, resubmission).await.is_err(),
+            "validity tx {hash} was admitted after reorg"
         );
         assert!(pool.get(&hash).is_none());
     }
@@ -14941,18 +15206,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn extended_horizon_survives_jump_finality_and_blocks_stripped_copy() {
+    async fn extended_horizon_survives_jump_finality_and_refuses_resubmission() {
         let (pool, client) = build_finalized_integration_pool();
         let signer = signer();
         fund(client.inner(), signer.address());
-        let fee_only = || signed_1559_with_fees(&signer, 0, 1_000, 1_000);
+        let signed_transaction = || signed_1559_with_fees(&signer, 0, 1_000, 1_000);
         let horizon = |block: u64| {
             vec![ValidityPredicate::BlockNumber {
                 op: ValidityOperator::LessThanOrEqual,
                 value: U256::from(block),
             }]
         };
-        let initial = fee_only().with_validity_predicates(horizon(100));
+        let initial = signed_transaction().with_validity_predicates(horizon(100));
         let hash = *initial.hash();
         pool.add_transaction(TransactionOrigin::External, initial).await.unwrap();
 
@@ -14971,8 +15236,20 @@ mod tests {
         assert!(!pool.validity.pool.read().contains(&hash));
         assert_eq!(pool.remove_transactions(vec![first_replacement_hash]).len(), 1);
 
-        let readmission = fee_only().with_validity_predicates(horizon(110));
-        assert_eq!(*readmission.hash(), hash);
+        let predicates = horizon(110);
+        let unsigned = signed_transaction().with_validity_predicates(predicates.clone());
+        assert_eq!(*unsigned.hash(), hash);
+        let signature = signer
+            .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                unsigned.chain_id().unwrap(),
+                *unsigned.hash(),
+                &predicates,
+            ))
+            .unwrap();
+        let readmission = unsigned.with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signature),
+        });
         pool.add_transaction(TransactionOrigin::External, readmission).await.unwrap();
         assert!(pool.validity.pool.read().contains(&hash));
 
@@ -14991,10 +15268,10 @@ mod tests {
             PoolUpdateKind::Commit,
         );
 
-        let stripped = fee_only();
-        assert_eq!(*stripped.hash(), hash);
-        let result = pool.add_transaction(TransactionOrigin::External, stripped).await;
-        assert!(result.is_err(), "stripped validity tx {hash} was admitted after jump settlement");
+        let resubmission = signed_transaction();
+        assert_eq!(*resubmission.hash(), hash);
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after jump settlement");
         assert!(pool.get(&hash).is_none());
 
         let competing = finalized_block(&pool, 101);
@@ -15014,12 +15291,9 @@ mod tests {
             Vec::new(),
             PoolUpdateKind::Reorg,
         );
-        let stripped = fee_only();
-        let result = pool.add_transaction(TransactionOrigin::External, stripped).await;
-        assert!(
-            result.is_err(),
-            "stripped validity tx {hash} was admitted after reorg of competing block"
-        );
+        let resubmission = signed_transaction();
+        let result = pool.add_transaction(TransactionOrigin::External, resubmission).await;
+        assert!(result.is_err(), "validity tx {hash} was admitted after reorg of competing block");
         assert!(pool.get(&hash).is_none());
     }
 
@@ -15067,8 +15341,8 @@ mod tests {
 
         {
             let mut guard = pool.validity_readmission.write();
-            guard.insert_unverified_jump(fast, 100, jump);
-            guard.insert_tier2_unmined(fast, 110);
+            guard.snapshot_unverified_jump(jump, [(fast, 100)].into_iter());
+            guard.extend_horizon(fast, 110);
             guard.note_commit_header(100, jump_tip, B256::ZERO);
         }
         let outcome = pool.validity_readmission.write().settle_fast(jump);
@@ -15081,8 +15355,8 @@ mod tests {
 
         {
             let mut guard = pool.validity_readmission.write();
-            guard.insert_unverified_jump(fallback, 100, jump);
-            guard.insert_tier2_unmined(fallback, 110);
+            guard.snapshot_unverified_jump(jump, [(fallback, 100)].into_iter());
+            guard.extend_horizon(fallback, 110);
         }
         pool.validity_readmission.write().apply_fallback_lookups(100, &[(100, Some(jump_tip))]);
         assert_eq!(
@@ -15090,5 +15364,433 @@ mod tests {
             Some(crate::Tier::Tier2Unmined)
         );
         assert_eq!(pool.validity_readmission.read().horizon_of(&fallback), Some(110));
+    }
+
+    #[test]
+    fn validity_horizon_is_finite_for_timestamp_and_unbounded_transactions() {
+        let now_ms = 10_000;
+        assert_eq!(
+            BaseTransactionPool::<MockProvider, InMemoryBlobStore, BaseEvmConfig>::validity_horizon_at(
+                None,
+                Some(now_ms + 1_000),
+                now_ms,
+                100,
+            ),
+            105
+        );
+        assert_eq!(
+            BaseTransactionPool::<MockProvider, InMemoryBlobStore, BaseEvmConfig>::validity_horizon_at(
+                None,
+                None,
+                now_ms,
+                100,
+            ),
+            100 + DEFAULT_VALIDITY_HORIZON_BLOCKS
+        );
+        assert_eq!(
+            BaseTransactionPool::<MockProvider, InMemoryBlobStore, BaseEvmConfig>::validity_horizon_at(
+                Some(150),
+                Some(now_ms + 1_000),
+                now_ms,
+                100,
+            ),
+            105
+        );
+    }
+
+    #[tokio::test]
+    async fn feed_gap_abandons_live_validity_transaction() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+        assert_eq!(pool.validity_readmission.read().tier_of(&hash), Some(crate::Tier::Abandoned));
+    }
+
+    /// Flushes a pooled validity transaction for `cause`, then checks which
+    /// resubmissions of it the pool readmits.
+    async fn assert_flush_readmits_only_signed_resubmission(cause: InvalidationCause) {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert_eq!(pool.invalidate_all_tracked_transactions(cause).len(), 1);
+        assert_readmits_only_signed_resubmission(&pool, &signer, hash).await;
+    }
+
+    /// Resubmits the remembered validity transaction `hash`, which the pool no
+    /// longer holds, without predicates, with unsigned predicates, and with
+    /// sender-signed predicates. Only the last is readmitted.
+    async fn assert_readmits_only_signed_resubmission(
+        pool: &IntegrationPool,
+        signer: &PrivateKeySigner,
+        hash: TxHash,
+    ) {
+        assert_gone(pool, hash);
+
+        let resubmission = || signed_1559_with_fees(signer, 0, 1_000, 1_000);
+        assert_eq!(*resubmission().hash(), hash);
+        let error = pool
+            .add_transaction(TransactionOrigin::External, resubmission())
+            .await
+            .expect_err("a remembered validity hash must not return without predicates");
+        assert!(error.to_string().contains("resubmission refused"), "{error:?}");
+
+        let predicates = expiry_predicates();
+        let unsigned = resubmission().with_validity_predicates(predicates.clone());
+        let error = pool
+            .add_transaction(TransactionOrigin::External, unsigned)
+            .await
+            .expect_err("a remembered validity hash must not return with unsigned predicates");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
+        assert_gone(pool, hash);
+
+        let signing_hash = ValidityAuthorization::signing_hash(test_chain_id(), hash, &predicates);
+        let signed = resubmission().with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signer.sign_hash_sync(&signing_hash).unwrap()),
+        });
+        assert_eq!(add(pool, signed).await, hash);
+        assert_store(pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn feed_gap_flush_readmits_only_signed_resubmission() {
+        assert_flush_readmits_only_signed_resubmission(InvalidationCause::FeedGap).await;
+    }
+
+    #[tokio::test]
+    async fn reorg_flush_readmits_only_signed_resubmission() {
+        assert_flush_readmits_only_signed_resubmission(InvalidationCause::Reorg).await;
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_commit_then_expiry_readmits_only_signed_resubmission() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        // A non-contiguous commit remembers the transaction while it stays pooled.
+        canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert_store(&pool, hash, PoolStore::Validity);
+        // The pool then drops the transaction on its own.
+        pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
+        assert_readmits_only_signed_resubmission(&pool, &signer, hash).await;
+    }
+
+    #[tokio::test]
+    async fn pooled_remembered_validity_transaction_reports_already_imported() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        // A non-contiguous commit remembers the transaction while it stays pooled.
+        canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert!(pool.validity_readmission.read().contains(&hash));
+        assert_store(&pool, hash, PoolStore::Validity);
+
+        let error = add_err(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
+        let error = add_err(&pool, signed_1559_with_fees(&signer, 0, 1_000, 1_000)).await;
+        assert!(matches!(error, PoolErrorKind::AlreadyImported), "{error:?}");
+        assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn validity_store_resubmission_is_refused() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
+        let resubmission = signed_1559_with_fees(&signer, 0, 1_000, 1_000)
+            .with_validity_predicates(expiry_predicates());
+        assert_eq!(*resubmission.hash(), hash);
+        let error = pool
+            .add_transaction(TransactionOrigin::External, resubmission)
+            .await
+            .expect_err("a remembered validity hash must be refused");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
+        assert_gone(&pool, hash);
+
+        let predicates = expiry_predicates();
+        let unsigned = signed_1559_with_fees(&signer, 0, 1_000, 1_000)
+            .with_validity_predicates(predicates.clone());
+        let wrong_signer = PrivateKeySigner::random();
+        let signature = wrong_signer
+            .sign_hash_sync(&ValidityAuthorization::signing_hash(
+                test_chain_id(),
+                *unsigned.hash(),
+                &predicates,
+            ))
+            .unwrap();
+        let mislabeled = unsigned.with_validity(TransactionValidity {
+            validity: predicates,
+            validity_signature: Some(signature),
+        });
+        let error = pool
+            .add_transaction(TransactionOrigin::External, mislabeled)
+            .await
+            .expect_err("a remembered validity hash requires its sender's signature");
+        assert!(error.to_string().contains("requires a sender signature"), "{error:?}");
+        assert_gone(&pool, hash);
+    }
+
+    #[tokio::test]
+    async fn full_readmission_guard_does_not_stall_unrelated_admission() {
+        let (pool, client) = build_integration_pool();
+        let sender = funded_signer(&client);
+        let other = PrivateKeySigner::random();
+        fund(&client, other.address());
+        {
+            let mut guard = pool.validity_readmission.write();
+            for i in 0..crate::MAX_TIER2_UNMINED as u64 - 1 {
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&(i + 1).to_be_bytes());
+                guard.insert_demoted(TxHash::from(bytes), 1_000_000);
+            }
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+
+        let first = add(&pool, validity_1559(&sender, 0, 1_000)).await;
+        let second_tx = validity_1559(&other, 0, 1_000);
+        let second = *second_tx.hash();
+        pool.add_transaction(TransactionOrigin::External, second_tx).await.unwrap();
+        assert_store(&pool, first, PoolStore::Validity);
+        assert_store(&pool, second, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn expired_validity_transaction_is_not_remembered() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
+        assert_gone(&pool, hash);
+        assert!(pool.validity_readmission.read().is_empty());
+        assert!(!pool.validity_readmission_non_empty.load(Ordering::Acquire));
+
+        // Nothing was remembered, so the retry needs no sender signature.
+        assert_eq!(add(&pool, validity_1559(&signer, 0, 1_000)).await, hash);
+        assert_store(&pool, hash, PoolStore::Validity);
+    }
+
+    #[tokio::test]
+    async fn replaced_validity_transactions_are_not_remembered() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let original = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let bumped = add(&pool, validity_1559(&signer, 0, 2_000)).await;
+        assert_gone(&pool, original);
+        let standard = add(&pool, signed_1559_with_fees(&signer, 0, 4_000, 4_000)).await;
+        assert_store(&pool, standard, PoolStore::Protocol);
+        assert_gone(&pool, bumped);
+        assert!(pool.validity_readmission.read().is_empty());
+        assert!(!pool.validity_readmission_non_empty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn expiry_extends_the_horizon_of_a_remembered_hash() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let jump_tip = BlockNumHash::new(100, B256::repeat_byte(0x64));
+        pool.validity_readmission
+            .write()
+            .snapshot_unverified_jump(jump_tip, [(hash, 100)].into_iter());
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+
+        pool.expire_by_block(VALIDITY_EXPIRY_BLOCK);
+        assert_gone(&pool, hash);
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.tier_of(&hash), Some(crate::Tier::UnverifiedJump));
+        assert_eq!(guard.horizon_of(&hash), Some(VALIDITY_EXPIRY_BLOCK));
+        assert_eq!(guard.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn saturated_abandoned_tier_keeps_new_feed_gap_departures() {
+        let (pool, client) = build_integration_pool();
+        let numbered = |i: u64| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&i.to_be_bytes());
+            TxHash::from(bytes)
+        };
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard
+                .abandon_unsettled((1..=crate::MAX_ABANDONED as u64).map(|i| (numbered(i), 1_000)));
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        let signer = funded_signer(&client);
+        let live = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+
+        pool.invalidate_all_tracked_transactions(InvalidationCause::FeedGap);
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.tier_of(&live), Some(crate::Tier::Abandoned));
+        assert_eq!(guard.tier_len(crate::Tier::Abandoned), crate::MAX_ABANDONED);
+        assert!(!guard.contains(&numbered(1)));
+    }
+
+    #[tokio::test]
+    async fn state_diff_commit_tip_delays_pending_demotion() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let tx = validity_1559(&signer, 0, 1_000);
+        let hash = *tx.hash();
+        pool.set_block_info(BlockInfo {
+            last_seen_block_number: 10,
+            last_seen_block_hash: B256::repeat_byte(0x0a),
+            ..pool.block_info()
+        });
+        assert_eq!(
+            pool.add_transaction(TransactionOrigin::External, tx).await.map(|_| hash).unwrap(),
+            hash
+        );
+        let diffs = [AccountStateDiff {
+            address: signer.address(),
+            balance: Some(U256::ZERO),
+            ..Default::default()
+        }];
+        assert_eq!(StateDiffInvalidation::invalidate_from_state_diff(&pool, &diffs, 12), 1);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::PendingMinedRace)
+        );
+        let block = SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number: 11,
+                parent_hash: B256::repeat_byte(0x0a),
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + 22,
+                ..Default::default()
+            },
+            body: Default::default(),
+        });
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &block,
+            pending_block_base_fee: 0,
+            pending_block_blob_fee: None,
+            changed_accounts: Vec::new(),
+            mined_transactions: Vec::new(),
+            update_kind: PoolUpdateKind::Commit,
+        });
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::PendingMinedRace)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_commit_snapshots_live_validity() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        canonical_update(&pool, 2, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::UnverifiedJump)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_contiguous_commit_remembers_expiring_nonce_free_validity() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let validity = signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000)
+            .with_validity_predicates(expiry_predicates());
+        let hash = add(&pool, validity).await;
+        // Block 3 skips two blocks and is timestamped past the transaction's expiry.
+        canonical_update(&pool, 3, Vec::new(), Vec::new(), PoolUpdateKind::Commit);
+        assert_gone(&pool, hash);
+        assert!(pool.validity_readmission.read().contains(&hash));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_contiguous_commit_snapshot_waits_for_admission_lock() {
+        let (pool, client) = build_integration_pool();
+        let signer = funded_signer(&client);
+        let mined_signer = PrivateKeySigner::random();
+        fund(&client, mined_signer.address());
+        let mined = add(&pool, validity_1559(&mined_signer, 0, 1_000)).await;
+        let hash = add(&pool, validity_1559(&signer, 0, 1_000)).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let reth_pool = pool.protocol_pool.inner().get_pool_data();
+        let maintenance = {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                canonical_update(&pool, 2, Vec::new(), vec![mined], PoolUpdateKind::Commit)
+            })
+        };
+        while in_validity_pool(&pool, mined) {
+            assert!(
+                Instant::now() < deadline,
+                "the canonical update did not prune its mined transaction"
+            );
+            std::thread::yield_now();
+        }
+        while pool.protocol_admission_lock.is_locked() {
+            assert!(Instant::now() < deadline, "the early canonical section did not finish");
+            std::thread::yield_now();
+        }
+        let admission = pool.protocol_admission_lock.lock();
+        drop(reth_pool);
+        while pool.validator().validator().block_timestamp_ms() <= INTEGRATION_POOL_NOW_MS + 1_000 {
+            assert!(Instant::now() < deadline, "the canonical update did not publish block 2");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            None,
+            "the live snapshot must wait for admission serialization"
+        );
+        drop(admission);
+        maintenance.join().unwrap();
+        assert_eq!(
+            pool.validity_readmission.read().tier_of(&hash),
+            Some(crate::Tier::UnverifiedJump)
+        );
+    }
+
+    #[tokio::test]
+    async fn note_deep_commit_tip_does_not_roll_back_or_clear_headers() {
+        let (pool, _) = build_integration_pool();
+        let block_hash = B256::repeat_byte(0x20);
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_mined(B256::repeat_byte(0x01), 20, block_hash);
+            guard.note_commit_header(20, block_hash, B256::ZERO);
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        StateDiffInvalidation::note_deep_commit_tip(&pool, 19, B256::repeat_byte(0x19));
+        let guard = pool.validity_readmission.read();
+        assert_eq!(guard.tip(), Some(BlockNumHash::new(20, block_hash)));
+        assert!(guard.has_headers());
+    }
+
+    #[tokio::test]
+    async fn settlement_clears_non_empty_flag_when_guard_empties() {
+        let (pool, client) = build_finalized_integration_pool();
+        client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_demoted(B256::repeat_byte(0x05), 1);
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        pool.settle_validity_finality();
+        assert!(pool.validity_readmission.read().is_empty());
+        assert!(!pool.validity_readmission_non_empty.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn settlement_without_candidates_skips_provider_block_hash_lookups() {
+        let (pool, client) = build_finalized_integration_pool();
+        client.set_finalized(BlockNumHash::new(10, B256::repeat_byte(0x0a)));
+        {
+            let mut guard = pool.validity_readmission.write();
+            guard.insert_demoted(B256::repeat_byte(0x05), 1_000);
+            guard.reset_headers_to_tip(Some(BlockNumHash::new(100, B256::repeat_byte(0x64))));
+        }
+        pool.validity_readmission_non_empty.store(true, Ordering::Release);
+        pool.settle_validity_finality();
+        assert_eq!(client.block_hash_lookups(), 0);
+        assert_eq!(pool.validity_readmission.read().safe_finalized(), Some(10));
     }
 }

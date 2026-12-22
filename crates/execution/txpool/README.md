@@ -214,6 +214,44 @@ it, which is why raw ingress enables it only on nodes that do not build blocks. 
 for it. `benches/validity_pool_full.rs` measures a rejection with and without it, and what a
 concurrent reader pays while rejections are diagnosed.
 
+### Resubmitting a removed validity transaction
+
+The pool remembers the hash of a validity transaction that the chain or the node operator removed
+from the validity pool: one that a block mined, one that a canonical state change invalidated, one
+removed explicitly, and every validity transaction flushed after a reorg or a gap in the
+canonical-state feed (`InvalidationCause`). Dropping a transaction on its own (expiry, replacement,
+capacity eviction) does not make the pool remember it.
+
+The pool also records validity transactions it still holds when a canonical update does not
+directly follow the last block the pool saw: the update advances the chain by several blocks at
+once, or by one block onto a parent the pool did not see. It records each of them as possibly
+mined by the blocks it did not see and keeps it in the pool. One that was not mined and later
+leaves the pool, including by expiry, replacement or capacity eviction, stays remembered, and its
+resubmission follows the rules below. The pool forgets it once finality has reached both the
+update's last block and the transaction's validity bound. If that block turns out not to be
+canonical, the hash has no such time limit, like one remembered after a feed gap.
+
+While a hash is remembered, the identical transaction is readmitted only when its sender signed
+the predicates it carries:
+
+- **Sender-signed predicates.** The resubmission is readmitted, subject to the usual validation.
+  A client that signs its predicates (see "Signed validity predicates" above) can resend the same
+  transaction and sidecar after a flush and needs nothing else.
+- **Unsigned predicates.** The resubmission is refused with `validity transaction resubmission
+  requires a sender signature`, whatever `--validity-signature-mode` is set to. The sender has to
+  sign the predicates, or sign a new transaction.
+- **No predicates.** The resubmission is refused with `validity transaction resubmission
+  refused`.
+
+A transaction the validity pool still holds is not a resubmission. Sending it again reports that
+it is already imported, whether or not the pool also remembers its hash.
+
+`ValidityReadmissionGuard` holds the hashes in memory, in capped tiers; a full tier demotes or
+evicts its oldest entries. A hash is forgotten once its mined block is final, or once finality
+reaches the transaction's validity bound. Hashes remembered after a feed gap have no such time
+limit, because the pool cannot tell which of them the skipped blocks mined: they stay until they
+are seen mined or their tier's cap evicts them.
+
 ### Dormant validity transactions
 
 The native block builder parks a validity transaction whose predicate fails. Rather than offer
