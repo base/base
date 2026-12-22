@@ -2,6 +2,7 @@
 
 use alloy_primitives::B256;
 use p384::ecdsa::VerifyingKey as P384VerifyingKey;
+use url::Url;
 use x509_parser::{
     certificate::X509Certificate,
     extensions::{DistributionPointName, ParsedExtension},
@@ -26,7 +27,7 @@ pub struct CertCrlInfo {
     /// Uncompressed SEC1 P-384 public key bytes of the issuing parent CA.
     pub issuer_public_key: Vec<u8>,
     /// Full-scope HTTP(S) CRL distribution point URLs advertised by the certificate.
-    pub crl_urls: Vec<String>,
+    pub crl_urls: Vec<Url>,
     /// Issuer/serial identity used by the hinted `CertManager`.
     pub revocation_id: B256,
 }
@@ -152,7 +153,7 @@ impl CertCrlInfo {
     fn extract_crl_distribution_points(
         cert: &X509Certificate<'_>,
         cert_index: usize,
-    ) -> Result<Vec<String>, CrlError> {
+    ) -> Result<Vec<Url>, CrlError> {
         let mut cdp_count = 0usize;
         let mut urls = Vec::new();
         for ext in cert.extensions() {
@@ -179,8 +180,8 @@ impl CertCrlInfo {
                 };
                 for gn in names {
                     let GeneralName::URI(uri) = gn else { continue };
-                    if CrlClient::parse_strict_http_url(uri).is_some() {
-                        urls.push(uri.to_string());
+                    if let Some(url) = CrlClient::parse_strict_http_url(uri) {
+                        urls.push(url);
                     }
                 }
             }
@@ -230,9 +231,9 @@ mod tests {
         let infos = CertCrlInfo::from_cert_plans(&chain[0], &plans).unwrap();
         assert_eq!(infos.len(), 2);
         assert_eq!(infos[0].index, 1);
-        assert_eq!(infos[0].crl_urls, vec![INTER1_EXPECTED_CRL_URL]);
+        assert_eq!(infos[0].crl_urls, vec![Url::parse(INTER1_EXPECTED_CRL_URL).unwrap()]);
         assert_eq!(infos[1].index, 2);
-        assert_eq!(infos[1].crl_urls, vec![INTER2_EXPECTED_CRL_URL]);
+        assert_eq!(infos[1].crl_urls, vec![Url::parse(INTER2_EXPECTED_CRL_URL).unwrap()]);
     }
 
     #[test]
@@ -277,7 +278,7 @@ mod tests {
         let infos =
             CertCrlInfo::from_cert_plans(&upper_pki.root_cert, &upper_pki.cert_plans()).unwrap();
         assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].crl_urls, vec![upper_url]);
+        assert_eq!(infos[0].crl_urls, vec![Url::parse(upper_url).unwrap()]);
 
         // Multi-URI CDP preserves all full-scope HTTP(S) URIs for CrlClient allowlist selection.
         let non_allowed = b"http://example.com/internal.crl";
@@ -293,7 +294,10 @@ mod tests {
         assert_eq!(infos.len(), 1);
         assert_eq!(
             infos[0].crl_urls,
-            vec![std::str::from_utf8(non_allowed).unwrap(), std::str::from_utf8(allowed).unwrap()]
+            vec![
+                Url::parse(std::str::from_utf8(non_allowed).unwrap()).unwrap(),
+                Url::parse(std::str::from_utf8(allowed).unwrap()).unwrap(),
+            ]
         );
     }
 

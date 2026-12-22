@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use url::Url;
 
 use super::{CrlError, CrlErrorKind};
 
@@ -62,37 +63,42 @@ impl CrlClient {
 
     /// Parses `raw` as a strict ASCII HTTP(S) URL without control characters, whitespace, or
     /// backslashes.
-    pub fn parse_strict_http_url(raw: &str) -> Option<url::Url> {
+    pub fn parse_strict_http_url(raw: &str) -> Option<Url> {
         if !raw.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
             return None;
         }
-        url::Url::parse(raw).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
+        Url::parse(raw).ok().filter(|u| matches!(u.scheme(), "http" | "https"))
     }
 
-    /// Returns whether `url` uses HTTP(S) on a default port and an allowlisted AWS Nitro CRL S3
-    /// hostname (`aws-nitro-enclaves-crl.s3[.region].amazonaws.com` or
+    /// Returns whether a parsed `url` uses HTTP(S) on a default port and an allowlisted AWS Nitro
+    /// CRL S3 hostname (`aws-nitro-enclaves-crl.s3[.region].amazonaws.com` or
     /// `crl-<region>-aws-nitro-enclaves.s3.<region>.amazonaws.com`).
+    pub fn is_allowed_url(url: &Url) -> bool {
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.domain().is_some_and(Self::is_allowed_nitro_crl_domain)
+    }
+
+    /// Returns whether `url` parses as a strict HTTP(S) URL on a default port targeting an
+    /// allowlisted AWS Nitro CRL S3 hostname.
     pub fn is_allowed_host(url: &str) -> bool {
-        Self::parse_strict_http_url(url).is_some_and(|u| {
-            u.username().is_empty()
-                && u.password().is_none()
-                && u.port().is_none()
-                && u.domain().is_some_and(Self::is_allowed_nitro_crl_domain)
-        })
+        Self::parse_strict_http_url(url).is_some_and(|u| Self::is_allowed_url(&u))
     }
 
     /// Selects the first allowlisted AWS Nitro CRL URL from `urls`, or returns
     /// [`CrlErrorKind::Certificate`] if `urls` is empty or [`CrlErrorKind::HostNotAllowed`] if no
     /// URL is allowlisted.
-    pub fn select_crl_url(urls: &[String]) -> Result<&str, CrlError> {
+    pub fn select_crl_url(urls: &[Url]) -> Result<&Url, CrlError> {
         let Some(first) = urls.first() else {
             return Err(CrlError::new(
                 CrlErrorKind::Certificate,
                 "certificate has no CRL distribution point URLs",
             ));
         };
-        if let Some(allowed) = urls.iter().find(|u| Self::is_allowed_host(u)) {
-            return Ok(allowed.as_str());
+        if let Some(allowed) = urls.iter().find(|u| Self::is_allowed_url(u)) {
+            return Ok(allowed);
         }
         Err(CrlError::new(
             CrlErrorKind::HostNotAllowed,
@@ -107,8 +113,8 @@ impl CrlClient {
             .map_err(|_| CrlError::new(CrlErrorKind::Internal, "CRL semaphore closed unexpectedly"))
     }
 
-    pub(super) async fn fetch_bytes(&self, crl_url: &str) -> Result<Vec<u8>, CrlError> {
-        if !Self::is_allowed_host(crl_url) {
+    pub(super) async fn fetch_bytes(&self, crl_url: &Url) -> Result<Vec<u8>, CrlError> {
+        if !Self::is_allowed_url(crl_url) {
             return Err(CrlError::new(
                 CrlErrorKind::HostNotAllowed,
                 format!(
@@ -117,7 +123,7 @@ impl CrlClient {
             ));
         }
 
-        let mut response = self.http_client.get(crl_url).send().await.map_err(|e| {
+        let mut response = self.http_client.get(crl_url.clone()).send().await.map_err(|e| {
             CrlError::new(CrlErrorKind::Fetch, format!("CRL fetch error: {crl_url}: {e}"))
         })?;
 
@@ -276,10 +282,8 @@ mod tests {
                 b"unused",
             )]);
         let client = server.crl_client();
-        let err = client
-            .fetch_bytes("http://aws-nitro-enclaves-crl.s3.amazonaws.com:8080/0")
-            .await
-            .unwrap_err();
+        let bad_port = Url::parse("http://aws-nitro-enclaves-crl.s3.amazonaws.com:8080/0").unwrap();
+        let err = client.fetch_bytes(&bad_port).await.unwrap_err();
         assert_eq!(err.kind(), CrlErrorKind::HostNotAllowed);
         assert_eq!(server.request_count(), 0);
     }
@@ -287,14 +291,14 @@ mod tests {
     #[test]
     fn select_crl_url_prefers_allowlisted_host_and_rejects_disallowed_only() {
         let urls = vec![
-            "http://example.com/internal.crl".into(),
-            "http://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/preferred.crl".into(),
+            Url::parse("http://example.com/internal.crl").unwrap(),
+            Url::parse("http://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/preferred.crl").unwrap(),
         ];
         assert_eq!(
-            CrlClient::select_crl_url(&urls).unwrap(),
+            CrlClient::select_crl_url(&urls).unwrap().as_str(),
             "http://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/preferred.crl"
         );
-        let disallowed = vec!["http://example.com/internal.crl".into()];
+        let disallowed = vec![Url::parse("http://example.com/internal.crl").unwrap()];
         let err = CrlClient::select_crl_url(&disallowed).unwrap_err();
         assert_eq!(err.kind(), CrlErrorKind::HostNotAllowed);
         let empty_err = CrlClient::select_crl_url(&[]).unwrap_err();

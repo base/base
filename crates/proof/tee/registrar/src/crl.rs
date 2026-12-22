@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
 use tracing::{debug, warn};
+use url::Url;
 
 mod cert_info;
 pub use cert_info::CertCrlInfo;
@@ -55,7 +56,7 @@ impl CrlClient {
         verify: V,
     ) -> CrlCheckResult<'a>
     where
-        V: Fn(&str, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError>
+        V: Fn(&Url, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError>
             + Send
             + Sync
             + Clone
@@ -105,7 +106,7 @@ impl CrlClient {
         verify: V,
     ) -> Result<bool, CrlError>
     where
-        V: Fn(&str, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError> + Send + 'static,
+        V: Fn(&Url, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError> + Send + 'static,
     {
         let crl_url = Self::select_crl_url(&info.crl_urls)?;
         debug!(cert_index = info.index, url = %crl_url, "fetching CRL");
@@ -114,7 +115,7 @@ impl CrlClient {
         // Sample time after network I/O completes so slow fetches do not validate against stale time.
         let verify_now = now();
         let owned_info = info.clone();
-        let owned_url = crl_url.to_string();
+        let owned_url = crl_url.clone();
         // Move the permit into `spawn_blocking` so cancelling this future keeps the slot occupied
         // until blocking verification exits.
         tokio::task::spawn_blocking(move || {
@@ -135,7 +136,7 @@ impl CrlClient {
     }
 
     fn verify_info(
-        crl_url: &str,
+        crl_url: &Url,
         crl_bytes: &[u8],
         info: &CertCrlInfo,
         now_secs: i64,
@@ -567,6 +568,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
             .await
             .expect("first CRL fetch should enter server");
+        // Hold the first request open so any concurrent second fetch would hit the server.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            server.request_count(),
+            1,
+            "second CRL fetch must block while concurrency-1 slot is held"
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
         let _ = release_tx.send(());
         let clean = tokio::time::timeout(Duration::from_secs(5), check)
             .await

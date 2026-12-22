@@ -7,6 +7,7 @@ use p384::ecdsa::{
     signature::{Verifier, hazmat::PrehashVerifier},
 };
 use sha2::{Digest, Sha256, Sha512};
+use url::Url;
 use x509_parser::{
     asn1_rs::{Any, BitString, Class, FromDer as Asn1FromDer, Header, Tag},
     extensions::{ParsedExtension, X509Extension},
@@ -33,19 +34,11 @@ const OID_DELTA_CRL_INDICATOR_BYTES: &[u8] = &[0x55, 0x1d, 0x1b];
 /// ```compile_fail,E0451
 /// use std::collections::HashSet;
 /// use base_proof_tee_registrar::VerifiedCrl;
-/// let _ = VerifiedCrl {
-///     revoked_serials: HashSet::new(),
-///     this_update_secs: 0,
-///     next_update_secs: 1,
-///     crl_number: None,
-/// };
+/// let _ = VerifiedCrl { revoked_serials: HashSet::new() };
 /// ```
 #[derive(Debug, Clone)]
 pub struct VerifiedCrl {
     revoked_serials: HashSet<Vec<u8>>,
-    this_update_secs: i64,
-    next_update_secs: i64,
-    crl_number: Option<Vec<u8>>,
 }
 
 impl VerifiedCrl {
@@ -57,7 +50,7 @@ impl VerifiedCrl {
     /// accepted, while `onlyContainsUserCerts = TRUE` and `onlyContainsAttributeCerts = TRUE` are
     /// rejected.
     pub fn from_der(
-        crl_url: &str,
+        crl_url: &Url,
         crl_bytes: &[u8],
         issuer_der: &[u8],
         issuer_public_key: &[u8],
@@ -74,33 +67,19 @@ impl VerifiedCrl {
         self.revoked_serials.contains(Self::normalize_serial_bytes(serial_number))
     }
 
-    /// Returns the CRL's `thisUpdate` timestamp in Unix seconds.
-    pub const fn this_update_secs(&self) -> i64 {
-        self.this_update_secs
-    }
-
-    /// Returns the CRL's `nextUpdate` timestamp in Unix seconds.
-    pub const fn next_update_secs(&self) -> i64 {
-        self.next_update_secs
-    }
-
-    /// Returns the big-endian `cRLNumber` extension bytes if present.
-    pub fn crl_number(&self) -> Option<&[u8]> {
-        self.crl_number.as_deref()
-    }
-    fn parse_err(crl_url: &str, detail: impl std::fmt::Display) -> CrlError {
+    fn parse_err(crl_url: &Url, detail: impl std::fmt::Display) -> CrlError {
         CrlError::new(CrlErrorKind::Parse, format!("CRL parse error: {crl_url}: {detail}"))
     }
 
-    fn sig_err(crl_url: &str, detail: impl std::fmt::Display) -> CrlError {
+    fn sig_err(crl_url: &Url, detail: impl std::fmt::Display) -> CrlError {
         CrlError::new(CrlErrorKind::Signature, format!("CRL verify error: {crl_url}: {detail}"))
     }
 
-    fn ext_err(crl_url: &str, detail: impl std::fmt::Display) -> CrlError {
+    fn ext_err(crl_url: &Url, detail: impl std::fmt::Display) -> CrlError {
         CrlError::new(CrlErrorKind::Extension, format!("CRL verify error: {crl_url}: {detail}"))
     }
 
-    fn validity_err(crl_url: &str, detail: impl std::fmt::Display) -> CrlError {
+    fn validity_err(crl_url: &Url, detail: impl std::fmt::Display) -> CrlError {
         CrlError::new(CrlErrorKind::Validity, format!("CRL validity error: {crl_url}: {detail}"))
     }
 
@@ -112,7 +91,7 @@ impl VerifiedCrl {
 
     fn parse_outer_certificate_list<'a>(
         crl_bytes: &'a [u8],
-        crl_url: &str,
+        crl_url: &Url,
     ) -> Result<(&'a [u8], AlgorithmIdentifier<'a>, BitString<'a>), CrlError> {
         let (rest, outer) = Any::from_der(crl_bytes).map_err(|e| Self::parse_err(crl_url, e))?;
         if !rest.is_empty() || !Self::is_universal_sequence(&outer.header) {
@@ -138,7 +117,7 @@ impl VerifiedCrl {
         outer_alg: &AlgorithmIdentifier<'_>,
         sig_bits: &BitString<'_>,
         issuer_public_key: &[u8],
-        crl_url: &str,
+        crl_url: &Url,
     ) -> Result<(), CrlError> {
         if sig_bits.unused_bits != 0 {
             return Err(Self::sig_err(
@@ -183,7 +162,7 @@ impl VerifiedCrl {
         tbs_der: &[u8],
         outer_alg: &AlgorithmIdentifier<'_>,
         issuer_der: &[u8],
-        crl_url: &str,
+        crl_url: &Url,
         now_secs: i64,
     ) -> Result<Self, CrlError> {
         let (rest, tbs) =
@@ -222,7 +201,7 @@ impl VerifiedCrl {
         if is_v1 && !tbs.extensions().is_empty() {
             return Err(Self::ext_err(crl_url, "v1 CRL must not contain extensions"));
         }
-        let crl_number = Self::validate_crl_extensions(tbs.extensions(), crl_url)?;
+        Self::validate_crl_extensions(tbs.extensions(), crl_url)?;
 
         let mut revoked_serials = HashSet::with_capacity(tbs.revoked_certificates.len());
         let mut entry_oids = HashSet::new();
@@ -247,14 +226,14 @@ impl VerifiedCrl {
             revoked_serials.insert(Self::normalize_serial_bytes(entry.raw_serial()).to_vec());
         }
 
-        Ok(Self { revoked_serials, this_update_secs, next_update_secs, crl_number })
+        Ok(Self { revoked_serials })
     }
 
     fn validate_validity_window(
         this_update_secs: i64,
         next_update_secs: i64,
         now_secs: i64,
-        crl_url: &str,
+        crl_url: &Url,
     ) -> Result<(), CrlError> {
         if next_update_secs <= this_update_secs {
             return Err(Self::validity_err(
@@ -281,10 +260,9 @@ impl VerifiedCrl {
 
     fn validate_crl_extensions(
         extensions: &[X509Extension<'_>],
-        crl_url: &str,
-    ) -> Result<Option<Vec<u8>>, CrlError> {
+        crl_url: &Url,
+    ) -> Result<(), CrlError> {
         let mut seen_oids = HashSet::with_capacity(extensions.len());
-        let mut crl_number = None;
 
         for ext in extensions {
             if !seen_oids.insert(ext.oid.as_bytes()) {
@@ -304,10 +282,9 @@ impl VerifiedCrl {
                         format!("unsupported critical CRL extension {}", ext.oid),
                     ));
                 }
-                let ParsedExtension::CRLNumber(num) = ext.parsed_extension() else {
+                if !matches!(ext.parsed_extension(), ParsedExtension::CRLNumber(_)) {
                     return Err(Self::ext_err(crl_url, "malformed cRLNumber extension"));
-                };
-                crl_number = Some(num.to_bytes_be());
+                }
                 continue;
             }
             if ext.critical {
@@ -318,7 +295,7 @@ impl VerifiedCrl {
             }
         }
 
-        Ok(crl_number)
+        Ok(())
     }
 
     /// Validates `issuingDistributionPoint` (RFC 5280 Section 5.2.5) directly over DER because
@@ -326,7 +303,7 @@ impl VerifiedCrl {
     /// `nameRelativeToCRLIssuer`, silently dropping unsupported scoping fields instead of failing.
     fn validate_issuing_distribution_point(
         raw_value: &[u8],
-        crl_url: &str,
+        crl_url: &Url,
     ) -> Result<(), CrlError> {
         let malformed = || Self::ext_err(crl_url, "malformed issuingDistributionPoint extension");
         let unsupported = || Self::ext_err(crl_url, "unsupported issuingDistributionPoint scope");
@@ -366,10 +343,11 @@ impl VerifiedCrl {
                     }
                 }
                 // onlyContainsUserCerts [1], indirectCRL [4], onlyContainsAttributeCerts [5]
-                // Tolerate explicit DEFAULT FALSE (0x00) from real-world CAs; reject TRUE (non-zero).
+                // Tolerate explicit DEFAULT FALSE (0x00) from real-world CAs; reject TRUE (0xff) as
+                // unsupported and any other encoding as malformed DER.
                 1 | 4 | 5 if !field.header.is_constructed() => match field.data {
                     [0x00] => {}
-                    [_] => return Err(unsupported()),
+                    [0xff] => return Err(unsupported()),
                     _ => return Err(malformed()),
                 },
                 // onlyContainsCACerts [2]: valid for CA CRLs whether TRUE (0xff) or explicit FALSE (0x00).
@@ -385,12 +363,11 @@ impl VerifiedCrl {
         Ok(())
     }
 
-    fn idp_full_name_matches(raw_names: &[u8], crl_url: &str) -> Result<bool, CrlError> {
+    fn idp_full_name_matches(raw_names: &[u8], crl_url: &Url) -> Result<bool, CrlError> {
         let malformed = || Self::ext_err(crl_url, "malformed issuingDistributionPoint extension");
         if raw_names.is_empty() {
             return Err(malformed());
         }
-        let expected_url = CrlClient::parse_strict_http_url(crl_url);
         let mut rem = raw_names;
         let mut matched = false;
         while !rem.is_empty() {
@@ -405,10 +382,7 @@ impl VerifiedCrl {
                     return Err(malformed());
                 }
                 let uri = std::str::from_utf8(gn.data).map_err(|_| malformed())?;
-                if uri == crl_url
-                    || (expected_url.is_some()
-                        && CrlClient::parse_strict_http_url(uri) == expected_url)
-                {
+                if CrlClient::parse_strict_http_url(uri).as_ref() == Some(crl_url) {
                     matched = true;
                 }
             }
@@ -630,8 +604,7 @@ mod tests {
         skewed.next_update = Some(TEST_NOW + 3600);
         let crl = verify_for(&pki.sign_regional_crl(&skewed), &infos[0], TEST_NOW)
             .expect("thisUpdate within 60s clock skew must be accepted");
-        assert_eq!(crl.this_update_secs(), TEST_NOW + MAX_CRL_CLOCK_SKEW_SECS);
-        assert_eq!(crl.next_update_secs(), TEST_NOW + 3600);
+        assert!(!crl.is_revoked(&infos[0].serial_number));
     }
 
     #[test]
@@ -653,11 +626,11 @@ mod tests {
             );
         }
 
-        // Malformed and critical cRLNumber rejected; valid non-critical cRLNumber extracted.
+        // Malformed and critical cRLNumber rejected; valid non-critical cRLNumber accepted.
         let mut valid_num = TestCrlOptions::valid_at(TEST_NOW);
         valid_num.extensions_der.push(TestNitroPki::crl_number_extension_der(42));
         let crl = verify_for(&pki.sign_regional_crl(&valid_num), &infos[0], TEST_NOW).unwrap();
-        assert_eq!(crl.crl_number(), Some(&[42u8][..]));
+        assert!(!crl.is_revoked(&infos[0].serial_number));
 
         let mut bad_num = TestCrlOptions::valid_at(TEST_NOW);
         bad_num
@@ -874,26 +847,41 @@ mod tests {
                 CrlErrorKind::Extension
             );
         }
+
+        let mut non_der_user_bool = TestCrlOptions::valid_at(TEST_NOW);
+        non_der_user_bool.extensions_der.push(TestNitroPki::critical_extension_der(
+            &[0x55, 0x1d, 0x1c],
+            &[0x30, 0x03, 0x81, 0x01, 0x01],
+        ));
+        let err = verify_for(&pki.sign_regional_crl(&non_der_user_bool), &infos[0], TEST_NOW)
+            .unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Extension);
+        assert!(err.to_string().contains("malformed"), "got: {err}");
     }
 
     #[test]
     fn verifies_real_aws_nitro_root_crl_fixture() {
         let chain = real_nitro_chain();
         let infos = CertCrlInfo::from_cert_plans(&chain[0], &[ca_plan(chain[1].clone())]).unwrap();
-        assert_eq!(infos[0].crl_urls, vec![INTER1_EXPECTED_CRL_URL]);
+        assert_eq!(infos[0].crl_urls, vec![Url::parse(INTER1_EXPECTED_CRL_URL).unwrap()]);
         let real_crl_der = hex::decode(REAL_AWS_NITRO_ROOT_CRL_HEX).unwrap();
 
         // Fixture window: 2026-12-19T22:17:19Z (1_797_718_639) to 2026-12-20T23:17:19Z (1_797_808_639).
-        let now_within_validity = 1_797_750_000;
-        let verified = verify_for(&real_crl_der, &infos[0], now_within_validity)
-            .expect("real AWS Nitro Root CRL (ecdsa-with-SHA256) must verify against real root CA");
+        let this_update = 1_797_718_639;
+        let next_update = 1_797_808_639;
+        let verified = verify_for(&real_crl_der, &infos[0], this_update - MAX_CRL_CLOCK_SKEW_SECS)
+            .expect("real AWS Nitro Root CRL (ecdsa-with-SHA256) must verify within skew window");
         assert!(!verified.is_revoked(&infos[0].serial_number));
-        assert_eq!(verified.this_update_secs(), 1_797_718_639);
-        assert_eq!(verified.next_update_secs(), 1_797_808_639);
-        assert_eq!(verified.crl_number(), Some(&1_797_722_239_789u64.to_be_bytes()[2..]));
+        verify_for(&real_crl_der, &infos[0], next_update - 1)
+            .expect("real AWS Nitro Root CRL must verify up to nextUpdate - 1");
 
-        let err = verify_for(&real_crl_der, &infos[0], 1_797_808_639).unwrap_err();
-        assert_eq!(err.kind(), CrlErrorKind::Validity);
+        let too_early =
+            verify_for(&real_crl_der, &infos[0], this_update - MAX_CRL_CLOCK_SKEW_SECS - 1)
+                .unwrap_err();
+        assert_eq!(too_early.kind(), CrlErrorKind::Validity);
+
+        let expired = verify_for(&real_crl_der, &infos[0], next_update).unwrap_err();
+        assert_eq!(expired.kind(), CrlErrorKind::Validity);
     }
 
     #[test]
