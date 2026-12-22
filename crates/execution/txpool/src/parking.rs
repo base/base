@@ -83,9 +83,10 @@ where
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>);
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy, each
-    /// followed by the rest of its lane, and returns whether it offered any. The wake stops once
-    /// the build's validity clock allows no more; what it leaves dormant waits for the build's
-    /// seal. The default keeps no dormancy index and wakes nothing.
+    /// followed by the rest of its lane, and returns whether it woke any, which the caller charges
+    /// to the build's validity clock. One this iterator may already hold is woken without being
+    /// offered again. The wake stops once the clock allows no more; what it leaves dormant waits
+    /// for the build's seal. The default keeps no dormancy index and wakes nothing.
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }
@@ -102,8 +103,10 @@ where
 pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransaction<T>>>);
 
 /// Wakes the dormant transactions a commit that wrote the given state may satisfy, for at most
-/// the given time.
-pub type DormancyWake<T> = Box<dyn Fn(&EvmState, Duration) -> Vec<WokenLane<T>> + Send + Sync>;
+/// the given time. Returns whether it woke any, and the lanes to offer, which leave out what the
+/// build's snapshot may already hold.
+pub type DormancyWake<T> =
+    Box<dyn Fn(&EvmState, Duration) -> (bool, Vec<WokenLane<T>>) + Send + Sync>;
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -519,12 +522,11 @@ where
         }
         let Some(wake) = &self.wake else { return false };
         let budget = self.validity_clock.as_ref().map_or(Duration::MAX, ValidityClock::remaining);
-        let woken = wake(state, budget);
-        let any = !woken.is_empty();
-        for (transaction, run) in woken {
+        let (woke, to_offer) = wake(state, budget);
+        for (transaction, run) in to_offer {
             self.inject(transaction, run);
         }
-        any
+        woke
     }
 
     fn set_validity_clock(&mut self, clock: ValidityClock) {

@@ -3,11 +3,13 @@
 
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, io,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self as std_mpsc, Receiver, Sender, SyncSender, sync_channel},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -27,7 +29,9 @@ use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::Recovered;
-use reth_storage_api::{BlockIdReader, StateProviderFactory};
+use reth_provider::ProviderResult;
+use reth_revm::database::StateProviderDatabase;
+use reth_storage_api::{BlockIdReader, StateProvider as _, StateProviderBox, StateProviderFactory};
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlobStore, BlobStoreError, BlockInfo, FullTransactionEvent,
@@ -51,11 +55,12 @@ use tracing::{debug, warn};
 
 use crate::{
     Admission, BasePooledTx, BaseTransactionValidator, BaseTxPoolError, CodeChangeHistory,
-    DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics, InvalidationCause,
-    InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
-    ParkableTransactionPool, ParkedBestTransactions, PoolStore, StateDiffInvalidation, UnixMillis,
-    ValidityAuthorization, ValidityClock, ValidityPoolFullReason, ValidityPoolLimits,
-    ValidityPoolMetrics, ValidityReadmissionGuard, WokenLane,
+    DORMANCY_CLASSIFICATION_CHUNK, DormancyBuild, DormancyWake, FeeCaps, GuardLimits, GuardMetrics,
+    InvalidationCause, InvalidationKey, LimitRejection, MempoolGuard, ParkableBestTransactions,
+    ParkableTransactionPool, ParkedBestTransactions, PoolStore, PredicateContext,
+    StateDiffInvalidation, UnixMillis, ValidityAuthorization, ValidityClock,
+    ValidityPoolFullReason, ValidityPoolLimits, ValidityPoolMetrics, ValidityPredicateEvaluation,
+    ValidityReadmissionGuard, WokenLane,
     best::{BridgedDescendants, MergeBestTransactions},
     two_d_nonce_pool::{
         Bid, InsertOutcome, LaneCursor, LaneId, LaneUpdate, SidecarLimits, TwoDNoncePool,
@@ -185,6 +190,132 @@ impl<T: BasePooledTx> LaneStore<T> {
 impl<T: BasePooledTx> Clone for LaneStore<T> {
     fn clone(&self) -> Self {
         Self { pool: Arc::clone(&self.pool), listeners: Arc::clone(&self.listeners) }
+    }
+}
+
+/// Handle to the one worker thread that classifies a validity pool's queued
+/// transactions against its dormancy tip; see the crate README. Signals
+/// coalesce in a single slot, and the worker exits once the handle drops. A
+/// signal may carry a sender the worker answers once it has handled it.
+struct DormancyClassifier {
+    signals: SyncSender<Option<Sender<()>>>,
+    /// Set by canonical maintenance so the worker retries a tip whose state
+    /// it found unavailable.
+    canonical: Arc<AtomicBool>,
+    /// Set once a signal found the worker gone.
+    exited: Arc<AtomicBool>,
+}
+
+impl DormancyClassifier {
+    /// Spawns the worker, which looks the tip's state up with `state_at`.
+    fn spawn<T, F>(pool: Arc<RwLock<TwoDNoncePool<T>>>, state_at: F) -> io::Result<Self>
+    where
+        T: BasePooledTx + 'static,
+        F: FnMut(B256) -> ProviderResult<StateProviderBox> + Send + 'static,
+    {
+        let (signals, received) = sync_channel(1);
+        let canonical = Arc::new(AtomicBool::new(false));
+        let retry = Arc::clone(&canonical);
+        thread::Builder::new()
+            .name("dormancy-classifier".to_owned())
+            .spawn(move || Self::run(&pool, state_at, &received, &retry))?;
+        Ok(Self { signals, canonical, exited: Arc::default() })
+    }
+
+    /// Classifies the queue on every signal, [`DORMANCY_CLASSIFICATION_CHUNK`]
+    /// at a time: each chunk is taken and installed under a short write lock
+    /// and evaluated without one, until the queue is empty or the tip moves.
+    /// Opens the tip's state provider for each wake and drops it before
+    /// waiting again, and ignores a tip whose state was unavailable until
+    /// canonical maintenance signals.
+    fn run<T: BasePooledTx>(
+        pool: &RwLock<TwoDNoncePool<T>>,
+        mut state_at: impl FnMut(B256) -> ProviderResult<StateProviderBox>,
+        signals: &Receiver<Option<Sender<()>>>,
+        canonical: &AtomicBool,
+    ) {
+        let mut unavailable = None;
+        while let Ok(signal) = signals.recv() {
+            if canonical.swap(false, Ordering::AcqRel) {
+                unavailable = None;
+            }
+            let tip = pool.read().classification_tip();
+            if let Some(tip) = tip
+                && unavailable != Some(tip.hash)
+            {
+                // Opened per wake and dropped before waiting, so a waiting worker holds no
+                // database read transaction.
+                match state_at(tip.hash) {
+                    Ok(state) => Self::drain(pool, tip, &state),
+                    Err(error) => {
+                        debug!(error = %error, "tip state unavailable; dormancy classification skipped");
+                        unavailable = Some(tip.hash);
+                    }
+                }
+            }
+            if let Some(reply) = signal {
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    fn drain<T: BasePooledTx>(
+        pool: &RwLock<TwoDNoncePool<T>>,
+        tip: BlockNumHash,
+        state: &StateProviderBox,
+    ) {
+        let mut db = StateProviderDatabase::new(state.into_evm_state_provider());
+        let context = PredicateContext { block_number: tip.number.saturating_add(1) };
+        loop {
+            let taken = pool.write().take_classification(tip, DORMANCY_CLASSIFICATION_CHUNK);
+            let Some(chunk) = taken else { break };
+            if chunk.is_empty() {
+                continue;
+            }
+            let dormant = chunk
+                .iter()
+                .filter_map(|transaction| {
+                    match ValidityPredicateEvaluation::evaluate(
+                        transaction.transaction.validity_conditions(),
+                        &mut db,
+                        &context,
+                    ) {
+                        Ok(ValidityPredicateEvaluation::Unsatisfied {
+                            predicate,
+                            expired: false,
+                            ..
+                        }) => Some((*transaction.hash(), predicate)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            pool.write().install_classification(tip, dormant);
+        }
+    }
+
+    /// Wakes the worker unless a signal is already pending. Warns once if
+    /// the worker has exited, which leaves classification off.
+    fn queued(&self) {
+        if matches!(self.signals.try_send(None), Err(std_mpsc::TrySendError::Disconnected(_)))
+            && !self.exited.swap(true, Ordering::Relaxed)
+        {
+            warn!("dormancy classifier exited; classification disabled");
+        }
+    }
+
+    /// Wakes the worker to classify the queue, retrying the tip's state.
+    fn canonical(&self) {
+        self.canonical.store(true, Ordering::Release);
+        self.queued();
+    }
+
+    /// Waits until the worker has handled a signal sent after everything
+    /// queued so far.
+    #[cfg(test)]
+    fn drained(&self) {
+        let (reply, replied) = std::sync::mpsc::channel();
+        self.signals.send(Some(reply)).expect("classifier exited");
+        replied.recv().expect("classifier exited");
     }
 }
 
@@ -330,6 +461,10 @@ pub struct BaseTransactionPool<
     /// Fee-drop recheck eligibility reads the larger of this and reth's
     /// pending fee so a lane stays flagged while a fee update is in flight.
     validity_base_fee: Arc<AtomicU64>,
+    /// The dormancy classifier, started on the first validity admission or
+    /// canonical block. `None` once the worker failed to start; builds then evaluate every
+    /// admission themselves.
+    dormancy_classifier: Arc<OnceLock<Option<DormancyClassifier>>>,
     #[cfg(test)]
     fee_update_lanes_visited: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
@@ -379,6 +514,7 @@ where
             protocol_fee_update_released: Arc::clone(&self.protocol_fee_update_released),
             reconcile_backlog: Arc::clone(&self.reconcile_backlog),
             validity_base_fee: Arc::clone(&self.validity_base_fee),
+            dormancy_classifier: Arc::clone(&self.dormancy_classifier),
             #[cfg(test)]
             fee_update_lanes_visited: Arc::clone(&self.fee_update_lanes_visited),
             #[cfg(test)]
@@ -442,6 +578,7 @@ where
             protocol_fee_update_released: Arc::new(Notify::new()),
             reconcile_backlog: Arc::default(),
             validity_base_fee: Arc::new(AtomicU64::new(initial_base_fee)),
+            dormancy_classifier: Arc::default(),
             #[cfg(test)]
             fee_update_lanes_visited: Arc::default(),
             #[cfg(test)]
@@ -1920,6 +2057,13 @@ where
             Some(fee_guard),
         );
         self.protocol_fee_update_released.notify_waiters();
+        // Only a node with a dormancy tip ever queues, so others never start the worker.
+        if result.is_ok()
+            && self.validity.pool.read().classification_tip().is_some()
+            && let Some(classifier) = self.dormancy_classifier()
+        {
+            classifier.queued();
+        }
         result
     }
 
@@ -2662,24 +2806,31 @@ where
     /// them now. Only a commit that may wake something takes the validity
     /// pool's write lock. The wake stops once `budget` has passed: what it
     /// leaves dormant, and what it woke but had no time to offer, waits for
-    /// the build's seal and the next build.
-    fn wake_dormant(&self, build: u64, state: &EvmState, budget: Duration) -> Vec<WokenLane<T>> {
+    /// the build's seal and the next build. Returns whether it woke any and
+    /// the lanes to offer, without those the build's snapshot may hold.
+    fn wake_dormant(
+        &self,
+        build: u64,
+        state: &EvmState,
+        budget: Duration,
+    ) -> (bool, Vec<WokenLane<T>>) {
         let start = Instant::now();
-        let affected = self.validity.pool.read().dormant_affected_by(state);
+        let affected = self.validity.pool.read().observe_commit(build, state);
         if affected.is_empty() {
-            return Vec::new();
+            return (false, Vec::new());
         }
-        let woken = self.validity.pool.write().wake_for_commit(build, &affected, start, budget);
+        let (woke, to_offer) =
+            self.validity.pool.write().wake_for_commit(build, &affected, start, budget);
         let sidecar = self.sidecar.pool.read();
         let validity = self.validity.pool.read();
-        let mut lanes = Vec::with_capacity(woken.len());
-        for (offered, root) in woken.into_iter().enumerate() {
+        let mut lanes = Vec::with_capacity(to_offer.len());
+        for (offered, root) in to_offer.into_iter().enumerate() {
             if offered > 0 && offered % WAKE_BATCH == 0 && start.elapsed() >= budget {
                 break;
             }
             lanes.extend(self.woken_lane(&sidecar, &validity, root));
         }
-        lanes
+        (woke, lanes)
     }
 
     /// A woken `root` with the rest of its lane, or `None` when it no longer
@@ -2699,6 +2850,35 @@ where
             (end..).map_while(|nonce| self.standard_transaction(sidecar, lane_id, nonce));
         let run = validity_run.into_iter().chain(standard_run).collect();
         Some((root, run))
+    }
+
+    /// The pool's dormancy classifier, started on first use. Classification is
+    /// an optimization, so a worker that fails to start leaves it off rather than failing the caller.
+    fn dormancy_classifier(&self) -> Option<&DormancyClassifier>
+    where
+        Client: StateProviderFactory,
+    {
+        self.dormancy_classifier
+            .get_or_init(|| {
+                let validator = Arc::clone(&self.validator().validator);
+                DormancyClassifier::spawn(Arc::clone(&self.validity.pool), move |hash| {
+                    validator.client().state_by_block_hash(hash)
+                })
+                .inspect_err(|error| {
+                    warn!(error = %error, "dormancy classifier failed to start; classification disabled");
+                })
+                .ok()
+            })
+            .as_ref()
+    }
+
+    /// Waits until the dormancy classifier has handled everything queued so far.
+    #[cfg(test)]
+    fn drain_dormancy_queue(&self)
+    where
+        Client: StateProviderFactory,
+    {
+        self.dormancy_classifier().expect("the dormancy classifier started").drained();
     }
 
     /// The transaction the standard store owning `lane_id` holds at `nonce`,
@@ -4040,6 +4220,11 @@ where
         GuardMetrics::tracked().set(self.guard.read().len() as f64);
         let (validity_transactions, validity_bytes) = self.validity_pool_occupancy();
         ValidityPoolMetrics::record_occupancy(validity_transactions, validity_bytes);
+        if self.validity.pool.read().classification_tip().is_some()
+            && let Some(classifier) = self.dormancy_classifier()
+        {
+            classifier.canonical();
+        }
     }
 
     fn update_accounts(&self, accounts: Vec<ChangedAccount>) {
@@ -8940,15 +9125,7 @@ mod tests {
         mined_transactions: Vec<TxHash>,
         update_kind: PoolUpdateKind,
     ) -> B256 {
-        let block = SealedBlock::seal_slow(BaseBlock {
-            header: alloy_consensus::Header {
-                number,
-                gas_limit: pool.block_info().block_gas_limit,
-                timestamp: INTEGRATION_POOL_NOW_SECS + number * 2,
-                ..Default::default()
-            },
-            body: Default::default(),
-        });
+        let block = canonical_block(pool, number);
         pool.on_canonical_state_change(CanonicalStateUpdate {
             new_tip: &block,
             pending_block_base_fee: 0,
@@ -8958,6 +9135,19 @@ mod tests {
             update_kind,
         });
         block.hash()
+    }
+
+    /// The block [`canonical_update`] makes canonical at `number`.
+    fn canonical_block(pool: &IntegrationPool, number: u64) -> SealedBlock<BaseBlock> {
+        SealedBlock::seal_slow(BaseBlock {
+            header: alloy_consensus::Header {
+                number,
+                gas_limit: pool.block_info().block_gas_limit,
+                timestamp: INTEGRATION_POOL_NOW_SECS + number * 2,
+                ..Default::default()
+            },
+            body: Default::default(),
+        })
     }
 
     fn account_at(address: Address, nonce: u64) -> ChangedAccount {
@@ -12609,8 +12799,9 @@ mod tests {
     }
 
     mod dormancy {
-        use std::cell::RefCell;
+        use std::{cell::RefCell, sync::atomic::AtomicUsize};
 
+        use reth_provider::ProviderError;
         use revm::{
             database::{
                 AccountStatus, BundleAccount, BundleState, TransitionAccount, states::StorageSlot,
@@ -12716,6 +12907,77 @@ mod tests {
             }
             committed
         }
+        /// The writes made before selection when a system call moves `CONTRACT`'s `SLOT` to one.
+        fn slot_set_before_selection() -> TransitionState {
+            TransitionState::single(
+                CONTRACT,
+                TransitionAccount {
+                    info: Some(AccountInfo::default()),
+                    status: AccountStatus::Changed,
+                    previous_info: Some(AccountInfo::default()),
+                    previous_status: AccountStatus::Loaded,
+                    storage: [(SLOT, StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
+                        .into_iter()
+                        .collect(),
+                    storage_was_destroyed: false,
+                },
+            )
+        }
+
+        /// Seals block 1 under the hash canonical block 1 has, so it becomes the tip that
+        /// [`commit_block`] of block 1 reaches.
+        fn seal_canonical_tip(pool: &IntegrationPool) -> B256 {
+            let tip = canonical_block(pool, 1).hash();
+            let no_writes = TransitionState::default();
+            pool.begin_dormancy_build(block_hash(0), 1, Some(&no_writes), NO_CUTOFF)
+                .unwrap()
+                .seal(tip, &BundleState::default());
+            tip
+        }
+
+        /// A transaction of a fresh signer: nonce-free, or a lane root.
+        fn transaction(
+            client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>,
+            nonce_free: bool,
+        ) -> BasePooledTransaction {
+            let signer = funded_signer(client);
+            if nonce_free {
+                signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000)
+            } else {
+                signed_1559(&signer, 0)
+            }
+        }
+
+        /// Admits a nonce-free transaction failing [`slot_is_one`] and waits for the pass it starts.
+        async fn admit_classified(
+            pool: &IntegrationPool,
+            client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>,
+        ) -> TxHash {
+            let admitted = add(pool, gated(transaction(client, true), slot_is_one())).await;
+            pool.drain_dormancy_queue();
+            admitted
+        }
+
+        /// Gives `pool` a classifier that waits for the tip's state until the returned sender
+        /// drops, so nothing is classified before then. Also returns how often it looked the
+        /// state up, which it does once per pass.
+        fn gate_classifier(
+            pool: &IntegrationPool,
+            client: &MockEthProvider<BasePrimitives, Arc<BaseChainSpec>>,
+        ) -> (Sender<()>, Arc<AtomicUsize>) {
+            let (gate, opened) = std_mpsc::channel();
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let (counted, state) = (Arc::clone(&lookups), client.clone());
+            let classifier =
+                DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), move |hash| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let _ = opened.recv();
+                    state.state_by_block_hash(hash)
+                })
+                .unwrap();
+            assert!(pool.dormancy_classifier.set(Some(classifier)).is_ok());
+            (gate, lookups)
+        }
 
         /// The state a commit leaves after moving `CONTRACT`'s `slot` to one.
         fn slot_written(slot: U256) -> EvmState {
@@ -12734,13 +12996,7 @@ mod tests {
         #[tokio::test]
         async fn a_sealed_park_is_left_out_only_by_the_next_owning_build(#[case] nonce_free: bool) {
             let (pool, client) = build_integration_pool();
-            let signer = funded_signer(&client);
-            let transaction = if nonce_free {
-                signed_nonce_free_tx(&signer, INTEGRATION_POOL_NOW_MS + 5_000, 1_000)
-            } else {
-                signed_1559(&signer, 0)
-            };
-            let parked = add(&pool, gated(transaction, slot_is_one())).await;
+            let parked = add(&pool, gated(transaction(&client, nonce_free), slot_is_one())).await;
             seal(&pool, 1, &[(parked, slot_is_one())]);
 
             let build = begin(&pool, 2);
@@ -13003,19 +13259,7 @@ mod tests {
             3,
             TransitionState::default(),
         )]
-        #[case::pre_selection_write(slot_is_one(), 2, TransitionState::single(
-            CONTRACT,
-            TransitionAccount {
-                info: Some(AccountInfo::default()),
-                status: AccountStatus::Changed,
-                previous_info: Some(AccountInfo::default()),
-                previous_status: AccountStatus::Loaded,
-                storage: [(SLOT, StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
-                    .into_iter()
-                    .collect(),
-                storage_was_destroyed: false,
-            },
-        ))]
+        #[case::pre_selection_write(slot_is_one(), 2, slot_set_before_selection())]
         #[tokio::test]
         async fn a_build_start_wakes_what_its_height_or_pre_selection_writes_satisfy(
             #[case] blocker: ValidityPredicate,
@@ -13038,9 +13282,17 @@ mod tests {
             assert!(offered(&pool, &build).contains(&parked));
         }
 
+        /// The tip's state stays unavailable, so classification cannot make the readmitted
+        /// transaction dormant again.
         #[tokio::test]
         async fn a_removed_dormant_transaction_leaves_the_index() {
             let (pool, client) = build_integration_pool();
+            let never_available =
+                DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), |hash| {
+                    Err(ProviderError::BlockHashNotFound(hash))
+                })
+                .unwrap();
+            assert!(pool.dormancy_classifier.set(Some(never_available)).is_ok());
             let signer = funded_signer(&client);
             let transaction = signed_gated(&signer, signed_1559(&signer, 0), slot_is_one());
             let parked = add(&pool, transaction.clone()).await;
@@ -13051,6 +13303,279 @@ mod tests {
 
             let build = begin(&pool, 2);
             assert!(offered(&pool, &build).contains(&parked));
+        }
+
+        #[rstest]
+        #[case::unsatisfiable_lane_root(false, slot_is_one(), false)]
+        #[case::unsatisfiable_nonce_free(true, slot_is_one(), false)]
+        #[case::satisfiable(false, expiry_predicates()[0].clone(), true)]
+        #[tokio::test]
+        async fn an_admission_at_the_tip_is_classified_before_a_build_sees_it(
+            #[case] nonce_free: bool,
+            #[case] blocker: ValidityPredicate,
+            #[case] ready: bool,
+        ) {
+            let (pool, client) = build_integration_pool();
+            let tip = seal_canonical_tip(&pool);
+            let admitted = add(&pool, gated(transaction(&client, nonce_free), blocker)).await;
+
+            pool.drain_dormancy_queue();
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            assert_eq!(offered(&pool, &build).contains(&admitted), ready);
+        }
+
+        /// Nothing else signals the classifier here, so the lookup is the admission's doing.
+        #[tokio::test]
+        async fn an_admission_at_the_tip_starts_a_classification_pass() {
+            let (pool, client) = build_integration_pool();
+            let admitted = gated(transaction(&client, true), slot_is_one());
+            let (started, passes) = std_mpsc::channel();
+            let classifier =
+                DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), move |hash| {
+                    let _ = started.send(hash);
+                    client.state_by_block_hash(hash)
+                });
+            assert!(pool.dormancy_classifier.set(classifier.ok()).is_ok());
+            let tip = seal_canonical_tip(&pool);
+
+            add(&pool, admitted).await;
+
+            assert_eq!(passes.recv_timeout(Duration::from_secs(10)), Ok(tip));
+        }
+
+        #[tokio::test]
+        async fn an_admission_without_a_tip_is_not_classified() {
+            let (pool, client) = build_integration_pool();
+            let admitted = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let tip = seal_canonical_tip(&pool);
+            commit_block(&pool, 1, Vec::new(), Vec::new());
+            pool.drain_dormancy_queue();
+
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            assert!(offered(&pool, &build).contains(&admitted));
+        }
+
+        /// Only a node that seals blocks has a dormancy tip, so others admit and follow the chain
+        /// without starting the classifier's thread.
+        #[tokio::test]
+        async fn a_node_without_a_dormancy_tip_never_starts_the_classifier() {
+            let (pool, client) = build_integration_pool();
+            add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            commit_block(&pool, 1, Vec::new(), Vec::new());
+            assert!(pool.dormancy_classifier.get().is_none());
+        }
+
+        /// A sealed tip's state is unavailable until the engine inserts it, so admissions stop
+        /// looking it up after the first miss and leave the queue for canonical maintenance.
+        #[tokio::test]
+        async fn admissions_skip_an_unavailable_tip_until_a_canonical_block() {
+            let (pool, client) = build_integration_pool();
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let available = Arc::new(AtomicBool::new(false));
+            let (counted, inserted, state) =
+                (Arc::clone(&lookups), Arc::clone(&available), client.clone());
+            let classifier =
+                DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), move |hash| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    if !inserted.load(Ordering::Relaxed) {
+                        return Err(ProviderError::BlockHashNotFound(hash));
+                    }
+                    state.state_by_block_hash(hash)
+                })
+                .unwrap();
+            assert!(pool.dormancy_classifier.set(Some(classifier)).is_ok());
+            let tip = seal_canonical_tip(&pool);
+
+            let first = admit_classified(&pool, &client).await;
+            let second = admit_classified(&pool, &client).await;
+            assert_eq!(lookups.load(Ordering::Relaxed), 1);
+
+            available.store(true, Ordering::Relaxed);
+            commit_block(&pool, 1, Vec::new(), Vec::new());
+            pool.drain_dormancy_queue();
+            assert_eq!(lookups.load(Ordering::Relaxed), 2);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            let offered = offered(&pool, &build);
+            assert!(!offered.contains(&first) && !offered.contains(&second));
+        }
+
+        /// A waiting worker holds no state provider, and with it no database read transaction, so
+        /// each wake at the same tip opens the tip's state again.
+        #[tokio::test]
+        async fn a_waiting_classifier_holds_no_tip_state() {
+            let (pool, client) = build_integration_pool();
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let (counted, state) = (Arc::clone(&lookups), client.clone());
+            let classifier =
+                DormancyClassifier::spawn(Arc::clone(&pool.validity.pool), move |hash| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    state.state_by_block_hash(hash)
+                })
+                .unwrap();
+            assert!(pool.dormancy_classifier.set(Some(classifier)).is_ok());
+            seal_canonical_tip(&pool);
+
+            admit_classified(&pool, &client).await;
+            admit_classified(&pool, &client).await;
+            assert_eq!(lookups.load(Ordering::Relaxed), 2);
+        }
+
+        /// A classification against the tip's state misses what the owning build wrote on top of
+        /// it, so a write to the location the predicate reads keeps the transaction ready.
+        #[rstest]
+        #[case::pre_selection(true)]
+        #[case::commit(false)]
+        #[tokio::test]
+        async fn a_write_by_the_owning_build_voids_a_later_classification(
+            #[case] pre_selection: bool,
+        ) {
+            let (pool, client) = build_integration_pool();
+            let tip = seal_canonical_tip(&pool);
+            let writes = if pre_selection {
+                slot_set_before_selection()
+            } else {
+                TransitionState::default()
+            };
+            let build = pool.begin_dormancy_build(tip, 2, Some(&writes), NO_CUTOFF).unwrap();
+            let mut best = snapshot(&pool, &build);
+            if !pre_selection {
+                best.wake_by_state(&slot_written(SLOT));
+            }
+
+            let admitted = admit_classified(&pool, &client).await;
+
+            build.seal(block_hash(2), &BundleState::default());
+            assert!(offered(&pool, &begin(&pool, 3)).contains(&admitted));
+        }
+
+        #[tokio::test]
+        async fn a_commit_offers_a_transaction_classified_before_the_snapshot() {
+            let (pool, client) = build_integration_pool();
+            let tip = seal_canonical_tip(&pool);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            let admitted = admit_classified(&pool, &client).await;
+            let mut best = snapshot(&pool, &build);
+
+            assert!(commit_all(&mut best).is_empty(), "the snapshot leaves it out");
+            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert_eq!(commit_all(&mut best), vec![admitted]);
+        }
+
+        /// The snapshot already holds a transaction classified after it, so a commit that wakes
+        /// it offers nothing more, yet reports the wake for the builder to charge.
+        #[tokio::test]
+        async fn a_commit_reports_waking_a_transaction_classified_after_the_snapshot() {
+            let (pool, client) = build_integration_pool();
+            let (gate, _) = gate_classifier(&pool, &client);
+            let tip = seal_canonical_tip(&pool);
+            let admitted = add(&pool, gated(transaction(&client, true), slot_is_one())).await;
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            let mut best = snapshot(&pool, &build);
+            drop(gate);
+            pool.drain_dormancy_queue();
+
+            assert!(!best.wake_by_state(&slot_written(OTHER_SLOT)));
+            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert!(!best.wake_by_state(&slot_written(SLOT)), "it is no longer dormant");
+            assert_eq!(commit_all(&mut best), vec![admitted], "offered once, by the snapshot");
+        }
+
+        #[tokio::test]
+        async fn the_wakes_that_start_a_build_charge_what_the_build_before_classified() {
+            let (pool, client) = build_integration_pool();
+            let tip = seal_canonical_tip(&pool);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            let _ = snapshot(&pool, &build);
+            let admitted = admit_classified(&pool, &client).await;
+            build.seal(block_hash(2), &BundleState::default());
+
+            let writes = slot_set_before_selection();
+            let build =
+                pool.begin_dormancy_build(block_hash(2), 3, Some(&writes), NO_CUTOFF).unwrap();
+            assert!(build.clock().charged().is_some());
+            assert_eq!(offered(&pool, &build), vec![admitted]);
+        }
+
+        /// The next build starts on the sealed block before canonical maintenance reaches it, so
+        /// it relies on classifications made during the build before.
+        #[tokio::test]
+        async fn an_admission_mid_build_is_dormant_in_the_next_build_before_canonical_catches_up() {
+            let (pool, client) = build_integration_pool();
+            let tip = seal_canonical_tip(&pool);
+            commit_block(&pool, 1, Vec::new(), Vec::new());
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            let _ = snapshot(&pool, &build);
+            let admitted = admit_classified(&pool, &client).await;
+
+            let next_tip = canonical_block(&pool, 2).hash();
+            build.seal(next_tip, &BundleState::default());
+            let build =
+                pool.begin_dormancy_build(next_tip, 3, Some(&no_writes), NO_CUTOFF).unwrap();
+            assert!(!offered(&pool, &build).contains(&admitted));
+        }
+
+        #[tokio::test]
+        async fn the_next_build_offers_what_a_commit_wakes_however_it_was_classified() {
+            let (pool, client) = build_integration_pool();
+            let (gate, _) = gate_classifier(&pool, &client);
+            let tip = seal_canonical_tip(&pool);
+            let mid_build = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            assert_eq!(offered(&pool, &build), vec![mid_build], "not classified yet");
+            drop(gate);
+            pool.drain_dormancy_queue();
+            let next_tip = canonical_block(&pool, 2).hash();
+            build.seal(next_tip, &BundleState::default());
+            let between_builds =
+                add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            commit_block(&pool, 2, Vec::new(), Vec::new());
+            pool.drain_dormancy_queue();
+
+            let build =
+                pool.begin_dormancy_build(next_tip, 3, Some(&no_writes), NO_CUTOFF).unwrap();
+            let mut best = snapshot(&pool, &build);
+            assert!(commit_all(&mut best).is_empty(), "the snapshot leaves both out");
+            assert!(best.wake_by_state(&slot_written(SLOT)));
+            assert_eq!(sorted(commit_all(&mut best)), sorted(vec![mid_build, between_builds]));
+        }
+
+        /// One pass takes the whole queue chunk by chunk, past a first chunk it makes dormant or
+        /// one of nothing but lane roots a gap left unable to be dormant. The gate holds the pass
+        /// until all are queued.
+        #[rstest]
+        #[case::it_makes_dormant(false)]
+        #[case::it_drops(true)]
+        #[tokio::test]
+        async fn a_pass_reaches_an_admission_queued_behind_a_chunk(#[case] gapped: bool) {
+            let (pool, client) = build_integration_pool();
+            let (gate, passes) = gate_classifier(&pool, &client);
+            let tip = seal_canonical_tip(&pool);
+            let behind = add(&pool, gated(transaction(&client, false), slot_is_one())).await;
+            for _ in 0..DORMANCY_CLASSIFICATION_CHUNK {
+                let signer = funded_signer(&client);
+                let balance = U256::from(1_000_000_000_000_000_000u64);
+                client.add_account(signer.address(), ExtendedAccount::new(1, balance));
+                add(&pool, gated(signed_1559(&signer, 1), slot_is_one())).await;
+                if gapped {
+                    let lane_id = (signer.address(), U256::ZERO);
+                    pool.validity.pool.write().set_lane_cursor(lane_id, LaneCursor::at(0));
+                }
+            }
+            drop(gate);
+            pool.drain_dormancy_queue();
+
+            assert_eq!(passes.load(Ordering::Relaxed), 1);
+            let no_writes = TransitionState::default();
+            let build = pool.begin_dormancy_build(tip, 2, Some(&no_writes), NO_CUTOFF).unwrap();
+            assert!(!offered(&pool, &build).contains(&behind));
         }
 
         /// The net writes of a block that moved `CONTRACT`'s `slot` to one.
@@ -13242,19 +13767,7 @@ mod tests {
         /// offers them all. A build that wakes nothing charges nothing.
         #[rstest]
         #[case::block_number(from_block_two(), TransitionState::default(), BundleState::default())]
-        #[case::pre_selection_write(slot_is_one(), TransitionState::single(
-            CONTRACT,
-            TransitionAccount {
-                info: Some(AccountInfo::default()),
-                status: AccountStatus::Changed,
-                previous_info: Some(AccountInfo::default()),
-                previous_status: AccountStatus::Loaded,
-                storage: [(SLOT, StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
-                    .into_iter()
-                    .collect(),
-                storage_was_destroyed: false,
-            },
-        ), block_wrote(SLOT))]
+        #[case::pre_selection_write(slot_is_one(), slot_set_before_selection(), block_wrote(SLOT))]
         #[tokio::test]
         async fn a_build_start_wake_over_its_share_leaves_selection_the_rest(
             #[case] blocker: ValidityPredicate,

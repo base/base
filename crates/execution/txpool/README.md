@@ -262,8 +262,8 @@ inclusion; dormancy only decides what the build sees.
 
 - **One tip-scoped index.** The validity pool keeps one predicate index of dormant transactions,
   keyed by the state location that blocks each, and a tip: the last block this node sealed.
-  A transaction is dormant only if it failed its predicate on top of the tip, and only a seal
-  establishes that. Only a nonce-free transaction or the root of a lane anchored at canonical
+  A transaction is dormant only if it failed its predicate on top of the tip, and only a seal or
+  a classification against the tip's state (below) establishes that. Only a nonce-free transaction or the root of a lane anchored at canonical
   state can be dormant.
 - **Only the owning build skips them.** `begin_dormancy_build` hands at most one build at a time a
   `DormancyBuild`. That build's snapshot leaves out dormant nonce-free transactions and every lane
@@ -276,6 +276,28 @@ inclusion; dormancy only decides what the build sees.
 - **Park.** A transaction still parked on a failed predicate when the owning build stops
   selecting becomes dormant when the build seals, under that predicate, and the sealed block
   becomes the tip.
+- **Classify on admission.** So that no build pays for a newly admitted transaction the tip cannot
+  run, a nonce-free transaction or anchored lane root admitted while the index has a tip queues
+  for classification; nothing queues without a tip, and a transaction leaving the pool or becoming
+  dormant leaves the queue. Classification runs continuously while the tip is current: each
+  validity admission and canonical block, while the tip has anything queued, wakes the pool's one
+  classifier thread (started on first such wake, so a node that never seals never starts it). It
+  evaluates queued transactions that could still be dormant, dropping any that no longer could,
+  `DORMANCY_CLASSIFICATION_CHUNK` at a time, for the block after the tip against the tip's state,
+  outside the pool's locks. Each chunk installs before the next is taken, so admissions during a
+  pass join it, and the pass ends once the queue is empty or the tip moves. The thread opens the
+  tip's state provider for each wake and drops it before waiting again, so a waiting thread holds
+  no database read transaction. Once it finds the tip's state unavailable (sealed but not yet
+  inserted), only a canonical block makes it look again, and the queue waits. Each one whose
+  predicate fails, short of expiring, then becomes dormant as if the owning build had parked it,
+  unless the tip changed or was discarded since the pass started, or the owning build's writes
+  before selection or a commit its dormancy wake saw wrote a location the predicate reads
+  (touching an account counts as writing its balance and nonce). Past `DORMANCY_FENCE_CAPACITY`
+  written locations every location counts as written, so the pass installs nothing. A commit
+  whose wake a spent clock skipped is not seen; what it satisfied is woken when the build seals.
+  Every taken transaction leaves the queue, whether or not it became dormant; a build evaluates
+  the rest. A transaction classified while a build owns the index may be in that build's
+  snapshot, so that build's commits wake it to ready without offering it a second time.
 - **Wake by state.** A commit in the owning build wakes the dormant transactions whose blocking
   location it wrote; each rejoins the running build at its priority, followed by the rest of its
   lane as the pool holds it then, including successors admitted or replaced after the build's
@@ -303,7 +325,8 @@ inclusion; dormancy only decides what the build sees.
   is not charged: a build can spend that much more than the budget on validity transactions.
   Nothing records a skipped or shortened wake.
 - **Settle at seal.** A seal first wakes every dormant transaction the sealed block's height or
-  its net state writes may satisfy, whether or not the build woke it at the time, and only then
+  its net state writes may satisfy, whether or not the build woke it at the time and including
+  those classified during the build, and only then
   makes the build's parks dormant. Each entry left in the index read no location the block
   changed, so it still fails on the new tip. A transaction satisfied after the clock was spent
   is therefore offered to the next build, one block late, and never stays dormant. The
@@ -318,9 +341,13 @@ inclusion; dormancy only decides what the build sees.
   that changes its lane's root, drops it from the index.
 
 `txpool.validity.dormant_transactions` gauges the index after each seal or discard,
-`txpool.validity.dormancy_discards` counts discards of a non-empty index, and for each seal that
+`txpool.validity.dormancy_discards` counts discards of a non-empty index, for each seal that
 found the index non-empty `txpool.validity.dormancy_settle_seconds` records how long it spent
-settling it and `txpool.validity.dormancy_settle_wakes` how many dormant transactions it woke.
+settling it and `txpool.validity.dormancy_settle_wakes` how many dormant transactions it woke, and
+`txpool.validity.dormancy_classified{snapshot="before"|"after"}` counts classification installs
+made before or after the owning build took its snapshot; only `before` saves that build any work.
+The end-to-end check is the native builder's in-build
+`base_builder.validity_predicate_evaluations_total{outcome="not_satisfied"}` rate.
 
 ## Usage
 
