@@ -200,13 +200,15 @@ mod tests {
 
     use jsonrpsee::{
         RpcModule,
-        core::client::ClientT,
+        core::{client::ClientT, http_helpers::HttpError},
+        http_client::transport::Error as HttpTransportError,
         rpc_params,
         server::{Server, ServerConfig as JsonRpcServerConfig},
     };
     use rstest::rstest;
 
     use super::*;
+    use crate::ProverServiceClientError;
 
     #[test]
     fn config_validation_accepts_valid_config() {
@@ -344,9 +346,19 @@ mod tests {
             .await
             .expect_err("oversized request should be rejected by client");
         assert!(
-            matches!(req_err, JsonRpcClientError::Transport(_))
-                && req_err.to_string().to_lowercase().contains("large"),
+            matches!(
+                &req_err,
+                JsonRpcClientError::Transport(err)
+                    if matches!(
+                        err.downcast_ref::<HttpTransportError>(),
+                        Some(HttpTransportError::RequestTooLarge)
+                    )
+            ),
             "unexpected request limit error: {req_err}"
+        );
+        assert!(
+            !ProverServiceClientError::from(req_err).is_retryable(),
+            "client request-size rejection should not be retried"
         );
 
         let small_resp_client = ProverServiceClientConfig::new(endpoint)
@@ -358,10 +370,53 @@ mod tests {
             .await
             .expect_err("oversized response should be rejected by client");
         assert!(
-            matches!(resp_err, JsonRpcClientError::Transport(_))
-                && resp_err.to_string().to_lowercase().contains("too big"),
+            matches!(
+                &resp_err,
+                JsonRpcClientError::Transport(err)
+                    if matches!(
+                        err.downcast_ref::<HttpTransportError>(),
+                        Some(HttpTransportError::Http(HttpError::TooLarge))
+                    )
+            ),
             "unexpected response limit error: {resp_err}"
         );
+        assert!(
+            !ProverServiceClientError::from(resp_err).is_retryable(),
+            "client response-size rejection should not be retried"
+        );
+
+        // Server-side 413 Payload Too Large should also be classified as non-retryable.
+        let small_req_server = Server::builder()
+            .set_config(JsonRpcServerConfig::builder().max_request_body_size(256).build())
+            .build("127.0.0.1:0")
+            .await
+            .expect("small-request server should bind");
+        let small_req_endpoint =
+            format!("http://{}", small_req_server.local_addr().expect("local addr"));
+        let small_req_handle = small_req_server.start(RpcModule::new(()));
+        let server_413_err = ProverServiceClientConfig::new(small_req_endpoint)
+            .build_http_client()
+            .expect("default client should build")
+            .request::<String, _>("test_echo", rpc_params!["d".repeat(512)])
+            .await
+            .expect_err("server should reject oversized request with HTTP 413");
+        assert!(
+            matches!(
+                &server_413_err,
+                JsonRpcClientError::Transport(err)
+                    if matches!(
+                        err.downcast_ref::<HttpTransportError>(),
+                        Some(HttpTransportError::Rejected { status_code: 413 })
+                    )
+            ),
+            "unexpected server 413 error: {server_413_err}"
+        );
+        assert!(
+            !ProverServiceClientError::from(server_413_err).is_retryable(),
+            "server HTTP 413 rejection should not be retried"
+        );
+        small_req_handle.stop().expect("small-request server should stop");
+        small_req_handle.stopped().await;
 
         handle.stop().expect("server should stop");
         handle.stopped().await;

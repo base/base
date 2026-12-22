@@ -3,7 +3,11 @@
 use base_prover_service_protocol::{
     PROOF_REQUEST_NOT_FOUND_MESSAGE, ProofRequestIdCollisionMessage,
 };
-use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorCode};
+use jsonrpsee::{
+    core::{client::Error as JsonRpcClientError, http_helpers::HttpError},
+    http_client::transport::Error as HttpTransportError,
+    types::ErrorCode,
+};
 use thiserror::Error;
 
 /// Errors that can occur when using prover-service clients.
@@ -155,12 +159,22 @@ impl ProverServiceClientError {
     }
 
     /// Returns `true` when the JSON-RPC error is classified as transient.
+    ///
+    /// Deterministic payload-size rejections (`RequestTooLarge`, `HttpError::TooLarge`,
+    /// and HTTP `413 Payload Too Large`) are classified as non-retryable.
     #[must_use]
     pub fn is_retryable_rpc_error(err: &JsonRpcClientError) -> bool {
         match err {
             JsonRpcClientError::Call(call) => Self::is_retryable_rpc_code(call.code()),
-            JsonRpcClientError::Transport(_)
-            | JsonRpcClientError::RequestTimeout
+            JsonRpcClientError::Transport(transport_err) => !matches!(
+                transport_err.downcast_ref::<HttpTransportError>(),
+                Some(
+                    HttpTransportError::RequestTooLarge
+                        | HttpTransportError::Http(HttpError::TooLarge)
+                        | HttpTransportError::Rejected { status_code: 413 }
+                )
+            ),
+            JsonRpcClientError::RequestTimeout
             | JsonRpcClientError::RestartNeeded(_)
             | JsonRpcClientError::ServiceDisconnect => true,
             _ => false,
@@ -191,7 +205,10 @@ impl From<JsonRpcClientError> for ProverServiceClientError {
 mod tests {
     use std::io;
 
-    use jsonrpsee::types::ErrorObjectOwned;
+    use jsonrpsee::{
+        core::http_helpers::HttpError, http_client::transport::Error as HttpTransportError,
+        types::ErrorObjectOwned,
+    };
     use rstest::rstest;
 
     use super::*;
@@ -210,6 +227,30 @@ mod tests {
     #[case::transport(
         ProverServiceClientError::from(JsonRpcClientError::Transport(
             io::Error::other("connection refused").into(),
+        )),
+        true
+    )]
+    #[case::transport_request_too_large(
+        ProverServiceClientError::from(JsonRpcClientError::Transport(
+            HttpTransportError::RequestTooLarge.into(),
+        )),
+        false
+    )]
+    #[case::transport_response_too_large(
+        ProverServiceClientError::from(JsonRpcClientError::Transport(
+            HttpTransportError::Http(HttpError::TooLarge).into(),
+        )),
+        false
+    )]
+    #[case::transport_http_413(
+        ProverServiceClientError::from(JsonRpcClientError::Transport(
+            HttpTransportError::Rejected { status_code: 413 }.into(),
+        )),
+        false
+    )]
+    #[case::transport_http_503(
+        ProverServiceClientError::from(JsonRpcClientError::Transport(
+            HttpTransportError::Rejected { status_code: 503 }.into(),
         )),
         true
     )]
