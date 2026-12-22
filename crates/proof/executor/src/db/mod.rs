@@ -4,19 +4,13 @@
 use alloc::{string::ToString, vec::Vec};
 
 use alloy_consensus::{EMPTY_ROOT_HASH, Header, Sealable, Sealed};
-use alloy_primitives::{
-    Address, B256, U256, keccak256,
-    map::{HashMap, hash_map::Entry},
-};
+use alloy_primitives::{Address, B256, U256, keccak256, map::HashMap};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_trie::{Nibbles, TrieAccount};
 use base_proof_mpt::{TrieHinter, TrieNode, TrieNodeError};
 use evm2::{
-    AccountInfo, BlockStateAccumulator,
-    block::{
-        BundleState,
-        bundle_state::{AccountStatus, BundleAccount, StorageSlot},
-    },
+    AccountInfo,
+    block::{BundleState, bundle_state::StorageSlot},
     bytecode::Bytecode,
     constants::BLOCK_HASH_HISTORY,
     evm::Database,
@@ -122,73 +116,11 @@ where
         self.ancestors.clear();
     }
 
-    /// Materializes the changes needed to reconstruct the trie. EVM2 emits storage-only
-    /// changes separately, without repeating unchanged account metadata.
-    pub fn bundle(&mut self, changes: &BlockStateAccumulator) -> TrieDBResult<BundleState> {
-        let mut bundle = BundleState::default();
-        for (address, delta) in changes.accounts() {
-            let status = if delta.current.is_none() {
-                AccountStatus::Destroyed
-            } else {
-                AccountStatus::Changed
-            };
-            bundle.state.insert(
-                address,
-                BundleAccount::new(
-                    delta.original.clone(),
-                    delta.current.clone(),
-                    Default::default(),
-                    status,
-                ),
-            );
-        }
-        for address in changes.storage_wipes() {
-            match bundle.state.entry(address) {
-                Entry::Occupied(mut entry) => {
-                    if entry.get().info.is_some() {
-                        entry.get_mut().status = AccountStatus::DestroyedChanged;
-                    }
-                }
-                Entry::Vacant(entry) => {
-                    if let Some(info) = self.get_account(&address)? {
-                        entry.insert(BundleAccount::new(
-                            Some(info.clone()),
-                            Some(info),
-                            Default::default(),
-                            AccountStatus::DestroyedChanged,
-                        ));
-                    }
-                }
-            }
-        }
-        for (key, delta) in changes.storage() {
-            let account = match bundle.state.entry(key.address()) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let Some(info) = self.get_account(&key.address())? else {
-                        continue;
-                    };
-                    entry.insert(BundleAccount::new(
-                        Some(info.clone()),
-                        Some(info),
-                        Default::default(),
-                        AccountStatus::Changed,
-                    ))
-                }
-            };
-            // A wipe must reinsert even a value that matches the pre-block value.
-            let original = if account.was_destroyed() { U256::ZERO } else { delta.original };
-            account.storage.insert(key.key(), StorageSlot::new_changed(original, delta.current));
-        }
-        Ok(bundle)
-    }
-
     /// Applies a [`BundleState`] changeset to the [`TrieNode`] and recomputes the state root hash.
     ///
     /// Every existing account in `bundle` must have had its account loaded via
-    /// [`Database::get_account`] since the last call (either during EVM2 execution or by
-    /// [`TrieDB::bundle`]) so that its storage trie is cached. Otherwise this returns
-    /// [`TrieDBError::MissingStorageRoot`].
+    /// [`Database::get_account`] during execution so that its storage trie is cached. Otherwise
+    /// this returns [`TrieDBError::MissingStorageRoot`].
     ///
     /// ## Takes
     /// - `bundle`: The [`BundleState`] changeset to apply to the trie DB.
@@ -536,7 +468,7 @@ mod tests {
     };
     use alloy_trie::KECCAK_EMPTY;
     use base_proof_mpt::{NoopTrieHinter, NoopTrieProvider, TrieProvider};
-    use evm2::evm::{AccountChangeRef, StateChangeSink, StorageChange};
+    use evm2::block::bundle_state::{AccountStatus, BundleAccount};
 
     use super::*;
     use crate::PreimageProvider;
@@ -754,33 +686,6 @@ mod tests {
             AccountStatus::InMemoryChange,
         );
         db.state_root(&bundle_with_account(address, account)).unwrap();
-    }
-
-    #[test]
-    fn storage_only_changes_preserve_account_and_reinsert_wiped_slots() {
-        let mut db = new_test_db();
-        let address = Address::repeat_byte(0x09);
-        insert_account(&mut db, address);
-        let mut changes = BlockStateAccumulator::new();
-        StateChangeSink::storage(
-            &mut changes,
-            StorageChange { address, key: U256::ONE, original: U256::ZERO, current: U256::ONE },
-        )
-        .unwrap();
-        let bundle = db.bundle(&changes).unwrap();
-        let root = db.state_root(&bundle).unwrap();
-        assert_eq!(db.get_storage(&address, &U256::ONE).unwrap(), U256::ONE);
-        assert_eq!(db.get_account(&address).unwrap().unwrap().balance, U256::from(100));
-
-        let mut changes = BlockStateAccumulator::new();
-        changes.storage_wipe(address).unwrap();
-        StateChangeSink::storage(
-            &mut changes,
-            StorageChange { address, key: U256::ONE, original: U256::ONE, current: U256::ONE },
-        )
-        .unwrap();
-        let bundle = db.bundle(&changes).unwrap();
-        assert_eq!(db.state_root(&bundle).unwrap(), root);
     }
 
     // A destroyed account (info = None) that already lived in the parent trie must be
@@ -1370,140 +1275,6 @@ mod tests {
         let requested = db.fetcher.requested.borrow();
         assert!(!requested.contains(&sibling_hash));
         assert!(!requested.contains(&old_storage_root));
-    }
-
-    #[test]
-    fn test_bundle_create_and_selfdestruct_never_in_trie() {
-        let address = Address::repeat_byte(0x07);
-        let slot = U256::from(1);
-
-        // Same-transaction CREATE + SSTORE + SELFDESTRUCT emits storage_wipe, storage, then
-        // account(None -> None) in AccountChanges::visit order.
-        let mut same_tx = BlockStateAccumulator::new();
-        same_tx.storage_wipe(address).unwrap();
-        StateChangeSink::storage(
-            &mut same_tx,
-            StorageChange { address, key: slot, original: U256::ZERO, current: U256::from(5) },
-        )
-        .unwrap();
-        same_tx
-            .account(AccountChangeRef {
-                address,
-                original: None,
-                current: None,
-                created: true,
-                selfdestructed: true,
-            })
-            .unwrap();
-
-        let mut db = new_test_db();
-        let bundle = db.bundle(&same_tx).unwrap();
-        assert!(bundle.state.is_empty());
-        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
-
-        // Cross-transaction CREATE + SSTORE in tx1 followed by SELFDESTRUCT in tx2.
-        let info = AccountInfo { nonce: 1, ..Default::default() };
-        let mut cross_tx = BlockStateAccumulator::new();
-        cross_tx.storage_wipe(address).unwrap();
-        StateChangeSink::storage(
-            &mut cross_tx,
-            StorageChange { address, key: slot, original: U256::ZERO, current: U256::from(5) },
-        )
-        .unwrap();
-        cross_tx
-            .account(AccountChangeRef {
-                address,
-                original: None,
-                current: Some(&info),
-                created: true,
-                selfdestructed: false,
-            })
-            .unwrap();
-        cross_tx.storage_wipe(address).unwrap();
-        cross_tx
-            .account(AccountChangeRef {
-                address,
-                original: Some(&info),
-                current: None,
-                created: false,
-                selfdestructed: true,
-            })
-            .unwrap();
-
-        let mut db = new_test_db();
-        let bundle = db.bundle(&cross_tx).unwrap();
-        assert!(bundle.state.is_empty());
-        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
-    }
-
-    #[test]
-    fn test_bundle_skips_orphan_storage_wipe_for_absent_account() {
-        let address = Address::repeat_byte(0x0a);
-        let mut acc = BlockStateAccumulator::new();
-        acc.storage_wipe(address).unwrap();
-
-        let mut db = new_test_db();
-        let bundle = db.bundle(&acc).unwrap();
-        assert!(bundle.state.is_empty());
-        assert_eq!(db.state_root(&bundle).unwrap(), EMPTY_ROOT_HASH);
-    }
-
-    #[test]
-    fn test_bundle_drops_pre_selfdestruct_slot_on_cross_tx_recreate() {
-        let address = Address::repeat_byte(0x0b);
-        let slot1 = U256::from(1);
-        let slot2 = U256::from(2);
-        let info = AccountInfo { nonce: 1, balance: U256::ZERO, ..Default::default() };
-
-        // tx1: CREATE2 at `address`, SSTORE(1, 5), SELFDESTRUCT.
-        // tx2: CREATE2 at `address`, SSTORE(2, 9).
-        let mut acc = BlockStateAccumulator::new();
-        acc.storage_wipe(address).unwrap();
-        StateChangeSink::storage(
-            &mut acc,
-            StorageChange { address, key: slot1, original: U256::ZERO, current: U256::from(5) },
-        )
-        .unwrap();
-        acc.account(AccountChangeRef {
-            address,
-            original: None,
-            current: Some(&info),
-            created: true,
-            selfdestructed: false,
-        })
-        .unwrap();
-        acc.storage_wipe(address).unwrap();
-        acc.account(AccountChangeRef {
-            address,
-            original: Some(&info),
-            current: None,
-            created: false,
-            selfdestructed: true,
-        })
-        .unwrap();
-        acc.storage_wipe(address).unwrap();
-        StateChangeSink::storage(
-            &mut acc,
-            StorageChange { address, key: slot2, original: U256::ZERO, current: U256::from(9) },
-        )
-        .unwrap();
-        acc.account(AccountChangeRef {
-            address,
-            original: None,
-            current: Some(&info),
-            created: true,
-            selfdestructed: false,
-        })
-        .unwrap();
-
-        let mut db = new_test_db();
-        let bundle = db.bundle(&acc).unwrap();
-        let account = bundle.state.get(&address).expect("recreated account must exist in bundle");
-        assert!(
-            !account.storage.contains_key(&slot1),
-            "slot 1 written before SELFDESTRUCT must not survive recreate",
-        );
-        assert_eq!(account.storage.get(&slot2).map(|s| s.present_value), Some(U256::from(9)));
     }
 
     #[test]

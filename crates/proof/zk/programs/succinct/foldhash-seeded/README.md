@@ -9,7 +9,7 @@ its committed input instead of ELF-constant code and stack addresses.
 
 Inside the SP1 zkVM there is no ASLR or entropy source. Upstream `foldhash` 0.2.0 derives its global
 seed from code and stack addresses, which are constants of the guest ELF. Anyone can compute that
-seed and pick 256-bit keys (for example `TSTORE` slots) that all collide to hash `0` in `revm`
+seed and pick 256-bit keys (for example `TSTORE` slots) that all collide to hash `0` in `evm2`
 storage maps, making guest map cost quadratic while L2 gas stays linear.
 
 ## Usage and invariants

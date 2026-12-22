@@ -9,14 +9,15 @@ use core::fmt::Debug;
 
 use alloy_consensus::{Header, Sealed, crypto::RecoveryError};
 use base_common_evm2::{
-    BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
-    BlockExecutionResult,
+    BaseBlockExecutionCtx, BaseBlockExecutor, BaseBlockState, BaseEvmTypes, BaseSpecId,
+    BaseTxEnvelope, BlockExecutionResult,
 };
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::TrieHinter;
 use evm2::{
-    ExecutionConfig, Version,
+    Evm, ExecutionConfig, PendingState, Version,
+    block::{BlockState, bundle_state::BundleRetention},
     evm::{CacheDB, Db},
 };
 
@@ -159,7 +160,8 @@ where
             // This field is unused for individual block building jobs.
             extra_data: Default::default(),
         };
-        let mut executor = BaseBlockExecutor::new(evm, ctx);
+        let mut executor =
+            BaseBlockExecutor::with_block_state(evm, ctx, ProofBlockState::default());
 
         // Step 3. Execute the block containing the transactions within the payload attributes.
         let transactions = attrs
@@ -173,7 +175,7 @@ where
             let tx = tx.map(|tx| BaseTxEnvelope::from_signed(tx, bytes));
             executor.execute_transaction(&tx)?;
         }
-        let (_, ex_result, changes) = executor.finish();
+        let (_, ex_result, block_state) = executor.finish();
 
         info!(
             target: "block_builder",
@@ -184,7 +186,7 @@ where
 
         // Step 4. Merge state transitions and seal the block. Reset the trie on failure so a
         // caller that reuses the builder does not observe partial state under the old header.
-        let bundle = self.trie_db.bundle(&changes)?;
+        let bundle = block_state.0.into_bundle_with_retention(BundleRetention::PlainState);
         let header = self
             .seal_block(&attrs, parent_hash, &block_env, &ex_result, bundle)
             .inspect_err(|_| self.trie_db.reset())?;
@@ -202,6 +204,20 @@ where
         // Update the parent block hash in the state database, preparing for the next block.
         self.trie_db.set_parent_block_header(header.clone());
         Ok((header, ex_result).into())
+    }
+}
+
+/// Adapts [`BlockState`] to [`BaseBlockState`] for stateless block building.
+#[derive(Debug, Default)]
+pub struct ProofBlockState(pub BlockState);
+
+impl BaseBlockState for ProofBlockState {
+    fn commit(&mut self, evm: &mut Evm<'_, BaseEvmTypes>, state: PendingState) {
+        for changes in state.account_changes() {
+            self.0.commit_account_changes(changes, None);
+        }
+        evm.state_mut().set_pending_state(state);
+        evm.state_mut().commit_transaction();
     }
 }
 
