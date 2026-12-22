@@ -175,14 +175,22 @@ where
         #[cfg(target_os = "zkvm")]
         println!("cycle-tracker-report-start: block-execution-and-derivation");
         let mut intermediate_roots = IntermediateRootSampler::new(boot.intermediate_block_interval);
+        // `on_block` cannot fail, so the first sampling error is kept and returned once the driver
+        // stops.
+        let mut sampled = Ok(());
         let (safe_head, output_root) = driver
             .advance_to_target(
                 rollup_config.as_ref(),
                 Some(boot.claimed_l2_block_number),
                 Sp1CycleTracker,
-                |_, output_root| intermediate_roots.push(output_root),
+                |l2_info, output_root| {
+                    if sampled.is_ok() {
+                        sampled = intermediate_roots.push(l2_info.block_info.number, output_root);
+                    }
+                },
             )
             .await?;
+        sampled?;
         #[cfg(target_os = "zkvm")]
         println!("cycle-tracker-report-end: block-execution-and-derivation");
 

@@ -16,7 +16,7 @@ use base_common_network::Base;
 use base_l1_head::L1HeadCalculator;
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_prover_service_protocol::{
-    GetProofRequest, ProofRequest, ProofRequestKind, ProofResult, ProofStatus,
+    ClaimPriority, GetProofRequest, ProofRequest, ProofRequestKind, ProofResult, ProofStatus,
     ProveBlockRangeRequest, SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm,
 };
 use sp1_sdk::{
@@ -297,6 +297,7 @@ impl SnarkE2e {
                     }),
                 },
                 retry_failed: true,
+                priority: ClaimPriority::Normal,
             })
             .await
             .with_context(|| {

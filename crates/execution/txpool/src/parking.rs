@@ -3,6 +3,7 @@
 use std::{
     collections::{BinaryHeap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 
 use alloy_primitives::{
@@ -17,9 +18,8 @@ use reth_transaction_pool::{
 use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
-    BasePooledTx, BestTransactionPriority, DEFAULT_VALIDITY_BUDGET_CUTOFF, DormancyBuild,
-    UnifiedTipOrdering, ValidityBudget, ValidityBudgetHandle,
-    best::{CommitGate, MergeBestTransactions},
+    BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering, ValidityClock,
+    best::MergeBestTransactions,
 };
 
 /// A sequential transaction lane whose members must execute in nonce order.
@@ -83,18 +83,27 @@ where
     fn mark_committed(&mut self, transaction: &Arc<ValidPoolTransaction<T>>);
 
     /// Offers the dormant transactions a committed transaction's `state` may satisfy, each
-    /// followed by the rest of its lane, and returns whether it offered any. The default keeps no
-    /// dormancy index and wakes nothing.
+    /// followed by the rest of its lane, and returns whether it offered any. The wake stops once
+    /// the build's validity clock allows no more; what it leaves dormant waits for the build's
+    /// seal. The default keeps no dormancy index and wakes nothing.
     fn wake_by_state(&mut self, _state: &EvmState) -> bool {
         false
     }
+
+    /// Bounds the iterator's work on validity transactions by the build's validity `clock`.
+    /// The iterator charges the clock for the validity transactions it pulls from the pool, and
+    /// once the clock is spent it offers no validity transaction, pulls none and wakes no dormant
+    /// one, whoever spent it. A call to `next` that starts before the clock is spent may still
+    /// yield one. The default ignores the clock and keeps offering them.
+    fn set_validity_clock(&mut self, _clock: ValidityClock) {}
 }
 
 /// A woken dormant transaction followed by the rest of its lane, in nonce order.
 pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransaction<T>>>);
 
-/// Wakes the dormant transactions a commit that wrote the given state may satisfy.
-pub type DormancyWake<T> = Box<dyn Fn(&EvmState) -> Vec<WokenLane<T>> + Send + Sync>;
+/// Wakes the dormant transactions a commit that wrote the given state may satisfy, for at most
+/// the given time.
+pub type DormancyWake<T> = Box<dyn Fn(&EvmState, Duration) -> Vec<WokenLane<T>> + Send + Sync>;
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -109,99 +118,28 @@ where
     /// transactions added afterwards are not yielded, so a block build only
     /// sees transactions that arrived before it started. The exception is a
     /// lane a commit wakes from dormancy, which rejoins with its current run.
-    /// Wait time for the validity store's snapshot lock is capped at
-    /// `validity_budget.lock_acquire_cap()`; iteration charges `validity_budget`
-    /// and stops offering validity transactions once it is exhausted.
     fn best_transactions_with_attributes_and_parking(
         &self,
         attributes: BestTransactionsAttributes,
         dormancy: Option<&DormancyBuild>,
-        validity_budget: ValidityBudgetHandle,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>>;
 
     /// Starts a build of block `block_number` on `parent` against the pool's dormancy index,
     /// after the build applied `pre_selection` writes such as system calls and deposits, and
-    /// before it takes its snapshot. Waiting for the index, deferred finishes and the wakes the
-    /// start runs count against `budget`, the build's validity budget; wakes it cannot afford are
-    /// left to the next build, as a missed commit wake is. Returns `None` if the pool has no index
-    /// or another build owns it, when the index is not acquired within `budget`'s lock cap, or
-    /// when a discard the start owes the index runs out of budget before emptying it.
+    /// before it takes its snapshot. The build may spend `cutoff` on validity transactions; the
+    /// wakes that start it are the first charge on the returned build's clock, and they are
+    /// charged at most half of it. They can take longer than that half: what to wake is
+    /// collected before the first check of the limit, and a batch of 64 that has started
+    /// finishes. Returns `None` if the pool has no index or another build owns it.
     fn begin_dormancy_build(
         &self,
         _parent: B256,
         _block_number: u64,
         _pre_selection: Option<&TransitionState>,
-        _budget: &ValidityBudgetHandle,
+        _cutoff: Duration,
     ) -> Option<DormancyBuild> {
         None
     }
-}
-
-type ReadyEntry<T> = (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>);
-
-#[derive(Debug)]
-struct ReadyBucket<T: BasePooledTx, P: Ord + Clone> {
-    map: HashMap<TxHash, ReadyEntry<T>>,
-    heap: BinaryHeap<(BestTransactionPriority<P>, TxHash)>,
-}
-
-impl<T: BasePooledTx, P: Ord + Clone> Default for ReadyBucket<T, P> {
-    fn default() -> Self {
-        Self { map: HashMap::default(), heap: BinaryHeap::new() }
-    }
-}
-
-impl<T: BasePooledTx, P: Ord + Clone> ReadyBucket<T, P> {
-    fn contains(&self, hash: &TxHash) -> bool {
-        self.map.contains_key(hash)
-    }
-
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    fn insert(&mut self, hash: TxHash, entry: ReadyEntry<T>, priority: BestTransactionPriority<P>) {
-        self.map.insert(hash, entry);
-        self.heap.push((priority, hash));
-    }
-
-    fn peek_priority(
-        &mut self,
-        lanes: &HashMap<BestTransactionLane, BestTransactionLaneState<T>>,
-    ) -> Option<&BestTransactionPriority<P>> {
-        while let Some(&(_, hash)) = self.heap.peek() {
-            let live = self.map.get(&hash).map(|(_, lane)| !lane_is_invalid(lanes, *lane));
-            if live == Some(true) {
-                break;
-            }
-            if live == Some(false) {
-                self.map.remove(&hash);
-            }
-            self.heap.pop();
-        }
-        self.heap.peek().map(|(priority, _)| priority)
-    }
-
-    fn pop(
-        &mut self,
-        lanes: &HashMap<BestTransactionLane, BestTransactionLaneState<T>>,
-    ) -> Option<ReadyEntry<T>> {
-        loop {
-            let (_, hash) = self.heap.pop()?;
-            if let Some(entry) = self.map.remove(&hash)
-                && !lane_is_invalid(lanes, entry.1)
-            {
-                return Some(entry);
-            }
-        }
-    }
-}
-
-fn lane_is_invalid<T: BasePooledTx>(
-    lanes: &HashMap<BestTransactionLane, BestTransactionLaneState<T>>,
-    lane: Option<BestTransactionLane>,
-) -> bool {
-    lane.is_some_and(|lane| matches!(lanes.get(&lane), Some(BestTransactionLaneState::Invalid)))
 }
 
 /// Lane-aware parking over an existing best-transactions iterator.
@@ -218,14 +156,16 @@ where
     inner: I,
     ordering: O,
     base_fee: u64,
-    source_head: Option<ReadyEntry<T>>,
+    source_head: Option<(Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
     lanes: HashMap<BestTransactionLane, BestTransactionLaneState<T>>,
-    parked: HashMap<TxHash, ReadyEntry<T>>,
-    standard_ready: ReadyBucket<T, O::PriorityValue>,
-    validity_ready: ReadyBucket<T, O::PriorityValue>,
+    parked: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
+    ready: HashMap<TxHash, (Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)>,
+    ready_heap: BinaryHeap<(BestTransactionPriority<O::PriorityValue>, TxHash)>,
     wake: Option<DormancyWake<T>>,
-    validity_budget: ValidityBudgetHandle,
-    commit_gate: Option<CommitGate>,
+    /// Hands `inner` the build's validity clock.
+    set_source_validity_clock: Option<fn(&mut I, ValidityClock)>,
+    /// The build's validity clock; no validity transaction is yielded or woken once it is spent.
+    validity_clock: Option<ValidityClock>,
 }
 
 impl<T, I, O> std::fmt::Debug for ParkedBestTransactions<T, I, O>
@@ -238,8 +178,9 @@ where
         f.debug_struct("ParkedBestTransactions")
             .field("lanes", &self.lanes.len())
             .field("parked", &self.parked.len())
-            .field("ready", &(self.standard_ready.len() + self.validity_ready.len()))
+            .field("ready", &self.ready.len())
             .field("wake", &self.wake.is_some())
+            .field("validity_clock", &self.validity_clock)
             .finish_non_exhaustive()
     }
 }
@@ -259,11 +200,11 @@ where
             source_head: None,
             lanes: HashMap::default(),
             parked: HashMap::default(),
-            standard_ready: ReadyBucket::default(),
-            validity_ready: ReadyBucket::default(),
+            ready: HashMap::default(),
+            ready_heap: BinaryHeap::new(),
             wake: None,
-            validity_budget: ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF),
-            commit_gate: None,
+            set_source_validity_clock: None,
+            validity_clock: None,
         }
     }
 
@@ -273,17 +214,17 @@ where
         self
     }
 
-    /// Charges validity scanning to `budget` and stops offering validity candidates when it is
-    /// exhausted.
-    pub fn with_validity_budget(mut self, budget: ValidityBudgetHandle) -> Self {
-        self.validity_budget = budget;
+    /// Hands the source the build's validity clock through `set`, so the source charges the
+    /// validity transactions it pulls and stops pulling them once the clock is spent, without
+    /// this adapter pulling each one to drop it.
+    pub fn with_source_validity_clock(mut self, set: fn(&mut I, ValidityClock)) -> Self {
+        self.set_source_validity_clock = Some(set);
         self
     }
 
-    /// Reports committed slots to the merge iterator through `gate`.
-    pub(crate) fn with_commit_gate(mut self, gate: CommitGate) -> Self {
-        self.commit_gate = Some(gate);
-        self
+    /// Whether the build's validity clock still allows validity work.
+    pub fn validity_open(&self) -> bool {
+        self.validity_clock.as_ref().is_none_or(|clock| !clock.is_spent())
     }
 
     /// Offers a transaction the source never yielded, followed in its lane by `run`, as if it had
@@ -320,15 +261,12 @@ where
         lane: Option<BestTransactionLane>,
     ) {
         let hash = *transaction.hash();
-        if self.standard_ready.contains(&hash) || self.validity_ready.contains(&hash) {
+        if self.ready.contains_key(&hash) {
             return;
         }
         let priority = self.priority(&transaction);
-        if transaction.transaction.validity_conditions().is_empty() {
-            self.standard_ready.insert(hash, (transaction, lane), priority);
-        } else {
-            self.validity_ready.insert(hash, (transaction, lane), priority);
-        }
+        self.ready.insert(hash, (transaction, lane));
+        self.ready_heap.push((priority, hash));
     }
 
     /// Releases the next buffered transaction in a committed lane.
@@ -391,81 +329,41 @@ where
     /// member. The head can still commit with its successor in this build; later members wait for
     /// the next one.
     pub fn fill_source_head(&mut self) {
-        if self.validity_budget.is_exhausted()
-            && self.source_head.as_ref().is_some_and(|(transaction, _)| {
-                !transaction.transaction.validity_conditions().is_empty()
-            })
-        {
-            self.source_head = None;
-        }
-        loop {
-            while self.source_head.is_none() {
-                let Some(transaction) = self.inner.next() else {
-                    break;
-                };
-                let is_validity = !transaction.transaction.validity_conditions().is_empty();
-                if is_validity {
-                    if self.validity_budget.is_exhausted() {
-                        continue;
-                    }
-                    if !self.validity_budget.charge_inner_scan() {
-                        self.validity_budget.disable();
-                        continue;
+        while self.source_head.is_none() {
+            let Some(transaction) = self.inner.next() else {
+                break;
+            };
+            let lane = BestTransactionLane::for_transaction(&transaction);
+            if let Some(state) = lane.and_then(|lane| self.lanes.get_mut(&lane)) {
+                match state {
+                    BestTransactionLaneState::Invalid => continue,
+                    BestTransactionLaneState::Occupied(buffered) => buffered.push_back(transaction),
+                    BestTransactionLaneState::Held => {
+                        let kind =
+                            MergeBestTransactions::<T, O>::predecessor_invalid(transaction.nonce());
+                        self.inner.mark_invalid(&transaction, kind);
+                        *state = BestTransactionLaneState::Occupied(VecDeque::from([transaction]));
                     }
                 }
-                let lane = BestTransactionLane::for_transaction(&transaction);
-                if let Some(state) = lane.and_then(|lane| self.lanes.get_mut(&lane)) {
-                    match state {
-                        BestTransactionLaneState::Invalid => continue,
-                        BestTransactionLaneState::Occupied(buffered) => {
-                            buffered.push_back(transaction)
-                        }
-                        BestTransactionLaneState::Held => {
-                            let kind = MergeBestTransactions::<T, O>::predecessor_invalid(
-                                transaction.nonce(),
-                            );
-                            self.inner.mark_invalid(&transaction, kind);
-                            *state =
-                                BestTransactionLaneState::Occupied(VecDeque::from([transaction]));
-                        }
-                    }
-                    continue;
-                }
-                self.source_head = Some((transaction, lane));
+                continue;
             }
-            if self.validity_budget.is_exhausted() {
-                self.validity_budget.disable();
-                if self.source_head.as_ref().is_some_and(|(transaction, _)| {
-                    !transaction.transaction.validity_conditions().is_empty()
-                }) {
-                    self.source_head = None;
-                    // Drop only the exhausted validity head; keep pulling until the
-                    // source yields a standard candidate or is exhausted.
-                    continue;
-                }
-            }
-            break;
+            self.source_head = Some((transaction, lane));
         }
     }
 
     /// Removes stale and invalid-lane heap entries and returns the highest-priority ready key.
     pub fn ready_priority(&mut self) -> Option<&BestTransactionPriority<O::PriorityValue>> {
-        let standard = self.standard_ready.peek_priority(&self.lanes).cloned();
-        let validity = if self.validity_budget.is_exhausted() {
-            None
-        } else {
-            self.validity_ready.peek_priority(&self.lanes).cloned()
-        };
-        let take_validity = match (&standard, &validity) {
-            (Some(standard), Some(validity)) => validity > standard,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if take_validity {
-            self.validity_ready.peek_priority(&self.lanes)
-        } else {
-            self.standard_ready.peek_priority(&self.lanes)
+        while let Some(&(_, hash)) = self.ready_heap.peek() {
+            let live = self.ready.get(&hash).map(|(_, lane)| !self.is_lane_invalid(*lane));
+            if live == Some(true) {
+                break;
+            }
+            if live == Some(false) {
+                self.ready.remove(&hash);
+            }
+            self.ready_heap.pop();
         }
+        self.ready_heap.peek().map(|(priority, _)| priority)
     }
 
     /// Pops the highest-priority ready transaction and its sequential lane, skipping stale heap
@@ -473,21 +371,13 @@ where
     pub fn pop_ready(
         &mut self,
     ) -> Option<(Arc<ValidPoolTransaction<T>>, Option<BestTransactionLane>)> {
-        let standard = self.standard_ready.peek_priority(&self.lanes).cloned();
-        let validity = if self.validity_budget.is_exhausted() {
-            None
-        } else {
-            self.validity_ready.peek_priority(&self.lanes).cloned()
-        };
-        let take_validity = match (&standard, &validity) {
-            (Some(standard), Some(validity)) => validity > standard,
-            (None, Some(_)) => true,
-            _ => false,
-        };
-        if take_validity {
-            self.validity_ready.pop(&self.lanes)
-        } else {
-            self.standard_ready.pop(&self.lanes)
+        loop {
+            let (_, hash) = self.ready_heap.pop()?;
+            if let Some(entry) = self.ready.remove(&hash)
+                && !self.is_lane_invalid(entry.1)
+            {
+                return Some(entry);
+            }
         }
     }
 
@@ -515,23 +405,37 @@ where
     type Item = Arc<ValidPoolTransaction<T>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.fill_source_head();
+        // Read before pulling: the validity transaction whose pull spends the clock is still
+        // yielded, so the work already done on it is not thrown away.
+        let validity_open = self.validity_open();
+        loop {
+            self.fill_source_head();
 
-        let ready_priority = self.ready_priority().cloned();
-        let source_priority = self.source_head.as_ref().map(|(source, _)| self.priority(source));
-        let take_ready = match (source_priority, ready_priority) {
-            (Some(source), Some(ready)) => ready >= source,
-            (None, Some(_)) => true,
-            (Some(_), None) => false,
-            (None, None) => return None,
-        };
+            let ready_priority = self.ready_priority().cloned();
+            let source_priority =
+                self.source_head.as_ref().map(|(source, _)| self.priority(source));
+            let take_ready = match (source_priority, ready_priority) {
+                (Some(source), Some(ready)) => ready >= source,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => return None,
+            };
 
-        let (transaction, lane) = if take_ready {
-            self.pop_ready().expect("ready priority requires a ready transaction")
-        } else {
-            self.source_head.take().expect("source priority requires a source transaction")
-        };
-        Some(self.record_yielded(transaction, lane))
+            let (transaction, lane) = if take_ready {
+                self.pop_ready().expect("ready priority requires a ready transaction")
+            } else {
+                self.source_head.take().expect("source priority requires a source transaction")
+            };
+            let transaction = self.record_yielded(transaction, lane);
+            // A validity transaction this adapter buffered before the clock was spent is dropped
+            // here. It still occupies its lane, so nothing sequenced behind it is offered either.
+            // Each one was pulled, woken or promoted by work charged to the clock, so there are
+            // no more of them than that work paid for.
+            if !validity_open && !transaction.transaction.validity_conditions().is_empty() {
+                continue;
+            }
+            return Some(transaction);
+        }
     }
 }
 
@@ -607,34 +511,27 @@ where
         if let Some(lane) = BestTransactionLane::for_transaction(transaction) {
             self.release_lane(lane);
         }
-        if let Some(gate) = &self.commit_gate {
-            gate.commit(transaction);
-            // A commit in a lane with bridged descendants can release successors that `inner`
-            // holds until its next poll. A source head pulled before this commit would otherwise
-            // be yielded ahead of them, so it competes from the ready heap instead and `inner` is
-            // polled. Other commits leave the source head in place.
-            if let Some(committed_lane) = BestTransactionLane::for_transaction(transaction)
-                && gate.has_bridged_lane((committed_lane.sender, committed_lane.nonce_key))
-                && let Some((head, lane)) = self.source_head.take()
-            {
-                if let Some(lane) = lane {
-                    self.lanes
-                        .entry(lane)
-                        .or_insert_with(|| BestTransactionLaneState::Occupied(VecDeque::new()));
-                }
-                self.push_ready(head, lane);
-            }
-        }
     }
 
     fn wake_by_state(&mut self, state: &EvmState) -> bool {
+        if !self.validity_open() {
+            return false;
+        }
         let Some(wake) = &self.wake else { return false };
-        let woken = wake(state);
+        let budget = self.validity_clock.as_ref().map_or(Duration::MAX, ValidityClock::remaining);
+        let woken = wake(state, budget);
         let any = !woken.is_empty();
         for (transaction, run) in woken {
             self.inject(transaction, run);
         }
         any
+    }
+
+    fn set_validity_clock(&mut self, clock: ValidityClock) {
+        if let Some(set) = self.set_source_validity_clock {
+            set(&mut self.inner, clock.clone());
+        }
+        self.validity_clock = Some(clock);
     }
 }
 
@@ -647,7 +544,6 @@ where
         &self,
         attributes: BestTransactionsAttributes,
         _dormancy: Option<&DormancyBuild>,
-        _validity_budget: ValidityBudgetHandle,
     ) -> Box<dyn ParkableBestTransactions<Self::Transaction>> {
         Box::new(ParkedBestTransactions::new(
             std::iter::empty(),
@@ -659,10 +555,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        time::{Duration, Instant},
-    };
+    use std::{collections::VecDeque, time::Instant};
 
     use alloy_eips::eip2718::Encodable2718;
     use alloy_primitives::Bytes;
@@ -676,38 +569,25 @@ mod tests {
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
-    use crate::{BaseOrdering, BasePooledTransaction, ValidityOperator, ValidityPredicate};
+    use crate::{BaseOrdering, BasePooledTransaction};
 
     #[derive(Debug)]
     struct StaticBestTransactions {
         transactions: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
         pulls: usize,
-        delay: Option<Duration>,
     }
 
     impl StaticBestTransactions {
         fn new(transactions: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>) -> Self {
-            Self { transactions: transactions.into(), pulls: 0, delay: None }
-        }
-
-        fn delayed(
-            transactions: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
-            delay: Duration,
-        ) -> Self {
-            Self { transactions: transactions.into(), pulls: 0, delay: Some(delay) }
+            Self { transactions: transactions.into(), pulls: 0 }
         }
     }
-
-    impl crate::best::MergeSource<BasePooledTransaction> for StaticBestTransactions {}
 
     impl Iterator for StaticBestTransactions {
         type Item = Arc<ValidPoolTransaction<BasePooledTransaction>>;
 
         fn next(&mut self) -> Option<Self::Item> {
             self.pulls += 1;
-            if let Some(delay) = self.delay {
-                std::thread::sleep(delay);
-            }
             self.transactions.pop_front()
         }
     }
@@ -731,33 +611,6 @@ mod tests {
         nonce: u64,
         priority_fee: u128,
     ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
-        transaction_with_predicates(signer, nonce_key, nonce, priority_fee, Vec::new())
-    }
-
-    fn balance_predicate() -> ValidityPredicate {
-        ValidityPredicate::BlockNumber {
-            op: ValidityOperator::LessThanOrEqual,
-            value: U256::from(1_000),
-        }
-    }
-
-    fn validity_transaction(
-        signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce: u64,
-        priority_fee: u128,
-        predicates: Vec<ValidityPredicate>,
-    ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
-        transaction_with_predicates(signer, nonce_key, nonce, priority_fee, predicates)
-    }
-
-    fn transaction_with_predicates(
-        signer: &PrivateKeySigner,
-        nonce_key: U256,
-        nonce: u64,
-        priority_fee: u128,
-        predicates: Vec<ValidityPredicate>,
-    ) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
         let tx = TxBase {
             chain_id: ChainConfig::mainnet().chain_id,
             sender: None,
@@ -780,8 +633,7 @@ mod tests {
         let transaction = BasePooledTransaction::new(
             Recovered::new_unchecked(pooled.into(), signer.address()),
             encoded_length,
-        )
-        .with_validity_predicates(predicates);
+        );
         Arc::new(ValidPoolTransaction {
             transaction_id: TransactionId::new(0u64.into(), nonce),
             transaction,
@@ -1018,227 +870,5 @@ mod tests {
         })
         .collect();
         assert_eq!(rest, vec![*late.hash(), *children[0].hash(), *children[1].hash()]);
-    }
-
-    fn bridged_descendants(
-        runs: impl IntoIterator<
-            Item = (
-                crate::two_d_nonce_pool::LaneId,
-                Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
-            ),
-        >,
-    ) -> crate::best::BridgedDescendants<BasePooledTransaction> {
-        let mut next = HashMap::default();
-        let mut slots: HashMap<
-            (crate::two_d_nonce_pool::LaneId, u64),
-            Arc<ValidPoolTransaction<BasePooledTransaction>>,
-        > = HashMap::default();
-        for (lane, members) in runs {
-            if let Some(first) = members.first() {
-                next.insert(lane, first.nonce());
-            }
-            for member in members {
-                slots.insert((lane, member.nonce()), member);
-            }
-        }
-        crate::best::BridgedDescendants {
-            next,
-            read: Box::new(move |lane, nonce| slots.get(&(lane, nonce)).cloned()),
-        }
-    }
-
-    #[test]
-    fn committed_promoted_head_releases_bridged_successor_before_lower_source_head() {
-        let lane_signer = PrivateKeySigner::random();
-        let other_signer = PrivateKeySigner::random();
-        let head =
-            validity_transaction(&lane_signer, U256::ZERO, 0, 1_000, vec![balance_predicate()]);
-        let successor = transaction(&lane_signer, U256::ZERO, 1, 900);
-        let low = transaction(&other_signer, U256::ZERO, 0, 1);
-        let merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(vec![Arc::clone(&low)])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::new(vec![Arc::clone(&head)])),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_bridged_descendants(bridged_descendants([(
-            (lane_signer.address(), U256::ZERO),
-            vec![Arc::clone(&successor)],
-        )]))
-        .with_bridged_commit_gating();
-        let gate = merged.commit_gate();
-        let mut best = ParkedBestTransactions::new(merged, BaseOrdering::coinbase_tip(), 0)
-            .with_commit_gate(gate);
-
-        // The head waits on its predicate, then is promoted while the lower head is buffered.
-        assert_eq!(best.next().unwrap().hash(), head.hash());
-        best.park(&head);
-        assert!(best.promote(*head.hash()));
-        assert_eq!(best.next().unwrap().hash(), head.hash());
-        best.mark_committed(&head);
-
-        assert_eq!(best.next().unwrap().hash(), successor.hash());
-        assert_eq!(best.next().unwrap().hash(), low.hash());
-        assert!(best.next().is_none());
-    }
-
-    #[test]
-    fn committed_bridged_successor_releases_next_successor_before_lower_source_head() {
-        let lane_signer = PrivateKeySigner::random();
-        let other_lane_signer = PrivateKeySigner::random();
-        let mid_signer = PrivateKeySigner::random();
-        let low_signer = PrivateKeySigner::random();
-        let head =
-            validity_transaction(&lane_signer, U256::ZERO, 0, 1_000, vec![balance_predicate()]);
-        let first = transaction(&lane_signer, U256::ZERO, 1, 900);
-        let second = transaction(&lane_signer, U256::ZERO, 2, 800);
-        let other_head =
-            validity_transaction(&other_lane_signer, U256::ZERO, 0, 950, vec![balance_predicate()]);
-        let mid = transaction(&mid_signer, U256::ZERO, 0, 100);
-        let low = transaction(&low_signer, U256::ZERO, 0, 1);
-        let merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(vec![Arc::clone(&mid), Arc::clone(&low)])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::new(vec![Arc::clone(&head), Arc::clone(&other_head)])),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_bridged_descendants(bridged_descendants([(
-            (lane_signer.address(), U256::ZERO),
-            vec![Arc::clone(&first), Arc::clone(&second)],
-        )]))
-        .with_bridged_commit_gating();
-        let gate = merged.commit_gate();
-        let mut best = ParkedBestTransactions::new(merged, BaseOrdering::coinbase_tip(), 0)
-            .with_commit_gate(gate);
-
-        // Both validity heads wait on their predicates, then are promoted.
-        assert_eq!(best.next().unwrap().hash(), head.hash());
-        best.park(&head);
-        assert_eq!(best.next().unwrap().hash(), other_head.hash());
-        best.park(&other_head);
-        assert!(best.promote(*head.hash()));
-        assert!(best.promote(*other_head.hash()));
-
-        // Committing `head` releases `first`, which is pulled as the source head and then moved
-        // to the ready heap when `other_head` commits.
-        assert_eq!(best.next().unwrap().hash(), head.hash());
-        best.mark_committed(&head);
-        assert_eq!(best.next().unwrap().hash(), other_head.hash());
-        best.mark_committed(&other_head);
-
-        // `first` wins from the ready heap while a lower standard head is buffered; committing it
-        // releases `second`, which must still outrank both lower standard transactions.
-        assert_eq!(best.next().unwrap().hash(), first.hash());
-        best.mark_committed(&first);
-        assert_eq!(best.next().unwrap().hash(), second.hash());
-        best.mark_committed(&second);
-        assert_eq!(best.next().unwrap().hash(), mid.hash());
-        assert_eq!(best.next().unwrap().hash(), low.hash());
-        assert!(best.next().is_none());
-    }
-
-    #[test]
-    fn exhausted_budget_skips_validity_ready_entries() {
-        let validity_signer = PrivateKeySigner::random();
-        let standard_signer = PrivateKeySigner::random();
-        let validity =
-            validity_transaction(&validity_signer, U256::ZERO, 0, 1_000, vec![balance_predicate()]);
-        let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
-        let budget = ValidityBudget::shared(DEFAULT_VALIDITY_BUDGET_CUTOFF);
-        let mut best = ParkedBestTransactions::new(
-            StaticBestTransactions::new(Vec::new()),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_validity_budget(Arc::clone(&budget));
-        best.push_ready(Arc::clone(&validity), None);
-        best.push_ready(Arc::clone(&standard), None);
-        budget.exhaust();
-
-        assert_eq!(best.next().unwrap().hash(), standard.hash());
-        assert!(best.next().is_none(), "validity ready entry is withheld");
-    }
-
-    #[test]
-    fn slow_standard_source_does_not_charge_validity_budget() {
-        let validity_signer = PrivateKeySigner::random();
-        let standard_signer = PrivateKeySigner::random();
-        let validity =
-            validity_transaction(&validity_signer, U256::ZERO, 0, 1_000, vec![balance_predicate()]);
-        let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
-        let budget = ValidityBudget::shared(Duration::from_millis(1));
-        let merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::delayed(
-                vec![Arc::clone(&standard)],
-                Duration::from_millis(5),
-            )),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::new(vec![Arc::clone(&validity)])),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_validity_budget(Arc::clone(&budget));
-        let mut best = ParkedBestTransactions::new(merged, BaseOrdering::coinbase_tip(), 0)
-            .with_validity_budget(Arc::clone(&budget));
-
-        assert_eq!(
-            best.next().unwrap().hash(),
-            validity.hash(),
-            "time spent in a standard source must not exhaust the validity budget"
-        );
-        assert!(!budget.is_exhausted());
-        assert_eq!(best.next().unwrap().hash(), standard.hash());
-        assert!(best.next().is_none());
-    }
-
-    #[test]
-    fn slow_standard_inner_iterator_does_not_charge_validity_budget() {
-        let standard_signer = PrivateKeySigner::random();
-        let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
-        let budget = ValidityBudget::shared(Duration::from_millis(1));
-        let inner =
-            StaticBestTransactions::delayed(vec![Arc::clone(&standard)], Duration::from_millis(5));
-        let mut best = ParkedBestTransactions::new(inner, BaseOrdering::coinbase_tip(), 0)
-            .with_validity_budget(Arc::clone(&budget));
-
-        assert_eq!(best.next().unwrap().hash(), standard.hash());
-        assert!(
-            !budget.is_exhausted(),
-            "standard-only iteration must not spend the validity budget"
-        );
-        assert!(best.next().is_none());
-    }
-
-    #[test]
-    fn merged_iterator_yields_standard_after_validity_head_exhausts_budget() {
-        let validity_signer = PrivateKeySigner::random();
-        let standard_signer = PrivateKeySigner::random();
-        let validity =
-            validity_transaction(&validity_signer, U256::ZERO, 0, 1_000, vec![balance_predicate()]);
-        let standard = transaction(&standard_signer, U256::ZERO, 0, 1);
-        let budget = ValidityBudget::shared(Duration::from_millis(1));
-        let merged = MergeBestTransactions::new(
-            Box::new(StaticBestTransactions::new(vec![Arc::clone(&standard)])),
-            Box::new(StaticBestTransactions::new(Vec::new())),
-            Box::new(StaticBestTransactions::delayed(
-                vec![Arc::clone(&validity)],
-                Duration::from_millis(5),
-            )),
-            BaseOrdering::coinbase_tip(),
-            0,
-        )
-        .with_validity_budget(Arc::clone(&budget));
-        let mut best = ParkedBestTransactions::new(merged, BaseOrdering::coinbase_tip(), 0)
-            .with_validity_budget(Arc::clone(&budget));
-
-        assert_eq!(
-            best.next().unwrap().hash(),
-            standard.hash(),
-            "an exhausted validity head must not hide a buffered standard head"
-        );
-        assert!(budget.is_exhausted(), "slow validity head charges the budget");
-        assert!(best.next().is_none(), "validity stays withheld after budget exhaustion");
     }
 }

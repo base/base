@@ -1,0 +1,40 @@
+-- no-transaction
+--
+-- Migration 022: Index the worker claim query's priority ordering.
+--
+-- The claim query filters on api_proof_type and a claimable job_status
+-- (PENDING, or CLAIMED with an expired lock) and orders by
+-- (claim_priority, start_block_number, created_at, id). Because job_status is
+-- matched through an OR, a job_status-leading index cannot return rows in that
+-- order. This index leads with the equality column and then the full sort key,
+-- so the claim walks it in order and stops at the first unlocked match. It is
+-- partial on the two claimable states, which the claim predicate implies, so it
+-- stays small as terminal rows accumulate.
+--
+-- CONCURRENTLY, because a plain CREATE INDEX holds a SHARE lock for the whole
+-- heap scan and blocks request inserts, claims, heartbeats, and proof
+-- submissions while the previous pod is still serving them. sqlx wraps a
+-- migration in a transaction and Postgres refuses CONCURRENTLY inside one,
+-- hence the `-- no-transaction` directive, which sqlx matches only on the first
+-- line. A multi-statement simple query is also an implicit transaction, so this
+-- file holds exactly one statement and stays separate from migration 021.
+--
+-- This assumes a single migrator: the prover service runs with one replica,
+-- and a rolling update runs `sqlx migrate run` only in the new pod's init
+-- container. No other process holds the sqlx migration lock while the
+-- concurrent build waits out older transactions.
+--
+-- A failed concurrent build leaves an INVALID index under this name and
+-- version 22 unrecorded. There is deliberately no IF NOT EXISTS: it would
+-- accept the invalid index on retry and record version 22. Instead, the retry
+-- fails with "relation already exists" and the init container keeps failing
+-- until someone runs
+-- `DROP INDEX CONCURRENTLY idx_proof_requests_job_claim_priority;`, after which
+-- the next `sqlx migrate run` builds the index again.
+--
+-- idx_proof_requests_job_claim and idx_proof_requests_zk_job_claim stay until
+-- no running binary uses the old claim ordering; drop both in a later
+-- migration.
+CREATE INDEX CONCURRENTLY idx_proof_requests_job_claim_priority
+ON proof_requests (api_proof_type, claim_priority, start_block_number, created_at, id)
+WHERE job_status IN ('PENDING', 'CLAIMED');

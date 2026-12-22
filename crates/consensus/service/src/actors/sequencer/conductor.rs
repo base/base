@@ -14,6 +14,10 @@ use url::Url;
 /// Mirrors `CommitUnsafePayloadPath` in op-conductor.
 const COMMIT_UNSAFE_PAYLOAD_PATH: &str = "/commit-unsafe-payload";
 
+/// Lowercase text op-conductor uses when refusing a commit because this node is not the raft
+/// leader (raft `ErrNotLeader`).
+const NOT_LEADER_ERROR_MESSAGE: &str = "not the leader";
+
 /// Content-Type the conductor expects on the binary commit endpoint.
 const SSZ_CONTENT_TYPE: &str = "application/octet-stream";
 
@@ -171,4 +175,38 @@ pub enum ConductorError {
     /// The conductor URL could not be parsed into a valid endpoint.
     #[error("invalid conductor url: {0}")]
     InvalidUrl(#[from] url::ParseError),
+}
+
+impl ConductorError {
+    /// Returns whether the conductor refused this commit attempt. Other errors leave its outcome
+    /// unknown. A refusal does not resolve the outcome of an earlier attempt.
+    pub fn is_rejection(&self) -> bool {
+        self.rejection_reason().is_some()
+    }
+
+    /// Returns a fixed label for why this attempt was refused, if known.
+    /// A refusal does not resolve the outcome of an earlier attempt.
+    pub fn rejection_reason(&self) -> Option<&'static str> {
+        let not_leader =
+            |message: &str| message.to_ascii_lowercase().contains(NOT_LEADER_ERROR_MESSAGE);
+        match self {
+            Self::NotLeader => Some("not_leader"),
+            Self::Rpc(ClientError::Call(error)) if not_leader(error.message()) => {
+                Some("not_leader")
+            }
+            Self::BinaryRejected { status, body } => {
+                if status.is_client_error()
+                    && *status != reqwest::StatusCode::REQUEST_TIMEOUT
+                    && *status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                {
+                    Some("binary_client_rejection")
+                } else if not_leader(body) {
+                    Some("not_leader")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
 }

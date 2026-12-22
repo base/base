@@ -24,6 +24,17 @@ impl ProofRequestIdCollisionMessage {
     }
 }
 
+/// Default JSON-RPC body size limits for the prover service protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RpcBodyLimits;
+
+impl RpcBodyLimits {
+    /// Default maximum body size for metadata-only JSON-RPC payloads (1 `MiB`).
+    pub const DEFAULT_METADATA_MAX_BODY_BYTES: u32 = 1024 * 1024;
+    /// Default maximum body size for proof-bearing JSON-RPC payloads (32 `MiB`).
+    pub const DEFAULT_PROOF_MAX_BODY_BYTES: u32 = 32 * 1024 * 1024;
+}
+
 /// Type of proof requested from the prover service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -190,6 +201,54 @@ pub enum ProofJobStatus {
     Failed,
 }
 
+/// Order in which workers claim queued proof jobs.
+///
+/// Workers claim every pending [`ClaimPriority::Normal`] job of a proof type
+/// before any [`ClaimPriority::Backfill`] job, then order by start block within
+/// each priority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimPriority {
+    /// Proof needed for normal forward progress, such as a new proposal.
+    #[default]
+    Normal,
+    /// Best-effort proof that repairs existing state and may wait behind normal jobs.
+    Backfill,
+}
+
+impl ClaimPriority {
+    /// Returns `true` for [`ClaimPriority::Normal`], the value omitted on the wire.
+    pub const fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    /// Stored `proof_requests.claim_priority` value. Workers claim lower ranks
+    /// first; migration 021 defaults the column to [`ClaimPriority::Normal`]'s rank.
+    pub const fn rank(self) -> i16 {
+        match self {
+            Self::Normal => 0,
+            Self::Backfill => 1,
+        }
+    }
+
+    /// Inverse of [`ClaimPriority::rank`]; `None` for a rank with no priority.
+    pub const fn from_rank(rank: i16) -> Option<Self> {
+        match rank {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Backfill),
+            _ => None,
+        }
+    }
+
+    /// Lowercase name, matching the wire encoding; used as a metric label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Backfill => "backfill",
+        }
+    }
+}
+
 /// Request to prove a block range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProveBlockRangeRequest {
@@ -201,6 +260,12 @@ pub struct ProveBlockRangeRequest {
     /// predate explicit failed-session retry control.
     #[serde(default = "ProveBlockRangeRequest::default_retry_failed")]
     pub retry_failed: bool,
+    /// Worker claim priority for a newly queued or requeued request.
+    ///
+    /// Omitted when [`ClaimPriority::Normal`] so servers that predate the field
+    /// accept the request, and defaults to normal when a client omits it.
+    #[serde(default, skip_serializing_if = "ClaimPriority::is_normal")]
+    pub priority: ClaimPriority,
 }
 
 impl ProveBlockRangeRequest {
@@ -230,6 +295,18 @@ pub struct CancelProofRequest {
 pub struct DeleteProofRequest {
     /// Proof session identifier.
     pub session_id: String,
+    /// Optional terminal status the caller observed before requesting deletion.
+    ///
+    /// Optional for rolling-upgrade compatibility with older callers and manual
+    /// administrative deletes (such as `basectl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<ProofStatus>,
+    /// Optional opaque monotonic generation token the caller observed before requesting deletion.
+    ///
+    /// Optional for rolling-upgrade compatibility with older callers and manual
+    /// administrative deletes (such as `basectl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_generation: Option<u64>,
 }
 
 /// Request to delete completed TEE proofs produced by one signer.
@@ -237,6 +314,19 @@ pub struct DeleteProofRequest {
 pub struct DeleteProofsByTeeSignerRequest {
     /// TEE signer whose completed proof requests should be deleted.
     pub tee_signer: Address,
+}
+
+/// Request to delete stale TEE proof requests for one proposer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteStaleTeeProofsRequest {
+    /// Proposer address whose stale TEE proof requests should be deleted.
+    pub proposer: Address,
+    /// Inclusive lower bound on `claimed_l2_block_number`, preserving historical
+    /// already-submitted proofs below the failing target.
+    pub min_l2_block_number: u64,
+    /// Inclusive upper bound on `l1_origin_number`; stale TEE requests at or below
+    /// this L1 block are deleted.
+    pub max_l1_origin_number: u64,
 }
 
 /// Submitted proof request.
@@ -437,6 +527,13 @@ pub struct GetProofResponse {
     /// Proof result, present only after the proof succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<ProofResult>,
+    /// Opaque monotonic generation token for the proof request, used to guard subsequent cleanup
+    /// requests.
+    ///
+    /// Optional for rolling-upgrade compatibility with older servers that do not populate this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 /// Request to list submitted proofs.
@@ -498,6 +595,13 @@ pub struct ProofJob {
     pub request: ProofRequest,
     /// Current attempt number.
     pub attempt: u32,
+    /// Number of times the request was requeued after failing or getting stuck.
+    ///
+    /// Unlike `attempt`, this does not change when a worker reclaims an expired lock, so it
+    /// identifies one requeue of the request together with `created_at`. Payloads from servers
+    /// that predate this field decode it as `0`.
+    #[serde(default)]
+    pub retry_count: u32,
     /// Server-issued lock identifier, if the job is claimed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_id: Option<String>,
@@ -728,6 +832,7 @@ mod tests {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         };
 
         let value = serde_json::to_value(request).expect("proof request should serialize");
@@ -773,6 +878,59 @@ mod tests {
         .expect("legacy request should deserialize");
 
         assert!(request.retry_failed);
+        assert_eq!(request.priority, ClaimPriority::Normal);
+    }
+
+    #[test]
+    fn backfill_priority_round_trips_on_the_wire() {
+        let request = ProveBlockRangeRequest {
+            proof: ProofRequest {
+                session_id: "proof-session".to_owned(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 10,
+                    number_of_blocks_to_prove: 20,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::new(10).unwrap(),
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::Cluster,
+                }),
+            },
+            retry_failed: false,
+            priority: ClaimPriority::Backfill,
+        };
+
+        let value = serde_json::to_value(&request).expect("proof request should serialize");
+        assert_eq!(value["priority"], json!("backfill"));
+
+        let decoded = serde_json::from_value::<ProveBlockRangeRequest>(value)
+            .expect("proof request should deserialize");
+        assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn normal_priority_ranks_ahead_of_backfill() {
+        assert_eq!(ClaimPriority::Normal.rank(), 0, "matches the migration 021 column default");
+        assert!(ClaimPriority::Normal.rank() < ClaimPriority::Backfill.rank());
+    }
+
+    #[test]
+    fn claim_priority_rank_and_name_round_trip() {
+        for priority in [ClaimPriority::Normal, ClaimPriority::Backfill] {
+            assert_eq!(ClaimPriority::from_rank(priority.rank()), Some(priority));
+            assert_eq!(json!(priority.as_str()), serde_json::to_value(priority).unwrap());
+        }
+        assert_eq!(ClaimPriority::from_rank(2), None);
+        assert_eq!(ClaimPriority::from_rank(-1), None);
+    }
+
+    #[test]
+    fn unknown_claim_priority_is_rejected() {
+        let error = serde_json::from_value::<ClaimPriority>(json!("urgent"))
+            .expect_err("unknown priority should not deserialize");
+
+        assert!(error.to_string().contains("unknown variant"));
     }
 
     #[test]
@@ -1066,6 +1224,45 @@ mod tests {
     }
 
     #[test]
+    fn proof_job_without_retry_count_decodes_as_zero() {
+        let now = Utc::now();
+        let job = ProofJob {
+            session_id: "session-1".to_owned(),
+            status: ProofJobStatus::Claimed,
+            request: ProofRequest {
+                session_id: "session-1".to_owned(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 10,
+                    number_of_blocks_to_prove: 20,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::new(10).unwrap(),
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: ZkBackend::Cluster,
+                }),
+            },
+            attempt: 1,
+            retry_count: 2,
+            lock_id: Some("lock-1".to_owned()),
+            worker_id: Some("worker-1".to_owned()),
+            lock_expires_at: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+            error_message: None,
+        };
+        let mut value = serde_json::to_value(&job).expect("proof job should serialize");
+        assert_eq!(value["retry_count"], json!(2));
+        value.as_object_mut().expect("proof job serializes as an object").remove("retry_count");
+
+        let decoded: ProofJob =
+            serde_json::from_value(value).expect("proof job from an older server should decode");
+
+        assert_eq!(decoded, ProofJob { retry_count: 0, ..job });
+    }
+
+    #[test]
     fn schedule_l2_block_number_round_trips_through_json() {
         let request = ZkProofRequest {
             start_block_number: 10,
@@ -1186,6 +1383,77 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn delete_proof_request_serde_round_trip_and_optional_guards() {
+        let unguarded = DeleteProofRequest {
+            session_id: "session-1".to_owned(),
+            expected_status: None,
+            expected_generation: None,
+        };
+        let unguarded_json = serde_json::to_value(&unguarded).expect("should serialize");
+        assert_eq!(unguarded_json, json!({ "session_id": "session-1" }));
+        let decoded_legacy: DeleteProofRequest = serde_json::from_value(json!({
+            "session_id": "session-1"
+        }))
+        .expect("legacy JSON without guard fields should deserialize");
+        assert_eq!(decoded_legacy, unguarded);
+
+        let guarded = DeleteProofRequest {
+            session_id: "session-2".to_owned(),
+            expected_status: Some(ProofStatus::Failed),
+            expected_generation: Some(42),
+        };
+        let guarded_json = serde_json::to_value(&guarded).expect("should serialize");
+        assert_eq!(
+            guarded_json,
+            json!({
+                "session_id": "session-2",
+                "expected_status": "failed",
+                "expected_generation": 42,
+            })
+        );
+        let decoded_guarded: DeleteProofRequest =
+            serde_json::from_value(guarded_json).expect("guarded JSON should deserialize");
+        assert_eq!(decoded_guarded, guarded);
+    }
+
+    #[test]
+    fn get_proof_response_serde_round_trip_and_optional_generation() {
+        let legacy = GetProofResponse {
+            status: ProofStatus::Queued,
+            error_message: None,
+            result: None,
+            generation: None,
+        };
+        let legacy_json = serde_json::to_value(&legacy).expect("should serialize");
+        assert_eq!(legacy_json, json!({ "status": "queued" }));
+        let decoded_legacy: GetProofResponse = serde_json::from_value(json!({
+            "status": "queued"
+        }))
+        .expect("legacy JSON without generation should deserialize");
+        assert_eq!(decoded_legacy, legacy);
+
+        let with_generation = GetProofResponse {
+            status: ProofStatus::Failed,
+            error_message: Some("worker lease expired".to_owned()),
+            result: None,
+            generation: Some(99),
+        };
+        let with_generation_json =
+            serde_json::to_value(&with_generation).expect("should serialize");
+        assert_eq!(
+            with_generation_json,
+            json!({
+                "status": "failed",
+                "error_message": "worker lease expired",
+                "generation": 99,
+            })
+        );
+        let decoded: GetProofResponse = serde_json::from_value(with_generation_json)
+            .expect("response with generation should deserialize");
+        assert_eq!(decoded, with_generation);
     }
 
     fn tee_proposal(byte: u8, l2_block_number: u64) -> Proposal {

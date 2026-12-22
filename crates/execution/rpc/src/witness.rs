@@ -24,11 +24,22 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 #[cfg_attr(not(test), rpc(server, namespace = "debug"))]
 #[cfg_attr(test, rpc(server, client, namespace = "debug"))]
-/// RPC trait for the `debug_executePayload` endpoint.
+/// RPC trait for the `debug_executePayload` endpoints.
 pub trait DebugExecutionWitnessApi<Attributes> {
     /// Executes a payload and returns the execution witness.
     #[method(name = "executePayload")]
     async fn execute_payload(
+        &self,
+        parent_block_hash: B256,
+        attributes: Attributes,
+    ) -> RpcResult<ExecutionWitness>;
+
+    /// Executes a payload and returns the execution witness without contract bytecode.
+    ///
+    /// Bytecode is the bulk of a witness, so callers use this when the full witness exceeds the
+    /// RPC response limit and fetch each bytecode on demand instead.
+    #[method(name = "executePayloadWithoutCodes")]
+    async fn execute_payload_without_codes(
         &self,
         parent_block_hash: B256,
         attributes: Attributes,
@@ -166,6 +177,16 @@ where
             })
             .await?
             .map_err(|err| internal_rpc_err(err.to_string()))
+    }
+
+    async fn execute_payload_without_codes(
+        &self,
+        parent_block_hash: B256,
+        attributes: Attrs::RpcPayloadAttributes,
+    ) -> RpcResult<ExecutionWitness> {
+        let mut witness = self.execute_payload(parent_block_hash, attributes).await?;
+        witness.codes.clear();
+        Ok(witness)
     }
 }
 

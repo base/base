@@ -574,8 +574,8 @@ where
             verification_interval > 0 && block_number.is_multiple_of(verification_interval);
         let has_cached = cached.is_some();
 
-        if let Some(cached) = cached
-            && !should_verify
+        if let Some(cached) =
+            sync_target::canonical_cached_data(cached, block_number, should_verify, provider)?
         {
             let sorted = cached.trie_data.get();
             debug!(
@@ -590,7 +590,7 @@ where
             });
         }
 
-        if has_cached {
+        if has_cached && should_verify {
             info!(
                 target: "base::exex",
                 block_number,
@@ -601,7 +601,7 @@ where
             debug!(
                 target: "base::exex",
                 block_number,
-                "No cached trie data, falling back to full execution"
+                "No usable cached trie data, falling back to full execution"
             );
         }
 

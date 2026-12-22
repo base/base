@@ -11,7 +11,7 @@ use base_proof_contracts::{
 };
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_prover_service_protocol::{
-    GetProofRequest, ProofRequest, ProofRequestKind, ProofSessionId, ProofStatus,
+    ClaimPriority, GetProofRequest, ProofRequest, ProofRequestKind, ProofSessionId, ProofStatus,
     ProveBlockRangeRequest, SnarkPlonkProofRequest, ZkProofRequest, ZkVm,
 };
 use eyre::{Context, Result, bail, eyre};
@@ -229,6 +229,7 @@ impl Checkpoint {
                     request: ProofRequestKind::SnarkPlonk(snark_request),
                 },
                 retry_failed: true,
+                priority: ClaimPriority::Normal,
             })
             .await
             .context("failed to submit proveBlockRange")?;

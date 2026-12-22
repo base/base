@@ -99,8 +99,12 @@ install-nextest:
 # Linux. Do not move to nextest.toml `[env]`; nextest silently drops it.
 test_min_stack := "8388608"
 
+# Runs tests for the SP1 guest foldhash shim (excluded from the root workspace)
+test-succinct-foldhash:
+    cargo test --locked --manifest-path crates/proof/zk/programs/succinct/Cargo.toml -p foldhash --all-features
+
 # Runs tests across workspace with all features enabled (excludes system tests)
-test: install-nextest build::contracts build::elfs
+test: install-nextest build::contracts build::elfs test-succinct-foldhash
     RUST_MIN_STACK={{ test_min_stack }} cargo nextest run --workspace --all-features --exclude base-system-tests --no-fail-fast
 
 # Checks published Base snapshot manifests without downloading snapshot archives (live network)
@@ -108,7 +112,7 @@ check-snapshot-manifests:
     cargo test --locked -p base --test snapshot_defaults -- --ignored --nocapture
 
 # Runs tests only for crates affected by changes vs main (excludes system tests)
-test-affected base="main": install-nextest build::contracts build::elfs
+test-affected base="main": install-nextest build::contracts build::elfs test-succinct-foldhash
     #!/usr/bin/env bash
     set -euo pipefail
     pkg_args_output="$(python3 etc/scripts/local/affected-crates.py {{ base }} --exclude base-system-tests --cargo-args)"
@@ -124,12 +128,12 @@ test-affected base="main": install-nextest build::contracts build::elfs
     RUST_MIN_STACK={{ test_min_stack }} cargo nextest run --all-features "${pkg_args[@]}"
 
 # Runs tests with ci profile for minimal disk usage
-test-ci: install-nextest build::contracts
+test-ci: install-nextest build::contracts test-succinct-foldhash
     RUST_MIN_STACK={{ test_min_stack }} cargo nextest run -P ci --locked --workspace --all-features --exclude base-system-tests --cargo-profile ci
     RUST_MIN_STACK={{ test_min_stack }} cargo test --locked --profile ci -p base-tx-manager --no-default-features --lib
 
 # Runs tests only for affected crates with ci profile (for PRs)
-test-affected-ci base="main": install-nextest build::contracts
+test-affected-ci base="main": install-nextest build::contracts test-succinct-foldhash
     #!/usr/bin/env bash
     set -euo pipefail
     pkg_args_output="$(python3 etc/scripts/local/affected-crates.py {{ base }} --exclude base-system-tests --cargo-args)"
@@ -179,6 +183,7 @@ reth-prepare-release *args:
 format-fix:
     BASE_SUCCINCT_ELF_STUB=1 cargo fix --allow-dirty --allow-staged --workspace
     cargo +nightly fmt --all
+    cargo +nightly fmt --manifest-path crates/proof/zk/programs/succinct/Cargo.toml --all
 
 # Fixes any clippy issues
 clippy-fix:

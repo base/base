@@ -169,6 +169,22 @@ impl StorageKey for String {
 
     #[inline]
     fn mapping_slot(&self, slot: U256) -> U256 {
+        self.as_str().mapping_slot(slot)
+    }
+}
+
+impl OnlyPrimitives for str {}
+
+/// Borrowed form of a `String` key: derives the same slot as the owned `String`, so a
+/// `String`-keyed mapping can be addressed from a `&str` without allocating a key.
+impl StorageKey for str {
+    #[inline]
+    fn as_storage_bytes(&self) -> impl AsRef<[u8]> {
+        self.as_bytes()
+    }
+
+    #[inline]
+    fn mapping_slot(&self, slot: U256) -> U256 {
         let mut buf = Vec::with_capacity(self.len() + 32);
         buf.extend_from_slice(self.as_bytes());
         buf.extend_from_slice(&slot.to_be_bytes::<32>());

@@ -375,9 +375,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 key: &str,
             ) -> ::base_precompile_storage::Result<::alloc::string::String> {
                 ::base_precompile_storage::Handler::read(
-                    self.asset
-                        .extra_metadata
-                        .at(&::alloc::string::String::from(key)),
+                    &self.asset.extra_metadata.handler(key),
                 )
             }
 
@@ -386,14 +384,11 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 key: &str,
                 value: ::alloc::string::String,
             ) -> ::base_precompile_storage::Result<()> {
-                let key = ::alloc::string::String::from(key);
+                let mut handler = self.asset.extra_metadata.handler(key);
                 if value.is_empty() {
-                    ::base_precompile_storage::Handler::delete(self.asset.extra_metadata.at_mut(&key))
+                    ::base_precompile_storage::Handler::delete(&mut handler)
                 } else {
-                    ::base_precompile_storage::Handler::write(
-                        self.asset.extra_metadata.at_mut(&key),
-                        value,
-                    )
+                    ::base_precompile_storage::Handler::write(&mut handler, value)
                 }
             }
 
@@ -402,9 +397,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<bool> {
                 ::base_precompile_storage::Handler::read(
-                    self.asset
-                        .used_announcement_ids
-                        .at(&::alloc::string::String::from(id)),
+                    &self.asset.used_announcement_ids.handler(id),
                 )
             }
 
@@ -413,9 +406,7 @@ fn expand_asset(input: DeriveInput) -> syn::Result<TokenStream> {
                 id: &str,
             ) -> ::base_precompile_storage::Result<()> {
                 ::base_precompile_storage::Handler::write(
-                    self.asset
-                        .used_announcement_ids
-                        .at_mut(&::alloc::string::String::from(id)),
+                    &mut self.asset.used_announcement_ids.handler(id),
                     true,
                 )
             }

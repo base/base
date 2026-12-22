@@ -21,6 +21,8 @@ use crate::{
 pub struct NetworkBuilder {
     /// The discovery driver.
     pub(super) discovery: Discv5Builder,
+    /// Whether to disable Discv5 node discovery.
+    pub(super) no_discovery: bool,
     /// The gossip driver.
     pub(super) gossip: GossipDriverBuilder,
     /// A signer for payloads.
@@ -38,6 +40,7 @@ impl From<NetworkConfig> for NetworkBuilder {
             config.discovery_config,
             config.gossip_signer,
         )
+        .with_no_discovery(config.no_discovery)
         .with_discovery_randomize(config.discovery_randomize)
         .with_bootstore(config.bootstore)
         .with_bootnodes(config.bootnodes)
@@ -79,7 +82,13 @@ impl NetworkBuilder {
                 keypair,
             ),
             signer,
+            no_discovery: false,
         }
+    }
+
+    /// Sets whether Discv5 node discovery is disabled for the [`NetworkBuilder`].
+    pub fn with_no_discovery(self, no_discovery: bool) -> Self {
+        Self { no_discovery, ..self }
     }
 
     /// Sets the configuration for the connection gater.
@@ -160,7 +169,7 @@ impl NetworkBuilder {
     /// Builds the [`NetworkDriver`].
     pub fn build(self) -> Result<NetworkDriver, NetworkBuilderError> {
         let (gossip, unsafe_block_signer_sender) = self.gossip.build()?;
-        let discovery = self.discovery.build()?;
+        let discovery = (!self.no_discovery).then(|| self.discovery.build()).transpose()?;
 
         Ok(NetworkDriver { gossip, discovery, unsafe_block_signer_sender, signer: self.signer })
     }
@@ -171,11 +180,14 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use alloy_chains::Chain;
+    use base_consensus_gossip::P2pRpcRequest;
     use discv5::{ConfigBuilder, ListenConfig};
     use enr::CombinedKey;
     use libp2p::gossipsub::IdentTopic;
+    use tokio::sync::oneshot;
 
     use super::*;
+    use crate::actors::network::transport::GossipTransport;
 
     #[derive(Debug)]
     struct NetworkBuilderParams {
@@ -233,7 +245,8 @@ mod tests {
             .unwrap();
         let (addr, enr) = tokio::time::timeout(Duration::from_secs(5), async {
             let handler = driver.start().await.unwrap();
-            let enr = handler.discovery.local_enr().await.unwrap();
+            let discovery = handler.discovery.as_ref().expect("discovery should be enabled");
+            let enr = discovery.handler.local_enr().await.unwrap();
             (handler.gossip.addr, enr)
         })
         .await
@@ -274,8 +287,9 @@ mod tests {
         // Driver Assertions
         let id = 8453;
         assert_eq!(driver.gossip.addr, gossip_addr);
-        assert_eq!(driver.discovery.chain_id, id);
-        assert_eq!(driver.discovery.disc.local_enr().tcp4().unwrap(), 9098);
+        let discovery = driver.discovery.as_ref().expect("discovery should be enabled");
+        assert_eq!(discovery.chain_id, id);
+        assert_eq!(discovery.disc.local_enr().tcp4().unwrap(), 9098);
 
         // Block Handler Assertions
         assert_eq!(driver.gossip.handler.rollup_config.l2_chain_id, id);
@@ -310,6 +324,73 @@ mod tests {
             .build()
             .unwrap();
 
-        assert_eq!(driver.discovery.disc.local_enr().tcp4().unwrap(), 9097);
+        let discovery = driver.discovery.as_ref().expect("discovery should be enabled");
+        assert_eq!(discovery.disc.local_enr().tcp4().unwrap(), 9097);
+    }
+
+    #[test]
+    fn test_build_network_no_discovery() {
+        let driver = network_builder(Default::default()).with_no_discovery(true).build().unwrap();
+        assert!(driver.discovery.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_start_network_no_discovery_handles_rpcs() {
+        let gossip = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let mut gossip_addr = Multiaddr::from(gossip.ip());
+        gossip_addr.push(libp2p::multiaddr::Protocol::Tcp(gossip.port()));
+
+        let keypair = Keypair::generate_secp256k1();
+        let secp256k1_secret = keypair.clone().try_into_secp256k1().unwrap().secret().to_bytes();
+        let signing_key =
+            enr::k256::ecdsa::SigningKey::from_bytes(&secp256k1_secret.into()).unwrap();
+        let discovery_address = LocalNode::new(signing_key, IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0);
+        let expected_enr = discovery_address.clone().build_enr(8453).unwrap();
+        let discovery_config =
+            ConfigBuilder::new(ListenConfig::from_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).build();
+
+        let driver = NetworkBuilder::new(
+            RollupConfig { l2_chain_id: Chain::base_mainnet(), ..Default::default() },
+            Address::random(),
+            gossip_addr,
+            keypair,
+            discovery_address,
+            discovery_config,
+            None,
+        )
+        .with_no_discovery(true)
+        .build()
+        .unwrap();
+        assert!(driver.discovery.is_none());
+
+        let mut handler = driver.start().await.unwrap();
+        assert!(handler.discovery.is_none());
+
+        let (tx, rx) = oneshot::channel();
+        handler.handle_p2p_rpc(P2pRpcRequest::DiscoveryTable(tx));
+        assert!(rx.await.unwrap().is_empty());
+
+        let (tx, rx) = oneshot::channel();
+        handler.handle_p2p_rpc(P2pRpcRequest::PeerCount(tx));
+        assert_eq!(rx.await.unwrap(), (None, 0));
+
+        let (tx, rx) = oneshot::channel();
+        handler.handle_p2p_rpc(P2pRpcRequest::PeerStats(tx));
+        let stats = rx.await.unwrap();
+        assert_eq!(stats.table, 0);
+        assert_eq!(stats.connected, 0);
+
+        let (tx, rx) = oneshot::channel();
+        handler.handle_p2p_rpc(P2pRpcRequest::Peers { out: tx, connected: false });
+        let dump = rx.await.unwrap();
+        assert_eq!(dump.total_connected, 0);
+        assert!(dump.peers.is_empty());
+
+        let (tx, rx) = oneshot::channel();
+        handler.handle_p2p_rpc(P2pRpcRequest::PeerInfo(tx));
+        let info = rx.await.unwrap();
+        assert_eq!(info.chain_id, 8453);
+        assert!(info.enr.is_none());
+        assert_eq!(info.node_id, format!("{:?}", expected_enr.node_id()));
     }
 }

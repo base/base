@@ -23,7 +23,7 @@ mod admission;
 pub use admission::GateBehaviour;
 
 mod behaviour;
-pub use behaviour::{Behaviour, BehaviourError};
+pub use behaviour::{AnonymousDataTransform, Behaviour, BehaviourError};
 
 mod config;
 pub use config::{
@@ -35,6 +35,11 @@ pub use config::{
     MAX_GOSSIP_SIZE, MAX_OUTBOUND_QUEUE, MAX_VALIDATE_QUEUE, MIN_GOSSIP_SIZE,
     PEER_SCORE_INSPECT_FREQUENCY, PENDING_DIAL_PRUNE_INTERVAL, SEEN_MESSAGES_TTL,
     TRUSTED_PEER_REDIAL_INTERVAL, default_config, default_config_builder,
+};
+
+mod connection_limits;
+pub use connection_limits::{
+    ConnectionLimitExceeded, ConnectionLimitKind, ConnectionLimitsBehaviour,
 };
 
 mod gate;
