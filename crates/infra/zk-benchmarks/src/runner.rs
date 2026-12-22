@@ -11,8 +11,8 @@ use base_load_tests::{MetricsSummary, QueryProvider, RpcProviders};
 use base_optimism_rpc::OptimismRollupProviderExt;
 use base_prover_service_client::{ProofRequesterClient, ProverServiceClientConfig};
 use base_prover_service_protocol::{
-    ExecutionStats, GetProofRequest, ProofRequest, ProofRequestKind, ProofResult, ProofStatus,
-    ProveBlockRangeRequest, ZkBackend, ZkProofRequest, ZkVm,
+    ClaimPriority, ExecutionStats, GetProofRequest, ProofRequest, ProofRequestKind, ProofResult,
+    ProofStatus, ProveBlockRangeRequest, ZkBackend, ZkProofRequest, ZkVm,
 };
 use eyre::{Result, WrapErr, ensure};
 use tokio::time::{sleep, timeout};
@@ -136,6 +136,7 @@ impl ZkBenchRunner {
                 }),
             },
             retry_failed: true,
+            priority: ClaimPriority::Normal,
         }
     }
 

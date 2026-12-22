@@ -57,11 +57,14 @@ mod predicate_index;
 pub use predicate_index::test_utils;
 pub use predicate_index::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex,
-    StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey, WakeBudget,
+    StateChangeEffects, ValidityPredicateEvaluation, ValidityPredicateKey,
 };
 
+mod validity_clock;
+pub use validity_clock::ValidityClock;
+
 mod dormancy;
-pub use dormancy::{BuildParks, DormancyBuild, MissedWake};
+pub use dormancy::{BuildParks, DormancyBuild};
 
 mod block_expiry;
 pub use block_expiry::BlockExpiryIndex;
@@ -85,7 +88,11 @@ pub use parking::{
 };
 
 mod pool;
-pub use pool::{AccountStateDiff, BaseTransactionPool};
+#[cfg(test)]
+pub use pool::test_utils::{FeeUpdatePause, FeeUpdatePauseState};
+pub use pool::{AccountStateDiff, BaseTransactionPool, ValidationSnapshot, ValidityDeparture};
+#[cfg(test)]
+pub use pool::{FinalizedIntegrationPool, FinalizedMockProvider, MockProvider};
 
 mod state_diff_maintain;
 pub use state_diff_maintain::{
@@ -109,18 +116,16 @@ pub use wire::{
     ExtensionError, NoExtensions, ValidatedTransaction, ValidatedTransactionExtensions,
 };
 
+mod code_change_history;
+pub use code_change_history::{
+    CodeChangeHistory, MAX_RECENT_CODE_CHANGES, RECENT_CODE_CHANGE_BATCHES,
+};
+
 mod two_d_nonce_pool;
 pub use two_d_nonce_pool::SidecarSenderIds;
 
 mod store;
 pub use store::PoolStore;
-
-mod validity_budget;
-pub use validity_budget::{
-    DEFAULT_VALIDITY_BUDGET_CUTOFF, LOCK_ACQUIRE_CAP, MAX_CANDIDATE_POPS, MAX_INNER_VALIDITY_SCANS,
-    MAX_KEYS_AND_MASKS_SCANNED, MAX_NEW_PARKS_PER_BUILD, MAX_ROOTS_WOKEN, MAX_WAKE_DESCENDANTS,
-    MAX_WAKE_WORK, ValidityBudget, ValidityBudgetHandle,
-};
 
 mod validity_limits;
 pub use validity_limits::ValidityPoolLimits;
@@ -129,6 +134,16 @@ mod validity_admission;
 pub use validity_admission::ValidityPoolFullReason;
 
 mod metrics;
-pub use metrics::{GuardMetrics, ValidatorMetrics, ValidityPoolMetrics, ValiditySignatureMetrics};
+pub use metrics::{
+    GuardMetrics, ValidatorMetrics, ValidityGuardMetrics, ValidityPoolMetrics,
+    ValiditySignatureMetrics,
+};
+
+mod readmission;
+pub use readmission::{
+    FastSettleOutcome, MAX_ABANDONED, MAX_CONTIGUOUS_HEADERS, MAX_MINED_BLOCKS, MAX_MINED_ENTRIES,
+    MAX_PENDING_MINED_RACE, MAX_SETTLE_LOOKUPS_PER_UPDATE, MAX_TIER2_UNMINED, MAX_UNVERIFIED_JUMP,
+    Tier, ValidityReadmissionEntry, ValidityReadmissionGuard,
+};
 
 pub mod estimated_da_size;

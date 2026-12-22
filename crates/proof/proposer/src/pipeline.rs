@@ -1,9 +1,11 @@
 //! Proving pipeline for the proposer.
 
 use std::{
+    any::Any,
+    future::Future,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -11,6 +13,7 @@ use std::{
 use base_optimism_rpc::SyncStatus;
 use base_proof_rpc::RollupProvider;
 use futures::FutureExt;
+use thiserror::Error;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -20,7 +23,7 @@ use crate::{
     driver::{DriverConfig, RecoveredState},
     output_proposer::ProposalOutcome,
     proof_collector::{CollectorOutcome, ProofCollector},
-    proof_dispatcher::ProofDispatcher,
+    proof_dispatcher::{DispatcherCursor, ProofDispatcher},
     proof_recovery::{ProofRecovery, ProofRecoveryCache},
 };
 
@@ -42,6 +45,29 @@ pub struct RecoverySnapshot {
     pub recovered: RecoveredState,
     /// Rollup sync status fetched for this poll.
     pub sync_status: SyncStatus,
+}
+
+/// Details of an uncaught panic that terminated the proving pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{source_name} panicked: {message}")]
+pub struct PipelinePanic {
+    /// Component or loop where the panic occurred (e.g. `"recovery loop"` or `"proving pipeline"`).
+    pub source_name: &'static str,
+    /// Human-readable message extracted from the panic payload.
+    pub message: String,
+}
+
+impl PipelinePanic {
+    /// Builds a [`PipelinePanic`] from a caught unwind payload.
+    pub fn from_payload(source_name: &'static str, payload: &(dyn Any + Send)) -> Self {
+        let message = payload
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic payload")
+            .to_owned();
+        Self { source_name, message }
+    }
 }
 
 /// The proving pipeline.
@@ -82,15 +108,42 @@ where
         Self { config, proof_dispatcher, proof_recovery, proof_collector }
     }
 
-    /// Runs the proving pipeline until cancelled.
+    async fn run_isolated<Fut>(
+        loop_name: &'static str,
+        fut: Fut,
+        first_panic: &OnceLock<PipelinePanic>,
+        panic_cancel: &CancellationToken,
+    ) where
+        Fut: Future<Output = ()>,
+    {
+        if let Err(payload) = AssertUnwindSafe(fut).catch_unwind().await {
+            let panic = PipelinePanic::from_payload(loop_name, payload.as_ref());
+            error!(loop_name, panic = %panic.message, "Pipeline loop panicked");
+            if first_panic.set(panic).is_ok() {
+                panic_cancel.cancel();
+            }
+        }
+    }
+
+    /// Runs the proving pipeline until `cancel` is triggered or a pipeline loop panics.
     ///
     /// Each session runs one recovery loop that fans out [`RecoverySnapshot`]
     /// values to concurrent dispatcher and collector tasks. Within a session,
     /// both cursors move monotonically forward while tolerating brief L1 read
     /// lag; sustained onchain divergence or terminal submission outcomes restart
-    /// the session cleanly with cancel-aware backoff on panics and restarts
-    /// that made no forward progress.
-    pub async fn run(&self, cancel: CancellationToken) {
+    /// the session cleanly with cancel-aware backoff when no forward progress
+    /// was made.
+    ///
+    /// Each loop runs with unwind isolation so a panic in recovery or dispatch
+    /// cancels the session and cancels `panic_cancel` immediately (allowing the
+    /// service to trigger shutdown and close `SimpleTxManager`) while letting
+    /// any in-flight L1 transaction in `collector_loop` drain cleanly. Panics
+    /// never restart the session; `run` returns `Err` once all loops exit.
+    pub async fn run(
+        &self,
+        cancel: CancellationToken,
+        panic_cancel: CancellationToken,
+    ) -> Result<(), PipelinePanic> {
         info!(
             poll_interval_secs = self.config.poll_interval.as_secs(),
             "Starting proving pipeline"
@@ -101,51 +154,55 @@ where
         loop {
             let dispatched_through = AtomicU64::new(0);
             let session_tip = Mutex::new(None::<u64>);
+            let first_panic = OnceLock::new();
             let (recovery_tx, recovery_rx) = watch::channel::<Option<RecoverySnapshot>>(None);
+            let (collected_tx, collected_rx) = watch::channel::<Option<RecoveredState>>(None);
 
             let session_cancel = cancel.child_token();
 
             // Run all three loops under `tokio::join!` with a shared child token and per-loop
             // unwind isolation so cancellation, session restart, or a panic in recovery or
             // dispatch stops the other loops promptly while letting any in-flight L1 transaction
-            // in `collector_loop` finish cleanly.
+            // in `collector_loop` drain cleanly.
             //
-            // Unwind safety: each assertion is scoped to one pipeline session. Session progress
-            // lives in the loop-local caches/cursors above and is discarded on panic; `self` only
-            // carries shared clients and static config that are reused after a fresh recovery walk.
-            let (recovery_outcome, dispatcher_outcome, collector_outcome) = tokio::join!(
-                AssertUnwindSafe(self.recovery_loop(recovery_tx, &session_tip, &session_cancel))
-                    .catch_unwind(),
-                AssertUnwindSafe(self.dispatcher_loop(
-                    recovery_rx.clone(),
-                    &dispatched_through,
-                    &session_cancel,
-                ))
-                .catch_unwind(),
-                AssertUnwindSafe(self.collector_loop(
-                    recovery_rx,
-                    &session_cancel,
-                    &dispatched_through,
-                    &session_tip,
-                ))
-                .catch_unwind(),
+            // Unwind safety: each assertion is scoped to one pipeline session, and a caught panic
+            // terminates `run` with `Err` rather than reusing loop-local session state.
+            tokio::join!(
+                Self::run_isolated(
+                    "recovery loop",
+                    self.recovery_loop(recovery_tx, &session_tip, &session_cancel),
+                    &first_panic,
+                    &panic_cancel,
+                ),
+                Self::run_isolated(
+                    "dispatcher loop",
+                    self.dispatcher_loop(
+                        recovery_rx.clone(),
+                        collected_rx,
+                        &dispatched_through,
+                        &session_cancel,
+                    ),
+                    &first_panic,
+                    &panic_cancel,
+                ),
+                Self::run_isolated(
+                    "collector loop",
+                    self.collector_loop(
+                        recovery_rx,
+                        collected_tx,
+                        &session_cancel,
+                        &dispatched_through,
+                        &session_tip,
+                    ),
+                    &first_panic,
+                    &panic_cancel,
+                ),
             );
-            let mut panicked = false;
-            for (loop_name, outcome) in [
-                ("recovery", recovery_outcome),
-                ("dispatcher", dispatcher_outcome),
-                ("collector", collector_outcome),
-            ] {
-                if let Err(panic) = outcome {
-                    panicked = true;
-                    let panic = panic
-                        .downcast_ref::<&'static str>()
-                        .copied()
-                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown panic payload");
-                    error!(loop_name, panic = %panic, "Pipeline loop panicked");
-                }
+            if let Some(panic) = first_panic.into_inner() {
+                info!("Proving pipeline stopped after panic");
+                return Err(panic);
             }
+
             let curr_tip = session_tip.into_inner().unwrap_or_else(|e| e.into_inner());
             let prev_tip = highest_tip;
             if let Some(curr) = curr_tip {
@@ -156,43 +213,33 @@ where
                 break;
             }
 
-            let should_backoff = if panicked {
+            // Allow one immediate restart after the first session observes a tip
+            // (e.g. a freshly submitted game missed by RPC lag); subsequent restarts
+            // back off unless the monotonic tip watermark advanced.
+            let made_progress = match (prev_tip, curr_tip) {
+                (None, Some(_)) => true,
+                (Some(prev), Some(curr)) => curr > prev,
+                (_, None) => false,
+            };
+            if !made_progress {
                 warn!(
                     backoff_secs = self.config.poll_interval.as_secs(),
-                    "Backing off before restarting pipeline session after panic"
+                    "Pipeline restarted without progress, backing off"
                 );
-                true
-            } else {
-                // Allow one immediate restart after the first session observes a tip
-                // (e.g. a freshly submitted game missed by RPC lag); subsequent restarts
-                // back off unless the monotonic tip watermark advanced.
-                let made_progress = match (prev_tip, curr_tip) {
-                    (None, Some(_)) => true,
-                    (Some(prev), Some(curr)) => curr > prev,
-                    (_, None) => false,
-                };
-                if !made_progress {
-                    warn!(
-                        backoff_secs = self.config.poll_interval.as_secs(),
-                        "Pipeline restarted without progress, backing off"
-                    );
-                }
-                !made_progress
-            };
-
-            if should_backoff
-                && cancel
+                if cancel
                     .run_until_cancelled(tokio::time::sleep(self.config.poll_interval))
                     .await
                     .is_none()
-            {
-                break;
+                {
+                    break;
+                }
             }
 
             info!("Restarting proving pipeline session");
         }
 
         info!("Proving pipeline stopped");
+        Ok(())
     }
 
     async fn recovery_loop(
@@ -240,43 +287,71 @@ where
 
     async fn dispatcher_loop(
         &self,
-        mut rx: watch::Receiver<Option<RecoverySnapshot>>,
+        mut recovery_rx: watch::Receiver<Option<RecoverySnapshot>>,
+        mut collected_rx: watch::Receiver<Option<RecoveredState>>,
         dispatched_through: &AtomicU64,
         session_cancel: &CancellationToken,
     ) {
         let _session_guard = session_cancel.clone().drop_guard();
-        let mut cursor: Option<RecoveredState> = None;
+        let mut latest_snapshot: Option<RecoverySnapshot> = None;
+        let mut cursor: Option<DispatcherCursor> = None;
 
         while !session_cancel.is_cancelled() {
-            match session_cancel.run_until_cancelled(rx.changed()).await {
-                Some(Ok(())) => {}
-                Some(Err(_)) | None => return,
+            tokio::select! {
+                biased;
+                () = session_cancel.cancelled() => break,
+                res = recovery_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    latest_snapshot = recovery_rx.borrow_and_update().clone();
+                }
+                res = collected_rx.changed(), if latest_snapshot.is_some() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
             }
-            let Some(snapshot) = rx.borrow_and_update().clone() else {
+            // Coalesce a recovery snapshot that arrived alongside a collector update.
+            if recovery_rx.has_changed().unwrap_or(false) {
+                latest_snapshot = recovery_rx.borrow_and_update().clone();
+            }
+            let Some(snapshot) = latest_snapshot.as_ref() else {
                 continue;
+            };
+            let latest_collected = *collected_rx.borrow_and_update();
+            let confirmed = match latest_collected {
+                Some(collected)
+                    if collected.l2_block_number > snapshot.recovered.l2_block_number =>
+                {
+                    collected
+                }
+                _ => snapshot.recovered,
             };
 
             let _tick_timer = base_metrics::timed!(Metrics::tick_duration_seconds());
-            Self::advance_dispatcher_cursor(&mut cursor, snapshot.recovered);
             let current =
-                cursor.as_mut().expect("dispatcher cursor initialized from recovered state");
+                cursor.get_or_insert_with(|| DispatcherCursor::from_recovered(&confirmed));
             if session_cancel
                 .run_until_cancelled(self.proof_dispatcher.tick(
                     current,
+                    &confirmed,
                     &snapshot.sync_status,
                     dispatched_through,
                 ))
                 .await
                 .is_none()
             {
-                return;
+                break;
             }
         }
+        Metrics::in_flight_proofs().set(0.0);
     }
 
     async fn collector_loop(
         &self,
         mut rx: watch::Receiver<Option<RecoverySnapshot>>,
+        collected_tx: watch::Sender<Option<RecoveredState>>,
         session_cancel: &CancellationToken,
         dispatched_through: &AtomicU64,
         session_tip: &Mutex<Option<u64>>,
@@ -342,6 +417,7 @@ where
 
                 if current.l2_block_number > before_block {
                     Self::record_tip(session_tip, current.l2_block_number);
+                    let _ = collected_tx.send(Some(*current));
                     // Snapshots published before or during our submission cannot confirm
                     // the game we just submitted, so only count later polls toward divergence.
                     cursor_advanced_at_seq =
@@ -372,21 +448,6 @@ where
     fn record_tip(session_tip: &Mutex<Option<u64>>, block: u64) {
         let mut guard = session_tip.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(guard.map_or(block, |prev| prev.max(block)));
-    }
-
-    const fn advance_dispatcher_cursor(
-        cursor: &mut Option<RecoveredState>,
-        recovered: RecoveredState,
-    ) {
-        match cursor.as_mut() {
-            Some(current) if recovered.l2_block_number > current.l2_block_number => {
-                *current = recovered;
-            }
-            Some(_) => {}
-            None => {
-                *cursor = Some(recovered);
-            }
-        }
     }
 
     /// Reconciles the collector's in-memory cursor against the latest recovery snapshot.
@@ -476,6 +537,7 @@ mod tests {
 
     use std::{
         collections::HashMap,
+        num::NonZeroUsize,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -490,14 +552,14 @@ mod tests {
         AnchorStateRegistryClient, ContractError, DisputeGameFactoryClient, GameAtIndex,
         game_lookup_key,
     };
-    use base_proof_primitives::Proposal;
+    use base_proof_primitives::{ProofRequest, Proposal};
     use base_proof_rpc::{RollupProvider, RpcResult};
     use base_proof_submission::ProofSubmissionError;
     use base_prover_service_client::{ProofRequesterProvider, ProverServiceClientError};
     use base_prover_service_protocol::{
-        DeleteProofRequest, DeleteProofsByTeeSignerRequest, GetProofRequest, GetProofResponse,
-        ListProofsRequest, ListProofsResponse, ProofRequestKind, ProofStatus,
-        ProveBlockRangeRequest, ProveBlockRangeResponse,
+        DeleteProofRequest, DeleteProofsByTeeSignerRequest, DeleteStaleTeeProofsRequest,
+        GetProofRequest, GetProofResponse, ListProofsRequest, ListProofsResponse, ProofRequestKind,
+        ProofStatus, ProveBlockRangeRequest, ProveBlockRangeResponse,
     };
     #[cfg(feature = "metrics")]
     use metrics_util::{
@@ -510,11 +572,12 @@ mod tests {
     use super::*;
     use crate::{
         DryRunProposer, OutputProposer, ProofRecoveryConfig, ProofSubmitter, ProposerError,
+        ProposerProofAdapter,
         test_utils::{
             BlockingOutputProposer, MockAggregateVerifier, MockAnchorStateRegistry,
             MockDisputeGameFactory, MockL1, MockL2, MockOutputProposer, MockProofRequester,
             MockRollupClient, TEST_IMPL_ADDRESS, test_anchor_root, test_fixed_interval_resolver,
-            test_sync_status,
+            test_l1_block_ref, test_proof_request, test_sync_status,
         },
     };
 
@@ -524,7 +587,6 @@ mod tests {
     struct RejectingProofRequester {
         prove_count: AtomicUsize,
         panic_on_first_prove: bool,
-        panic_always: bool,
     }
 
     #[async_trait]
@@ -534,7 +596,7 @@ mod tests {
             _request: ProveBlockRangeRequest,
         ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
             let prove_count = self.prove_count.fetch_add(1, Ordering::SeqCst);
-            if self.panic_always || (self.panic_on_first_prove && prove_count == 0) {
+            if self.panic_on_first_prove && prove_count == 0 {
                 panic!("simulated dispatch panic");
             }
             Err(ProverServiceClientError::Timeout("simulated dispatch failure".into()))
@@ -559,6 +621,13 @@ mod tests {
             _request: DeleteProofsByTeeSignerRequest,
         ) -> Result<u64, ProverServiceClientError> {
             unimplemented!("pipeline tests do not delete proofs")
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            _request: DeleteStaleTeeProofsRequest,
+        ) -> Result<u64, ProverServiceClientError> {
+            unimplemented!("pipeline tests do not delete stale proofs")
         }
 
         async fn list_proofs(
@@ -662,6 +731,7 @@ mod tests {
                     status: ProofStatus::Running,
                     error_message: None,
                     result: None,
+                    generation: None,
                 });
             }
             Ok(response)
@@ -679,6 +749,13 @@ mod tests {
             request: DeleteProofsByTeeSignerRequest,
         ) -> Result<u64, ProverServiceClientError> {
             self.inner.delete_proofs_by_tee_signer(request).await
+        }
+
+        async fn delete_stale_tee_proofs(
+            &self,
+            request: DeleteStaleTeeProofsRequest,
+        ) -> Result<u64, ProverServiceClientError> {
+            self.inner.delete_stale_tee_proofs(request).await
         }
 
         async fn list_proofs(
@@ -886,7 +963,7 @@ mod tests {
             l2,
             Arc::<R>::clone(&rollup),
             Arc::clone(&intervals),
-            config.proposer_address,
+            &config,
         );
         let proof_recovery = Arc::new(ProofRecovery::new(
             ProofRecoveryConfig {
@@ -972,7 +1049,12 @@ mod tests {
             );
             let cancel = CancellationToken::new();
             let run_cancel = cancel.clone();
-            let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+            let handle = tokio::spawn(async move {
+                pipeline
+                    .run(run_cancel, CancellationToken::new())
+                    .await
+                    .expect("harness pipeline should not panic");
+            });
             Self {
                 requester,
                 rollup,
@@ -1020,9 +1102,12 @@ mod tests {
         let cancel = CancellationToken::new();
 
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), pipeline.run(cancel.clone()))
-                .await
-                .is_err(),
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                pipeline.run(cancel.clone(), CancellationToken::new()),
+            )
+            .await
+            .is_err(),
             "dispatcher failures should not end the pipeline"
         );
         cancel.cancel();
@@ -1032,28 +1117,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pipeline_panic_from_payload_handles_str_string_and_unknown_payloads() {
+        let static_str: Box<dyn Any + Send> = Box::new("boom");
+        let panic = PipelinePanic::from_payload("recovery loop", static_str.as_ref());
+        assert_eq!(panic.to_string(), "recovery loop panicked: boom");
+
+        let owned: Box<dyn Any + Send> = Box::new(String::from("formatted panic"));
+        let panic = PipelinePanic::from_payload("dispatcher loop", owned.as_ref());
+        assert_eq!(panic.to_string(), "dispatcher loop panicked: formatted panic");
+
+        let unknown: Box<dyn Any + Send> = Box::new(42_u32);
+        let panic = PipelinePanic::from_payload("collector loop", unknown.as_ref());
+        assert_eq!(panic.to_string(), "collector loop panicked: unknown panic payload");
+    }
+
     #[tokio::test]
-    async fn dispatcher_panic_restarts_pipeline_session() {
+    async fn dispatcher_panic_exits_pipeline_and_cancels_panic_token() {
         let requester =
             Arc::new(RejectingProofRequester { panic_on_first_prove: true, ..Default::default() });
         let pipeline = test_pipeline(Arc::clone(&requester));
         let cancel = CancellationToken::new();
-        let run = pipeline.run(cancel.clone());
-        tokio::pin!(run);
+        let panic_cancel = CancellationToken::new();
 
-        tokio::select! {
-            () = &mut run => panic!("pipeline should restart instead of exiting"),
-            result = tokio::time::timeout(Duration::from_millis(200), async {
-                while requester.prove_count.load(Ordering::SeqCst) < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }) => result.expect("pipeline should retry after dispatcher panic"),
-        }
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            pipeline.run(cancel, panic_cancel.clone()),
+        )
+        .await
+        .expect("pipeline should exit immediately on dispatcher panic")
+        .expect_err("dispatcher panic must fail the pipeline instead of restarting");
 
-        cancel.cancel();
-        tokio::time::timeout(Duration::from_millis(100), &mut run)
-            .await
-            .expect("pipeline should stop after cancellation");
+        assert_eq!(err.source_name, "dispatcher loop");
+        assert_eq!(err.message, "simulated dispatch panic");
+        assert!(panic_cancel.is_cancelled());
+        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1126,40 +1224,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn panic_recovery_respects_poll_interval() {
-        let requester =
-            Arc::new(RejectingProofRequester { panic_always: true, ..Default::default() });
-        let pipeline = build_pipeline(
-            DriverConfig { poll_interval: Duration::from_secs(10), ..Default::default() },
-            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
-            Arc::new(CountingRollupClient::new(200)),
-            Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockDisputeGameFactory::default()),
-            Arc::new(MockOutputProposer::default()),
-        );
-        let cancel = CancellationToken::new();
-        let handle = tokio::spawn({
-            let cancel = cancel.clone();
-            async move { pipeline.run(cancel).await }
-        });
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 1);
-
-        tokio::time::sleep(Duration::from_secs(8)).await;
-        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 1);
-
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(requester.prove_count.load(Ordering::SeqCst), 2);
-
-        cancel.cancel();
-        tokio::time::timeout(Duration::from_millis(50), handle)
-            .await
-            .expect("pipeline should exit immediately on cancel during panic backoff")
-            .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn consecutive_stalled_restarts_respect_poll_interval() {
         let output_proposer = Arc::new(MockOutputProposer::default());
         let pipeline = build_pipeline(
@@ -1173,7 +1237,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let handle = tokio::spawn({
             let cancel = cancel.clone();
-            async move { pipeline.run(cancel).await }
+            async move { pipeline.run(cancel, CancellationToken::new()).await }
         });
 
         // Session 1 restarts once immediately; session 2 stalls and enters poll_interval backoff.
@@ -1187,7 +1251,7 @@ mod tests {
         assert_eq!(*output_proposer.created.lock().unwrap(), 3);
 
         cancel.cancel();
-        handle.await.unwrap();
+        handle.await.unwrap().expect("pipeline should stop cleanly on cancel");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1535,7 +1599,8 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let run_cancel = cancel.clone();
-        let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
 
         // Run through more than MAX_UNCONFIRMED_SNAPSHOTS recovery polls while no onchain
         // games exist. Dry-run must keep its in-memory cursor instead of restarting and
@@ -1549,7 +1614,7 @@ mod tests {
         assert!(factory_state.lock().unwrap().games.is_empty());
 
         cancel.cancel();
-        handle.await.unwrap();
+        handle.await.unwrap().expect("dry-run pipeline should stop cleanly on cancel");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1570,7 +1635,8 @@ mod tests {
         let cancel = CancellationToken::new();
         let entered = proposer.entered.notified();
         let run_cancel = cancel.clone();
-        let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
 
         entered.await;
         cancel.cancel();
@@ -1581,14 +1647,15 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("pipeline should exit promptly once in-flight tx completes")
-            .expect("pipeline task should not panic");
+            .expect("pipeline task should not panic")
+            .expect("cancelled pipeline should return Ok");
 
         assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
         assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn recovery_panic_lets_in_flight_tx_complete() {
+    async fn recovery_panic_drains_in_flight_tx_then_exits_with_error() {
         let requester = Arc::new(GatedProofRequester::new(200));
         let rollup = Arc::new(CountingRollupClient::new(200));
         let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
@@ -1603,17 +1670,23 @@ mod tests {
         );
 
         let cancel = CancellationToken::new();
+        let panic_cancel = CancellationToken::new();
         let entered = proposer.entered.notified();
         let panicked = rollup.panicked.notified();
         let run_cancel = cancel.clone();
-        let handle = tokio::spawn(async move { pipeline.run(run_cancel).await });
+        let run_panic_cancel = panic_cancel.clone();
+        let handle = tokio::spawn(async move { pipeline.run(run_cancel, run_panic_cancel).await });
 
         entered.await;
         rollup.panic_next_sync_status.store(true, Ordering::SeqCst);
         panicked.await;
+        tokio::time::timeout(Duration::from_secs(1), panic_cancel.cancelled())
+            .await
+            .expect("panic_cancel must fire immediately while in-flight tx drains");
         let sync_calls_at_panic = rollup.sync_status_calls.load(Ordering::SeqCst);
 
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!handle.is_finished(), "pipeline must let in-flight L1 tx finish before exiting");
         assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
         assert_eq!(
             proposer.completed.load(Ordering::SeqCst),
@@ -1621,27 +1694,267 @@ mod tests {
             "recovery panic must not drop or restart the collector's in-flight L1 tx",
         );
 
-        // Release the in-flight tx without cancelling externally: recovery's drop guard
-        // must cancel the panicked session so the pipeline restarts cleanly after backoff.
-        let restarted = proposer.entered.notified();
+        // Once the in-flight tx settles, the pipeline must exit with Err rather than restarting.
         proposer.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), restarted)
-            .await
-            .expect("pipeline should restart a fresh session after recovery panic");
-        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
-        assert!(
-            rollup.sync_status_calls.load(Ordering::SeqCst) > sync_calls_at_panic,
-            "restarted session must run a fresh recovery poll after backoff",
-        );
-
-        cancel.cancel();
-        proposer.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), handle)
+        let err = tokio::time::timeout(Duration::from_secs(2), handle)
             .await
             .expect("pipeline should exit promptly once in-flight tx completes")
-            .expect("pipeline task should not panic");
+            .expect("pipeline task should not unwind past catch_unwind")
+            .expect_err("recovery panic must terminate pipeline with Err");
 
-        assert_eq!(proposer.started.load(Ordering::SeqCst), 2);
-        assert_eq!(proposer.completed.load(Ordering::SeqCst), 2);
+        assert_eq!(err.source_name, "recovery loop");
+        assert_eq!(err.message, "simulated recovery panic");
+        assert_eq!(proposer.started.load(Ordering::SeqCst), 1);
+        assert_eq!(proposer.completed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rollup.sync_status_calls.load(Ordering::SeqCst),
+            sync_calls_at_panic,
+            "pipeline must not restart recovery after a panic",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dispatcher_respects_max_in_flight_proofs_and_refills_immediately_on_submission() {
+        let requester = Arc::new(GatedProofRequester::new(0));
+        let rollup = Arc::new(CountingRollupClient::new(500));
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let proposer =
+            Arc::new(RecordingOutputProposer::new(Arc::clone(&factory_state), ProposalFault::None));
+        let poll_interval = Duration::from_secs(5);
+        let pipeline = build_pipeline(
+            DriverConfig {
+                poll_interval,
+                max_in_flight_proofs: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::clone(&rollup),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            Arc::clone(&proposer) as Arc<dyn OutputProposer>,
+        );
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        // Tick 0 and tick 1: proofs are unready, so lookahead stays capped at 2 ranges.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200]);
+        tokio::time::sleep(poll_interval).await;
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200]);
+
+        // Submitting block 100 frees one slot; collector wakes dispatcher immediately within
+        // the same poll cycle (one poll_interval, not two) to dispatch 300 and stop at 2 in flight.
+        requester.ready_through.store(100, Ordering::SeqCst);
+        tokio::time::sleep(poll_interval).await;
+        assert_eq!(*proposer.submitted.lock().unwrap(), vec![(100, Address::ZERO)]);
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200, 300]);
+
+        cancel.cancel();
+        handle.await.unwrap().expect("pipeline should stop cleanly on cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dry_run_pipeline_advances_past_max_in_flight_proofs_via_collected_channel() {
+        let requester = Arc::new(GatedProofRequester::new(400));
+        let rollup = Arc::new(CountingRollupClient::new(400));
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let poll_interval = Duration::from_secs(5);
+        let pipeline = build_pipeline(
+            DriverConfig {
+                poll_interval,
+                max_in_flight_proofs: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            },
+            Arc::clone(&requester) as Arc<dyn ProofRequesterProvider>,
+            Arc::clone(&rollup),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            DynamicFactory::new(Arc::clone(&factory_state)),
+            Arc::new(DryRunProposer),
+        );
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        // Onchain recovery stays at 0 in dry-run, yet collector updates free capacity and wake
+        // the dispatcher to dispatch 300 and 400 without re-dispatching 100 or 200.
+        tokio::time::sleep(poll_interval + Duration::from_secs(1)).await;
+        assert_eq!(*requester.dispatched_blocks.lock().unwrap(), vec![100, 200, 300, 400]);
+        assert!(factory_state.lock().unwrap().games.is_empty());
+
+        cancel.cancel();
+        handle.await.unwrap().expect("dry-run pipeline should stop cleanly on cancel");
+    }
+
+    /// EIP-2935 blockhash history window enforced onchain by `AggregateVerifier` (in L1 blocks).
+    const EIP2935_L1_ORIGIN_WINDOW_BLOCKS: u64 = 8_191;
+
+    /// [`RecordingOutputProposer`] wrapper that reverts proposals whose L1 origin has left the
+    /// EIP-2935 window at `head_l1`, as `AggregateVerifier` does onchain.
+    ///
+    /// Hand-rolled instead of `mockall::automock` because accepted proposals must create games
+    /// in the factory state shared with the recovery and submitter lookups.
+    #[derive(Debug)]
+    struct L1OriginWindowProposer {
+        inner: RecordingOutputProposer,
+        head_l1: u64,
+        l1_origin_reverts: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OutputProposer for L1OriginWindowProposer {
+        async fn propose_output(
+            &self,
+            proposal: &Proposal,
+            parent_address: Address,
+            intermediate_roots: &[B256],
+            init_bond: U256,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            if self.head_l1.saturating_sub(proposal.l1_origin_number)
+                > EIP2935_L1_ORIGIN_WINDOW_BLOCKS
+            {
+                self.l1_origin_reverts.fetch_add(1, Ordering::SeqCst);
+                return Err(ProposerError::Submission(ProofSubmissionError::L1OriginTooOld));
+            }
+            self.inner.propose_output(proposal, parent_address, intermediate_roots, init_bond).await
+        }
+
+        async fn verify_proposal_proof(
+            &self,
+            game_address: Address,
+            proposal: &Proposal,
+        ) -> Result<ProposalOutcome, ProposerError> {
+            self.inner.verify_proposal_proof(game_address, proposal).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pipeline_recovers_stale_backlog_in_one_wave_after_l1_origin_too_old() {
+        let proposer_address = Address::repeat_byte(0x17);
+        let head_l1 = 28_500;
+        let finalized_l1 = 28_436;
+        let prover =
+            Arc::new(MockProofRequester { enforce_l1_head_conflict: true, ..Default::default() });
+        // Three aged run-ahead proofs (100, 200, 300) and one fresh proof (400), each chained
+        // onto the previous target's root and proved against an older L1 head.
+        let mut agreed_root = B256::ZERO;
+        for (block, l1_head_number) in
+            [(100_u64, 19_936), (200, 20_036), (300, 20_136), (400, 27_500)]
+        {
+            let claimed_root = B256::repeat_byte(block as u8);
+            let request = ProposerProofAdapter::tee_prove_block_range_request(ProofRequest {
+                l1_head: B256::repeat_byte(0xee),
+                agreed_l2_output_root: agreed_root,
+                claimed_l2_output_root: claimed_root,
+                claimed_l2_block_number: block,
+                l1_head_number,
+                proposer: proposer_address,
+                ..test_proof_request()
+            });
+            prover.requests.lock().unwrap().insert(request.proof.session_id.clone(), request);
+            agreed_root = claimed_root;
+        }
+
+        let mut sync_status = test_sync_status(400, B256::ZERO);
+        sync_status.head_l1 = test_l1_block_ref(head_l1);
+        sync_status.finalized_l1 = test_l1_block_ref(finalized_l1);
+        let rollup = Arc::new(MockRollupClient {
+            sync_status,
+            output_roots: HashMap::new(),
+            max_safe_block: None,
+        });
+        let factory_state = Arc::new(Mutex::new(DynamicFactoryState::default()));
+        let factory: Arc<dyn DisputeGameFactoryClient> =
+            DynamicFactory::new(Arc::clone(&factory_state));
+        let output_proposer = Arc::new(L1OriginWindowProposer {
+            inner: RecordingOutputProposer::new(factory_state, ProposalFault::None),
+            head_l1,
+            l1_origin_reverts: AtomicUsize::new(0),
+        });
+        let config = DriverConfig {
+            poll_interval: Duration::from_secs(5),
+            proposer_address,
+            ..Default::default()
+        };
+        // Built by hand instead of through `build_pipeline` because the dispatcher's L1 client
+        // must serve the finalized L1 head used above.
+        let intervals = test_fixed_interval_resolver(BLOCK_INTERVAL, BLOCK_INTERVAL);
+        let proof_requester: Arc<dyn ProofRequesterProvider> =
+            Arc::<MockProofRequester>::clone(&prover);
+        let anchor_registry: Arc<dyn AnchorStateRegistryClient> =
+            Arc::new(MockAnchorStateRegistry {
+                anchor_root: test_anchor_root(0),
+                anchor_game: Address::ZERO,
+            });
+        let proof_dispatcher = ProofDispatcher::new(
+            Arc::clone(&proof_requester),
+            Arc::new(MockL1::new(finalized_l1)),
+            Arc::new(MockL2),
+            Arc::<MockRollupClient>::clone(&rollup),
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_recovery = Arc::new(ProofRecovery::new(
+            ProofRecoveryConfig {
+                game_type: config.game_type,
+                anchor_state_registry_address: config.anchor_state_registry_address,
+                scan_concurrency: config.recovery_scan_concurrency,
+            },
+            Arc::<MockRollupClient>::clone(&rollup),
+            anchor_registry,
+            Arc::clone(&factory),
+            Arc::clone(&intervals),
+        ));
+        let proof_submitter = ProofSubmitter::new(
+            Arc::<L1OriginWindowProposer>::clone(&output_proposer) as Arc<dyn OutputProposer>,
+            Arc::<MockRollupClient>::clone(&rollup),
+            factory,
+            Arc::new(MockAggregateVerifier::default().client()),
+            Arc::clone(&intervals),
+            &config,
+        );
+        let proof_collector = ProofCollector::new(
+            proof_requester,
+            rollup,
+            proof_submitter,
+            intervals,
+            config.proposer_address,
+        );
+        let pipeline =
+            ProvingPipeline::new(config, proof_dispatcher, proof_recovery, proof_collector);
+
+        let cancel = CancellationToken::new();
+        let run_cancel = cancel.clone();
+        let handle =
+            tokio::spawn(async move { pipeline.run(run_cancel, CancellationToken::new()).await });
+
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        cancel.cancel();
+        handle.await.unwrap().expect("pipeline should stop cleanly on cancel");
+
+        assert_eq!(
+            *output_proposer.inner.submitted.lock().unwrap(),
+            vec![
+                (100, Address::ZERO),
+                (200, Address::with_last_byte(1)),
+                (300, Address::with_last_byte(2)),
+                (400, Address::with_last_byte(3)),
+            ]
+        );
+        assert_eq!(
+            output_proposer.l1_origin_reverts.load(Ordering::SeqCst),
+            1,
+            "only the head aged proof should revert; the stale cohort is purged together"
+        );
+        assert_eq!(
+            *prover.dispatched_l1_heads.lock().unwrap(),
+            vec![(100, finalized_l1), (200, finalized_l1), (300, finalized_l1)],
+            "aged targets are re-dispatched once with the fresh finalized L1 head while fresh \
+             target 400 is reused"
+        );
     }
 }

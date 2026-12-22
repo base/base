@@ -19,3 +19,8 @@ pub use errors::{
 };
 
 mod util;
+
+#[cfg(test)]
+mod test_fixtures;
+#[cfg(test)]
+pub use test_fixtures::PreimageProvider;

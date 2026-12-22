@@ -52,6 +52,12 @@ base_metrics::define_metrics! {
     )]
     #[label(name)]
     tx_failed_total: counter,
+    #[describe(
+        "Total replacement attempts of a transaction left pending at a send's nonce, by outcome"
+    )]
+    #[label(name)]
+    #[label(name = "outcome")]
+    tx_pending_replacement_total: counter,
 }
 
 /// How a send loop ended.
@@ -69,6 +75,40 @@ impl SendOutcome {
         match self {
             Self::Confirmed => "confirmed",
             Self::Failed => "failed",
+        }
+    }
+}
+
+/// A step in replacing a transaction left pending at a send's nonce, with
+/// [`NonceMode::ReplacePending`](crate::NonceMode::ReplacePending).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingTxReplacement {
+    /// The first version of a send was priced over the version a timed-out send
+    /// left pending at its nonce.
+    Priced,
+    /// The first version of a send, refused as underpriced for the transaction
+    /// pending at its nonce, was repriced.
+    Repriced,
+    /// No replacement exists within the fee limit. For the version left pending
+    /// by a timed-out send, the send publishes once at fresh fees instead, to probe
+    /// whether that version is still pending.
+    FeeLimit,
+    /// The reprices of a send's first version ran out while the node still
+    /// refused it as underpriced.
+    Exhausted,
+}
+
+impl PendingTxReplacement {
+    /// Every outcome, to initialize the counters.
+    pub const ALL: [Self; 4] = [Self::Priced, Self::Repriced, Self::FeeLimit, Self::Exhausted];
+
+    /// Returns the metric label value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Priced => "priced",
+            Self::Repriced => "repriced",
+            Self::FeeLimit => "fee_limit",
+            Self::Exhausted => "exhausted",
         }
     }
 }
@@ -131,6 +171,12 @@ pub trait TxMetrics: Send + Sync + Debug + 'static {
     /// attempts that did not return a confirmed receipt," not definitive
     /// on-chain failures.
     fn record_tx_failed(&self);
+
+    /// Record a step in replacing a transaction left pending at a send's nonce.
+    ///
+    /// Does nothing by default, so implementations written before this method
+    /// keep compiling.
+    fn record_pending_tx_replacement(&self, _outcome: PendingTxReplacement) {}
 }
 
 /// No-op [`TxMetrics`] implementation.
@@ -193,6 +239,9 @@ impl BaseTxMetrics {
         TxManagerMetrics::rpc_error_total(name).absolute(0);
         TxManagerMetrics::tx_confirmed_total(name).absolute(0);
         TxManagerMetrics::tx_failed_total(name).absolute(0);
+        for outcome in PendingTxReplacement::ALL {
+            TxManagerMetrics::tx_pending_replacement_total(name, outcome.as_str()).absolute(0);
+        }
         this
     }
 }
@@ -255,6 +304,10 @@ impl TxMetrics for BaseTxMetrics {
     fn record_tx_failed(&self) {
         TxManagerMetrics::tx_failed_total(self.name).increment(1);
     }
+
+    fn record_pending_tx_replacement(&self, outcome: PendingTxReplacement) {
+        TxManagerMetrics::tx_pending_replacement_total(self.name, outcome.as_str()).increment(1);
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +330,8 @@ mod tests {
         m.record_rpc_error();
         m.record_tx_confirmed();
         m.record_tx_failed();
+        for outcome in PendingTxReplacement::ALL {
+            m.record_pending_tx_replacement(outcome);
+        }
     }
 }

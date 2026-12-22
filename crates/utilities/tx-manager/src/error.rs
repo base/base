@@ -94,20 +94,30 @@ pub enum TxManagerError {
 
     /// Calculated fee exceeds the configured fee-limit ceiling.
     ///
-    /// For a regular transaction, returned by
-    /// [`crate::FeeCalculator::check_limits`] when the proposed fee surpasses
-    /// `fee_limit_multiplier × suggested_fee` and the suggested fee is at or
-    /// above `fee_limit_threshold`. For a blob transaction, returned by
-    /// [`crate::BlobFeePolicy::fees`] and [`crate::BlobFeePolicy::replacement`]
-    /// when `max_priority_fee_per_gas` surpasses `upper_bound × blob_count`;
-    /// blob transactions never go through `check_limits`. Non-retryable.
+    /// For a regular transaction, returned when the proposed fee surpasses the
+    /// ceiling of the manager's fee check:
+    ///
+    /// * By default, [`crate::FeeCalculator::check_limits`], with ceiling
+    ///   `fee_limit_multiplier × suggested_fee`, checked only when the
+    ///   suggested fee is at or above `fee_limit_threshold`.
+    /// * With [`crate::NonceMode::ReplacePending`],
+    ///   [`crate::FeeCalculator::check_hard_limit`], with ceiling
+    ///   `max(fee_limit_threshold, fee_limit_multiplier × suggested_fee)`,
+    ///   checked at every suggested fee.
+    ///
+    /// For a blob transaction, returned by [`crate::BlobFeePolicy::fees`] and
+    /// [`crate::BlobFeePolicy::replacement`] when `max_priority_fee_per_gas`
+    /// surpasses `upper_bound × blob_count`; blob transactions skip both fee
+    /// checks. Non-retryable.
     #[error("fee limit exceeded: fee {fee} exceeds ceiling {ceiling}")]
     FeeLimitExceeded {
         /// The proposed fee that was rejected.
         fee: u128,
-        /// The ceiling that was exceeded: `fee_limit_multiplier × suggested`
-        /// for a regular transaction, `upper_bound × blob_count` for a blob
-        /// transaction.
+        /// The ceiling that was exceeded. For a regular transaction,
+        /// `fee_limit_multiplier × suggested` by default, or
+        /// `max(fee_limit_threshold, fee_limit_multiplier × suggested)` with
+        /// [`crate::NonceMode::ReplacePending`]; `upper_bound × blob_count`
+        /// for a blob transaction.
         ceiling: u128,
     },
 
@@ -139,6 +149,15 @@ pub enum TxManagerError {
     /// Non-retryable because the caller's deadline has already been exceeded.
     #[error("send timed out")]
     SendTimeout,
+
+    /// A send that may replace a transaction left pending at its nonce, with
+    /// [`NonceMode::ReplacePending`](crate::NonceMode::ReplacePending), started while
+    /// another such send of the same manager or one of its clones was in flight.
+    ///
+    /// Returned at once, before the send takes a nonce. Non-retryable, because
+    /// retrying right away meets the same send in flight.
+    #[error("another send replacing pending transactions is in flight")]
+    ConcurrentSend,
 
     /// Configuration is invalid.
     ///
@@ -175,7 +194,8 @@ pub enum TxManagerError {
     MaxFeePerGasTooLow,
 
     // ── Infrastructure / transient errors (retryable) ────────────────────
-    /// Transaction already present in the mempool (benign on resubmission).
+    /// Transaction already present in the mempool (treated as published by
+    /// [`SimpleTxManager::publish_tx`](crate::SimpleTxManager::publish_tx)).
     #[error("transaction already known")]
     AlreadyKnown,
 
@@ -242,8 +262,8 @@ impl TxManagerError {
 
     /// Returns `true` only for [`TxManagerError::AlreadyKnown`].
     ///
-    /// The send loop uses this to distinguish "already in mempool" (a
-    /// success on resubmission) from actual errors.
+    /// Used to distinguish "already in mempool" (treated as published by
+    /// [`SimpleTxManager::publish_tx`](crate::SimpleTxManager::publish_tx)) from actual errors.
     #[must_use]
     pub const fn is_already_known(&self) -> bool {
         matches!(self, Self::AlreadyKnown)
@@ -257,6 +277,17 @@ impl TxManagerError {
     #[must_use]
     pub const fn is_rpc_error(&self) -> bool {
         matches!(self, Self::Rpc(_))
+    }
+
+    /// Returns `true` when this error implies the transaction's nonce may
+    /// already be consumed onchain or occupied in the mempool and therefore
+    /// must not be returned for reuse.
+    #[must_use]
+    pub const fn implies_nonce_occupied(&self) -> bool {
+        matches!(
+            self,
+            Self::NonceTooLow | Self::AlreadyKnown | Self::ReplacementUnderpriced | Self::NoAnswer
+        )
     }
 }
 
@@ -279,9 +310,10 @@ pub type TxManagerResult<T> = Result<T, TxManagerError>;
 ///
 /// # Limitations
 ///
-/// Substring matching relies on known geth error messages. Other Ethereum
-/// clients (Erigon, Besu, Nethermind) may use different wording for
-/// equivalent errors, causing them to fall through to the
+/// Substring matching relies primarily on known geth error messages (with
+/// explicit multi-client patterns for [`TxManagerError::AlreadyKnown`] across
+/// Reth, Erigon, Besu, and Nethermind). Other Ethereum clients may use
+/// different wording for other errors, causing them to fall through to the
 /// [`TxManagerError::Rpc`] fallback.
 ///
 /// [`RpcError::ErrorResp`]: alloy_json_rpc::RpcError::ErrorResp
@@ -357,11 +389,35 @@ impl RpcErrorClassifier {
         if lowered.contains("max fee per gas less than block base fee") {
             return TxManagerError::MaxFeePerGasTooLow;
         }
-        if lowered.contains("already known") || lowered.contains("transaction already in pool") {
+        if lowered.contains("already known")
+            || lowered.contains("alreadyknown")
+            || lowered.contains("already imported")
+            || lowered.contains("transaction already in pool")
+            || Self::matches_known_transaction(&lowered)
+        {
             return TxManagerError::AlreadyKnown;
         }
 
         TxManagerError::Rpc(payload.message.to_string())
+    }
+
+    /// Returns `true` when `lowered` contains a Besu-style `"known transaction"`
+    /// clause at the start of the message or immediately after a `:` prefix
+    /// (for example `"known transaction"`, `"known transaction: 0x1234"`,
+    /// `"known transaction 0x1234"`, or `"rpc error: known transaction"`).
+    ///
+    /// Anchoring to clause starts and requiring a non-alphanumeric boundary
+    /// after `"transaction"` prevents false positives on negated or unrelated
+    /// messages such as `"not a known transaction"`, `"no known transaction"`,
+    /// `"un-known transaction"`, `"unknown transaction"`, or
+    /// `"known transactions limit exceeded"`.
+    fn matches_known_transaction(lowered: &str) -> bool {
+        lowered.split(':').any(|segment| {
+            segment
+                .trim_start()
+                .strip_prefix("known transaction")
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+        })
     }
 
     /// Returns `true` when `error` means that a request got no JSON-RPC answer although
@@ -453,6 +509,65 @@ mod tests {
     )]
     #[case::already_known("already known", TxManagerError::AlreadyKnown)]
     #[case::already_in_pool("transaction already in pool", TxManagerError::AlreadyKnown)]
+    #[case::already_imported("already imported", TxManagerError::AlreadyKnown)]
+    #[case::transaction_already_imported(
+        "transaction already imported",
+        TxManagerError::AlreadyKnown
+    )]
+    #[case::known_transaction("Known transaction", TxManagerError::AlreadyKnown)]
+    #[case::known_transaction_with_hash("known transaction: 0x1234", TxManagerError::AlreadyKnown)]
+    #[case::unknown_transaction_not_already_known(
+        "unknown transaction",
+        TxManagerError::Rpc("unknown transaction".to_string())
+    )]
+    #[case::nethermind_already_known("AlreadyKnown", TxManagerError::AlreadyKnown)]
+    #[case::known_transaction_space_hash("known transaction 0x1234", TxManagerError::AlreadyKnown)]
+    #[case::wrapped_known_transaction("rpc error: known transaction", TxManagerError::AlreadyKnown)]
+    #[case::txpool_known_transaction("txpool: known transaction", TxManagerError::AlreadyKnown)]
+    #[case::wrapped_unknown_transaction_not_already_known(
+        "rpc error: unknown transaction",
+        TxManagerError::Rpc("rpc error: unknown transaction".to_string())
+    )]
+    #[case::wrapped_known_transaction_with_hash(
+        "rpc error: known transaction: 0x1234",
+        TxManagerError::AlreadyKnown
+    )]
+    #[case::wrapped_known_transaction_no_space(
+        "rpc error:known transaction",
+        TxManagerError::AlreadyKnown
+    )]
+    #[case::not_a_known_transaction_not_already_known(
+        "not a known transaction",
+        TxManagerError::Rpc("not a known transaction".to_string())
+    )]
+    #[case::no_known_transaction_not_already_known(
+        "no known transaction",
+        TxManagerError::Rpc("no known transaction".to_string())
+    )]
+    #[case::hyphenated_unknown_transaction_not_already_known(
+        "un-known transaction",
+        TxManagerError::Rpc("un-known transaction".to_string())
+    )]
+    #[case::wrapped_not_a_known_transaction_not_already_known(
+        "rpc error: not a known transaction",
+        TxManagerError::Rpc("rpc error: not a known transaction".to_string())
+    )]
+    #[case::wrapped_no_known_transaction_not_already_known(
+        "rpc error: no known transaction",
+        TxManagerError::Rpc("rpc error: no known transaction".to_string())
+    )]
+    #[case::wrapped_hyphenated_unknown_transaction_not_already_known(
+        "rpc error: un-known transaction",
+        TxManagerError::Rpc("rpc error: un-known transaction".to_string())
+    )]
+    #[case::plural_known_transactions_not_already_known(
+        "known transactions limit exceeded",
+        TxManagerError::Rpc("known transactions limit exceeded".to_string())
+    )]
+    #[case::wrapped_plural_known_transactions_not_already_known(
+        "txpool: known transactions exceeded",
+        TxManagerError::Rpc("txpool: known transactions exceeded".to_string())
+    )]
     #[case::case_insensitive_upper("NONCE TOO LOW", TxManagerError::NonceTooLow)]
     #[case::case_insensitive_mixed("Nonce Too Low", TxManagerError::NonceTooLow)]
     #[case::substring_in_context(
@@ -534,6 +649,7 @@ mod tests {
     #[case::invalid_config(TxManagerError::InvalidConfig("test".to_string()), false)]
     #[case::wallet_construction(TxManagerError::WalletConstruction("test".to_string()), false)]
     #[case::send_timeout(TxManagerError::SendTimeout, false)]
+    #[case::concurrent_send(TxManagerError::ConcurrentSend, false)]
     #[case::underpriced(TxManagerError::Underpriced, true)]
     #[case::replacement_underpriced(TxManagerError::ReplacementUnderpriced, true)]
     #[case::fee_too_low(TxManagerError::FeeTooLow, true)]
@@ -584,6 +700,27 @@ mod tests {
         assert_eq!(error.is_rpc_error(), expected);
     }
 
+    // ── implies_nonce_occupied ──────────────────────────────────────────
+
+    #[rstest]
+    #[case::nonce_too_low(TxManagerError::NonceTooLow, true)]
+    #[case::already_known(TxManagerError::AlreadyKnown, true)]
+    #[case::replacement_underpriced(TxManagerError::ReplacementUnderpriced, true)]
+    #[case::no_answer(TxManagerError::NoAnswer, true)]
+    #[case::nonce_too_high(TxManagerError::NonceTooHigh, false)]
+    #[case::underpriced(TxManagerError::Underpriced, false)]
+    #[case::fee_too_low(TxManagerError::FeeTooLow, false)]
+    #[case::max_fee_too_low(TxManagerError::MaxFeePerGasTooLow, false)]
+    #[case::fee_limit_exceeded(TxManagerError::FeeLimitExceeded { fee: 2, ceiling: 1 }, false)]
+    #[case::send_timeout(TxManagerError::SendTimeout, false)]
+    #[case::channel_closed(TxManagerError::ChannelClosed, false)]
+    #[case::mempool_deadline(TxManagerError::MempoolDeadlineExpired, false)]
+    #[case::execution_reverted(TxManagerError::ExecutionReverted { reason: None, data: None }, false)]
+    #[case::rpc(TxManagerError::Rpc("any error".to_string()), false)]
+    fn implies_nonce_occupied(#[case] error: TxManagerError, #[case] expected: bool) {
+        assert_eq!(error.implies_nonce_occupied(), expected);
+    }
+
     // ── Display output ──────────────────────────────────────────────────
 
     #[rstest]
@@ -616,6 +753,10 @@ mod tests {
         "nonce acquisition failed"
     )]
     #[case::send_timeout(TxManagerError::SendTimeout, "send timed out")]
+    #[case::concurrent_send(
+        TxManagerError::ConcurrentSend,
+        "another send replacing pending transactions is in flight"
+    )]
     #[case::no_answer(TxManagerError::NoAnswer, "publish got no answer")]
     #[case::rpc(TxManagerError::Rpc("test".to_string()), "rpc error: test")]
     #[case::unsupported(TxManagerError::Unsupported("blob tx".to_string()), "unsupported: blob tx")]

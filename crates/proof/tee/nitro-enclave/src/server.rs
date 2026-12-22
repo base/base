@@ -10,10 +10,11 @@ use base_proof::{BootInfo, IntermediateRootSampler};
 use base_proof_client::Prologue;
 use base_proof_preimage::PreimageKey;
 use base_proof_primitives::{PerChainConfig, ProofJournal, ProofResult, Proposal};
+use rand_08::rngs::OsRng;
 use tracing::info;
 
 use crate::{
-    Ecdsa, NsmRng, NsmSession, ProofOracle, Signing,
+    Ecdsa, NsmSession, ProofOracle, Signing,
     error::{NitroError, NsmError, Result},
 };
 
@@ -83,9 +84,7 @@ impl Server {
 
         let tee_image_hash = keccak256(&pcr0);
 
-        let mut rng = NsmRng::new()
-            .ok_or_else(|| NsmError::SessionOpen("failed to initialize NSM RNG".into()))?;
-        let signer_key = Ecdsa::generate(&mut rng)?;
+        let signer_key = Ecdsa::generate_from_entropy(|buf| session.fill_random(buf))?;
 
         Ok(Self { pcr0, signer_key, tee_image_hash })
     }
@@ -100,7 +99,7 @@ impl Server {
                 info!("using signer key from environment variable");
                 Ecdsa::from_hex(&hex_key)?
             }
-            Err(_) => Ecdsa::generate(&mut NsmRng::default())?,
+            Err(_) => Ecdsa::generate(&mut OsRng)?,
         };
 
         Ok(Self { pcr0: Vec::new(), signer_key, tee_image_hash: B256::ZERO })
@@ -184,8 +183,10 @@ impl Server {
             .map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
 
         let mut sampler = IntermediateRootSampler::new(boot_info.intermediate_block_interval);
-        for (_, output_root) in &block_results {
-            sampler.push(*output_root);
+        for (l2_info, output_root) in &block_results {
+            sampler
+                .push(l2_info.block_info.number, *output_root)
+                .map_err(|e| NitroError::ProofPipeline(e.to_string()))?;
         }
         let intermediate_roots =
             sampler.finish().map_err(|e| NitroError::ProofPipeline(e.to_string()))?;

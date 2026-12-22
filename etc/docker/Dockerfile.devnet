@@ -1,7 +1,16 @@
 # The release uses solc 0.8.15, which has no native Linux arm64 binary.
 # Only the Solidity compiler stage needs amd64; the output is EVM bytecode.
 ARG SOLC_PLATFORM=linux/amd64
-FROM public.ecr.aws/docker/library/golang:1.26-alpine AS builder
+
+# Alpine 3.25 images default to cdn.alpinelinux.org, which CI runners can't reach over
+# TLS; dl-cdn.alpinelinux.org serves the same repositories and is reachable. Fail the
+# build if the rewrite stops applying, rather than falling back to the unreachable host.
+FROM public.ecr.aws/docker/library/golang:1.26-alpine AS golang-alpine
+RUN sed -i 's#^https://cdn.alpinelinux.org/#https://dl-cdn.alpinelinux.org/alpine/#' /etc/apk/repositories && \
+    grep -q '^https://dl-cdn.alpinelinux.org/alpine/' /etc/apk/repositories && \
+    ! grep -q '://cdn.alpinelinux.org/' /etc/apk/repositories
+
+FROM golang-alpine AS builder
 
 # Install build dependencies for CGO (required for BLS library)
 RUN apk add --no-cache git make gcc g++ musl-dev linux-headers curl ca-certificates
@@ -26,7 +35,7 @@ RUN go build -o /go/bin/eth2-val-tools .
 
 # Build the integrated offline setup from the Base-specific Optimism branch.
 # Pin the source revision so setup image builds are reproducible.
-FROM public.ecr.aws/docker/library/golang:1.26-alpine AS base-devnet-source
+FROM golang-alpine AS base-devnet-source
 RUN apk add --no-cache git ca-certificates
 ADD https://github.com/base/optimism.git#896142b334ea20220aa552e9478e5ec406716911 /op-deployer
 WORKDIR /op-deployer

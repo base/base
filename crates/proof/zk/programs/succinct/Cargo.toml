@@ -8,6 +8,7 @@
 resolver = "2"
 members = [
   "aggregation",
+  "foldhash-seeded",
   "range/ethereum",
   "range/utils",
 ]
@@ -38,19 +39,28 @@ all = { level = "warn", priority = -1 }
 base-proof-succinct-range-utils = { path = "range/utils" }
 base-proof = { path = "../../../proof", default-features = false }
 base-proof-zk-utils = { path = "../../utils" }
+base-proof-preimage = { path = "../../../preimage" }
 
 # SP1 (must match the cargo-prove Docker tag)
 sp1-lib = { version = "=6.10.0", features = ["verify"] }
 sp1-zkvm = { version = "=6.10.0", features = ["verify"] }
 
 # alloy (must match root Cargo.toml versions)
+# Guest-only workspace, so these features cannot leak into host builds.
+# `tiny-keccak` and `bn` route Keccak and BN254 through the SP1-patched
+# tiny-keccak and substrate-bn; `map-foldhash` pins `alloy-primitives`'
+# `DefaultHashBuilder` to the seeded `foldhash` shim even when `std` is on.
 alloy-consensus = { version = "2.0.5", default-features = false }
 alloy-sol-types = { version = "1.6.0", default-features = false }
-alloy-primitives = { version = "1.6.0", default-features = false }
+alloy-primitives = { version = "1.6.0", default-features = false, features = ["map-foldhash", "tiny-keccak"] }
+
+# revm (must match root Cargo.toml versions)
+revm-precompile = { version = "43.0.3", default-features = false, features = ["bn"] }
 
 # misc (must match root Cargo.toml versions)
 rkyv = "0.8"
 anyhow = "1.0"
+foldhash = { version = "0.2.0", default-features = false }
 serde_cbor = "0.11.2"
 sha2 = { version = "0.10", default-features = false }
 tracing = { version = "0.1.43", default-features = false }
@@ -72,10 +82,18 @@ codegen-units = 16
 # crypto operations use SP1-accelerated precompiles when compiled for
 # the zkVM target (`target_os = "zkvm"`).  On native builds the
 # patches are no-ops.
+#
+# Cargo silently ignores a patch whose version is not in the graph, so
+# `etc/scripts/ci/check-sp1-patches.py` fails CI on unused patches, on
+# any resolved copy of a patched crypto crate not sourced from sp1-patches,
+# on any resolved copy of a path-patched crate not sourced from the local path,
+# and on missing per-guest acceleration features.
 [patch.crates-io]
 tiny-keccak = { git = "https://github.com/sp1-patches/tiny-keccak", tag = "patch-2.0.2-sp1-6.10.0" }
 p256 = { git = "https://github.com/sp1-patches/elliptic-curves", tag = "patch-p256-13.2-sp1-6.10.0" }
 k256 = { git = "https://github.com/sp1-patches/elliptic-curves", tag = "patch-k256-13.4-sp1-6.10.0" }
 substrate-bn = { git = "https://github.com/sp1-patches/bn", tag = "patch-0.6.0-sp1-6.10.0-substrate-bn" }
 sha2 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.10.9-sp1-6.10.0" }
-sha3 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha3", tag = "patch-sha3-0.10.8-sp1-6.10.0" }
+sha2-v0-11 = { git = "https://github.com/sp1-patches/RustCrypto-hashes", package = "sha2", tag = "patch-sha2-0.11.0-sp1-6.10.0" }
+# Keys guest hash maps by a seed from the guest's input; see foldhash-seeded/README.md.
+foldhash = { path = "foldhash-seeded" }

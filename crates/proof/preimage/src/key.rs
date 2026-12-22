@@ -14,7 +14,7 @@ use crate::errors::PreimageOracleError;
 #[repr(u8)]
 #[cfg_attr(feature = "serde", derive(SerdeSerialize, SerdeDeserialize))]
 #[cfg_attr(feature = "rkyv", derive(RkyvSerialize, RkyvDeserialize, Archive))]
-#[cfg_attr(feature = "rkyv", rkyv(derive(Hash, Eq, PartialEq)))]
+#[cfg_attr(feature = "rkyv", rkyv(derive(Hash, Eq, PartialEq, Ord, PartialOrd)))]
 pub enum PreimageKeyType {
     /// Local key types are local to a given instance of a fault-proof and context dependent.
     /// Commonly these local keys are mapped to bootstrap data for the fault proof program.
@@ -66,7 +66,7 @@ impl TryFrom<u8> for PreimageKeyType {
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[cfg_attr(feature = "serde", derive(SerdeSerialize, SerdeDeserialize))]
 #[cfg_attr(feature = "rkyv", derive(RkyvSerialize, RkyvDeserialize, Archive))]
-#[cfg_attr(feature = "rkyv", rkyv(derive(Hash, Eq, PartialEq)))]
+#[cfg_attr(feature = "rkyv", rkyv(derive(Hash, Eq, PartialEq, Ord, PartialOrd)))]
 pub struct PreimageKey {
     data: [u8; 31],
     key_type: PreimageKeyType,

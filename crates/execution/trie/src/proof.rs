@@ -2,18 +2,19 @@
 
 use alloy_primitives::{
     Address, B256, Bytes, keccak256,
-    map::{B256Map, HashMap},
+    map::{B256Map, B256Set, HashMap},
 };
-use rayon::{iter::ParallelIterator, slice::ParallelSlice};
+use rayon::{iter::ParallelIterator, prelude::IntoParallelRefIterator, slice::ParallelSlice};
 use reth_db::DatabaseError;
 use reth_execution_errors::{StateProofError, StateRootError, StorageRootError, TrieWitnessError};
 use reth_trie::{
     StateRoot, StorageRoot, TrieType,
-    hashed_cursor::HashedPostStateCursorFactory,
+    hashed_cursor::{HashedCursorFactory, HashedPostStateCursorFactory},
     metrics::TrieRootMetrics,
+    prefix_set::{TriePrefixSets, TriePrefixSetsMut},
     proof::{self, Proof},
     proof_v2::MultiProofCalculator,
-    trie_cursor::InMemoryTrieCursorFactory,
+    trie_cursor::{InMemoryTrieCursorFactory, TrieCursorFactory},
     witness::TrieWitness,
 };
 use reth_trie_common::{
@@ -25,7 +26,7 @@ use reth_trie_common::{
 use crate::{
     BaseProofsHashedAccountCursorFactory, BaseProofsStorage, BaseProofsStore,
     BaseProofsTrieCursorFactory, CachedHashedCursorFactory, CachedTrieCursorFactory,
-    CursorResultCache,
+    CursorResultCache, ScopedStorageHashedCursorFactory,
 };
 
 /// Witness prewarm jobs per rayon thread. More than one keeps work stealing effective when a few
@@ -373,6 +374,96 @@ where
     }
 }
 
+/// Parallel prewarm of the cursor reads of a [`TrieWitness`] computed over the same factories.
+///
+/// The prewarm uses the witness's proof algorithm, overlay, and prefix sets to populate a shared
+/// [`CursorResultCache`] for the serial [`TrieWitness`] walk. It discards proofs and leaves error
+/// reporting to the witness itself.
+///
+/// Account jobs share paths within sorted chunks and deliberately skip all real storage reads.
+/// Each target account has its own storage job so contiguous expensive targets can run on separate
+/// workers. The scoped account pass never writes synthetic storage results to the shared cache.
+#[derive(Debug)]
+pub struct WitnessPrewarm<'f, T, H> {
+    trie_cursor_factory: &'f T,
+    hashed_cursor_factory: &'f H,
+}
+
+impl<'f, T, H> WitnessPrewarm<'f, T, H>
+where
+    T: TrieCursorFactory + Clone + Sync,
+    H: HashedCursorFactory + Clone + Sync,
+{
+    /// Creates a prewarm over the factories the witness walk will use.
+    pub const fn new(trie_cursor_factory: &'f T, hashed_cursor_factory: &'f H) -> Self {
+        Self { trie_cursor_factory, hashed_cursor_factory }
+    }
+
+    /// Runs the prewarm for the witness of `target` with `prefix_sets`.
+    pub fn run(&self, prefix_sets: &TriePrefixSetsMut, target: &HashedPostState) {
+        let threads = rayon::current_num_threads();
+        // Without parallelism the serial witness already reads the same cache on demand.
+        if threads <= 1 || target.is_empty() {
+            return;
+        }
+        let mut accounts = target.multi_proof_targets().into_iter().collect::<Vec<_>>();
+        accounts.sort_unstable_by_key(|(address, _)| *address);
+        let jobs = PREWARM_JOBS_PER_THREAD * threads;
+        let account_prefix_set = prefix_sets.account_prefix_set.clone().freeze();
+        let scope = B256Set::default();
+        rayon::join(
+            || {
+                accounts.par_chunks(accounts.len().div_ceil(jobs).max(1)).for_each(|chunk| {
+                    let targets = MultiProofTargetsV2 {
+                        account_targets: chunk
+                            .iter()
+                            .map(|(address, _)| (*address).into())
+                            .collect(),
+                        ..Default::default()
+                    };
+                    let _ = MultiProofCalculator::new(
+                        self.trie_cursor_factory.clone(),
+                        ScopedStorageHashedCursorFactory::new(
+                            self.hashed_cursor_factory.clone(),
+                            &scope,
+                        ),
+                        TriePrefixSets {
+                            account_prefix_set: account_prefix_set.clone(),
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )
+                    .multiproof(targets);
+                });
+            },
+            || {
+                accounts.par_iter().for_each(|(address, slots)| {
+                    let targets = MultiProofTargetsV2 {
+                        storage_targets: B256Map::from_iter([(
+                            *address,
+                            slots.iter().copied().map(Into::into).collect(),
+                        )]),
+                        ..Default::default()
+                    };
+                    let storage_prefix_sets = prefix_sets
+                        .storage_prefix_sets
+                        .get(address)
+                        .map(|prefix| (*address, prefix.clone().freeze()))
+                        .into_iter()
+                        .collect();
+                    let _ = MultiProofCalculator::new(
+                        self.trie_cursor_factory.clone(),
+                        self.hashed_cursor_factory.clone(),
+                        TriePrefixSets { storage_prefix_sets, ..Default::default() },
+                        Default::default(),
+                    )
+                    .multiproof(targets);
+                });
+            },
+        );
+    }
+}
+
 /// Extends [`TrieWitness`] with operations specific for working with [`BaseProofsStorage`].
 pub trait DatabaseTrieWitness<'tx, S: BaseProofsStore + 'tx + Clone> {
     /// Generates the trie witness for the target state based on [`TrieInput`].
@@ -442,34 +533,11 @@ where
             InMemoryTrieCursorFactory::new(trie_factory.clone(), &nodes_sorted);
         let overlay_hashed_factory =
             HashedPostStateCursorFactory::new(hashed_factory.clone(), &state_sorted);
-        // The witness walk below reads the trie serially. Compute its initial multiproof in
-        // parallel first, with the same proof algorithm, overlay, and prefix sets, so the serial
-        // walk issues the same cursor operations and replays cached results; proofs are discarded
-        // and any error resurfaces from the witness itself. Each job proves a contiguous run of
-        // sorted accounts so the trie paths they share are walked once per job.
+        // The witness walk below reads the trie serially. Prewarm the cache in parallel first so
+        // the serial walk replays cached results.
         tracing::info_span!("witness_prewarm").in_scope(|| {
-            let mut accounts = target.multi_proof_targets().into_iter().collect::<Vec<_>>();
-            accounts.sort_unstable_by_key(|(hashed_address, _)| *hashed_address);
-            let jobs = PREWARM_JOBS_PER_THREAD * rayon::current_num_threads();
-            accounts.par_chunks(accounts.len().div_ceil(jobs).max(1)).for_each(|chunk| {
-                let mut targets = MultiProofTargetsV2::default();
-                for (hashed_address, slots) in chunk {
-                    targets.account_targets.push((*hashed_address).into());
-                    if !slots.is_empty() {
-                        targets.storage_targets.insert(
-                            *hashed_address,
-                            slots.iter().copied().map(Into::into).collect(),
-                        );
-                    }
-                }
-                let _ = MultiProofCalculator::new(
-                    overlay_trie_factory.clone(),
-                    overlay_hashed_factory.clone(),
-                    input.prefix_sets.clone().freeze(),
-                    Default::default(),
-                )
-                .multiproof(targets);
-            });
+            WitnessPrewarm::new(&overlay_trie_factory, &overlay_hashed_factory)
+                .run(&input.prefix_sets, &target);
         });
         let (prewarm_hits, prewarm_misses) = (cache.hits(), cache.misses());
         let witness = TrieWitness::new(overlay_trie_factory, overlay_hashed_factory)
@@ -485,5 +553,191 @@ where
             "witness cursor cache"
         );
         witness
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use alloy_primitives::U256;
+    use dashmap::DashMap;
+    use reth_primitives_traits::Account;
+    use reth_trie::{
+        hashed_cursor::{HashedCursor, HashedStorageCursor, noop::NoopHashedCursorFactory},
+        trie_cursor::noop::NoopTrieCursorFactory,
+    };
+
+    use super::*;
+
+    /// Prefix shared by the contracts and the witness targets, so they sit under one account-trie
+    /// branch.
+    const BRANCH_PREFIX: u8 = 0xaa;
+    /// Contracts with storage under [`BRANCH_PREFIX`].
+    const CONTRACTS: u8 = 6;
+    /// Storage slots per contract.
+    const SLOTS: u64 = 32;
+    /// Absent accounts under [`BRANCH_PREFIX`] touched by the witness.
+    const TARGETS: u8 = 64;
+    /// Rayon threads running the prewarm.
+    const THREADS: usize = 4;
+
+    /// Counts storage computations per account: every storage root or storage proof
+    /// calculation starts with one `is_storage_empty` call for the account. Hand-rolled because
+    /// it must forward every cursor call to a real factory while counting.
+    #[derive(Debug, Clone)]
+    struct StorageWalkCounter<'c, F> {
+        inner: F,
+        walks: &'c DashMap<B256, usize>,
+    }
+
+    impl<'c, F: HashedCursorFactory> HashedCursorFactory for StorageWalkCounter<'c, F> {
+        type AccountCursor<'a>
+            = F::AccountCursor<'a>
+        where
+            Self: 'a;
+        type StorageCursor<'a>
+            = StorageWalkCounterCursor<'c, F::StorageCursor<'a>>
+        where
+            Self: 'a;
+
+        fn hashed_account_cursor(&self) -> Result<Self::AccountCursor<'_>, DatabaseError> {
+            self.inner.hashed_account_cursor()
+        }
+
+        fn hashed_storage_cursor(
+            &self,
+            hashed_address: B256,
+        ) -> Result<Self::StorageCursor<'_>, DatabaseError> {
+            Ok(StorageWalkCounterCursor {
+                inner: self.inner.hashed_storage_cursor(hashed_address)?,
+                walks: self.walks,
+                hashed_address,
+            })
+        }
+    }
+
+    /// Storage cursor of [`StorageWalkCounter`].
+    #[derive(Debug)]
+    struct StorageWalkCounterCursor<'c, C> {
+        inner: C,
+        walks: &'c DashMap<B256, usize>,
+        hashed_address: B256,
+    }
+
+    impl<C: HashedStorageCursor<Value = U256>> HashedCursor for StorageWalkCounterCursor<'_, C> {
+        type Value = U256;
+
+        fn seek(&mut self, key: B256) -> Result<Option<(B256, U256)>, DatabaseError> {
+            self.inner.seek(key)
+        }
+
+        fn next(&mut self) -> Result<Option<(B256, U256)>, DatabaseError> {
+            self.inner.next()
+        }
+
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+    }
+
+    impl<C: HashedStorageCursor<Value = U256>> HashedStorageCursor for StorageWalkCounterCursor<'_, C> {
+        fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
+            *self.walks.entry(self.hashed_address).or_default() += 1;
+            self.inner.is_storage_empty()
+        }
+
+        fn set_hashed_address(&mut self, hashed_address: B256) {
+            self.inner.set_hashed_address(hashed_address);
+            self.hashed_address = hashed_address;
+        }
+    }
+
+    fn under_branch(index: u8, tag: u8) -> B256 {
+        let mut key = B256::repeat_byte(tag);
+        key[0] = BRANCH_PREFIX;
+        key[1] = index;
+        key
+    }
+
+    /// One target contract and absent targets share a branch with non-target contracts, with no
+    /// stored branch nodes. Scope must not leak synthetic values into the cache the witness uses.
+    #[test]
+    fn witness_prewarm_caches_reads_without_duplicate_storage_walks() {
+        let contracts = (0..CONTRACTS).map(|index| under_branch(index, 0x11)).collect::<Vec<_>>();
+        let mut db = HashedPostState::default();
+        for (index, hashed_address) in contracts.iter().enumerate() {
+            let account = Account { nonce: index as u64 + 1, ..Default::default() };
+            db.accounts.insert(*hashed_address, Some(account));
+            let slots =
+                (1..=SLOTS).map(|slot| (keccak256(B256::from(U256::from(slot))), U256::from(slot)));
+            db.storages.insert(*hashed_address, HashedStorage::from_iter(slots));
+        }
+        db.accounts.insert(B256::repeat_byte(0x22), Some(Account::default()));
+        let db = db.into_sorted();
+
+        let mut target = HashedPostState::default();
+        for index in 0..TARGETS {
+            target.accounts.insert(under_branch(index, 0x33), None);
+        }
+
+        let target_contract = contracts[0];
+        target.accounts.insert(target_contract, Some(Account { nonce: 1, ..Default::default() }));
+        target.storages.insert(
+            target_contract,
+            HashedStorage::from_iter([(keccak256(B256::from(U256::from(1))), U256::from(99))]),
+        );
+
+        let trie_factory = NoopTrieCursorFactory::default();
+        let hashed_factory =
+            HashedPostStateCursorFactory::new(NoopHashedCursorFactory::default(), &db);
+        let mode = ExecutionWitnessMode::Legacy;
+        let expected = TrieWitness::new(trie_factory.clone(), hashed_factory.clone())
+            .always_include_root_node()
+            .with_execution_witness_mode(mode)
+            .compute(target.clone())
+            .expect("reference witness");
+
+        let mut cold_serial_misses = 0;
+        for threads in [1, THREADS] {
+            let cache = CursorResultCache::default();
+            let trie_factory = CachedTrieCursorFactory::new(trie_factory.clone(), &cache);
+            let walks = DashMap::default();
+            let counting_factory = StorageWalkCounter {
+                inner: CachedHashedCursorFactory::new(hashed_factory.clone(), &cache),
+                walks: &walks,
+            };
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+            pool.install(|| {
+                WitnessPrewarm::new(&trie_factory, &counting_factory)
+                    .run(&TriePrefixSetsMut::default(), &target);
+            });
+            for &address in &contracts {
+                let count = walks.get(&address).map_or(0, |count| *count);
+                assert_eq!(count, usize::from(threads > 1 && address == target_contract));
+            }
+            let prewarm_hits = cache.hits();
+            let prewarm_misses = cache.misses();
+            if threads == 1 {
+                assert_eq!(prewarm_hits + cache.misses(), 0);
+            }
+            let actual = TrieWitness::new(trie_factory, counting_factory)
+                .always_include_root_node()
+                .with_execution_witness_mode(mode)
+                .compute(target.clone())
+                .expect("prewarmed witness");
+            assert_eq!(BTreeMap::from_iter(actual), BTreeMap::from_iter(expected.clone()));
+            let serial_misses = cache.misses() - prewarm_misses;
+            if threads > 1 {
+                assert!(cache.hits() > prewarm_hits);
+                assert!(serial_misses < cold_serial_misses);
+            } else {
+                cold_serial_misses = serial_misses;
+            }
+            for address in &contracts[1..] {
+                let count = walks.get(address).map_or(0, |count| *count);
+                assert_eq!(count, 1, "storage of {address} walked {count} times");
+            }
+        }
     }
 }
