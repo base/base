@@ -177,9 +177,11 @@ where
                 committed = self.stats.committed,
                 "lookahead follower cumulative gas diverged from scout"
             );
-            self.stop_with(LookaheadFollowerStop::Diverged(
-                LookaheadFollowerDivergence::GasMismatch,
-            ));
+            // Always overwrite an earlier non-divergence stop reason (such as `ScoutFinished`
+            // or `SealRequested`) so gas mismatch is never masked.
+            self.stopped = true;
+            self.stats.stop_reason =
+                Some(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::GasMismatch));
             return Some(LookaheadFollowerDivergence::GasMismatch);
         }
         None
@@ -336,6 +338,17 @@ where
             self.stats.committed += 1;
             self.stats.last_committed_scout_gas = item.cumulative_gas_used;
             self.stats.last_committed_scout_da_bytes = item.cumulative_da_bytes;
+        }
+    }
+
+    fn mark_current_skipped(&mut self) {
+        if let Some(item) = self.current.take() {
+            trace!(
+                target: "payload_builder",
+                tx_hash = %item.tx.hash(),
+                "lookahead follower skipped accepted transaction without committing"
+            );
+            self.stop_with(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::Skipped));
         }
     }
 
@@ -595,5 +608,52 @@ mod tests {
         assert!(waiting.next(()).is_none());
         dropper.join().expect("dropper thread");
         assert_eq!(waiting.stats().stop_reason, Some(LookaheadFollowerStop::ScoutDisconnected));
+    }
+
+    #[test]
+    fn mark_current_skipped_does_not_count_as_committed_and_diverges() {
+        let (feed, rx) = LookaheadChannel::bounded(2);
+        let progress = Arc::new(LookaheadProgress::new());
+        let cancel = CancelOnDrop::default();
+        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
+        progress.mark_finished();
+        drop(feed);
+
+        let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
+        let _tx = follower.next(()).expect("first tx");
+        follower.mark_current_skipped();
+
+        assert!(follower.is_stopped());
+        assert_eq!(follower.stats().committed, 0);
+        assert_eq!(follower.stats().last_committed_scout_gas, 0);
+        assert_eq!(
+            follower.stats().stop_reason,
+            Some(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::Skipped))
+        );
+    }
+
+    #[test]
+    fn gas_mismatch_overrides_earlier_stop_reason() {
+        let (feed, rx) = LookaheadChannel::bounded(2);
+        let progress = Arc::new(LookaheadProgress::new());
+        let cancel = CancelOnDrop::default();
+        feed.send_accepted(accepted(0, 21_000)).expect("send 0");
+        progress.mark_finished();
+        drop(feed);
+
+        let mut follower = LookaheadFollower::new(rx, progress, &cancel, None);
+        let _tx = follower.next(()).expect("first tx");
+        follower.mark_current_committed();
+        assert!(follower.next(()).is_none());
+        assert_eq!(follower.stats().stop_reason, Some(LookaheadFollowerStop::ScoutFinished));
+
+        assert_eq!(
+            follower.check_gas_parity(20_000),
+            Some(LookaheadFollowerDivergence::GasMismatch)
+        );
+        assert_eq!(
+            follower.stats().stop_reason,
+            Some(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::GasMismatch))
+        );
     }
 }
