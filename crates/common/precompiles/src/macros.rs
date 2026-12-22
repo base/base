@@ -117,9 +117,23 @@ macro_rules! reject_frozen_selector {
 
 pub(crate) use reject_frozen_selector;
 
+/// Encodes a Solidity `bool` return value as a static 32-byte ABI word without heap allocation.
+macro_rules! encode_abi_bool {
+    ($value:expr) => {{
+        const ABI_TRUE: [u8; 32] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1,
+        ];
+        const ABI_FALSE: [u8; 32] = [0u8; 32];
+        ::alloy_primitives::Bytes::from_static(if $value { &ABI_TRUE } else { &ABI_FALSE })
+    }};
+}
+
+pub(crate) use encode_abi_bool;
+
 #[cfg(test)]
 mod tests {
-    use alloy_sol_types::SolCall;
+    use alloy_sol_types::{SolCall, SolValue};
     use base_precompile_storage::{BasePrecompileError, Result};
 
     use crate::IPolicyRegistry;
@@ -179,5 +193,12 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn encode_abi_bool_matches_alloy_encoding() {
+        for value in [true, false] {
+            assert_eq!(encode_abi_bool!(value).as_ref(), value.abi_encode().as_slice());
+        }
     }
 }
