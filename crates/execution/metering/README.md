@@ -59,14 +59,15 @@ responses; the rename is breaking and there are no legacy aliases.
   `TX_EFFECT_ETH_TRANSFER_TO_EXISTING_ACCOUNT`, and
   `TX_EFFECT_ETH_SELF_TRANSFER`. These are zero-gas classifiers, not intrinsic
   buckets.
-- Net post-state effects from post-tx `EvmState`, counted from `original → present`
+- Net post-state effects from the post-tx state diff, counted from `original → present`
   rather than journal size: `STATE_NEW_STORAGE_SLOT`,
   `STATE_CHANGED_STORAGE_SLOT`, `STATE_CLEARED_STORAGE_SLOT`,
   `STATE_TOUCHED_ACCOUNT`, and `STATE_CHANGED_ACCOUNT`. These are zero-gas
   counts, not `SSTORE`. `STATE_CHANGED_STORAGE_SLOT` is a superset of new slots
   and clears. Loaded but unwritten accounts and slots are omitted.
 
-Standard-transaction values are calculated from the active revm gas schedule,
+Standard-transaction values are calculated from the active EVM2 gas schedule
+(`Version::gas_params` and `evm2::ethereum::intrinsic_and_floor_gas`),
 including calldata, creation, initcode, access-list, authorization, and floor
 costs. EIP-2780 names are not emitted with legacy values on Base schedules that
 do not implement EIP-2780. EIP-7928 BAL is a separate block-level artifact and
