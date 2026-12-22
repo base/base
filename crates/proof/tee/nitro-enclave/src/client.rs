@@ -9,7 +9,7 @@ use base_proof_primitives::ProofResult;
 use k256::ecdsa::VerifyingKey;
 use thiserror::Error;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, duplex},
+    io::{AsyncRead, AsyncWrite, duplex, split},
     time::timeout,
 };
 #[cfg(target_os = "linux")]
@@ -87,6 +87,9 @@ impl EnclaveClient {
     /// In-memory stream buffer; larger than one throttled frame write.
     const IN_PROCESS_BUFFER_BYTES: usize = 64 * 1024;
 
+    /// Deadline for reading a typed rejection frame after a write fails with an I/O error.
+    const REJECTION_READ_TIMEOUT: Duration = Duration::from_secs(1);
+
     /// Create a client for a Nitro Enclave at the given vsock endpoint.
     #[cfg(target_os = "linux")]
     pub const fn vsock(cid: u32, port: u32) -> Self {
@@ -156,26 +159,56 @@ impl EnclaveClient {
 
     /// Sends one request over `stream` and returns the enclave's answer.
     ///
-    /// Rejects requests that break enclave limits before sending, and maps both
-    /// typed and legacy untyped enclave failures to [`EnclaveLinkError::Enclave`].
-    /// Drops the request after writing, before waiting for the response.
+    /// Rejects requests that break enclave limits before sending, polls response reads
+    /// concurrently with request writes so early enclave rejections cancel large uploads, and maps
+    /// both typed and legacy untyped enclave failures to [`EnclaveLinkError::Enclave`]. Drops the
+    /// request after writing, before waiting for the response.
     pub async fn exchange(
-        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        stream: impl AsyncRead + AsyncWrite + Unpin,
         request: EnclaveRequest,
         response_timeout: Option<Duration>,
     ) -> Result<EnclaveResponse, EnclaveLinkError> {
         request.validate()?;
         let operation = request.operation();
         let is_prove = matches!(request, EnclaveRequest::Prove(_));
-        Frame::write(&mut stream, &request).await?;
+        let (mut reader, mut writer) = split(stream);
+        let read_fut = Frame::read::<EnclaveResponse>(&mut reader);
+        tokio::pin!(read_fut);
+
+        let early_response = {
+            let write_fut = Frame::write(&mut writer, &request);
+            tokio::pin!(write_fut);
+            tokio::select! {
+                biased;
+                read_result = &mut read_fut => Some(read_result),
+                write_result = &mut write_fut => match write_result {
+                    Ok(()) => None,
+                    Err(write_err @ TransportError::Io(_)) => {
+                        let limit = response_timeout.map_or(Self::REJECTION_READ_TIMEOUT, |d| {
+                            d.min(Self::REJECTION_READ_TIMEOUT)
+                        });
+                        match timeout(limit, &mut read_fut).await {
+                            Ok(Ok(
+                                response @ (EnclaveResponse::Failure(_)
+                                | EnclaveResponse::Error(_)),
+                            )) => Some(Ok(response)),
+                            _ => Some(Err(write_err)),
+                        }
+                    }
+                    Err(write_err) => Some(Err(write_err)),
+                },
+            }
+        };
         drop(request);
 
-        let read = Frame::read(&mut stream);
-        let response = match response_timeout {
-            Some(limit) => timeout(limit, read)
-                .await
-                .map_err(|_| EnclaveLinkError::Timeout { operation })??,
-            None => read.await?,
+        let response = match early_response {
+            Some(result) => result?,
+            None => match response_timeout {
+                Some(limit) => timeout(limit, read_fut)
+                    .await
+                    .map_err(|_| EnclaveLinkError::Timeout { operation })??,
+                None => read_fut.await?,
+            },
         };
 
         match response {
@@ -232,12 +265,13 @@ mod tests {
     use std::{
         future::{Future, poll_fn},
         io::{self, Write},
+        pin::Pin,
         sync::Mutex,
-        task::Poll,
+        task::{Context, Poll},
     };
 
     use base_proof_preimage::PreimageKeyType;
-    use tokio::io::{AsyncReadExt, duplex};
+    use tokio::io::{AsyncReadExt, ReadBuf, duplex};
 
     use super::*;
 
@@ -385,6 +419,94 @@ mod tests {
         peer.await.unwrap();
         assert!(
             matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Proof(ref m)) if m == "boom")
+        );
+    }
+
+    struct BrokenWriteStream {
+        response_bytes: Vec<u8>,
+        read_offset: usize,
+        write_failed: bool,
+    }
+
+    impl BrokenWriteStream {
+        fn with_response(response_bytes: Vec<u8>) -> Self {
+            Self { response_bytes, read_offset: 0, write_failed: false }
+        }
+    }
+
+    impl AsyncRead for BrokenWriteStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.write_failed {
+                return Poll::Pending;
+            }
+            let remaining = &self.response_bytes[self.read_offset..];
+            let count = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..count]);
+            self.read_offset += count;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for BrokenWriteStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.write_failed = true;
+            Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn early_busy_rejection_cancels_upload_mid_stream() {
+        let (host, mut enclave) = duplex(16 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut header = [0u8; 8];
+            enclave.read_exact(&mut header).await.unwrap();
+            Frame::write(&mut enclave, &EnclaveResponse::Failure(EnclaveFailure::Busy))
+                .await
+                .unwrap();
+        });
+        let key = PreimageKey::new([7; 32], PreimageKeyType::Local);
+        let request = EnclaveRequest::Prove(vec![(key, vec![0xAB; 2 * 1024 * 1024])]);
+        let err = EnclaveClient::exchange(host, request, None).await.unwrap_err();
+        peer.await.unwrap();
+        assert!(matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_write_recovers_typed_busy_rejection() {
+        let mut wire = Vec::new();
+        Frame::write(&mut wire, &EnclaveResponse::Failure(EnclaveFailure::Busy)).await.unwrap();
+        let stream = BrokenWriteStream::with_response(wire);
+        let err = EnclaveClient::exchange(stream, EnclaveRequest::Prove(Vec::new()), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EnclaveLinkError::Enclave(EnclaveFailure::Busy)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_without_rejection_preserves_write_error() {
+        let stream = BrokenWriteStream::with_response(Vec::new());
+        let err = EnclaveClient::exchange(stream, EnclaveRequest::Prove(Vec::new()), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EnclaveLinkError::Frame(TransportError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::BrokenPipe),
+            "{err:?}"
         );
     }
 }

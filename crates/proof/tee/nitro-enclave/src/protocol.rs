@@ -75,6 +75,8 @@ pub enum EnclaveResponse {
 }
 
 /// An Enclave rejection: the enclave refused or failed a request.
+///
+/// Variant order is part of the bincode wire format: append new variants at the end.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum EnclaveFailure {
     /// The request breaks a limit the enclave enforces.
@@ -86,4 +88,48 @@ pub enum EnclaveFailure {
     /// The NSM could not produce an attestation document.
     #[error("attestation failed: {0}")]
     Attestation(String),
+    /// The enclave is at capacity and cannot accept this request right now.
+    #[error("enclave busy")]
+    Busy,
+}
+
+impl EnclaveFailure {
+    /// Returns `true` when the enclave rejected the request because it is at capacity.
+    pub const fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enclave_failure_bincode_discriminants_are_pinned() {
+        let cfg = bincode::config::standard();
+        let cases: &[(EnclaveFailure, u8)] = &[
+            (EnclaveFailure::InvalidRequest("bad".into()), 0),
+            (EnclaveFailure::Proof("err".into()), 1),
+            (EnclaveFailure::Attestation("nsm".into()), 2),
+            (EnclaveFailure::Busy, 3),
+        ];
+        for (variant, expected_discriminant) in cases {
+            let bytes = bincode::serde::encode_to_vec(variant, cfg).unwrap();
+            assert_eq!(bytes[0], *expected_discriminant, "{variant:?}");
+            let (decoded, _): (EnclaveFailure, _) =
+                bincode::serde::decode_from_slice(&bytes, cfg).unwrap();
+            assert_eq!(&decoded, variant);
+            assert_eq!(decoded.is_busy(), *expected_discriminant == 3);
+        }
+    }
+
+    #[test]
+    fn enclave_response_busy_round_trips() {
+        let cfg = bincode::config::standard();
+        let response = EnclaveResponse::Failure(EnclaveFailure::Busy);
+        let bytes = bincode::serde::encode_to_vec(&response, cfg).unwrap();
+        let (decoded, _): (EnclaveResponse, _) =
+            bincode::serde::decode_from_slice(&bytes, cfg).unwrap();
+        assert!(matches!(decoded, EnclaveResponse::Failure(EnclaveFailure::Busy)));
+    }
 }

@@ -38,6 +38,12 @@ pub enum TransportError {
 /// 28 `KiB` — comfortably below the ~32384-byte linear SKB threshold
 const MAX_WRITE_SIZE: usize = 28 * 1024;
 
+/// Number of [`MAX_WRITE_SIZE`] chunks written before yielding to the Tokio scheduler.
+///
+/// Yielding every 32 chunks (`896 KiB`) lets a concurrent reader on the same stream observe an
+/// early enclave rejection (`Busy` or `InvalidRequest`) before the host uploads a multi-MiB frame.
+const YIELD_EVERY_CHUNKS: usize = 32;
+
 /// Length-prefixed bincode codec over `AsyncRead`/`AsyncWrite`.
 ///
 /// Wire format: `[8B big-endian length][bincode payload]`
@@ -93,8 +99,11 @@ impl Frame {
         writer: &mut (impl AsyncWriteExt + Unpin),
         data: &[u8],
     ) -> TransportResult<()> {
-        for chunk in data.chunks(MAX_WRITE_SIZE) {
+        for (index, chunk) in data.chunks(MAX_WRITE_SIZE).enumerate() {
             writer.write_all(chunk).await?;
+            if (index + 1).is_multiple_of(YIELD_EVERY_CHUNKS) {
+                tokio::task::yield_now().await;
+            }
         }
         Ok(())
     }
