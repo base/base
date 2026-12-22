@@ -792,7 +792,7 @@ async fn test_sequencer_without_conductor_boots_active() {
 #[rstest]
 #[case::reset(EngineBuildError::ForkchoiceStateInvalid, false)]
 #[case::temporary(EngineBuildError::EngineSyncing, false)]
-#[case::flush(EngineBuildError::InvalidPayload(String::new()), true)]
+#[case::invalid_payload(EngineBuildError::InvalidPayload(String::new()), true)]
 #[case::transport(
     EngineBuildError::AttributesInsertionFailed(TransportErrorKind::custom_str("reset")),
     false

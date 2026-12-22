@@ -955,10 +955,11 @@ mod tests {
         assert_eq!(engine.state().sync_state.unsafe_head(), head);
     }
 
-    /// Regression test: an attr-bearing FCU that returns `PayloadStatusEnum::Invalid` must
-    /// surface as [`EngineTaskErrorSeverity::Flush`] from the direct build path.
+    /// An attr-bearing FCU that returns `PayloadStatusEnum::Invalid` reports an invalid head, so
+    /// the direct build path surfaces it as [`EngineTaskErrorSeverity::Reset`] rather than
+    /// asking derivation to flush its channel.
     #[tokio::test]
-    async fn direct_build_invalid_payload_returns_flush() {
+    async fn direct_build_invalid_payload_resets() {
         let parent_block = test_block_info(0);
         let unsafe_block = test_block_info(1);
         let attributes_timestamp = unsafe_block.block_info.timestamp;
@@ -993,8 +994,8 @@ mod tests {
             .build(Arc::clone(&client), Arc::clone(&cfg), attributes)
             .await
             .expect_err("invalid FCU must fail build");
-        assert_eq!(err.severity(), EngineTaskErrorSeverity::Flush);
-        assert_eq!(engine.tasks.len(), 0, "direct build must not enqueue poisoned work");
+        assert_eq!(err.severity(), EngineTaskErrorSeverity::Reset);
+        assert_eq!(engine.tasks.len(), 0, "direct build must not enqueue work");
         assert_eq!(*queue_rx.borrow(), 0, "queue length watch must remain unchanged");
     }
 }

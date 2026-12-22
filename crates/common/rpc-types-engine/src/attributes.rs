@@ -176,12 +176,23 @@ impl BasePayloadAttributes {
             alloy_consensus::crypto::RecoveryError,
         >,
     > + '_ {
+        self.transactions.iter().flatten().map(|tx_bytes| Self::recover_transaction(tx_bytes))
+    }
+
+    /// Decodes and recovers one encoded transaction, as [`Self::recovered_transactions`] does for
+    /// each transaction in the attributes.
+    #[cfg(feature = "k256")]
+    pub fn recover_transaction(
+        tx_bytes: &[u8],
+    ) -> Result<
+        alloy_consensus::transaction::Recovered<BaseTxEnvelope>,
+        alloy_consensus::crypto::RecoveryError,
+    > {
         use alloy_consensus::transaction::SignerRecoverable;
 
-        self.decoded_transactions().map(|res| {
-            res.map_err(alloy_consensus::crypto::RecoveryError::from_source)
-                .and_then(|tx| tx.try_into_recovered())
-        })
+        decode_2718_canonical::<BaseTxEnvelope>(tx_bytes)
+            .map_err(alloy_consensus::crypto::RecoveryError::from_source)
+            .and_then(|tx| tx.try_into_recovered())
     }
 
     /// Returns an iterator over the recovered [`BaseTxEnvelope`] in this attributes with their

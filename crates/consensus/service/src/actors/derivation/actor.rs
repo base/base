@@ -2,8 +2,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use alloy_primitives::B256;
+use alloy_consensus::crypto::RecoveryError;
+use alloy_primitives::{B256, Bytes};
 use async_trait::async_trait;
+use base_common_genesis::BaseFeature;
+use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_consensus_derive::{
     ActivationSignal, Pipeline, PipelineError, PipelineErrorKind, ResetError, ResetSignal, Signal,
     SignalReceiver, StepResult,
@@ -533,22 +536,66 @@ where
 
         debug!(target: "derivation", derivation_state=?self.derivation_state_machine, "Attempting derivation.");
 
-        // Advance the pipeline as much as possible, new data may be available or there still may be
-        // payloads in the attributes queue.
-        let payload_attributes = match self.produce_next_attributes().await {
-            Ok(attrs) => attrs,
-            Err(DerivationError::Yield) if self.awaiting_reset() => {
-                info!(target: "derivation", "Pausing derivation until the pipeline accepts a reset.");
-                return Ok(());
+        let payload_attributes = loop {
+            // Advance the pipeline as much as possible, new data may be available or there still
+            // may be payloads in the attributes queue.
+            let attributes = match self.produce_next_attributes().await {
+                Ok(attrs) => attrs,
+                Err(DerivationError::Yield) if self.awaiting_reset() => {
+                    info!(target: "derivation", "Pausing derivation until the pipeline accepts a reset.");
+                    return Ok(());
+                }
+                Err(DerivationError::Yield) => {
+                    info!(target: "derivation", "Yielding derivation until more data is available.");
+                    self.derivation_state_machine.update(&DerivationStateUpdate::MoreDataNeeded)?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            };
+
+            // The fault proof program rejects a block whose transactions it cannot decode or
+            // recover a signer for. Run the same check here and take the same fork-gated
+            // recovery, so the safe chain matches the proof instead of the engine retrying
+            // attributes the execution layer will never accept.
+            let Some((tx_index, error)) =
+                first_invalid_transaction(attributes.attributes().transactions.clone()).await?
+            else {
+                break attributes;
+            };
+            let derived_from = attributes.derived_from.map(|block| block.number);
+
+            if !self.pipeline.rollup_config().is_feature_active_cascading(
+                BaseFeature::DepositsOnlyOnInvalidPayload,
+                attributes.attributes().payload_attributes.timestamp,
+            ) {
+                // Pre-Holocene, the invalid attributes are dropped.
+                warn!(
+                    target: "derivation",
+                    block_number = attributes.block_number(),
+                    ?derived_from,
+                    tx_index,
+                    error = ?error,
+                    "Dropping derived attributes with an invalid transaction"
+                );
+                Metrics::derived_invalid_transaction_total("dropped").increment(1);
+                continue;
             }
-            Err(DerivationError::Yield) => {
-                info!(target: "derivation", "Yielding derivation until more data is available.");
-                self.derivation_state_machine.update(&DerivationStateUpdate::MoreDataNeeded)?;
-                return Ok(());
-            }
-            Err(e) => {
-                return Err(e);
-            }
+
+            // Post-Holocene, the batch and channel are flushed and the block is replaced with
+            // a deposit-only block.
+            warn!(
+                target: "derivation",
+                block_number = attributes.block_number(),
+                ?derived_from,
+                tx_index,
+                error = ?error,
+                "Derived attributes have an invalid transaction; flushing channel and building a deposit-only block"
+            );
+            Metrics::derived_invalid_transaction_total("deposits_only").increment(1);
+            self.pipeline.signal(Signal::FlushChannel).await?;
+            break attributes.as_deposits_only();
         };
         trace!(target: "derivation", ?payload_attributes, "Produced payload attributes.");
 
@@ -638,6 +685,23 @@ where
     }
 }
 
+/// Returns the index and error of the first transaction the fault proof program cannot decode or
+/// recover a signer for.
+///
+/// Signer recovery dominates the cost, so it runs on a blocking thread rather than on the
+/// derivation actor's task. It stays sequential: the execution client embedded in the same
+/// process computes state roots on the global rayon pool.
+async fn first_invalid_transaction(
+    transactions: Option<Vec<Bytes>>,
+) -> Result<Option<(usize, RecoveryError)>, DerivationError> {
+    Ok(tokio::task::spawn_blocking(move || {
+        transactions?.iter().enumerate().find_map(|(i, tx)| {
+            BasePayloadAttributes::recover_transaction(tx).err().map(|error| (i, error))
+        })
+    })
+    .await?)
+}
+
 /// An error from the [`DerivationActor`].
 #[derive(Error, Debug)]
 pub enum DerivationError {
@@ -656,6 +720,9 @@ pub enum DerivationError {
     /// An invalid state transition occurred.
     #[error(transparent)]
     StateTransitionError(#[from] DerivationStateTransitionError),
+    /// The derived transaction recovery task failed.
+    #[error("Derived transaction recovery task failed: {0}")]
+    RecoveryTask(#[from] tokio::task::JoinError),
 }
 
 #[cfg(test)]
@@ -663,12 +730,16 @@ mod tests {
     //! `mockall` cannot mock the nested borrow in `Pipeline::peek`, so the pipeline
     //! implements that trait explicitly and delegates steps to a mock.
 
-    use std::{collections::VecDeque, sync::LazyLock};
+    use std::{
+        collections::VecDeque,
+        sync::{LazyLock, Mutex},
+    };
 
-    use alloy_eips::BlockNumHash;
-    use alloy_primitives::B256;
-    use base_common_genesis::{ChainGenesis, RollupConfig, SystemConfig};
-    use base_common_rpc_types_engine::BasePayloadAttributes;
+    use alloy_consensus::transaction::SignerRecoverable;
+    use alloy_eips::{BlockNumHash, Decodable2718, Encodable2718};
+    use alloy_primitives::{Address, B256, Bytes, U256};
+    use base_common_consensus::{BaseTxEnvelope, Call, TxBase, TxBaseSigned, TxDeposit};
+    use base_common_genesis::{BaseUpgrade, ChainGenesis, RollupConfig, SystemConfig};
     use base_consensus_derive::{OriginProvider, PipelineResult};
     use base_consensus_safedb::{SafeDB, SafeDBReader};
     use futures::poll;
@@ -1137,6 +1208,7 @@ mod tests {
         origin: Option<BlockInfo>,
         queued_attributes: VecDeque<AttributesWithParent>,
         next_attributes: Option<AttributesWithParent>,
+        signals: Vec<Signal>,
     }
 
     impl StubPipeline {
@@ -1149,6 +1221,7 @@ mod tests {
                 origin: None,
                 queued_attributes: VecDeque::new(),
                 next_attributes: None,
+                signals: Vec::new(),
             }
         }
     }
@@ -1196,9 +1269,135 @@ mod tests {
 
     #[async_trait]
     impl SignalReceiver for StubPipeline {
-        async fn signal(&mut self, _signal: Signal) -> PipelineResult<()> {
+        async fn signal(&mut self, signal: Signal) -> PipelineResult<()> {
+            self.signals.push(signal);
             Ok(())
         }
+    }
+
+    fn deposit() -> Bytes {
+        TxDeposit::default().encoded_2718().into()
+    }
+
+    /// A Base transaction whose sender is named, or recovered from `sender_auth` when `None`.
+    fn base_tx(sender: Option<Address>, sender_auth: Bytes) -> Bytes {
+        let tx = TxBase {
+            chain_id: 8453,
+            sender,
+            gas_limit: 250_000,
+            max_fee_per_gas: 5_000_000_000,
+            calls: vec![vec![Call {
+                to: Address::with_last_byte(0xbb),
+                value: U256::ZERO,
+                data: Bytes::new(),
+            }]],
+            ..Default::default()
+        };
+        BaseTxEnvelope::Base(TxBaseSigned::new(tx, sender_auth, Bytes::new())).encoded_2718().into()
+    }
+
+    fn valid_tx() -> Bytes {
+        base_tx(Some(Address::with_last_byte(0xaa)), Bytes::new())
+    }
+
+    fn attributes(timestamp: u64, transactions: Vec<Bytes>) -> AttributesWithParent {
+        let mut attributes = BasePayloadAttributes::default();
+        attributes.payload_attributes.timestamp = timestamp;
+        attributes.transactions = Some(transactions);
+        AttributesWithParent::new(
+            attributes,
+            L2BlockInfo::default(),
+            Some(BlockInfo { number: timestamp, ..Default::default() }),
+            false,
+        )
+    }
+
+    /// Starts derivation over the scripted attributes and returns the attributes sent to the
+    /// engine along with the signals the pipeline received.
+    async fn derive(
+        holocene: bool,
+        scripted: Vec<AttributesWithParent>,
+    ) -> (Vec<AttributesWithParent>, Vec<Signal>) {
+        let mut pipeline = StubPipeline::new(BlockNumHash::default());
+        if holocene {
+            pipeline.rollup_config.upgrades.set_activation_timestamp(BaseUpgrade::Holocene, 0);
+        }
+        pipeline.queued_attributes = scripted.into();
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut engine_client = MockDerivationEngineClient::new();
+        let recorded = Arc::clone(&sent);
+        engine_client.expect_send_derived_attributes().returning(move |attributes| {
+            recorded.lock().unwrap().push(attributes);
+            Ok(())
+        });
+
+        let (_request_tx, request_rx) = mpsc::channel(1);
+        let mut actor = DerivationActor::new(
+            engine_client,
+            CancellationToken::new(),
+            request_rx,
+            pipeline,
+            Arc::new(FakeSafeDB::new()),
+            None,
+            watch::channel(None).0,
+        );
+        actor
+            .handle_derivation_actor_request(ProcessEngineSyncCompletionRequest(Box::default()))
+            .await
+            .expect("derivation starts");
+
+        let sent = sent.lock().unwrap().clone();
+        (sent, actor.pipeline.signals)
+    }
+
+    #[test]
+    fn unrecoverable_base_tx_decodes_but_has_no_signer() {
+        let tx = BaseTxEnvelope::decode_2718_exact(&base_tx(None, Bytes::from(vec![0u8; 64])))
+            .expect("the transaction decodes");
+        assert!(tx.try_into_recovered().is_err());
+    }
+
+    #[rstest]
+    #[case::pre_holocene(false)]
+    #[case::post_holocene(true)]
+    #[tokio::test]
+    async fn valid_attributes_are_sent_unchanged(#[case] holocene: bool) {
+        let valid = attributes(1, vec![deposit(), valid_tx()]);
+
+        let (sent, signals) = derive(holocene, vec![valid.clone()]).await;
+
+        assert_eq!(sent, vec![valid]);
+        assert!(signals.is_empty());
+    }
+
+    #[rstest]
+    #[case::undecodable(Bytes::from_static(&[0x02, 0xff]))]
+    #[case::unrecoverable_base_tx_signer(base_tx(None, Bytes::from(vec![0u8; 64])))]
+    #[tokio::test]
+    async fn invalid_attributes_are_dropped_before_holocene(#[case] invalid_tx: Bytes) {
+        let invalid = attributes(1, vec![deposit(), valid_tx(), invalid_tx]);
+        let next = attributes(2, vec![deposit(), valid_tx()]);
+
+        let (sent, signals) = derive(false, vec![invalid, next.clone()]).await;
+
+        assert_eq!(sent, vec![next]);
+        assert!(signals.is_empty());
+    }
+
+    #[rstest]
+    #[case::undecodable(Bytes::from_static(&[0x02, 0xff]))]
+    #[case::unrecoverable_base_tx_signer(base_tx(None, Bytes::from(vec![0u8; 64])))]
+    #[tokio::test]
+    async fn invalid_attributes_flush_and_become_deposit_only_after_holocene(
+        #[case] invalid_tx: Bytes,
+    ) {
+        let invalid = attributes(1, vec![deposit(), valid_tx(), invalid_tx]);
+
+        let (sent, signals) = derive(true, vec![invalid]).await;
+
+        assert_eq!(sent, vec![attributes(1, vec![deposit()])]);
+        assert_eq!(signals, vec![Signal::FlushChannel]);
     }
 
     fn l1_block(hash: u8, number: u64) -> BlockInfo {

@@ -9,8 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use alloy_consensus::{SignableTransaction, TxEip1559};
 use alloy_eips::{BlockNumberOrTag, Encodable2718};
-use alloy_primitives::{B64, B256, U64};
+use alloy_primitives::{B64, B256, Bytes, Signature, U64, U256};
 use alloy_provider::{Provider, RootProvider, transport::TransportResult};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_engine::{
@@ -234,6 +235,7 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
     assert_eq!(typed, json);
 
     let canonical = ForkchoiceState { safe_block_hash: parent_hash, ..unknown_safe };
+    let attributes_timestamp = attributes.payload_attributes.timestamp;
     let unsupported = BasePayloadAttributes {
         payload_attributes: PayloadAttributes {
             timestamp: attributes.payload_attributes.timestamp + BLOCK_TIME_SECONDS,
@@ -242,9 +244,46 @@ async fn seal_one_block(denim: bool, no_tx_pool: bool) -> Result<()> {
         },
         ..attributes
     };
-    let (typed, json) = fcu_errors(&engine, &reads, canonical, Some(unsupported)).await?;
+    let (typed, json) = fcu_errors(&engine, &reads, canonical, Some(unsupported.clone())).await?;
     assert_eq!(typed.0, i64::from(INVALID_PARAMS_CODE));
     assert_eq!((typed.0, &typed.1), (json.0, &json.1));
+
+    // Consensus resets on an `INVALID` forkchoice status, which reports an invalid head, so
+    // derived transactions the fault proof rejects must never produce it. Bytes that do not
+    // decode fail the request as invalid params. After Denim, block 2 keeps block 1's second
+    // and carries its BaseTime deposit at index 1, so the tested transaction follows it.
+    let mut block_2_transactions = vec![L1_BLOCK_INFO_DEPOSIT_TX];
+    if denim {
+        block_2_transactions
+            .push(BaseTimeUpdateTx::new(400)?.into_deposit_tx(2).encoded_2718().into());
+    }
+    let with_transaction = |tx: Bytes| BasePayloadAttributes {
+        payload_attributes: PayloadAttributes {
+            timestamp: attributes_timestamp + if denim { 0 } else { BLOCK_TIME_SECONDS },
+            target_gas_limit: None,
+            ..unsupported.payload_attributes.clone()
+        },
+        transactions: Some([block_2_transactions.as_slice(), &[tx]].concat()),
+        no_tx_pool: Some(true),
+        ..unsupported.clone()
+    };
+    let undecodable = with_transaction(Bytes::from_static(&[0x02, 0xff]));
+    let (typed, json) = fcu_errors(&engine, &reads, canonical, Some(undecodable)).await?;
+    assert_eq!(typed.0, i64::from(INVALID_PARAMS_CODE));
+    assert_eq!((typed.0, &typed.1), (json.0, &json.1));
+
+    // A transaction whose signer cannot be recovered decodes, so the forkchoice update is valid
+    // and the payload build fails instead.
+    let unrecoverable = TxEip1559::default()
+        .into_signed(Signature::new(U256::ZERO, U256::ZERO, false))
+        .encoded_2718()
+        .into();
+    let started =
+        engine.fork_choice_updated_v3(canonical, Some(with_transaction(unrecoverable))).await?;
+    assert!(started.payload_status.status.is_valid(), "{started:?}");
+    let payload_id =
+        started.payload_id.ok_or_else(|| eyre!("forkchoice did not start a payload"))?;
+    assert!(engine.get_payload_v4(payload_id).await.is_err());
 
     drop(launched);
     drop(runtime);
