@@ -191,8 +191,14 @@ impl fmt::Debug for ProverServiceServer {
 
 impl ProverServiceServer {
     /// Create a new prover service server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config` violates any invariant checked by [`ServerConfig::check`].
     pub const fn new(repo: ProofRequestRepo, config: ServerConfig) -> Self {
-        config.worker.validate();
+        if let Err(msg) = config.check() {
+            panic!("{}", msg);
+        }
         Self { repo, config }
     }
 }
