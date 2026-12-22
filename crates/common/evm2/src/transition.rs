@@ -77,7 +77,8 @@ impl BaseForkActivations for RollupConfig {
                 | BaseUpgrade::Denim
                 | BaseUpgrade::Everest
                 | BaseUpgrade::Zenith => config.upgrade_activation_timestamp(upgrade),
-                _ => None,
+                BaseUpgrade::Bedrock | BaseUpgrade::Delta | BaseUpgrade::PectraBlobSchedule => None,
+                _ => unreachable!("unhandled BaseUpgrade variant: {upgrade:?}"),
             }
         }
 
@@ -215,25 +216,7 @@ mod tests {
 
     #[test]
     fn rollup_config_activations_and_spec_match_base_common_chains_upgrades() {
-        let all_upgrades = [
-            BaseUpgrade::Bedrock,
-            BaseUpgrade::Regolith,
-            BaseUpgrade::Canyon,
-            BaseUpgrade::Delta,
-            BaseUpgrade::Ecotone,
-            BaseUpgrade::Fjord,
-            BaseUpgrade::Granite,
-            BaseUpgrade::Holocene,
-            BaseUpgrade::PectraBlobSchedule,
-            BaseUpgrade::Isthmus,
-            BaseUpgrade::Jovian,
-            BaseUpgrade::Azul,
-            BaseUpgrade::Beryl,
-            BaseUpgrade::Cobalt,
-            BaseUpgrade::Denim,
-            BaseUpgrade::Everest,
-            BaseUpgrade::Zenith,
-        ];
+        let all_upgrades = BaseUpgrade::VARIANTS;
 
         let schedules = [
             UpgradeConfig::default(),
@@ -281,7 +264,7 @@ mod tests {
                     BaseUpgrade::from_timestamp(config.clone(), ts),
                     "spec mismatch at ts={ts} for {config:?}",
                 );
-                for upgrade in all_upgrades {
+                for &upgrade in all_upgrades {
                     assert_eq!(
                         BaseForkActivations::is_active_at_timestamp(&config, upgrade, ts),
                         Upgrades::fork_condition(&config, upgrade).active_at_timestamp(ts),

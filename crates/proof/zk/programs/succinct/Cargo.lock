@@ -1734,6 +1734,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "sha2 0.11.0",
+ "substrate-bn",
  "thiserror",
  "triomphe",
  "typeid",
@@ -2903,8 +2904,8 @@ dependencies = [
  "base-proof-preimage",
  "base-proof-succinct-range-utils",
  "base-proof-zk-utils",
+ "evm2",
  "foldhash",
- "revm-precompile",
  "rkyv",
  "sp1-zkvm",
  "tracing-subscriber",
@@ -3153,7 +3154,6 @@ dependencies = [
  "revm-primitives",
  "ripemd",
  "sha2 0.11.0",
- "substrate-bn",
 ]
 
 [[package]]

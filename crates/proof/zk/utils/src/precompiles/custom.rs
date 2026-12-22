@@ -37,6 +37,9 @@ impl Crypto for CustomCrypto {
         mut recid: u8,
         msg: &[u8; 32],
     ) -> Result<[u8; 32], PrecompileHalt> {
+        if recid > 1 {
+            return Err(PrecompileHalt::Secp256k1RecoverFailed);
+        }
         let mut sig =
             K256Signature::from_slice(sig).map_err(|_| PrecompileHalt::Secp256k1RecoverFailed)?;
         if let Some(sig_normalized) = sig.normalize_s() {
@@ -122,11 +125,37 @@ mod tests {
             default.secp256k1_ecrecover(&sig, 0, &msg).unwrap(),
         );
         assert!(crypto.secp256k1_ecrecover(&[0u8; 64], 0, &msg).is_err());
+
+        // High-S signature (`s' = n - s`) exercises `normalize_s()` and `recid ^= 1`.
+        let secp256k1_n = alloy_primitives::U256::from_be_bytes(
+            <[u8; 32]>::from_hex(
+                "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            )
+            .unwrap(),
+        );
+        let s = alloy_primitives::U256::from_be_slice(&sig[32..]);
+        let high_s = (secp256k1_n - s).to_be_bytes::<32>();
+        let mut high_s_sig = sig;
+        high_s_sig[32..].copy_from_slice(&high_s);
+        assert_eq!(
+            crypto.secp256k1_ecrecover(&high_s_sig, 1, &msg),
+            default.secp256k1_ecrecover(&high_s_sig, 1, &msg),
+        );
+        assert_eq!(
+            crypto.secp256k1_ecrecover(&high_s_sig, 1, &msg).unwrap(),
+            crypto.secp256k1_ecrecover(&sig, 0, &msg).unwrap(),
+        );
+
+        // `recid >= 2` is out of range for Ethereum ecrecover (`v ∈ {27, 28}` → `recid ∈ {0, 1}`).
+        for recid in [2u8, 3, 27, 255] {
+            assert!(crypto.secp256k1_ecrecover(&sig, recid, &msg).is_err(), "recid={recid}");
+        }
     }
 
     #[test]
     fn custom_crypto_secp256r1_verify_matches_rip7212_vector() {
         let crypto = CustomCrypto::default();
+        let default = evm2::precompiles::DefaultCrypto::new();
         // Vector from daimo-eth/p256-verifier
         let input = Bytes::from_hex(
             "4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d\
@@ -141,6 +170,36 @@ mod tests {
         let pk: [u8; 64] = input[96..160].try_into().unwrap();
 
         assert!(crypto.secp256r1_verify_signature(&msg, &sig, &pk));
+        assert_eq!(
+            crypto.secp256r1_verify_signature(&msg, &sig, &pk),
+            default.secp256r1_verify_signature(&msg, &sig, &pk),
+        );
+
+        // High-S signature (`s' = n - s`) is accepted under RIP-7212 / EIP-7951.
+        let p256_n = alloy_primitives::U256::from_be_bytes(
+            <[u8; 32]>::from_hex(
+                "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+            )
+            .unwrap(),
+        );
+        let s = alloy_primitives::U256::from_be_slice(&sig[32..]);
+        let high_s = (p256_n - s).to_be_bytes::<32>();
+        let mut high_s_sig = sig;
+        high_s_sig[32..].copy_from_slice(&high_s);
+        assert!(crypto.secp256r1_verify_signature(&msg, &high_s_sig, &pk));
+        assert_eq!(
+            crypto.secp256r1_verify_signature(&msg, &high_s_sig, &pk),
+            default.secp256r1_verify_signature(&msg, &high_s_sig, &pk),
+        );
+
+        // Identity point `(0, 0)` must be rejected, matching `DefaultCrypto`.
+        let identity = [0u8; 64];
+        assert!(!crypto.secp256r1_verify_signature(&msg, &sig, &identity));
+        assert_eq!(
+            crypto.secp256r1_verify_signature(&msg, &sig, &identity),
+            default.secp256r1_verify_signature(&msg, &sig, &identity),
+        );
+
         let mut wrong_msg = msg;
         wrong_msg[0] ^= 0x01;
         assert!(!crypto.secp256r1_verify_signature(&wrong_msg, &sig, &pk));

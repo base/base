@@ -175,6 +175,7 @@ mod tests {
     use base_common_precompiles::{
         ActivationRegistryStorage, B20FactoryStorage, B20Variant, PolicyRegistryStorage,
     };
+    use base_proof_executor::EvmFactory;
     use evm2::{env::BlockEnv, evm::InMemoryDB};
 
     use super::*;
@@ -353,5 +354,59 @@ mod tests {
         let p256 = address!("0000000000000000000000000000000000000100");
         assert!(run(BaseUpgrade::Jovian, p256, Bytes::new(), 5_000).unwrap().is_ok());
         assert!(run(BaseUpgrade::Azul, p256, Bytes::new(), 5_000).unwrap().unwrap_err().is_oog());
+    }
+
+    #[test]
+    fn zkvm_factory_matches_base_precompiles_with_activation_admin_across_everest() {
+        let admin = Address::repeat_byte(0x42);
+        let non_admin = Address::repeat_byte(0x43);
+        let factory = ZkvmBaseEvmFactory::new_with_activation_admin_address(Some(admin));
+        // `activate(uint256)` selector (`0x8205bf6a`) with feature ID 1.
+        let mut activate_input = [0u8; 36];
+        activate_input[..4].copy_from_slice(&[0x82, 0x05, 0xbf, 0x6a]);
+        activate_input[35] = 1;
+
+        for upgrade in [BaseUpgrade::Denim, BaseUpgrade::Everest] {
+            let spec = BaseSpecId::new(upgrade);
+            for caller in [admin, non_admin] {
+                let mut base_evm = Evm::new(
+                    spec,
+                    BlockEnv::<BaseEvmTypes>::default(),
+                    BaseEvmTypes::tx_registry(spec),
+                    InMemoryDB::default(),
+                    BaseEvmTypes::native_precompiles(spec, Some(admin)),
+                );
+                let mut zkvm_evm = Evm::new(
+                    spec,
+                    BlockEnv::<BaseEvmTypes>::default(),
+                    BaseEvmTypes::tx_registry(spec),
+                    InMemoryDB::default(),
+                    factory.precompiles(spec),
+                );
+                let message = Message::<BaseEvmTypes> {
+                    caller,
+                    call_target: ActivationRegistryStorage::ADDRESS,
+                    destination: ActivationRegistryStorage::ADDRESS,
+                    input: Bytes::copy_from_slice(&activate_input).into(),
+                    ..Default::default()
+                };
+                let mut base_gas = GasTracker::new(500_000);
+                let mut zkvm_gas = GasTracker::new(500_000);
+                let base_out = BaseEvmTypes::native_precompiles(spec, Some(admin))
+                    .execute(&mut base_evm, &message, &mut base_gas)
+                    .unwrap();
+                let zkvm_out = factory
+                    .precompiles(spec)
+                    .execute(&mut zkvm_evm, &message, &mut zkvm_gas)
+                    .unwrap();
+                assert_eq!(base_out.is_ok(), zkvm_out.is_ok(), "{upgrade:?} {caller:?}");
+                assert_eq!(
+                    base_out.as_ref().ok().map(|o| o.bytes()),
+                    zkvm_out.as_ref().ok().map(|o| o.bytes()),
+                    "{upgrade:?} {caller:?}",
+                );
+                assert_eq!(base_gas.used(), zkvm_gas.used(), "{upgrade:?} {caller:?}");
+            }
+        }
     }
 }

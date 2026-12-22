@@ -6,7 +6,7 @@ still build from crates.io without zkVM precompile acceleration. This rejects
 unused patches, any resolved copy of a patched crate (at any version) whose
 source is not an sp1-patches git repository, and any guest binary missing the
 required feature flags (`alloy-primitives/tiny-keccak`,
-`alloy-primitives/map-foldhash`, `revm-precompile/bn`).
+`alloy-primitives/map-foldhash`, `evm2/bn`).
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ UNPATCHED_EVM2_EXEMPTIONS: set[tuple[str, str]] = {
 REQUIRED_GUEST_FEATURES: dict[str, dict[str, set[str]]] = {
     "range": {
         "alloy-primitives": {"map-foldhash", "tiny-keccak"},
-        "revm-precompile": {"bn"},
+        "evm2": {"bn"},
     },
     "aggregation": {
         "alloy-primitives": {"tiny-keccak"},
