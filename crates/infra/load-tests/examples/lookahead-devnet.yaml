@@ -35,8 +35,8 @@ seed: 12345
 
 funding_amount: "50000000000000000"
 
-# Mix normal transfers and calldata with storage-heavy writes that push per-tx
-# execution time above a tight devnet deadline.
+# Mix normal transfers and calldata with multi-slot storage writes to exercise
+# lookahead execution under mixed transaction shapes.
 transactions:
   - weight: 70
     type: transfer

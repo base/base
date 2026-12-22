@@ -21,7 +21,7 @@ Core types, policies, deadline enforcement, block builder adapter, session track
 
 - `off` (default): direct single-threaded payload building; no worker threads or lookahead objects are created.
 - `observe`: runs candidate selection and policy evaluation on a scout thread while the build thread follows accepted transactions in order. Over-deadline candidates are recorded as would-drops and are never dropped or evicted.
-- `enforce`: interrupts and drops candidates that exceed the configured per-transaction deadline, stops selection at `max_drops_per_build`, evicts and rejection-caches dropped or stuck transactions, and builds sequencer-only payloads when all scout slots are stuck.
+- `enforce`: interrupts and drops pool candidate transactions that exceed the configured per-transaction deadline, stops selection at `max_drops_per_build`, evicts and rejection-caches dropped or stuck transactions when the follower did not diverge, and builds no-pool payloads (sequencer transactions and deposits only) when all scout slots are stuck. Sequencer transactions and deposits are not bounded by lookahead deadlines.
 
 ## CLI Flags
 
@@ -34,16 +34,16 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 | `--builder.lookahead-deadline-check-interval-steps` | `64` | Interpreter steps between deadline clock checks (must be `>= 1`). |
 | `--builder.lookahead-deadline-min-gas-limit` | `0` | Minimum gas limit for arming the interrupting inspector (`0` arms all candidates). |
 | `--builder.lookahead-stuck-grace-ms` | `10` | Grace period past the deadline before treating a scout as stuck. |
-| `--builder.lookahead-max-stuck-workers` | `2` | Cap on abandoned workers before builds omit pool transactions (must be `>= 1`). |
-| `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting. |
+| `--builder.lookahead-max-stuck-workers` | `2` | Cap on abandoned workers before builds omit pool transactions (must be `>= 1`; pool holds `max_stuck_workers + 1` total slots). |
+| `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting (must be `>= 1` in `enforce` mode). |
 | `--builder.lookahead-queue-capacity` | `32` | Bounded channel capacity between scout and follower (must be `>= 1`). |
-| `--builder.lookahead-breaker-failures` | `3` | Breaker-eligible failures (`panic`, `setup`, `disconnected`, `divergence`) that open the circuit breaker (must be `>= 1`). |
+| `--builder.lookahead-breaker-failures` | `3` | Breaker-eligible failures (`panic`, `setup`, `execution`, `disconnected`, `divergence`) within the rolling window (`100` builds) that open the circuit breaker (must be `>= 1`). |
 | `--builder.lookahead-breaker-cooloff-builds` | `1500` | Direct-mode builds to wait before allowing a half-open probe build. |
 
 ## Failure and Fallback Policy
 
-- Only worker `panic`, `setup`, `disconnected`, and follower `divergence` failures count toward the circuit breaker. When open, builds fall back to direct mode until the cooloff window expires.
-- Stalls, stuck workers, and deadline drops do **not** open the circuit breaker and do **not** fall back to direct mode in `enforce` mode. When no worker slot is free, `enforce` mode records `no_worker` / `stuck_cap` and builds a sequencer-only payload (no pool transactions).
+- Only worker `panic`, `setup`, `execution`, `disconnected`, and follower `divergence` failures count toward the circuit breaker (tracked in a rolling window of `DEFAULT_BREAKER_WINDOW_BUILDS`, default 100). When open, builds fall back to direct mode until the cooloff window expires.
+- Stalls, stuck workers, and deadline drops do **not** open the circuit breaker and do **not** fall back to direct mode. When no worker slot is free, builds record `no_worker` / `stuck_cap` and build a no-pool payload (sequencer transactions and deposits only; neither is bounded by lookahead deadlines).
 
 ## Metrics (`base_builder_lookahead_*`)
 
