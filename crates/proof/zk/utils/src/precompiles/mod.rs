@@ -171,9 +171,11 @@ impl PrecompileProvider<BaseEvmTypes> for BaseZkvmPrecompiles {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{B256, Bytes, address};
+    use alloy_sol_types::SolCall;
     use base_common_genesis::BaseUpgrade;
     use base_common_precompiles::{
-        ActivationRegistryStorage, B20FactoryStorage, B20Variant, PolicyRegistryStorage,
+        ActivationFeature, ActivationRegistryStorage, B20FactoryStorage, B20Variant,
+        IActivationRegistry, PolicyRegistryStorage,
     };
     use base_proof_executor::EvmFactory;
     use evm2::{env::BlockEnv, evm::InMemoryDB};
@@ -361,10 +363,10 @@ mod tests {
         let admin = Address::repeat_byte(0x42);
         let non_admin = Address::repeat_byte(0x43);
         let factory = ZkvmBaseEvmFactory::new_with_activation_admin_address(Some(admin));
-        // `activate(uint256)` selector (`0x8205bf6a`) with feature ID 1.
-        let mut activate_input = [0u8; 36];
-        activate_input[..4].copy_from_slice(&[0x82, 0x05, 0xbf, 0x6a]);
-        activate_input[35] = 1;
+        let activate_input: Bytes =
+            IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() }
+                .abi_encode()
+                .into();
 
         for upgrade in [BaseUpgrade::Denim, BaseUpgrade::Everest] {
             let spec = BaseSpecId::new(upgrade);
@@ -387,7 +389,7 @@ mod tests {
                     caller,
                     call_target: ActivationRegistryStorage::ADDRESS,
                     destination: ActivationRegistryStorage::ADDRESS,
-                    input: Bytes::copy_from_slice(&activate_input).into(),
+                    input: activate_input.clone().into(),
                     ..Default::default()
                 };
                 let mut base_gas = GasTracker::new(500_000);
@@ -399,12 +401,24 @@ mod tests {
                     .precompiles(spec)
                     .execute(&mut zkvm_evm, &message, &mut zkvm_gas)
                     .unwrap();
-                assert_eq!(base_out.is_ok(), zkvm_out.is_ok(), "{upgrade:?} {caller:?}");
                 assert_eq!(
-                    base_out.as_ref().ok().map(|o| o.bytes()),
-                    zkvm_out.as_ref().ok().map(|o| o.bytes()),
-                    "{upgrade:?} {caller:?}",
+                    base_out.is_ok(),
+                    caller == admin,
+                    "{upgrade:?} {caller:?}: admin must succeed and non-admin must revert",
                 );
+                match (&base_out, &zkvm_out) {
+                    (Ok(base), Ok(zkvm)) => {
+                        assert_eq!(base.bytes(), zkvm.bytes(), "{upgrade:?} {caller:?}");
+                    }
+                    (Err(base), Err(zkvm)) => {
+                        assert_eq!(
+                            format!("{base:?}"),
+                            format!("{zkvm:?}"),
+                            "{upgrade:?} {caller:?}",
+                        );
+                    }
+                    _ => panic!("{upgrade:?} {caller:?}: base={base_out:?} zkvm={zkvm_out:?}"),
+                }
                 assert_eq!(base_gas.used(), zkvm_gas.used(), "{upgrade:?} {caller:?}");
             }
         }

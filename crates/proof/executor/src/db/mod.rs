@@ -1449,6 +1449,64 @@ mod tests {
     }
 
     #[test]
+    fn test_bundle_drops_pre_selfdestruct_slot_on_cross_tx_recreate() {
+        let address = Address::repeat_byte(0x0b);
+        let slot1 = U256::from(1);
+        let slot2 = U256::from(2);
+        let info = AccountInfo { nonce: 1, balance: U256::ZERO, ..Default::default() };
+
+        // tx1: CREATE2 at `address`, SSTORE(1, 5), SELFDESTRUCT.
+        // tx2: CREATE2 at `address`, SSTORE(2, 9).
+        let mut acc = BlockStateAccumulator::new();
+        acc.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut acc,
+            StorageChange { address, key: slot1, original: U256::ZERO, current: U256::from(5) },
+        )
+        .unwrap();
+        acc.account(AccountChangeRef {
+            address,
+            original: None,
+            current: Some(&info),
+            created: true,
+            selfdestructed: false,
+        })
+        .unwrap();
+        acc.storage_wipe(address).unwrap();
+        acc.account(AccountChangeRef {
+            address,
+            original: Some(&info),
+            current: None,
+            created: false,
+            selfdestructed: true,
+        })
+        .unwrap();
+        acc.storage_wipe(address).unwrap();
+        StateChangeSink::storage(
+            &mut acc,
+            StorageChange { address, key: slot2, original: U256::ZERO, current: U256::from(9) },
+        )
+        .unwrap();
+        acc.account(AccountChangeRef {
+            address,
+            original: None,
+            current: Some(&info),
+            created: true,
+            selfdestructed: false,
+        })
+        .unwrap();
+
+        let mut db = new_test_db();
+        let bundle = db.bundle(&acc).unwrap();
+        let account = bundle.state.get(&address).expect("recreated account must exist in bundle");
+        assert!(
+            !account.storage.contains_key(&slot1),
+            "slot 1 written before SELFDESTRUCT must not survive recreate",
+        );
+        assert_eq!(account.storage.get(&slot2).map(|s| s.present_value), Some(U256::from(9)));
+    }
+
+    #[test]
     fn test_get_code_by_hash_accepts_non_designator_ef01_bytecode() {
         #[derive(Debug)]
         struct FixedCodeProvider(alloy_primitives::Bytes);

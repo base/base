@@ -32,7 +32,7 @@ NATIVE_BACKENDS=(blst c-kzg secp256k1)
 NODE_EVM2_BACKENDS=(blst c-kzg p256-aws-lc-rs secp256k1)
 # The only `evm2` features the enclave may resolve. An allowlist, so a backend
 # this check has never heard of fails it too.
-ENCLAVE_ALLOWED_FEATURES=(account-ext arbitrary block map-foldhash map-hashbrown parse portable serde std)
+ENCLAVE_ALLOWED_FEATURES=(block std)
 
 failures=()
 

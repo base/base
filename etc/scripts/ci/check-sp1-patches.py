@@ -19,7 +19,7 @@ from pathlib import Path
 SP1_PATCHES_SOURCE = "git+https://github.com/sp1-patches/"
 # `evm2 1.0.0` depends on `k256 0.14.0` and `p256 0.14.0`, which have no
 # `sp1-patches` tags yet. The SP1 guest overrides `ecrecover` and `p256verify`
-# in `BaseZkvmPrecompiles` using the SP1-patched `k256 0.13.4` and `p256 0.13.2`.
+# in `CustomCrypto` using the SP1-patched `k256 0.13.4` and `p256 0.13.2`.
 UNPATCHED_EVM2_EXEMPTIONS: set[tuple[str, str]] = {
     ("k256", "0.14.0"),
     ("p256", "0.14.0"),
