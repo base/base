@@ -7,6 +7,11 @@
 //! [`encode_nullify_calldata`] or `challenge` via
 //! [`encode_challenge_calldata`].
 
+use std::{
+    collections::BTreeMap,
+    sync::{PoisonError, RwLock},
+};
+
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, B256, Bytes, U256, hex};
 use alloy_provider::{Provider, RootProvider};
@@ -26,6 +31,10 @@ const ANCHOR_PREFLIGHT_MULTICALL_FAILED: &str = "anchor_preflight multicall fail
 ///
 /// Compared as `(major, minor)`; the patch level is not part of the ABI contract.
 const FORK_AWARE_INTERVALS_VERSION: (u64, u64) = (0, 3);
+
+/// Maximum number of verifier addresses retained in [`AggregateVerifierContractClient`]'s
+/// fork-awareness cache.
+const MAX_FORK_AWARE_CACHE_ENTRIES: usize = 1024;
 
 /// Returns whether an `AggregateVerifier` reporting `version` speaks the fork-aware
 /// interval ABI.
@@ -541,12 +550,13 @@ pub fn encode_verify_proposal_proof_calldata(proof_bytes: Bytes) -> Bytes {
 #[derive(Debug)]
 pub struct AggregateVerifierContractClient {
     provider: RootProvider,
+    fork_aware_cache: RwLock<BTreeMap<Address, bool>>,
 }
 
 impl AggregateVerifierContractClient {
     /// Creates a new client backed by the given L1 provider.
     pub const fn new(provider: RootProvider) -> Self {
-        Self { provider }
+        Self { provider, fork_aware_cache: RwLock::new(BTreeMap::new()) }
     }
 
     const fn contract(
@@ -609,9 +619,26 @@ impl AggregateVerifierContractClient {
     /// Works through a game proxy too: `version()` is `pure`, so a CWIA clone reports the
     /// string of the implementation that governs it, not one of its own.
     async fn is_fork_aware(&self, verifier_address: Address) -> Result<bool, ContractError> {
+        if let Some(&fork_aware) = self
+            .fork_aware_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&verifier_address)
+        {
+            return Ok(fork_aware);
+        }
+
         let version: String =
             contract_call!(self.contract(verifier_address).version().call(), "version failed")?;
-        Ok(supports_fork_aware_intervals(&version))
+        let fork_aware = supports_fork_aware_intervals(&version);
+
+        let mut cache = self.fork_aware_cache.write().unwrap_or_else(PoisonError::into_inner);
+        if !cache.contains_key(&verifier_address) && cache.len() >= MAX_FORK_AWARE_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(verifier_address, fork_aware);
+
+        Ok(fork_aware)
     }
 
     fn decode_preflight_subcall<T, E: std::fmt::Display>(
@@ -1062,7 +1089,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_utils::{decode_aggregate3_call, encode_aggregate3_results, mock_rpc_sequence};
+    use crate::test_utils::{
+        call_input, decode_aggregate3_call, encode_aggregate3_results, mock_rpc_sequence,
+    };
 
     const ASR: Address = address!("0x4444444444444444444444444444444444444444");
     const GAME: Address = address!("0x5555555555555555555555555555555555555555");
@@ -1455,5 +1484,129 @@ mod tests {
         );
         assert_eq!(eth_calls.lock().unwrap().len(), 2);
         other_requests.assert_calls_async(0).await;
+    }
+
+    #[tokio::test]
+    async fn read_intervals_caches_version_per_verifier_address() {
+        let fork_aware_impl = address!("0x1111111111111111111111111111111111111111");
+        let legacy_impl = address!("0x2222222222222222222222222222222222222222");
+        let server = MockServer::start_async().await;
+        let encode_version = |v: &str| {
+            hex::encode_prefixed(IAggregateVerifier::versionCall::abi_encode_returns(
+                &v.to_string(),
+            ))
+        };
+        let encode_intervals = |block: u64, intermediate: u64| {
+            hex::encode_prefixed(
+                IAggregateVerifier::intervalsForStartingBlockCall::abi_encode_returns(
+                    &IAggregateVerifier::intervalsForStartingBlockReturn {
+                        _0: U256::from(block),
+                        _1: U256::from(intermediate),
+                    },
+                ),
+            )
+        };
+        let encode_u256 = |value: u64| {
+            hex::encode_prefixed(IAggregateVerifier::BLOCK_INTERVALCall::abi_encode_returns(
+                &U256::from(value),
+            ))
+        };
+
+        let (eth_calls, other_requests) = mock_rpc_sequence(
+            &server,
+            vec![
+                // First call on fork_aware_impl: version() + intervalsForStartingBlock(100)
+                json!({ "result": encode_version("0.3.0") }),
+                json!({ "result": encode_intervals(3600, 600) }),
+                // Second call on fork_aware_impl: cached version, only intervalsForStartingBlock(200)
+                json!({ "result": encode_intervals(300, 100) }),
+                // First call on legacy_impl: version() + BLOCK_INTERVAL() + INTERMEDIATE_BLOCK_INTERVAL()
+                json!({ "result": encode_version("0.2.0") }),
+                json!({ "result": encode_u256(300) }),
+                json!({ "result": encode_u256(300) }),
+                // Second call on legacy_impl: cached version, only legacy getters
+                json!({ "result": encode_u256(300) }),
+                json!({ "result": encode_u256(300) }),
+            ],
+        )
+        .await;
+        let client = AggregateVerifierContractClient::new(RootProvider::new_http(
+            server.url("/").parse().unwrap(),
+        ));
+
+        assert_eq!(
+            client.read_intervals_for_starting_block(fork_aware_impl, 100).await.unwrap(),
+            (3600, 600)
+        );
+        assert_eq!(
+            client.read_intervals_for_starting_block(fork_aware_impl, 200).await.unwrap(),
+            (300, 100)
+        );
+        assert_eq!(
+            client.read_intervals_for_starting_block(legacy_impl, 100).await.unwrap(),
+            (300, 300)
+        );
+        assert_eq!(
+            client.read_intervals_for_starting_block(legacy_impl, 200).await.unwrap(),
+            (300, 300)
+        );
+
+        other_requests.assert_calls_async(0).await;
+        let recorded = eth_calls.lock().unwrap();
+        let version_calls = recorded
+            .iter()
+            .filter(|call| call_input(call).starts_with(&IAggregateVerifier::versionCall::SELECTOR))
+            .count();
+        assert_eq!(version_calls, 2, "expected exactly one version() call per verifier address");
+        assert_eq!(recorded.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn read_intervals_does_not_cache_failed_version_calls() {
+        let verifier = address!("0x3333333333333333333333333333333333333333");
+        let server = MockServer::start_async().await;
+        let version_payload = hex::encode_prefixed(
+            IAggregateVerifier::versionCall::abi_encode_returns(&"0.3.0".to_string()),
+        );
+        let intervals_payload = hex::encode_prefixed(
+            IAggregateVerifier::intervalsForStartingBlockCall::abi_encode_returns(
+                &IAggregateVerifier::intervalsForStartingBlockReturn {
+                    _0: U256::from(600u64),
+                    _1: U256::from(100u64),
+                },
+            ),
+        );
+        let (eth_calls, other_requests) = mock_rpc_sequence(
+            &server,
+            vec![
+                json!({ "error": { "code": -32000, "message": "temporary failure" } }),
+                json!({ "result": version_payload }),
+                json!({ "result": intervals_payload }),
+                json!({ "result": intervals_payload }),
+            ],
+        )
+        .await;
+        let client = AggregateVerifierContractClient::new(RootProvider::new_http(
+            server.url("/").parse().unwrap(),
+        ));
+
+        let _ = client.read_intervals_for_starting_block(verifier, 10).await.unwrap_err();
+        assert_eq!(
+            client.read_intervals_for_starting_block(verifier, 10).await.unwrap(),
+            (600, 100)
+        );
+        assert_eq!(
+            client.read_intervals_for_starting_block(verifier, 20).await.unwrap(),
+            (600, 100)
+        );
+
+        other_requests.assert_calls_async(0).await;
+        let recorded = eth_calls.lock().unwrap();
+        let version_calls = recorded
+            .iter()
+            .filter(|call| call_input(call).starts_with(&IAggregateVerifier::versionCall::SELECTOR))
+            .count();
+        assert_eq!(version_calls, 2, "failed version() call must be retried, then cached");
+        assert_eq!(recorded.len(), 4);
     }
 }
