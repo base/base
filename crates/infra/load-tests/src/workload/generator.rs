@@ -13,8 +13,7 @@ use super::{
 };
 use crate::{
     BaselineError,
-    config::WorkloadConfig,
-    runner::{TxConfig, TxType},
+    config::{TxTypeConfig, WeightedTxType, WorkloadConfig, require_address},
     utils::Result,
 };
 
@@ -30,8 +29,8 @@ impl SelectedPayload {
     /// Used for cohorts that always send one transaction shape, such as the validity
     /// priority-lead cohort's reverting arb. The payload is not registered with any generator, so
     /// [`Payload::prepare`] and [`Payload::teardown`] never run for it.
-    pub(crate) fn from_tx_type(tx_type: &TxType, b20_run_salt: Option<B256>) -> Self {
-        Self { payload: WorkloadGenerator::payload_for(tx_type, b20_run_salt) }
+    pub(crate) fn from_tx_type(tx_type: &TxTypeConfig, b20_run_salt: Option<B256>) -> Result<Self> {
+        Ok(Self { payload: WorkloadGenerator::payload_for(tx_type, b20_run_salt)? })
     }
 
     /// Returns true when this payload uses the runner-supplied recipient address.
@@ -66,7 +65,7 @@ impl WorkloadGenerator {
     /// (used for calibration after prepare).
     pub fn from_tx_configs(
         workload_config: WorkloadConfig,
-        transactions: &[TxConfig],
+        transactions: &[WeightedTxType],
         b20_run_salt: Option<B256>,
     ) -> Result<Self> {
         let mut generator = Self::new(workload_config);
@@ -80,7 +79,7 @@ impl WorkloadGenerator {
             let weight_pct = (tx_config.weight as f64 / total_weight as f64) * 100.0;
             generator
                 .payloads
-                .push((Self::payload_for(&tx_config.tx_type, b20_run_salt), weight_pct));
+                .push((Self::payload_for(&tx_config.tx_type, b20_run_salt)?, weight_pct));
         }
 
         Ok(generator)
@@ -90,44 +89,57 @@ impl WorkloadGenerator {
     ///
     /// For B-20, a `None` salt installs a pending payload whose run salt is filled during
     /// [`Self::prepare_all`]; `Some` applies the salt immediately.
-    pub fn payload_for(tx_type: &TxType, b20_run_salt: Option<B256>) -> Arc<dyn Payload> {
-        match tx_type {
-            TxType::Transfer => Arc::new(TransferPayload::default()),
-            TxType::Eip8430Transfer => Arc::new(super::Eip8430TransferPayload),
-            TxType::Calldata { max_size, repeat_count } => {
+    ///
+    /// Fails when a swap address is still unset.
+    pub fn payload_for(
+        tx_type: &TxTypeConfig,
+        b20_run_salt: Option<B256>,
+    ) -> Result<Arc<dyn Payload>> {
+        let payload: Arc<dyn Payload> = match tx_type {
+            TxTypeConfig::Transfer => Arc::new(TransferPayload::default()),
+            TxTypeConfig::Eip8430Transfer => Arc::new(super::Eip8430TransferPayload),
+            TxTypeConfig::Calldata { max_size, repeat_count } => {
                 Arc::new(CalldataPayload::new(*max_size).with_repeat_count(*repeat_count))
             }
-            TxType::X402 { context } => {
+            TxTypeConfig::X402 { context } => {
                 Arc::new(super::X402Payload { context: Arc::clone(context) })
             }
-            TxType::Erc20 { contract } => {
+            TxTypeConfig::Erc20 { contract } => {
                 Arc::new(Erc20Payload::new(*contract, U256::from(1000), U256::from(10000)))
             }
-            TxType::Storage { contract, slots_per_tx, new_slot_ratio } => {
-                Arc::new(StoragePayload::new(*contract, *slots_per_tx, *new_slot_ratio))
+            TxTypeConfig::Storage { contract, slots_per_tx, new_slot_ratio } => {
+                Arc::new(StoragePayload::new(
+                    contract.unwrap_or_else(StoragePayload::default_contract),
+                    *slots_per_tx,
+                    *new_slot_ratio,
+                ))
             }
-            TxType::DoubleCounter { contract } => Arc::new(DoubleCounterPayload::new(*contract)),
-            TxType::TokenMove { transfers_per_tx, context } => Arc::new(super::TokenMovePayload {
-                transfers_per_tx: *transfers_per_tx,
-                context: Arc::clone(context),
-            }),
-            TxType::AaBundle { ops_per_bundle, padding_bytes } => {
+            TxTypeConfig::DoubleCounter { contract } => {
+                Arc::new(DoubleCounterPayload::new(*contract))
+            }
+            TxTypeConfig::TokenMove { transfers_per_tx, context } => {
+                Arc::new(super::TokenMovePayload {
+                    transfers_per_tx: *transfers_per_tx,
+                    context: Arc::clone(context),
+                })
+            }
+            TxTypeConfig::AaBundle { ops_per_bundle, padding_bytes } => {
                 Arc::new(AaBundlePayload::new(*ops_per_bundle, *padding_bytes))
             }
-            TxType::Precompile { target, blake2f_rounds, iterations, looper_contract } => {
+            TxTypeConfig::Precompile { target, iterations, looper_contract } => {
                 Arc::new(PrecompilePayload::with_options(
-                    target.clone(),
-                    *blake2f_rounds,
+                    target.to_precompile_id(),
+                    target.blake2f_rounds(),
                     *iterations,
                     *looper_contract,
                 ))
             }
-            TxType::B20 => Arc::new(b20_run_salt.map_or_else(
+            TxTypeConfig::B20 => Arc::new(b20_run_salt.map_or_else(
                 || B20TransferPayload::pending(U256::from(1), U256::from(1)),
                 |run_salt| B20TransferPayload::new(run_salt, U256::from(1), U256::from(1)),
             )),
-            TxType::Osaka { target } => Arc::new(OsakaPayload::new(target.clone())),
-            TxType::UniswapV3 {
+            TxTypeConfig::Osaka { target } => Arc::new(OsakaPayload::new(target.clone())),
+            TxTypeConfig::UniswapV3 {
                 native,
                 router,
                 token_in,
@@ -141,18 +153,21 @@ impl WorkloadGenerator {
                 ..
             } => Arc::new(
                 UniswapV3Payload::new(
-                    *router,
-                    *token_in,
-                    *token_out,
+                    require_address(*router, "uniswap_v3 router")?,
+                    require_address(*token_in, "uniswap_v3 token_in")?,
+                    require_address(*token_out, "uniswap_v3 token_out")?,
                     *fee,
                     *min_amount,
                     *max_amount,
-                    Some((*reverse_min_amount, *reverse_max_amount)),
+                    Some((
+                        reverse_min_amount.unwrap_or(*min_amount),
+                        reverse_max_amount.unwrap_or(*max_amount),
+                    )),
                 )
                 .with_native(*native)
                 .with_via(via),
             ),
-            TxType::AerodromeCl {
+            TxTypeConfig::AerodromeCl {
                 router,
                 token_in,
                 token_out,
@@ -162,19 +177,23 @@ impl WorkloadGenerator {
                 reverse_min_amount,
                 reverse_max_amount,
             } => Arc::new(AerodromeClPayload::new(
-                *router,
-                *token_in,
-                *token_out,
+                require_address(*router, "aerodrome_cl router")?,
+                require_address(*token_in, "aerodrome_cl token_in")?,
+                require_address(*token_out, "aerodrome_cl token_out")?,
                 *tick_spacing,
                 *min_amount,
                 *max_amount,
-                Some((*reverse_min_amount, *reverse_max_amount)),
+                Some((
+                    reverse_min_amount.unwrap_or(*min_amount),
+                    reverse_max_amount.unwrap_or(*max_amount),
+                )),
             )),
-            TxType::UniswapV3Liquidity(payload) => Arc::new(payload.clone()),
-            TxType::RevertArb { contract, gas_limit } => {
+            TxTypeConfig::UniswapV3Liquidity(payload) => Arc::new(payload.clone()),
+            TxTypeConfig::RevertArb { contract, gas_limit } => {
                 Arc::new(RevertArbPayload::new(*contract, *gas_limit))
             }
-        }
+        };
+        Ok(payload)
     }
 
     /// Runs [`Payload::prepare`] for every configured payload.
@@ -271,49 +290,54 @@ mod tests {
     use alloy_primitives::{Address, B256, U256};
 
     use super::*;
-    use crate::runner::{TxConfig, TxType};
 
     #[test]
     fn from_tx_configs_maps_types_to_payload_names() {
         let configs = vec![
-            TxConfig { weight: 1, tx_type: TxType::Transfer },
-            TxConfig { weight: 1, tx_type: TxType::Calldata { max_size: 64, repeat_count: 1 } },
-            TxConfig { weight: 1, tx_type: TxType::Erc20 { contract: Address::repeat_byte(0x11) } },
-            TxConfig { weight: 1, tx_type: TxType::B20 },
-            TxConfig {
+            WeightedTxType { weight: 1, tx_type: TxTypeConfig::Transfer },
+            WeightedTxType {
                 weight: 1,
-                tx_type: TxType::RevertArb {
+                tx_type: TxTypeConfig::Calldata { max_size: 64, repeat_count: 1 },
+            },
+            WeightedTxType {
+                weight: 1,
+                tx_type: TxTypeConfig::Erc20 { contract: Address::repeat_byte(0x11) },
+            },
+            WeightedTxType { weight: 1, tx_type: TxTypeConfig::B20 },
+            WeightedTxType {
+                weight: 1,
+                tx_type: TxTypeConfig::RevertArb {
                     contract: Address::repeat_byte(0x12),
                     gas_limit: 2_000_000,
                 },
             },
-            TxConfig {
+            WeightedTxType {
                 weight: 1,
-                tx_type: TxType::UniswapV3 {
+                tx_type: TxTypeConfig::UniswapV3 {
                     native: false,
-                    router: Address::repeat_byte(0x20),
-                    token_in: Address::repeat_byte(0x21),
-                    token_out: Address::repeat_byte(0x22),
+                    router: Some(Address::repeat_byte(0x20)),
+                    token_in: Some(Address::repeat_byte(0x21)),
+                    token_out: Some(Address::repeat_byte(0x22)),
                     fee: 500,
                     min_amount: U256::from(1),
                     max_amount: U256::from(1),
-                    reverse_min_amount: U256::from(1),
-                    reverse_max_amount: U256::from(1),
-                    derive_reverse_amounts: false,
+                    reverse_min_amount: None,
+                    reverse_max_amount: None,
+                    reverse_amounts: None,
                     via: vec![],
                 },
             },
-            TxConfig {
+            WeightedTxType {
                 weight: 1,
-                tx_type: TxType::AerodromeCl {
-                    router: Address::repeat_byte(0x30),
-                    token_in: Address::repeat_byte(0x31),
-                    token_out: Address::repeat_byte(0x32),
+                tx_type: TxTypeConfig::AerodromeCl {
+                    router: Some(Address::repeat_byte(0x30)),
+                    token_in: Some(Address::repeat_byte(0x31)),
+                    token_out: Some(Address::repeat_byte(0x32)),
                     tick_spacing: 100,
                     min_amount: U256::from(1),
                     max_amount: U256::from(1),
-                    reverse_min_amount: U256::from(1),
-                    reverse_max_amount: U256::from(1),
+                    reverse_min_amount: None,
+                    reverse_max_amount: None,
                 },
             },
         ];
@@ -344,14 +368,15 @@ mod tests {
         let contract = Address::repeat_byte(0x12);
         let mut generator = WorkloadGenerator::from_tx_configs(
             WorkloadConfig::new("test").with_seed(1),
-            &[TxConfig { weight: 1, tx_type: TxType::Transfer }],
+            &[WeightedTxType { weight: 1, tx_type: TxTypeConfig::Transfer }],
             None,
         )
         .expect("valid configs");
         let arb = SelectedPayload::from_tx_type(
-            &TxType::RevertArb { contract, gas_limit: 777_000 },
+            &TxTypeConfig::RevertArb { contract, gas_limit: 777_000 },
             None,
-        );
+        )
+        .unwrap();
 
         assert!(!arb.uses_runner_recipient());
         let request = generator.generate_selected_payload(
@@ -368,7 +393,7 @@ mod tests {
     fn from_tx_configs_rejects_zero_total_weight() {
         let err = WorkloadGenerator::from_tx_configs(
             WorkloadConfig::new("test"),
-            &[TxConfig { weight: 0, tx_type: TxType::Transfer }],
+            &[WeightedTxType { weight: 0, tx_type: TxTypeConfig::Transfer }],
             None,
         )
         .expect_err("zero weight");
@@ -379,7 +404,7 @@ mod tests {
     fn b20_pending_payload_is_installed_without_salt() {
         let generator = WorkloadGenerator::from_tx_configs(
             WorkloadConfig::new("test").with_seed(1),
-            &[TxConfig { weight: 1, tx_type: TxType::B20 }],
+            &[WeightedTxType { weight: 1, tx_type: TxTypeConfig::B20 }],
             None,
         )
         .expect("pending b20 ok");

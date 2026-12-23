@@ -38,7 +38,10 @@ impl Payload for Eip8430TransferPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::TestConfig, runner::TxType, workload::WorkloadGenerator};
+    use crate::{
+        config::{TestConfig, TxTypeConfig},
+        workload::WorkloadGenerator,
+    };
 
     /// Both published profiles must map to native payloads with their exact transaction weights.
     #[test]
@@ -59,12 +62,12 @@ mod tests {
                 "profile must preserve exact transaction weights"
             );
             assert!(
-                matches!(config.transactions[native_index].tx_type, TxType::Eip8430Transfer),
+                matches!(config.transactions[native_index].tx_type, TxTypeConfig::Eip8430Transfer),
                 "native workload must select EIP-8430 transfers"
             );
             if native_index == 1 {
                 assert!(
-                    matches!(config.transactions[0].tx_type, TxType::Transfer),
+                    matches!(config.transactions[0].tx_type, TxTypeConfig::Transfer),
                     "mainnet mix must retain regular ETH transfers"
                 );
                 let regular = WorkloadGenerator::from_tx_configs(
@@ -97,11 +100,14 @@ mod tests {
         .expect("ordinary baseline must parse");
         let baseline = baseline.to_load_config(None).expect("ordinary baseline must convert");
         assert!(
-            matches!(baseline.transactions[0].tx_type, TxType::Transfer),
+            matches!(baseline.transactions[0].tx_type, TxTypeConfig::Transfer),
             "baseline must retain ordinary transfers"
         );
         assert!(
-            !baseline.transactions.iter().any(|tx| matches!(tx.tx_type, TxType::Eip8430Transfer)),
+            !baseline
+                .transactions
+                .iter()
+                .any(|tx| matches!(tx.tx_type, TxTypeConfig::Eip8430Transfer)),
             "baseline must not require native support"
         );
         let to = Address::repeat_byte(0xab);

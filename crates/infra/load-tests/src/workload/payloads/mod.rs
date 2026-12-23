@@ -39,9 +39,6 @@ pub use revert_arb::{DEFAULT_REVERT_ARB_GAS_LIMIT, REVERT_ARB_SELECTOR, RevertAr
 mod precompile;
 pub use precompile::PrecompilePayload;
 
-mod looper;
-pub use looper::PrecompileLooper;
-
 mod uniswap;
 pub use uniswap::{UniswapV3Hop, UniswapV3Payload};
 

@@ -373,7 +373,7 @@ mod tests {
         let x402 = config
             .transactions
             .iter()
-            .filter(|tx| matches!(tx.tx_type, crate::runner::TxType::X402 { .. }))
+            .filter(|tx| matches!(tx.tx_type, crate::config::TxTypeConfig::X402 { .. }))
             .collect::<Vec<_>>();
         assert_eq!(x402.len(), 1, "exactly one x402 workload must appear in mainnet mix");
         assert_eq!(
@@ -481,9 +481,11 @@ mod tests {
         let payer = PrivateKeySigner::from_slice(&[1; 32]).expect("payer key must parse");
         let facilitator = address!("1111111111111111111111111111111111111111");
         let context = X402Context::new(8453, 1_800_000_000, vec![(facilitator, payer)]);
-        let transactions = [crate::runner::TxConfig {
+        let transactions = [crate::config::WeightedTxType {
             weight: 100,
-            tx_type: crate::runner::TxType::X402 { context: Arc::new(OnceLock::from(context)) },
+            tx_type: crate::config::TxTypeConfig::X402 {
+                context: Arc::new(OnceLock::from(context)),
+            },
         }];
         let mut nonces = std::collections::HashSet::new();
         for _ in 0..100 {

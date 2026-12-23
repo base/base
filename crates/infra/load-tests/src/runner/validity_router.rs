@@ -166,7 +166,7 @@ fn resolve_address(source: &PredicateAddress, from: Address, to: Option<Address>
 /// required.
 fn resolve_slot(slot: &SlotTemplate, from: Address, to: Option<Address>) -> U256 {
     match slot {
-        SlotTemplate::Fixed(value) => *value,
+        SlotTemplate::Fixed { value } => *value,
         SlotTemplate::Mapping { mapping_slot, key } => {
             mapping_slot_for(resolve_address(key, from, to), *mapping_slot)
         }
@@ -483,7 +483,7 @@ mod tests {
     fn sender_parity_value_splits_storage_predicates_by_sender() {
         let templates = vec![ValidityPredicateTemplate::Storage {
             address: PredicateAddress::Fixed(Address::repeat_byte(0x99)),
-            slot: SlotTemplate::Fixed(U256::ZERO),
+            slot: SlotTemplate::Fixed { value: U256::ZERO },
             mask: Some(U256::from(1)),
             op: ValidityOperator::Equal,
             value: PredicateValue::SenderParity,

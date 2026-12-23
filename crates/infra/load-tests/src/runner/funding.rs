@@ -16,9 +16,10 @@ use futures::{StreamExt, stream};
 use indicatif::ProgressBar;
 use tracing::{debug, error, info, instrument, trace, warn};
 
-use super::{GasPricer, LoadRunner, TxType};
+use super::{GasPricer, LoadRunner};
 use crate::{
     BaselineError, Result, SetupProgress,
+    config::TxTypeConfig,
     rpc::{BaseFeeExt, QueryProvider, RpcResultExt, TxpoolAdminClient, create_wallet_provider},
     workload::{await_token_balances, encode_erc20_balance_of},
 };
@@ -595,25 +596,24 @@ impl LoadRunner {
         let mut tokens = HashSet::new();
         for tx_config in &self.config.transactions {
             match &tx_config.tx_type {
-                TxType::UniswapV3 { token_in, token_out, .. }
-                | TxType::AerodromeCl { token_in, token_out, .. } => {
-                    tokens.insert(*token_in);
-                    tokens.insert(*token_out);
+                TxTypeConfig::UniswapV3 { token_in, token_out, .. }
+                | TxTypeConfig::AerodromeCl { token_in, token_out, .. } => {
+                    tokens.extend([*token_in, *token_out].into_iter().flatten());
                 }
-                TxType::Transfer
-                | TxType::Eip8430Transfer
-                | TxType::X402 { .. }
-                | TxType::TokenMove { .. }
-                | TxType::Calldata { .. }
-                | TxType::Erc20 { .. }
-                | TxType::Storage { .. }
-                | TxType::DoubleCounter { .. }
-                | TxType::AaBundle { .. }
-                | TxType::RevertArb { .. }
-                | TxType::B20
-                | TxType::Precompile { .. }
-                | TxType::Osaka { .. }
-                | TxType::UniswapV3Liquidity(_) => {}
+                TxTypeConfig::Transfer
+                | TxTypeConfig::Eip8430Transfer
+                | TxTypeConfig::X402 { .. }
+                | TxTypeConfig::TokenMove { .. }
+                | TxTypeConfig::Calldata { .. }
+                | TxTypeConfig::Erc20 { .. }
+                | TxTypeConfig::Storage { .. }
+                | TxTypeConfig::DoubleCounter { .. }
+                | TxTypeConfig::AaBundle { .. }
+                | TxTypeConfig::RevertArb { .. }
+                | TxTypeConfig::B20
+                | TxTypeConfig::Precompile { .. }
+                | TxTypeConfig::Osaka { .. }
+                | TxTypeConfig::UniswapV3Liquidity(_) => {}
             }
         }
         tokens.into_iter().collect()
@@ -624,29 +624,30 @@ impl LoadRunner {
         let mut routers = HashSet::new();
         for tx_config in &self.config.transactions {
             match &tx_config.tx_type {
-                TxType::UniswapV3 { router, .. } | TxType::AerodromeCl { router, .. } => {
-                    routers.insert(*router);
+                TxTypeConfig::UniswapV3 { router, .. }
+                | TxTypeConfig::AerodromeCl { router, .. } => {
+                    routers.extend(*router);
                 }
-                TxType::UniswapV3Liquidity(payload) => {
+                TxTypeConfig::UniswapV3Liquidity(payload) => {
                     routers.insert(payload.position_manager);
                 }
                 // Disperse spends the pair token with `transferFrom`, so it needs the same
                 // real-token setup approval as a router.
-                TxType::TokenMove { .. } => {
+                TxTypeConfig::TokenMove { .. } => {
                     routers.insert(crate::workload::DISPERSE);
                 }
-                TxType::Transfer
-                | TxType::Eip8430Transfer
-                | TxType::X402 { .. }
-                | TxType::Calldata { .. }
-                | TxType::Erc20 { .. }
-                | TxType::Storage { .. }
-                | TxType::DoubleCounter { .. }
-                | TxType::AaBundle { .. }
-                | TxType::RevertArb { .. }
-                | TxType::B20
-                | TxType::Precompile { .. }
-                | TxType::Osaka { .. } => {}
+                TxTypeConfig::Transfer
+                | TxTypeConfig::Eip8430Transfer
+                | TxTypeConfig::X402 { .. }
+                | TxTypeConfig::Calldata { .. }
+                | TxTypeConfig::Erc20 { .. }
+                | TxTypeConfig::Storage { .. }
+                | TxTypeConfig::DoubleCounter { .. }
+                | TxTypeConfig::AaBundle { .. }
+                | TxTypeConfig::RevertArb { .. }
+                | TxTypeConfig::B20
+                | TxTypeConfig::Precompile { .. }
+                | TxTypeConfig::Osaka { .. } => {}
             }
         }
         routers.into_iter().collect()
