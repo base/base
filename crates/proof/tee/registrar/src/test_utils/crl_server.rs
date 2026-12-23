@@ -1,18 +1,71 @@
-//! Local HTTP server fixture for CRL admission, verification, and streaming tests.
+//! Local HTTP server fixture for CRL admission, verification, caching, and streaming tests.
 
 use std::{
     fmt,
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
+use tokio::sync::watch;
+
 use crate::CrlClient;
+
+/// Deterministic synchronization gate for pausing a [`CrlTestServer`] response mid-flight.
+#[derive(Clone, Debug)]
+pub struct CrlGate {
+    entered: Arc<watch::Sender<usize>>,
+    released: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CrlGate {
+    /// Creates a closed gate.
+    pub fn new() -> Self {
+        let (entered, _rx) = watch::channel(0);
+        Self { entered: Arc::new(entered), released: Arc::new((Mutex::new(false), Condvar::new())) }
+    }
+
+    /// Waits asynchronously until at least one server request has entered the gate.
+    pub async fn wait_entered(&self) {
+        let mut rx = self.entered.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&count| count > 0))
+            .await
+            .expect("timed out waiting for server request to enter gate")
+            .expect("gate entered watch channel closed unexpectedly");
+    }
+
+    /// Releases every server request currently paused at this gate.
+    pub fn release(&self) {
+        let (lock, cvar) = &*self.released;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    fn enter_and_wait(&self, stop: &AtomicBool) -> bool {
+        self.entered.send_modify(|count| *count += 1);
+        let (lock, cvar) = &*self.released;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            if stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let (next_guard, _) = cvar.wait_timeout(released, Duration::from_millis(5)).unwrap();
+            released = next_guard;
+        }
+        true
+    }
+}
+
+impl Default for CrlGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Configurable HTTP response served by [`CrlTestServer`].
 #[derive(Clone)]
@@ -33,6 +86,13 @@ pub enum CrlTestResponse {
         /// Underlying response served after `callback` returns.
         response: Box<Self>,
     },
+    /// Pauses on the server thread at `gate` until released (or server drop), then writes `response`.
+    Gated {
+        /// Synchronization gate signalled on entry and waited on before writing `response`.
+        gate: CrlGate,
+        /// Underlying response served once `gate` is released.
+        response: Box<Self>,
+    },
 }
 
 impl fmt::Debug for CrlTestResponse {
@@ -46,6 +106,9 @@ impl fmt::Debug for CrlTestResponse {
                 .finish(),
             Self::OnRequest { response, .. } => {
                 f.debug_struct("OnRequest").field("response", response).finish()
+            }
+            Self::Gated { gate, response } => {
+                f.debug_struct("Gated").field("gate", gate).field("response", response).finish()
             }
         }
     }
@@ -92,6 +155,7 @@ impl CrlTestServer {
                 let conn_responses = Arc::clone(&task_responses);
                 let conn_requests = Arc::clone(&task_requests);
                 let conn_chunks_written = Arc::clone(&task_chunks_written);
+                let conn_stop = Arc::clone(&task_stop);
                 conn_handles.push(thread::spawn(move || {
                     // macOS inherits the listener's nonblocking mode on accepted sockets.
                     stream.set_nonblocking(false).unwrap();
@@ -116,7 +180,7 @@ impl CrlTestServer {
                     let Some(response) = conn_responses.lock().unwrap().get(index).cloned() else {
                         return;
                     };
-                    write_response(&mut stream, response, &conn_chunks_written);
+                    write_response(&mut stream, response, &conn_chunks_written, &conn_stop);
                     let _ = stream.shutdown(Shutdown::Write);
                     while stream.read(&mut buffer).is_ok_and(|n| n != 0) {}
                 }));
@@ -180,7 +244,12 @@ impl CrlTestServer {
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: CrlTestResponse, chunks_written: &AtomicUsize) {
+fn write_response(
+    stream: &mut TcpStream,
+    response: CrlTestResponse,
+    chunks_written: &AtomicUsize,
+    stop: &AtomicBool,
+) {
     match response {
         CrlTestResponse::Raw(bytes) => {
             let _ = stream.write_all(&bytes);
@@ -208,7 +277,12 @@ fn write_response(stream: &mut TcpStream, response: CrlTestResponse, chunks_writ
         }
         CrlTestResponse::OnRequest { callback, response } => {
             callback();
-            write_response(stream, *response, chunks_written);
+            write_response(stream, *response, chunks_written, stop);
+        }
+        CrlTestResponse::Gated { gate, response } => {
+            if gate.enter_and_wait(stop) {
+                write_response(stream, *response, chunks_written, stop);
+            }
         }
     }
 }

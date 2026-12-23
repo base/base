@@ -28,14 +28,6 @@ impl AttemptReporter {
                 }
                 AttemptUpdate::Ready(_) => {}
                 AttemptUpdate::NeedsRetry(reason) => Self::retry(game, reason),
-                AttemptUpdate::ZkDecodeError(error) => {
-                    warn!(
-                        target: "base_challenger::proof_manager",
-                        error = %error,
-                        game = %game,
-                        "failed to poll/submit pending proof"
-                    )
-                }
                 AttemptUpdate::TeeSubmitRetry { count, limit, has_zk_fallback, error } => {
                     warn!(
                         target: "base_challenger::proof_manager",
@@ -73,6 +65,15 @@ impl AttemptReporter {
                         "proveBlockRange failed on retry, will retry next tick"
                     )
                 }
+                AttemptUpdate::CorruptSessionDeleteFailed { error, retry_count } => {
+                    warn!(
+                        target: "base_challenger::proof_manager",
+                        error = %error,
+                        game = %game,
+                        retry_count = retry_count,
+                        "corrupt ZK session delete failed, will retry next tick"
+                    )
+                }
             },
             Action::Submit { proof_bytes, intent, source, just_obtained, .. } => {
                 info!(
@@ -86,6 +87,7 @@ impl AttemptReporter {
                     ChallengerMetrics::tee_proof_obtained_total().increment(1);
                 }
             }
+            Action::DeleteCorruptSession(_) => {}
             Action::Reprove(reprove) => {
                 Self::submission_failure(game, reprove.submission_failure.as_ref());
                 if reprove.fallback {
@@ -154,6 +156,18 @@ impl AttemptReporter {
                         "dispute proof signer is invalid onchain, dropping pending proof"
                     );
                 }
+                DropReason::ZkCorruptProof { session_id, invalid_index, error } => {
+                    error!(
+                        target: "base_challenger::proof_manager",
+                        game = %game,
+                        session_id = %session_id,
+                        invalid_index,
+                        error = %error,
+                        "ZK proof still corrupt after session reset; backing off for retry"
+                    );
+                    ChallengerMetrics::zk_corrupt_proof_total().increment(1);
+                    ChallengerMetrics::proof_retries_exhausted_total().increment(1);
+                }
             },
             Action::Ignore(reason) => match reason {
                 IgnoreReason::InvalidParentGame | IgnoreReason::L1OriginTooOld => {
@@ -217,6 +231,15 @@ impl AttemptReporter {
                     "TEE proof validation failed, falling back to ZK"
                 );
                 ChallengerMetrics::PROOF_FAILURE_TEE_VALIDATION
+            }
+            RetryReason::ZkDecode(error) => {
+                warn!(
+                    target: "base_challenger::pending",
+                    game = %game,
+                    error = %error,
+                    "ZK proof receipt decoding failed"
+                );
+                ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
             }
             RetryReason::ProverFailed(error_message) => {
                 warn!(

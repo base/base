@@ -179,6 +179,7 @@ skip = [
     "gloo-timers",
 
     # libp2p 0.57 dependency chain version mismatch
+    "blake2",
     "curve25519-dalek",
     "ed25519",
     "ed25519-dalek",
@@ -187,6 +188,7 @@ skip = [
     "if-addrs",
     "multiaddr",
     "pkcs8",
+    "poly1305",
     "send_wrapper",
 
     # spin version mismatch: base-protocol uses 0.9.x, buddy_system_allocator uses 0.10.x

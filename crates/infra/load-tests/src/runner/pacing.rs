@@ -2157,16 +2157,14 @@ impl LoadRunner {
         collector: &mut MetricsCollector,
         results_tracker: &ResultsTracker,
     ) {
-        while let Ok(event) = submit_event_rx.try_recv() {
-            Self::apply_submit_event(
-                event,
-                queued_per_sender,
-                rejected_senders,
-                queued_gas,
-                collector,
-                results_tracker,
-            );
-        }
+        Self::drain_submit_events(
+            submit_event_rx,
+            queued_per_sender,
+            rejected_senders,
+            queued_gas,
+            collector,
+            results_tracker,
+        );
         for metrics in results_tracker.drain_confirmed_metrics() {
             collector.record_confirmed(metrics);
         }

@@ -525,7 +525,7 @@ ethereum_ssz = "0.10.4"
 ethereum_ssz_derive = "0.10.4"
 toml = { version = "1.0", default-features = false }
 serde = { version = "1.0.228", default-features = false }
-serde_json = { version = "1.0.151", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 
 # testing
 arbtest = "0.3"
