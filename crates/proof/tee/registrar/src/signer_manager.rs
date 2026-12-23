@@ -1856,8 +1856,8 @@ mod tests {
         assert!(chain.sent().is_empty());
         assert_eq!(
             server.request_count(),
-            2,
-            "only the Root CA CRL (INTER1) should be fetched once per check; INTER2 must be skipped"
+            1,
+            "Root CA CRL (INTER1) should be fetched once and served from in-memory cache on the second check; INTER2 must be skipped"
         );
     }
 
@@ -1945,6 +1945,92 @@ mod tests {
             })
             .sum();
         assert_eq!(parse_errors, 1, "indeterminate case must record per-reason crl_errors_total");
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn crl_rollback_records_metric_once_and_keeps_registered_signer() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let now_secs = TestManager::now().0 as i64;
+        let server = CrlTestServer::new(vec![Vec::new()]);
+        let pki = TestNitroPki::new(
+            Some(&server.url(0)),
+            Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
+        );
+        let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
+        chain.0.lock().unwrap().registered.insert(plan.signer);
+        let client = server.crl_client();
+        let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.root_cert, &plan.certs).unwrap();
+
+        let mut v10 = TestCrlOptions::valid_at(now_secs - 600);
+        v10.next_update = Some(now_secs + 3_600);
+        v10.extensions_der.push(TestNitroPki::crl_number_extension_der(10));
+        server
+            .set_response(0, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&v10))));
+        // Seed the cache past CRL_CACHE_TTL so check_crls forces a refresh at wall-clock time.
+        let seeded = runtime.block_on(client.check_chain_at(&cert_infos, now_secs - 600));
+        assert!(seeded.is_clean(), "{seeded:?}");
+
+        let mut v9 = TestCrlOptions::valid_at(now_secs - 600);
+        v9.next_update = Some(now_secs + 3_600);
+        v9.extensions_der.push(TestNitroPki::crl_number_extension_der(9));
+        server
+            .set_response(0, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&v9))));
+
+        metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let err = manager
+                    .check_crls(
+                        &resolved_binding(&manager).await,
+                        &plan,
+                        &client,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, RegistrarError::Crl(ref crl_err) if crl_err.kind() == crl::CrlErrorKind::Rollback),
+                    "expected CRL rollback error, got: {err:?}"
+                );
+            });
+        });
+
+        assert!(
+            chain.sent().is_empty(),
+            "CRL rollback must not deregister an already-registered signer or submit revocations"
+        );
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        let count_metric = |name: &str, label_filter: Option<(&str, &str)>| -> u64 {
+            snapshot
+                .iter()
+                .filter(|(key, _, _, _)| {
+                    key.key().name() == name
+                        && label_filter.is_none_or(|(k, v)| {
+                            key.key().labels().any(|label| label.key() == k && label.value() == v)
+                        })
+                })
+                .map(|(_, _, _, value)| match value {
+                    DebugValue::Counter(count) => *count,
+                    other => panic!("expected counter, got {other:?}"),
+                })
+                .sum()
+        };
+        assert_eq!(count_metric("base_registrar.crl_checks_total", None), 1);
+        assert_eq!(
+            count_metric(
+                "base_registrar.crl_check_outcomes_total",
+                Some(("outcome", RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)),
+            ),
+            1
+        );
+        assert_eq!(
+            count_metric("base_registrar.crl_errors_total", Some(("reason", "rollback"))),
+            1
+        );
     }
 
     #[cfg(feature = "metrics")]

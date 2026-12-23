@@ -3,8 +3,9 @@
 
 mod crl;
 pub use crl::{
-    CertCrlInfo, CrlCheckResult, CrlClient, CrlError, CrlErrorKind, MAX_CRL_CLOCK_SKEW_SECS,
-    MAX_CRL_RESPONSE_BYTES, VerifiedCrl,
+    CRL_CACHE_TTL, CertCrlInfo, CrlCache, CrlCacheEntry, CrlCacheKey, CrlCheckResult, CrlClient,
+    CrlError, CrlErrorKind, CrlWatermark, MAX_CRL_CLOCK_SKEW_SECS, MAX_CRL_RESPONSE_BYTES,
+    VerifiedCrl,
 };
 
 mod discovery;
