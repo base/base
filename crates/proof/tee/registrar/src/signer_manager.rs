@@ -52,8 +52,7 @@ const DEBUG_MODE_PCR0_HASH: B256 =
 pub struct SignerManagerConfig {
     /// `TEEProverRegistry` contract address.
     pub registry_address: Address,
-    /// Maximum concurrent hint-generation tasks and maximum concurrent
-    /// attestation-authentication tasks (each bounded by its own semaphore).
+    /// Maximum concurrent hint-generation, attestation-authentication, and CRL-check tasks.
     pub max_concurrency: usize,
     /// Maximum number of transaction submission retries for transient errors.
     pub max_tx_retries: u32,
@@ -115,7 +114,7 @@ pub struct SignerManager<R, C, T> {
     hint_semaphore: Arc<Semaphore>,
     auth_semaphore: Arc<Semaphore>,
     cert_locks: Mutex<HashMap<B256, Weak<AsyncMutex<()>>>>,
-    crl_http_client: Option<reqwest::Client>,
+    crl_client: Option<crl::CrlClient>,
     #[cfg(test)]
     trusted_root_cert_hash: B256,
     registry_address: Address,
@@ -135,16 +134,11 @@ impl<R, C, T> SignerManager<R, C, T> {
         tx_manager: T,
         config: SignerManagerConfig,
     ) -> Result<Self> {
-        let crl_http_client = config
+        let crl_client = config
             .crl_checks_enabled
-            .then(|| {
-                reqwest::Client::builder()
-                    .timeout(CRL_FETCH_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-            })
+            .then(|| crl::CrlClient::new(CRL_FETCH_TIMEOUT, config.max_concurrency))
             .transpose()
-            .map_err(|e| RegistrarError::Config(format!("failed to build CRL HTTP client: {e}")))?;
+            .map_err(|e| RegistrarError::Config(e.to_string()))?;
         Ok(Self {
             registry,
             cert_manager_resolver: Box::new(cert_manager_resolver),
@@ -152,7 +146,7 @@ impl<R, C, T> SignerManager<R, C, T> {
             hint_semaphore: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
             auth_semaphore: Arc::new(Semaphore::new(config.max_concurrency.max(1))),
             cert_locks: Mutex::new(HashMap::new()),
-            crl_http_client,
+            crl_client,
             #[cfg(test)]
             trusted_root_cert_hash: PINNED_ROOT_CERT_HASH,
             registry_address: config.registry_address,
@@ -374,8 +368,8 @@ where
         if !self.check_revocations(cert_manager, &plan, signer_cancel).await? {
             return Ok(());
         }
-        let authenticated = if let Some(http_client) = &self.crl_http_client {
-            if !self.check_crls(cert_manager, &plan, http_client, signer_cancel).await? {
+        let authenticated = if let Some(crl_client) = &self.crl_client {
+            if !self.check_crls(cert_manager, &plan, crl_client, signer_cancel).await? {
                 return Ok(());
             }
             true
@@ -619,7 +613,7 @@ where
         &self,
         cert_manager: &C,
         plan: &RegistrationPlan,
-        http_client: &reqwest::Client,
+        crl_client: &crl::CrlClient,
         signer_cancel: &CancellationToken,
     ) -> Result<bool> {
         // Authenticate the Nitro attestation and certificate chain before any outbound CRL fetches
@@ -627,20 +621,27 @@ where
         if !self.authenticate_plan(plan, signer_cancel).await? {
             return Ok(false);
         }
-        RegistrarMetrics::crl_checks_total().increment(1);
-        let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.certs).inspect_err(|_| {
-            RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)
+        let cert_infos = crl::CertCrlInfo::from_cert_plans(&plan.root_cert, &plan.certs)
+            .inspect_err(|e| {
+                RegistrarMetrics::crl_checks_total().increment(1);
+                RegistrarMetrics::crl_check_outcomes_total(
+                    RegistrarMetrics::CRL_OUTCOME_INDETERMINATE,
+                )
                 .increment(1);
-        })?;
-        let Some(mut result) = signer_cancel
-            .run_until_cancelled(crl::check_chain_against_crls(&cert_infos, http_client))
-            .await
+                RegistrarMetrics::record_crl_error(e.kind().as_label());
+            })?;
+        let Some(mut result) =
+            signer_cancel.run_until_cancelled(crl_client.check_chain(&cert_infos)).await
         else {
             return Ok(false);
         };
+        RegistrarMetrics::crl_checks_total().increment(1);
         if !result.errors.is_empty() {
             RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_INDETERMINATE)
                 .increment(1);
+            for err in &result.errors {
+                RegistrarMetrics::record_crl_error(err.kind().as_label());
+            }
         }
         if result.is_clean() {
             RegistrarMetrics::crl_check_outcomes_total(RegistrarMetrics::CRL_OUTCOME_CLEAN)
@@ -1261,6 +1262,8 @@ mod tests {
     //! These hand-rolled mocks share one ordered state across contract reads and transaction
     //! writes, which `mockall` cannot express while transactions race through per-certificate locks.
 
+    #[cfg(feature = "metrics")]
+    use std::sync::mpsc;
     use std::{
         collections::{HashSet, VecDeque},
         sync::{
@@ -1285,9 +1288,9 @@ mod tests {
     use crate::{
         DEFAULT_MAX_CONCURRENCY,
         test_utils::{
-            CrlTestServer, EP1, HARDHAT_KEY_0, HARDHAT_KEY_1, StaticCertManagerResolver,
-            TEST_REGISTRY_ADDRESS, TestNitroPki, healthy_prover_instance, public_key_from_private,
-            signer_from_private_key,
+            CrlTestResponse, CrlTestServer, EP1, HARDHAT_KEY_0, HARDHAT_KEY_1,
+            StaticCertManagerResolver, TEST_REGISTRY_ADDRESS, TestCrlOptions, TestNitroPki,
+            healthy_prover_instance, public_key_from_private, signer_from_private_key,
         },
     };
 
@@ -1822,16 +1825,17 @@ mod tests {
 
     #[tokio::test]
     async fn clean_crls_allow_authenticated_chain_for_new_and_registered_signers() {
-        let server = CrlTestServer::new(vec![CrlTestServer::ok(&CrlTestServer::der(None)); 2]);
-        let plan = signed_fixture_plan();
-        let (manager, chain) = manager_with_crl(&plan, &server);
-        AttestationPlanner::authenticate_registration_plan(&plan).unwrap();
+        let (server, pki) = clean_crl_server_and_pki(TestManager::now().0 as i64);
+        let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
+        AttestationPlanner::authenticate_registration_plan_for_root(&plan, pki.root_cert_hash)
+            .unwrap();
         assert!(
             manager
                 .check_crls(
                     &resolved_binding(&manager).await,
                     &plan,
-                    &server.client,
+                    &server.crl_client(),
                     &CancellationToken::new(),
                 )
                 .await
@@ -1843,13 +1847,18 @@ mod tests {
                 .check_crls(
                     &resolved_binding(&manager).await,
                     &plan,
-                    &server.client,
+                    &server.crl_client(),
                     &CancellationToken::new(),
                 )
                 .await
                 .unwrap()
         );
         assert!(chain.sent().is_empty());
+        assert_eq!(
+            server.request_count(),
+            2,
+            "only the Root CA CRL (INTER1) should be fetched once per check; INTER2 must be skipped"
+        );
     }
 
     #[cfg(feature = "metrics")]
@@ -1861,28 +1870,38 @@ mod tests {
             let runtime =
                 tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(async {
-                let clean = CrlTestServer::ok(&CrlTestServer::der(None));
-                let plan = signed_fixture_plan();
-                let serial = crl::CertCrlInfo::from_cert_plans(&plan.certs).unwrap()[1]
-                    .serial_number
-                    .clone();
-                let revoked = CrlTestServer::ok(&CrlTestServer::der(Some(&serial)));
-                let invalid = CrlTestServer::ok(b"invalid DER");
-                for responses in [
-                    vec![clean.clone(), clean.clone()],
-                    vec![invalid.clone(), clean.clone()],
-                    vec![clean, revoked.clone()],
-                    vec![invalid, revoked],
-                ] {
-                    let server = CrlTestServer::new(responses);
-                    let plan = signed_fixture_plan();
-                    let (manager, chain) = manager_with_crl(&plan, &server);
+                let now_secs = TestManager::now().0 as i64;
+                for case in 0..3 {
+                    let server = CrlTestServer::new(vec![Vec::new()]);
+                    let pki = TestNitroPki::new(
+                        Some(&server.url(0)),
+                        Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
+                    );
+                    let clean_opts = TestCrlOptions::valid_at(now_secs);
+                    let mut revoked_regional = TestCrlOptions::valid_at(now_secs);
+                    revoked_regional.revoked_serials.push(pki.regional_serial.clone());
+
+                    let regional_clean = CrlTestServer::ok(&pki.sign_regional_crl(&clean_opts));
+                    let regional_revoked =
+                        CrlTestServer::ok(&pki.sign_regional_crl(&revoked_regional));
+                    let invalid = CrlTestServer::ok(b"invalid DER");
+
+                    let response = match case {
+                        0 => regional_clean,
+                        1 => invalid,
+                        _ => regional_revoked,
+                    };
+                    server.set_response(0, CrlTestResponse::Raw(response));
+
+                    let (_, plan) =
+                        signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+                    let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
                     chain.0.lock().unwrap().registered.insert(plan.signer);
                     let _ = manager
                         .check_crls(
                             &resolved_binding(&manager).await,
                             &plan,
-                            &server.client,
+                            &server.crl_client(),
                             &CancellationToken::new(),
                         )
                         .await;
@@ -1892,8 +1911,8 @@ mod tests {
         let snapshot = snapshotter.snapshot().into_vec();
         for (outcome, expected) in [
             (RegistrarMetrics::CRL_OUTCOME_CLEAN, 1),
-            (RegistrarMetrics::CRL_OUTCOME_INDETERMINATE, 2),
-            (RegistrarMetrics::CRL_OUTCOME_REVOKED, 2),
+            (RegistrarMetrics::CRL_OUTCOME_INDETERMINATE, 1),
+            (RegistrarMetrics::CRL_OUTCOME_REVOKED, 1),
         ] {
             let count: u64 = snapshot
                 .iter()
@@ -1911,6 +1930,87 @@ mod tests {
                 .sum();
             assert_eq!(count, expected, "CRL outcome {outcome}");
         }
+        let parse_errors: u64 = snapshot
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.key().name() == "base_registrar.crl_errors_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "reason" && label.value() == "parse")
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(count) => *count,
+                other => panic!("expected counter, got {other:?}"),
+            })
+            .sum();
+        assert_eq!(parse_errors, 1, "indeterminate case must record per-reason crl_errors_total");
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn cancelled_crl_check_does_not_inflate_crl_checks_total() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (server, pki) = clean_crl_server_and_pki(TestManager::now().0 as i64);
+                let entered = Arc::new(tokio::sync::Notify::new());
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                let release_rx = Arc::new(Mutex::new(release_rx));
+                let req_entered = Arc::clone(&entered);
+                let req_release = Arc::clone(&release_rx);
+                let clean_opts = TestCrlOptions::valid_at(TestManager::now().0 as i64);
+                server.set_response(
+                    0,
+                    CrlTestResponse::OnRequest {
+                        callback: Arc::new(move || {
+                            req_entered.notify_one();
+                            let _ = req_release.lock().unwrap().recv();
+                        }),
+                        response: Box::new(CrlTestResponse::Raw(CrlTestServer::ok(
+                            &pki.sign_regional_crl(&clean_opts),
+                        ))),
+                    },
+                );
+                let (_, plan) =
+                    signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+                let (manager, _) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
+
+                let cancel = CancellationToken::new();
+                let task_cancel = cancel.clone();
+                let manager_task = Arc::clone(&manager);
+                let client = server.crl_client();
+                let check = tokio::spawn(async move {
+                    let cert_manager = resolved_binding(&manager_task).await;
+                    manager_task.check_crls(&cert_manager, &plan, &client, &task_cancel).await
+                });
+
+                tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                    .await
+                    .expect("CRL check should finish auth, acquire crl_semaphore, and start fetch");
+                cancel.cancel();
+                let res = tokio::time::timeout(Duration::from_secs(5), check)
+                    .await
+                    .expect("cancelled CRL check should return promptly")
+                    .unwrap()
+                    .unwrap();
+                assert!(!res, "cancelled CRL check should return Ok(false)");
+                drop(release_tx);
+            });
+        });
+        let snapshot = snapshotter.snapshot().into_vec();
+        let total: u64 = snapshot
+            .iter()
+            .filter(|(key, _, _, _)| key.key().name() == "base_registrar.crl_checks_total")
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(count) => *count,
+                other => panic!("expected counter, got {other:?}"),
+            })
+            .sum();
+        assert_eq!(total, 0, "cancelled CRL check must not increment crl_checks_total");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1977,7 +2077,7 @@ mod tests {
         let max_age = Duration::from_secs(TestManager::now().0 - plan.timestamp / 1000 + 3600);
         let (mut manager, chain) =
             manager_with_config(plan, DEFAULT_MAX_TX_RETRIES, TEST_RETRY_DELAY, max_age);
-        Arc::get_mut(&mut manager).unwrap().crl_http_client = Some(server.client.clone());
+        Arc::get_mut(&mut manager).unwrap().crl_client = Some(server.crl_client());
         (manager, chain)
     }
 
@@ -2005,22 +2105,39 @@ mod tests {
         );
         let inner = Arc::get_mut(&mut manager).unwrap();
         inner.trusted_root_cert_hash = pki.root_cert_hash;
-        inner.crl_http_client = Some(server.client.clone());
+        inner.crl_client = Some(server.crl_client());
         (manager, chain)
+    }
+
+    fn clean_crl_server_and_pki(now_secs: i64) -> (CrlTestServer, TestNitroPki) {
+        let server = CrlTestServer::new(vec![Vec::new()]);
+        let pki = TestNitroPki::new(
+            Some(&server.url(0)),
+            Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
+        );
+        let opts = TestCrlOptions::valid_at(now_secs);
+        server.set_response(
+            0,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+        );
+        (server, pki)
+    }
+
+    fn regional_revoked_crl_server_and_pki(now_secs: i64) -> (CrlTestServer, TestNitroPki) {
+        let (server, pki) = clean_crl_server_and_pki(now_secs);
+        let mut revoked_regional = TestCrlOptions::valid_at(now_secs);
+        revoked_regional.revoked_serials.push(pki.regional_serial.clone());
+        server.set_response(
+            0,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&revoked_regional))),
+        );
+        (server, pki)
     }
 
     #[tokio::test]
     async fn forged_public_attestation_cannot_deregister_another_signer() {
         for onchain_revoked in [true, false] {
-            let clean = CrlTestServer::ok(&CrlTestServer::der(None));
-            let (_, original) = forged_attestation();
-            let serial = crl::CertCrlInfo::from_cert_plans(&original.certs).unwrap()[1]
-                .serial_number
-                .clone();
-            let server = CrlTestServer::new(vec![
-                clean,
-                CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
-            ]);
+            let server = CrlTestServer::new(vec![CrlTestServer::ok(b"unused"); 2]);
             let (attestation, plan) = forged_attestation();
             let (manager, chain) = manager_with_crl(&plan, &server);
             {
@@ -2102,8 +2219,7 @@ mod tests {
 
     #[tokio::test]
     async fn crl_monitoring_does_not_block_behind_hint_generation() {
-        let server = CrlTestServer::new(vec![CrlTestServer::ok(&CrlTestServer::der(None)); 2]);
-        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        let (server, pki) = clean_crl_server_and_pki(TestManager::now().0 as i64);
         let (attestation, plan) =
             signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
         let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
@@ -2126,14 +2242,13 @@ mod tests {
         .expect("CRL monitoring must not wait on hint_semaphore")
         .expect("clean CRL check for already-registered signer should succeed");
 
-        assert_eq!(server.request_count(), 2);
+        assert_eq!(server.request_count(), 1);
         assert!(chain.sent().is_empty());
     }
 
     #[tokio::test]
     async fn clean_crl_allows_new_signer_registration() {
-        let server = CrlTestServer::new(vec![CrlTestServer::ok(&CrlTestServer::der(None)); 2]);
-        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        let (server, pki) = clean_crl_server_and_pki(TestManager::now().0 as i64);
         let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
         let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
         chain.precache(&plan, plan.certs.len());
@@ -2150,7 +2265,7 @@ mod tests {
             .await
             .expect("clean CRL should allow unregistered signer to complete registration");
 
-        assert_eq!(server.request_count(), 2);
+        assert_eq!(server.request_count(), 1);
         assert_eq!(chain.tx_count_to(TEST_REGISTRY_ADDRESS), 1);
         assert!(chain.0.lock().unwrap().registered.contains(&plan.signer));
     }
@@ -2186,34 +2301,86 @@ mod tests {
 
     #[tokio::test]
     async fn crl_failures_block_registration_without_register_transaction() {
-        let responses = [
-            ("network", "error sending request", Vec::new()),
+        let now_secs = TestManager::now().0 as i64;
+        type FailureResponseFactory = Box<dyn Fn(&TestNitroPki) -> CrlTestResponse>;
+        let cases: Vec<(&str, &str, FailureResponseFactory)> = vec![
+            ("network", "error sending request", Box::new(|_| CrlTestResponse::Raw(Vec::new()))),
             (
                 "HTTP",
                 "HTTP 503",
-                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                Box::new(|_| {
+                    CrlTestResponse::Raw(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                    )
+                }),
             ),
             (
                 "body-read",
                 "failed to read body",
-                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
+                Box::new(|_| {
+                    CrlTestResponse::Raw(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort".to_vec(),
+                    )
+                }),
             ),
             (
                 "size",
                 "response too large",
-                b"HTTP/1.1 200 OK\r\nContent-Length: 10485761\r\n\r\n".to_vec(),
+                Box::new(|_| {
+                    CrlTestResponse::Raw(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10485761\r\n\r\n".to_vec(),
+                    )
+                }),
             ),
-            ("DER", "CRL parse error", CrlTestServer::ok(b"invalid DER")),
-            ("unadvertised size", "response too large", {
-                let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
-                response.resize(response.len() + 10 * 1024 * 1024 + 1, 0);
-                response
-            }),
+            (
+                "DER",
+                "CRL parse error",
+                Box::new(|_| CrlTestResponse::Raw(CrlTestServer::ok(b"invalid DER"))),
+            ),
+            (
+                "unadvertised chunked size",
+                "response too large",
+                Box::new(|_| CrlTestResponse::ChunkedStream {
+                    chunk: vec![0xab; 64 * 1024],
+                    count: 512,
+                }),
+            ),
+            (
+                "forged signature",
+                "signature verification failed",
+                Box::new(move |pki| {
+                    let opts = TestCrlOptions::valid_at(now_secs);
+                    let crl = TestNitroPki::sign_crl(&pki.zonal_key, &pki.root_cert, &opts);
+                    CrlTestResponse::Raw(CrlTestServer::ok(&crl))
+                }),
+            ),
+            (
+                "expired CRL",
+                "CRL expired",
+                Box::new(move |pki| {
+                    let mut opts = TestCrlOptions::valid_at(now_secs);
+                    opts.this_update = now_secs - 7200;
+                    opts.next_update = Some(now_secs - 60);
+                    CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts)))
+                }),
+            ),
+            (
+                "missing nextUpdate",
+                "missing nextUpdate",
+                Box::new(move |pki| {
+                    let mut opts = TestCrlOptions::valid_at(now_secs);
+                    opts.next_update = None;
+                    CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts)))
+                }),
+            ),
         ];
-        for (kind, expected_error, response) in responses {
-            let server =
-                CrlTestServer::new(vec![response, CrlTestServer::ok(&CrlTestServer::der(None))]);
-            let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        for (kind, expected_error, make_response) in cases {
+            let server = CrlTestServer::new(vec![Vec::new()]);
+            let pki = TestNitroPki::new(
+                Some(&server.url(0)),
+                Some(crate::test_utils::INTER2_EXPECTED_CRL_URL),
+            );
+            server.set_response(0, make_response(&pki));
             let (attestation, plan) =
                 signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
             let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
@@ -2273,20 +2440,14 @@ mod tests {
 
     #[tokio::test]
     async fn crl_revocation_blocks_new_registration_and_retries_deregistration_next_cycle() {
-        let plan = signed_fixture_plan();
-        let serial =
-            crl::CertCrlInfo::from_cert_plans(&plan.certs).unwrap()[0].serial_number.clone();
-        let server = CrlTestServer::new(vec![
-            CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
-            CrlTestServer::ok(&CrlTestServer::der(None)),
-        ]);
-        let plan = signed_fixture_plan();
-        let (manager, chain) = manager_with_crl(&plan, &server);
+        let (server, pki) = regional_revoked_crl_server_and_pki(TestManager::now().0 as i64);
+        let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
         let result = manager
             .check_crls(
                 &refreshed_binding(&manager).await,
                 &plan,
-                &server.client,
+                &server.crl_client(),
                 &CancellationToken::new(),
             )
             .await;
@@ -2325,16 +2486,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crl_partial_failure_deregisters_registered_signer_even_if_persistence_fails() {
-        let original = signed_fixture_plan();
-        let serial =
-            crl::CertCrlInfo::from_cert_plans(&original.certs).unwrap()[1].serial_number.clone();
-        let server = CrlTestServer::new(vec![
-            CrlTestServer::ok(b"invalid DER"),
-            CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
-        ]);
-        let plan = signed_fixture_plan();
-        let (manager, chain) = manager_with_crl(&plan, &server);
+    async fn crl_revocation_deregisters_registered_signer_even_if_persistence_fails() {
+        let (server, pki) = regional_revoked_crl_server_and_pki(TestManager::now().0 as i64);
+        let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, TestManager::now().1 - 1_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, TEST_MAX_AGE);
         chain.0.lock().unwrap().registered.insert(plan.signer);
         chain.set_outcomes([MockTxOutcome::Error(TxManagerError::ExecutionReverted {
             data: None,
@@ -2344,13 +2499,13 @@ mod tests {
             .check_crls(
                 &resolved_binding(&manager).await,
                 &plan,
-                &server.client,
+                &server.crl_client(),
                 &CancellationToken::new(),
             )
             .await;
         assert!(
             matches!(result, Err(RegistrarError::RevokedCertificate { .. })),
-            "partial failure must retain confirmed revocation: {result:?}"
+            "confirmed revocation must still reject when persistence fails: {result:?}"
         );
         assert!(
             !chain.0.lock().unwrap().registered.contains(&plan.signer),
@@ -2361,20 +2516,11 @@ mod tests {
 
     #[tokio::test]
     async fn submit_revocation_persists_confirmed_revocation_after_attestation_ages_out() {
-        let plan = signed_fixture_plan();
-        let serial =
-            crl::CertCrlInfo::from_cert_plans(&plan.certs).unwrap()[0].serial_number.clone();
-        let server = CrlTestServer::new(vec![
-            CrlTestServer::ok(&CrlTestServer::der(Some(&serial))),
-            CrlTestServer::ok(&CrlTestServer::der(None)),
-        ]);
-        // `signed_fixture_plan()` carries a 2024 timestamp, well past `max_attestation_age`.
-        let (manager, chain) = manager_with_config(
-            &plan,
-            DEFAULT_MAX_TX_RETRIES,
-            Duration::from_millis(10),
-            Duration::from_secs(60),
-        );
+        let (now_secs, now_ms) = TestManager::now();
+        let (server, pki) = regional_revoked_crl_server_and_pki(now_secs as i64);
+        // Timestamp is 120s old, well past the 60s `max_attestation_age`.
+        let (_, plan) = signed_pki_attestation(&pki, &HARDHAT_KEY_1, now_ms - 120_000);
+        let (manager, chain) = manager_with_pki_crl(&pki, &plan, &server, Duration::from_secs(60));
         chain.0.lock().unwrap().registered.insert(plan.signer);
         chain.set_outcomes([MockTxOutcome::Error(TxManagerError::Rpc("temporary".into()))]);
 
@@ -2382,7 +2528,7 @@ mod tests {
             .check_crls(
                 &resolved_binding(&manager).await,
                 &plan,
-                &server.client,
+                &server.crl_client(),
                 &CancellationToken::new(),
             )
             .await;

@@ -31,6 +31,10 @@ base_metrics::define_metrics! {
     #[describe("Total number of certificate revocations detected via CRL")]
     crl_revocations_detected: counter,
 
+    #[describe("Per-check CRL errors by bounded failure reason")]
+    #[label(name = "reason", default = ["certificate", "host_not_allowed", "fetch", "http_status", "response_too_large", "parse", "signature", "issuer_mismatch", "validity", "extension", "internal"])]
+    crl_errors_total: counter,
+
     #[describe("Total number of onchain durable revocation pre-checks performed")]
     onchain_revocation_checks_total: counter,
 
@@ -203,6 +207,11 @@ impl RegistrarMetrics {
     /// Records a certificate-cache transaction outcome.
     pub fn record_cache_tx(kind: CertKind, outcome: &'static str) {
         Self::cert_cache_tx_total(Self::cert_kind_label(kind), outcome).increment(1);
+    }
+
+    /// Records a per-check CRL error under its bounded failure reason.
+    pub fn record_crl_error(reason: &'static str) {
+        Self::crl_errors_total(reason).increment(1);
     }
 }
 

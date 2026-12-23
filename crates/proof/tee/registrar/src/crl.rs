@@ -1,100 +1,31 @@
-//! CRL (Certificate Revocation List) checking for AWS Nitro intermediate
-//! certificates.
+//! CRL (Certificate Revocation List) checking for the AWS Nitro Root-issued Regional CA
+//! (`INTER1`) certificate.
 //!
-//! Enabled checks block registration on fetch or parse failures while retaining
-//! confirmed revocations from other certificates in the chain.
+//! Enabled checks authenticate each fetched CRL over HTTPS per RFC 5280 (P-384 ECDSA with
+//! SHA-256, SHA-384, or SHA-512 against the issuing Root CA public key, issuer match,
+//! `thisUpdate`/`nextUpdate` validity, and extension scoping), bound streaming HTTP reads,
+//! and fail closed on fetch, parse, signature, issuer, or expiry errors while retaining
+//! confirmed revocations from other certificates in a checked slice.
 
-use alloy_primitives::B256;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use futures::future::join_all;
 use tracing::{debug, warn};
-use x509_parser::{
-    certificate::X509Certificate,
-    extensions::ParsedExtension,
-    prelude::{FromDer, GeneralName},
-    revocation_list::CertificateRevocationList,
-};
+use url::Url;
 
-use crate::{CertKind, CertPlan};
+mod cert_info;
+pub use cert_info::CertCrlInfo;
 
-const MAX_CRL_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
-const ALLOWED_CRL_HOST_SUFFIX: &str = ".amazonaws.com";
-const ALLOWED_CRL_HOST_KEYWORD: &str = "nitro-enclave";
+mod fetch;
+pub use fetch::{CrlClient, MAX_CRL_RESPONSE_BYTES};
 
-/// Information extracted from a single certificate needed for CRL checking.
-#[derive(Debug)]
-pub struct CertCrlInfo {
-    /// Position of the certificate in the chain.
-    pub index: usize,
-    /// Serial number of the certificate (big-endian, unsigned).
-    pub serial_number: Vec<u8>,
-    /// CRL distribution point URL, if present in the certificate.
-    pub crl_url: Option<String>,
-    /// Issuer/serial identity used by the hinted `CertManager`.
-    pub revocation_id: B256,
-}
-
-impl CertCrlInfo {
-    /// Extracts CRL information from the non-root CA steps in a hinted registration plan.
-    pub fn from_cert_plans(certs: &[CertPlan]) -> Result<Vec<Self>, CrlError> {
-        certs
-            .iter()
-            .enumerate()
-            .filter(|(_, cert)| cert.kind == CertKind::Ca)
-            .map(|(index, cert_plan)| {
-                let (remaining, cert) =
-                    X509Certificate::from_der(&cert_plan.cert).map_err(|e| {
-                        CrlError(format!("certificate parse error: certificate {}: {e}", index + 1))
-                    })?;
-                if !remaining.is_empty() {
-                    return Err(CrlError(format!(
-                        "certificate parse error: certificate {}: trailing DER data ({} bytes)",
-                        index + 1,
-                        remaining.len()
-                    )));
-                }
-                Ok(Self {
-                    index: index + 1,
-                    serial_number: cert.tbs_certificate.serial.to_bytes_be(),
-                    crl_url: extract_crl_distribution_point(&cert),
-                    revocation_id: cert_plan.revocation_id,
-                })
-            })
-            .collect()
-    }
-}
-
-fn extract_crl_distribution_point(cert: &X509Certificate<'_>) -> Option<String> {
-    for ext in cert.extensions() {
-        let ParsedExtension::CRLDistributionPoints(cdp) = ext.parsed_extension() else {
-            continue;
-        };
-        for dp in cdp.iter() {
-            let Some(name) = &dp.distribution_point else { continue };
-            let x509_parser::extensions::DistributionPointName::FullName(names) = name else {
-                continue;
-            };
-            for gn in names {
-                let GeneralName::URI(uri) = gn else { continue };
-                if uri.starts_with("http://") || uri.starts_with("https://") {
-                    return Some(uri.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_allowed_crl_host(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|u| {
-        u.domain().is_some_and(|host| {
-            host.ends_with(ALLOWED_CRL_HOST_SUFFIX) && host.contains(ALLOWED_CRL_HOST_KEYWORD)
-        })
-    })
-}
+mod verify;
+pub use verify::{MAX_CRL_CLOCK_SKEW_SECS, VerifiedCrl};
 
 /// CRL evidence from a chain, including failures alongside confirmed revocations.
 #[derive(Debug, Default)]
 pub struct CrlCheckResult<'a> {
-    /// Certificates confirmed revoked by a successfully parsed CRL.
+    /// Certificates confirmed revoked by a cryptographically verified CRL.
     pub revoked: Vec<&'a CertCrlInfo>,
     /// Checks that could not determine certificate revocation status.
     pub errors: Vec<CrlError>,
@@ -107,143 +38,250 @@ impl CrlCheckResult<'_> {
     }
 }
 
-/// Checks all intermediate CRL distribution points without discarding partial evidence.
-pub async fn check_chain_against_crls<'a>(
-    cert_infos: &'a [CertCrlInfo],
-    http_client: &reqwest::Client,
-) -> CrlCheckResult<'a> {
-    let mut result = CrlCheckResult::default();
+impl CrlClient {
+    /// Checks all intermediate CRL distribution points concurrently (bounded by this client's
+    /// concurrency limit) without discarding partial evidence.
+    ///
+    /// Each check holds its concurrency permit across both the async HTTP fetch and the blocking
+    /// cryptographic verification so cancellation never releases a slot before in-flight blocking
+    /// work exits.
+    pub async fn check_chain<'a>(&self, cert_infos: &'a [CertCrlInfo]) -> CrlCheckResult<'a> {
+        self.check_chain_with(cert_infos, Self::now_secs, Self::verify_info).await
+    }
 
-    for info in cert_infos {
-        let Some(ref crl_url) = info.crl_url else {
-            debug!(cert_index = info.index, "no CRL distribution point, skipping");
-            continue;
-        };
+    async fn check_chain_with<'a, V>(
+        &self,
+        cert_infos: &'a [CertCrlInfo],
+        now: impl Fn() -> i64,
+        verify: V,
+    ) -> CrlCheckResult<'a>
+    where
+        V: Fn(&Url, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError>
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+    {
+        let outcomes = join_all(cert_infos.iter().map(|info| {
+            let now = &now;
+            let verify = verify.clone();
+            async move { (info, self.fetch_and_verify_crl(info, now, verify).await) }
+        }))
+        .await;
 
-        debug!(cert_index = info.index, url = %crl_url, "fetching CRL");
-
-        match fetch_and_check_crl(http_client, crl_url, &info.serial_number).await {
-            Ok(true) => {
-                warn!(
-                    cert_index = info.index,
-                    url = %crl_url,
-                    serial = %hex::encode(&info.serial_number),
-                    revocation_id = %info.revocation_id,
-                    "certificate found on CRL"
-                );
-                result.revoked.push(info);
-            }
-            Ok(false) => {
-                debug!(cert_index = info.index, "certificate not on CRL");
-            }
-            Err(e) => {
-                warn!(
-                    cert_index = info.index,
-                    url = %crl_url,
-                    error = %e,
-                    "CRL check indeterminate, blocking registration"
-                );
-                result.errors.push(e);
+        let mut result = CrlCheckResult::default();
+        for (info, outcome) in outcomes {
+            match outcome {
+                Ok(true) => {
+                    warn!(
+                        cert_index = info.index,
+                        serial = %hex::encode(&info.serial_number),
+                        revocation_id = %info.revocation_id,
+                        "certificate found on CRL"
+                    );
+                    result.revoked.push(info);
+                }
+                Ok(false) => {
+                    debug!(cert_index = info.index, "certificate not on CRL");
+                }
+                Err(e) => {
+                    warn!(
+                        cert_index = info.index,
+                        reason = e.kind().as_label(),
+                        error = %e,
+                        "CRL check indeterminate, blocking registration"
+                    );
+                    result.errors.push(e);
+                }
             }
         }
+
+        result
     }
 
-    result
-}
-
-async fn fetch_and_check_crl(
-    http_client: &reqwest::Client,
-    crl_url: &str,
-    serial_number: &[u8],
-) -> Result<bool, CrlError> {
-    if !is_allowed_crl_host(crl_url) {
-        return Err(CrlError(format!(
-            "CRL fetch error: {crl_url}: host not in CRL allowlist (must be *{ALLOWED_CRL_HOST_SUFFIX} \
-             containing '{ALLOWED_CRL_HOST_KEYWORD}')"
-        )));
-    }
-
-    let response = http_client
-        .get(crl_url)
-        .send()
-        .await
-        .map_err(|e| CrlError(format!("CRL fetch error: {crl_url}: {e}")))?;
-
-    if !response.status().is_success() {
-        return Err(CrlError(format!("CRL fetch error: {crl_url}: HTTP {}", response.status())));
-    }
-
-    if let Some(content_length) = response.content_length()
-        && content_length > MAX_CRL_RESPONSE_BYTES as u64
+    async fn fetch_and_verify_crl<V>(
+        &self,
+        info: &CertCrlInfo,
+        now: &impl Fn() -> i64,
+        verify: V,
+    ) -> Result<bool, CrlError>
+    where
+        V: Fn(&Url, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError> + Send + 'static,
     {
-        return Err(CrlError(format!(
-            "CRL fetch error: {crl_url}: response too large ({content_length} bytes, max {MAX_CRL_RESPONSE_BYTES})"
-        )));
-    }
-
-    let crl_bytes = response
-        .bytes()
+        let crl_url = Self::select_crl_url(&info.crl_urls)?;
+        debug!(cert_index = info.index, url = %crl_url, "fetching CRL");
+        let permit = self.acquire_permit().await?;
+        let crl_bytes = self.fetch_bytes(crl_url).await?;
+        // Sample time after network I/O completes so slow fetches do not validate against stale time.
+        let verify_now = now();
+        let owned_info = info.clone();
+        let owned_url = crl_url.clone();
+        // Move the permit into `spawn_blocking` so cancelling this future keeps the slot occupied
+        // until blocking verification exits.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            verify(&owned_url, &crl_bytes, &owned_info, verify_now)
+        })
         .await
-        .map_err(|e| CrlError(format!("CRL fetch error: {crl_url}: failed to read body: {e}")))?;
-
-    if crl_bytes.len() > MAX_CRL_RESPONSE_BYTES {
-        return Err(CrlError(format!(
-            "CRL fetch error: {crl_url}: response too large ({} bytes, max {MAX_CRL_RESPONSE_BYTES})",
-            crl_bytes.len()
-        )));
+        .map_err(|e| {
+            CrlError::new(
+                CrlErrorKind::Internal,
+                format!("CRL verify error: {crl_url}: verification task failed: {e}"),
+            )
+        })?
+    }
+    fn now_secs() -> i64 {
+        let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
     }
 
-    crl_contains_serial(crl_url, &crl_bytes, serial_number)
+    fn verify_info(
+        crl_url: &Url,
+        crl_bytes: &[u8],
+        info: &CertCrlInfo,
+        now_secs: i64,
+    ) -> Result<bool, CrlError> {
+        let verified = VerifiedCrl::from_der(
+            crl_url,
+            crl_bytes,
+            &info.issuer_der,
+            &info.issuer_public_key,
+            now_secs,
+        )?;
+        Ok(verified.is_revoked(&info.serial_number))
+    }
 }
 
-fn crl_contains_serial(
-    crl_url: &str,
-    crl_bytes: &[u8],
-    serial_number: &[u8],
-) -> Result<bool, CrlError> {
-    let (remaining, crl) = CertificateRevocationList::from_der(crl_bytes)
-        .map_err(|e| CrlError(format!("CRL parse error: {crl_url}: {e}")))?;
-    if !remaining.is_empty() {
-        return Err(CrlError(format!(
-            "CRL parse error: {crl_url}: trailing DER data ({} bytes)",
-            remaining.len()
-        )));
-    }
+/// Bounded failure category for [`CrlError`], used for error classification, structured tracing,
+/// and `crl_errors_total` metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrlErrorKind {
+    /// Certificate DER parsing, CDP extraction, or parent CA key/linkage validation failed.
+    Certificate,
+    /// Distribution point host is outside the AWS Nitro CRL allowlist.
+    HostNotAllowed,
+    /// HTTP client construction, network transport, timeout, or body-read failure.
+    Fetch,
+    /// CRL endpoint returned a non-2xx HTTP status code.
+    HttpStatus,
+    /// CRL HTTP response exceeded [`MAX_CRL_RESPONSE_BYTES`].
+    ResponseTooLarge,
+    /// CRL DER decoding failed or contained trailing bytes.
+    Parse,
+    /// CRL signature algorithm, parameters, key, or ECDSA verification failed.
+    Signature,
+    /// CRL issuer DN did not match the issuing parent CA subject DN.
+    IssuerMismatch,
+    /// CRL validity window failed (`nextUpdate` missing/expired or `thisUpdate` too far ahead).
+    Validity,
+    /// CRL version, duplicate/critical extension, or `issuingDistributionPoint` scope was rejected.
+    Extension,
+    /// Internal CRL verification task panicked or terminated unexpectedly.
+    Internal,
+}
 
-    // `to_bytes_be()` normalizes away ASN.1 leading-zero padding.
-    Ok(crl.iter_revoked_certificates().any(|revoked_cert| {
-        revoked_cert.user_certificate.to_bytes_be().as_slice() == serial_number
-    }))
+impl CrlErrorKind {
+    /// Returns the bounded `reason` label for structured tracing and `crl_errors_total` metrics.
+    pub const fn as_label(self) -> &'static str {
+        match self {
+            Self::Certificate => "certificate",
+            Self::HostNotAllowed => "host_not_allowed",
+            Self::Fetch => "fetch",
+            Self::HttpStatus => "http_status",
+            Self::ResponseTooLarge => "response_too_large",
+            Self::Parse => "parse",
+            Self::Signature => "signature",
+            Self::IssuerMismatch => "issuer_mismatch",
+            Self::Validity => "validity",
+            Self::Extension => "extension",
+            Self::Internal => "internal",
+        }
+    }
 }
 
 /// Error specific to CRL checking.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct CrlError(
-    /// Error detail.
-    pub String,
-);
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{message}")]
+pub struct CrlError {
+    kind: CrlErrorKind,
+    message: String,
+}
+
+impl CrlError {
+    /// Creates a structured CRL error with a bounded failure category and detail message.
+    pub fn new(kind: CrlErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    /// Returns the bounded failure category for this error.
+    pub const fn kind(&self) -> CrlErrorKind {
+        self.kind
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use hex_literal::hex;
+    use std::{
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicI64, AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::test_utils::CrlTestServer;
+    use crate::test_utils::{CrlTestResponse, CrlTestServer, TestCrlOptions, TestNitroPki};
+
+    const TEST_NOW: i64 = 1_750_000_000;
+
+    fn test_pki_and_infos(server: &CrlTestServer) -> (TestNitroPki, Vec<CertCrlInfo>) {
+        let pki = TestNitroPki::new(Some(&server.url(0)), Some(&server.url(1)));
+        let cert_plans = pki.cert_plans();
+        let mut infos = CertCrlInfo::from_cert_plans(&pki.root_cert, &cert_plans).unwrap();
+        // Append a second entry (zonal CA backed by regional CA) directly so `check_chain`
+        // multi-entry concurrency, partial-failure, and panic tests exercise 2-element slices
+        // even though `from_cert_plans` scopes production checks to the Root-issued Regional CA.
+        let zonal_infos =
+            CertCrlInfo::from_cert_plans(&pki.regional_cert, &cert_plans[1..2]).unwrap();
+        let mut second = zonal_infos.into_iter().next().unwrap();
+        second.index = 2;
+        infos.push(second);
+        (pki, infos)
+    }
+
+    #[tokio::test]
+    async fn signed_clean_crls_pass_verification() {
+        let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        server.set_response(
+            0,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+        );
+        server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
+
+        let result =
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+        assert!(result.is_clean(), "{result:?}");
+        assert_eq!(server.request_count(), 2);
+    }
 
     #[tokio::test]
     async fn partial_failure_cannot_report_a_clean_chain() {
-        let server = CrlTestServer::new(vec![
-            CrlTestServer::ok(&CrlTestServer::der(None)),
-            CrlTestServer::ok(b"invalid DER"),
-        ]);
-        let infos = [0, 1].map(|index| CertCrlInfo {
-            index,
-            serial_number: vec![1],
-            crl_url: Some(server.url(index)),
-            revocation_id: B256::repeat_byte(index as u8),
-        });
-        let result = check_chain_against_crls(&infos, &server.client).await;
+        let server = CrlTestServer::new(vec![Vec::new(), CrlTestServer::ok(b"invalid DER")]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        server.set_response(
+            0,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+        );
+
+        let result =
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
         assert!(!result.is_clean(), "partial CRL failure must not become a clean result");
         assert!(result.revoked.is_empty());
         assert_eq!(result.errors.len(), 1, "{result:?}");
@@ -252,16 +290,27 @@ mod tests {
     #[tokio::test]
     async fn chain_check_retains_revocation_evidence_in_either_failure_order() {
         for revoked_index in 0..2 {
-            let mut responses = vec![CrlTestServer::ok(b"invalid DER"); 2];
-            responses[revoked_index] = CrlTestServer::ok(&CrlTestServer::der(Some(&[0x80])));
-            let server = CrlTestServer::new(responses);
-            let infos = [0, 1].map(|index| CertCrlInfo {
-                index,
-                serial_number: vec![0x80],
-                crl_url: Some(server.url(index)),
-                revocation_id: B256::repeat_byte(index as u8),
-            });
-            let result = check_chain_against_crls(&infos, &server.client).await;
+            let server = CrlTestServer::new(vec![CrlTestServer::ok(b"invalid DER"); 2]);
+            let (pki, infos) = test_pki_and_infos(&server);
+            let mut opts = TestCrlOptions::valid_at(TEST_NOW);
+            if revoked_index == 0 {
+                opts.revoked_serials.push(pki.regional_serial.clone());
+                server.set_response(
+                    0,
+                    CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+                );
+            } else {
+                opts.revoked_serials.push(pki.zonal_serial.clone());
+                server.set_response(
+                    1,
+                    CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))),
+                );
+            }
+
+            let result = server
+                .crl_client()
+                .check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info)
+                .await;
             assert!(!result.is_clean());
             assert_eq!(result.errors.len(), 1, "{result:?}");
             assert_eq!(result.revoked.len(), 1);
@@ -269,97 +318,279 @@ mod tests {
         }
     }
 
-    const INTER1_EXPECTED_CRL_URL: &str = "http://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/ab4960cc-7d63-42bd-9e9f-59338cb67f84.crl";
+    #[tokio::test]
+    async fn oversized_chunked_response_is_rejected_while_streaming() {
+        let chunk = vec![0xab; 64 * 1024];
+        let server = CrlTestServer::with_responses(vec![
+            CrlTestResponse::ChunkedStream { chunk, count: 512 },
+            CrlTestResponse::Raw(Vec::new()),
+        ]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
 
-    const INTER2_EXPECTED_CRL_URL: &str = "http://crl-us-east-1-aws-nitro-enclaves.s3.us-east-1.amazonaws.com/crl/06d48f8e-2c08-4781-a645-b1de402aefb8.crl";
-
-    const EMPTY_CRL_DER: [u8; 49] = hex!(
-        "302f301d300a06082a8648ce3d0403033000170d3234303130313030303030305a300a06082a8648ce3d04030303020000"
-    );
-
-    /// Real AWS Nitro root CA (self-signed, P384). Validity: 2019-10-28 to
-    /// 2049-10-28.
-    const ROOT_HEX: &str = "3082021130820196a003020102021100f93175681b90afe11d46ccb4e4e7f856300a06082a8648ce3d0403033049310b3009060355040613025553310f300d060355040a0c06416d617a6f6e310c300a060355040b0c03415753311b301906035504030c126177732e6e6974726f2d656e636c61766573301e170d3139313032383133323830355a170d3439313032383134323830355a3049310b3009060355040613025553310f300d060355040a0c06416d617a6f6e310c300a060355040b0c03415753311b301906035504030c126177732e6e6974726f2d656e636c617665733076301006072a8648ce3d020106052b8104002203620004fc0254eba608c1f36870e29ada90be46383292736e894bfff672d989444b5051e534a4b1f6dbe3c0bc581a32b7b176070ede12d69a3fea211b66e752cf7dd1dd095f6f1370f4170843d9dc100121e4cf63012809664487c9796284304dc53ff4a3423040300f0603551d130101ff040530030101ff301d0603551d0e041604149025b50dd90547e796c396fa729dcf99a9df4b96300e0603551d0f0101ff040403020186300a06082a8648ce3d0403030369003066023100a37f2f91a1c9bd5ee7b8627c1698d255038e1f0343f95b63a9628c3d39809545a11ebcbf2e3b55d8aeee71b4c3d6adf3023100a2f39b1605b27028a5dd4ba069b5016e65b4fbde8fe0061d6a53197f9cdaf5d943bc61fc2beb03cb6fee8d2302f3dff6";
-
-    /// Intermediate 1 (signed by root). Validity: 2024-11-28 to 2024-12-18.
-    const INTER1_HEX: &str = "308202be30820244a003020102021056bfc987fd05ac99c475061b1a65eedc300a06082a8648ce3d0403033049310b3009060355040613025553310f300d060355040a0c06416d617a6f6e310c300a060355040b0c03415753311b301906035504030c126177732e6e6974726f2d656e636c61766573301e170d3234313132383036303734355a170d3234313231383037303734355a3064310b3009060355040613025553310f300d060355040a0c06416d617a6f6e310c300a060355040b0c034157533136303406035504030c2d636264383238303866646138623434642e75732d656173742d312e6177732e6e6974726f2d656e636c617665733076301006072a8648ce3d020106052b81040022036200040713751f4391a24bf27d688c9fdde4b7eec0c4922af63f242186269602eca12354e79356170287baa07dd84fa89834726891f9b4b27032b3e86000d32471a79fbf1a30c1982ad4ed069ad96a7e11d9ae2b5cd6a93ad613ee559ed7f6385a9a89a381d53081d230120603551d130101ff040830060101ff020102301f0603551d230418301680149025b50dd90547e796c396fa729dcf99a9df4b96301d0603551d0e04160414bfbd54a168f57f7391b66ca60a2836f30acfb9a1300e0603551d0f0101ff040403020186306c0603551d1f046530633061a05fa05d865b687474703a2f2f6177732d6e6974726f2d656e636c617665732d63726c2e73332e616d617a6f6e6177732e636f6d2f63726c2f61623439363063632d376436332d343262642d396539662d3539333338636236376638342e63726c300a06082a8648ce3d0403030368003065023100c05dfd13378b1eecd926b0c3ba8da01eec89ec5502ae7ca73cb958557ca323057962fff2681993a0ab223b6eacf11033023035664252d7f9e2c89c988cc4164d390f898a5e8ac2e99dc58595aa4c624e93face7964026a99b4bcca7088b51250ccc4";
-
-    /// Intermediate 2 (signed by inter1). Validity: 2024-11-30 to 2024-12-06.
-    const INTER2_HEX: &str = "308203163082029ba003020102021100cb286a4a4a09207f8b0c14950dcd6861300a06082a8648ce3d0403033064310b3009060355040613025553310f300d060355040a0c06416d617a6f6e310c300a060355040b0c034157533136303406035504030c2d636264383238303866646138623434642e75732d656173742d312e6177732e6e6974726f2d656e636c61766573301e170d3234313133303033313435345a170d3234313230363031313435345a308189313c303a06035504030c33343762313739376131663031386266302e7a6f6e616c2e75732d656173742d312e6177732e6e6974726f2d656e636c61766573310c300a060355040b0c03415753310f300d060355040a0c06416d617a6f6e310b3009060355040613025553310b300906035504080c0257413110300e06035504070c0753656174746c653076301006072a8648ce3d020106052b810400220362000423959f700ef87dcbdba686449d944f2a89ad22aa03d73cf93d28853f2fb6a80b0cc714d3090e34cda8234eef8f804e46c0dcb216062afba3e2b36a693660d9965e2370308b8e1ffad8542ddbe3e733077481b0cbc747d8c7beb7612820d4fe95a381ea3081e730120603551d130101ff040830060101ff020101301f0603551d23041830168014bfbd54a168f57f7391b66ca60a2836f30acfb9a1301d0603551d0e04160414bbf52a3a42fdc4f301f72536b90e65aaa1b70a99300e0603551d0f0101ff0404030201863081800603551d1f047930773075a073a071866f687474703a2f2f63726c2d75732d656173742d312d6177732d6e6974726f2d656e636c617665732e73332e75732d656173742d312e616d617a6f6e6177732e636f6d2f63726c2f30366434386638652d326330382d343738312d613634352d6231646534303261656662382e63726c300a06082a8648ce3d0403030369003066023100fa31509230632a002939201eb5686b52d79f0276db5c2b954bed324caa5c3271a60d25e2e05a5e6700e488a074af4ecd02310084770462c2ef86dcdb11fa8a31dcf770866cbd28822b682a112b98c09a30e35e94affd3482bf8b01b59a0a7775b4af18";
-
-    /// Intermediate 3 (signed by inter2). Validity: 2024-11-30 to 2024-12-01.
-    const INTER3_HEX: &str = "308202bf30820245a003020102021500c8925d382506d820d93d2c704a7523c4ba2ddfaa300a06082a8648ce3d040303308189313c303a06035504030c33343762313739376131663031386266302e7a6f6e616c2e75732d656173742d312e6177732e6e6974726f2d656e636c61766573310c300a060355040b0c03415753310f300d060355040a0c06416d617a6f6e310b3009060355040613025553310b300906035504080c0257413110300e06035504070c0753656174746c65301e170d3234313133303132343133315a170d3234313230313132343133315a30818e310b30090603550406130255533113301106035504080c0a57617368696e67746f6e3110300e06035504070c0753656174746c65310f300d060355040a0c06416d617a6f6e310c300a060355040b0c034157533139303706035504030c30692d30646533386232623638353363633965382e75732d656173742d312e6177732e6e6974726f2d656e636c617665733076301006072a8648ce3d020106052b8104002203620004466754b5718024df3564bcd722361e7c65a4922eda7b1f826758e30afac40b04a281062897d085311fd509b70a6bbc5f8280f86ae2ff255ad147146fc97b7afb16064f0712d335c1d473b716be320be625e91c5870973084b3a0005bc020c7b2a366306430120603551d130101ff040830060101ff020100300e0603551d0f0101ff040403020204301d0603551d0e04160414345c86a9ec55bc30cafd923d6b73111d9c57abc0301f0603551d23041830168014bbf52a3a42fdc4f301f72536b90e65aaa1b70a99300a06082a8648ce3d0403030368003065023100aba82c02f40acb9846012bf070578217eeb2ebbfd16414948438cf67eeab6f64cdc5a152998766c88b2cdebd5a97ebd402307421611ed511567bc8e6a0a2805b981ef38dc3bd6a6c661522802b5c5d658cc4fcc9b5e8df148b161d36692689673683";
-
-    /// Leaf enclave cert. Validity: 2024-11-30T16:22 to 2024-11-30T19:22.
-    const LEAF_HEX: &str = "3082027c30820201a00302010202100193685e7fee7d8500000000674b3bd8300a06082a8648ce3d04030330818e310b30090603550406130255533113301106035504080c0a57617368696e67746f6e3110300e06035504070c0753656174746c65310f300d060355040a0c06416d617a6f6e310c300a060355040b0c034157533139303706035504030c30692d30646533386232623638353363633965382e75732d656173742d312e6177732e6e6974726f2d656e636c61766573301e170d3234313133303136323234355a170d3234313133303139323234385a308193310b30090603550406130255533113301106035504080c0a57617368696e67746f6e3110300e06035504070c0753656174746c65310f300d060355040a0c06416d617a6f6e310c300a060355040b0c03415753313e303c06035504030c35692d30646533386232623638353363633965382d656e63303139333638356537666565376438352e75732d656173742d312e6177733076301006072a8648ce3d020106052b810400220362000461d930c61be969237398264901d6a37282cfd42c0694d012d9143cc86a339d567913dae552bad2f10d47c50d4e670247f0344983cbdc2d2e0045d4ccbdff59ef7a26ebf1be83a81e24a651c92008fe9f465757792a0877fba02c8b5e1eb2ed90a31d301b300c0603551d130101ff04023000300b0603551d0f0404030206c0300a06082a8648ce3d0403030369003066023100e48f39a39b444a6e5ea7a38b808198a2318dd531ed62faf4a9223f71f27dff4a5e495e32dd10f250bbaf1f892a4d328f023100d09fc8e48e233b9e972eecb94798865664dbeb0d75b29041f482777a4b7cae133483dcc9d35509c4967be51db37a7454";
-
-    fn full_chain() -> Vec<Vec<u8>> {
-        [ROOT_HEX, INTER1_HEX, INTER2_HEX, INTER3_HEX, LEAF_HEX]
-            .into_iter()
-            .map(|cert_hex| hex::decode(cert_hex).expect("static hex fixture decodes"))
-            .collect()
+        let result =
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+        assert!(!result.is_clean());
+        assert_eq!(result.errors.len(), 1, "{result:?}");
+        assert_eq!(result.errors[0].kind(), CrlErrorKind::ResponseTooLarge);
+        assert!(
+            result.errors[0].to_string().contains("response too large"),
+            "expected response too large error, got: {}",
+            result.errors[0]
+        );
+        assert!(
+            server.chunks_written() < 512,
+            "client should abort streaming before server writes all 512 chunks (wrote {})",
+            server.chunks_written()
+        );
     }
 
-    #[test]
-    fn extracts_crl_distribution_point_url() {
-        for (cert_hex, expected) in [
-            (INTER1_HEX, Some(INTER1_EXPECTED_CRL_URL)),
-            (INTER2_HEX, Some(INTER2_EXPECTED_CRL_URL)),
-            (INTER3_HEX, None),
-            (ROOT_HEX, None),
-            (LEAF_HEX, None),
-        ] {
-            let der = hex::decode(cert_hex).expect("static hex fixture decodes");
-            let (remaining, cert) = X509Certificate::from_der(&der).unwrap();
-            assert!(remaining.is_empty());
-            let url = extract_crl_distribution_point(&cert);
-            assert_eq!(url.as_deref(), expected);
-        }
+    #[tokio::test]
+    async fn check_chain_samples_clock_after_fetch() {
+        let clock = Arc::new(AtomicI64::new(TEST_NOW));
+        let clock_on_request = Arc::clone(&clock);
+        let server = CrlTestServer::with_responses(vec![
+            CrlTestResponse::Raw(Vec::new()),
+            CrlTestResponse::Raw(Vec::new()),
+        ]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let mut regional_opts = TestCrlOptions::valid_at(TEST_NOW);
+        regional_opts.next_update = Some(TEST_NOW + 10);
+        server.set_response(
+            0,
+            CrlTestResponse::OnRequest {
+                callback: Arc::new(move || {
+                    clock_on_request.store(TEST_NOW + 15, Ordering::SeqCst);
+                }),
+                response: Box::new(CrlTestResponse::Raw(CrlTestServer::ok(
+                    &pki.sign_regional_crl(&regional_opts),
+                ))),
+            },
+        );
+        server.set_response(
+            1,
+            CrlTestResponse::Raw(CrlTestServer::ok(
+                &pki.sign_zonal_crl(&TestCrlOptions::valid_at(TEST_NOW + 15)),
+            )),
+        );
+
+        let result = server
+            .crl_client()
+            .check_chain_with(&infos, || clock.load(Ordering::SeqCst), CrlClient::verify_info)
+            .await;
+        assert!(!result.is_clean());
+        assert_eq!(result.errors.len(), 1, "{result:?}");
+        assert_eq!(result.errors[0].kind(), CrlErrorKind::Validity);
+        assert!(result.errors[0].to_string().contains("CRL expired"), "got: {:?}", result.errors);
     }
 
-    #[test]
-    fn trailing_der_certificate_alias_returns_cert_parse_error() {
-        let mut cert = full_chain().swap_remove(1);
-        cert.extend_from_slice(b"chain-4256-trailing-der");
-        let plan = CertPlan {
-            kind: CertKind::Ca,
-            label: "regional CA".into(),
-            cert,
-            cert_hash: B256::ZERO,
-            parent_cert_hash: B256::ZERO,
-            revocation_id: B256::ZERO,
-        };
-        let err = CertCrlInfo::from_cert_plans(&[plan]).unwrap_err();
-        let msg = err.to_string();
+    #[tokio::test]
+    async fn http_redirect_fails_closed_without_following() {
+        let server = CrlTestServer::new(vec![Vec::new(), Vec::new(), Vec::new()]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            server.url(2)
+        )
+        .into_bytes();
+        server.set_response(0, CrlTestResponse::Raw(redirect));
+        server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
+        server.set_response(
+            2,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+        );
 
-        assert!(msg.contains("trailing DER data"), "expected trailing DER error, got: {msg}");
+        let result =
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+        assert!(!result.is_clean());
+        assert_eq!(result.errors.len(), 1, "{result:?}");
+        assert_eq!(result.errors[0].kind(), CrlErrorKind::HttpStatus);
+        assert_eq!(server.request_count(), 2, "redirect target must never be requested");
     }
 
-    #[test]
-    fn crl_parse_rejects_trailing_der() {
-        let mut aliased = EMPTY_CRL_DER.to_vec();
-        aliased.extend_from_slice(b"chain-4256-trailing-crl");
-        let err = crl_contains_serial("test.crl", &aliased, &[]).unwrap_err();
-        let msg = err.to_string();
+    #[tokio::test]
+    async fn cancelled_blocking_verification_holds_permit_until_exit() {
+        let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        server.set_response(
+            0,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+        );
+        server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
 
-        assert!(msg.contains("trailing DER data"), "expected trailing DER error, got: {msg}");
+        let client = server.crl_client_with_concurrency(1);
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let cancel = CancellationToken::new();
+
+        let task_client = client.clone();
+        let task_cancel = cancel.clone();
+        let task_entered = Arc::clone(&entered);
+        let task_release = Arc::clone(&release_rx);
+        let first_infos = vec![infos[0].clone()];
+        let handle = tokio::spawn(async move {
+            task_cancel
+                .run_until_cancelled(task_client.check_chain_with(
+                    &first_infos,
+                    || TEST_NOW,
+                    move |url, bytes, info, now| {
+                        task_entered.notify_one();
+                        let _ = task_release.lock().unwrap().recv();
+                        CrlClient::verify_info(url, bytes, info, now)
+                    },
+                ))
+                .await
+                .is_some()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("blocking verification should start");
+        cancel.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("cancelled future should return promptly")
+            .unwrap();
+        assert!(!cancelled, "expected cancellation during blocking verify");
+        // A second check on the concurrency-1 client must block until the cancelled blocking task exits.
+        let second_client = client.clone();
+        let second_infos = vec![infos[1].clone()];
+        let second_handle = tokio::spawn(async move {
+            second_client
+                .check_chain_with(&second_infos, || TEST_NOW, CrlClient::verify_info)
+                .await
+                .is_clean()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            server.request_count(),
+            1,
+            "second check must wait for the cancelled blocking verification to exit"
+        );
+
+        let _ = release_tx.send(());
+        let second_clean = tokio::time::timeout(Duration::from_secs(5), second_handle)
+            .await
+            .expect("second check should finish once cancelled blocking verification exits")
+            .unwrap();
+        assert!(second_clean);
+        assert_eq!(server.request_count(), 2);
     }
 
-    #[test]
-    fn crl_host_allowlist_check() {
-        for (url, expected) in [
-            (INTER1_EXPECTED_CRL_URL, true),
-            (INTER2_EXPECTED_CRL_URL, true),
-            ("http://AWS-NITRO-ENCLAVES-CRL.S3.AMAZONAWS.COM/crl/test.crl", true),
-            ("http://evil.com/crl/something.crl", false),
-            ("http://s3.amazonaws.com/crl.crl", false),
-            ("http://nitro-enclaves-crl.example.com/crl.crl", false),
-        ] {
-            assert_eq!(
-                is_allowed_crl_host(url),
-                expected,
-                "is_allowed_crl_host({url}) should be {expected}"
-            );
-        }
+    #[tokio::test]
+    async fn panicked_blocking_verification_releases_permit_and_checks_remaining_certs() {
+        let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        let mut revoked_zonal = TestCrlOptions::valid_at(TEST_NOW);
+        revoked_zonal.revoked_serials.push(pki.zonal_serial.clone());
+        server.set_response(
+            0,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_regional_crl(&opts))),
+        );
+        server.set_response(
+            1,
+            CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&revoked_zonal))),
+        );
+
+        let client = server.crl_client_with_concurrency(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verify_calls = Arc::clone(&calls);
+        let result = client
+            .check_chain_with(
+                &infos,
+                || TEST_NOW,
+                move |url, bytes, info, now| {
+                    if info.index == 1 {
+                        verify_calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("simulated verifier panic");
+                    }
+                    CrlClient::verify_info(url, bytes, info, now)
+                },
+            )
+            .await;
+
+        assert!(!result.is_clean());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].kind(), CrlErrorKind::Internal);
+        assert_eq!(result.revoked.len(), 1, "remaining cert revocation must still be detected");
+        assert_eq!(result.revoked[0].revocation_id, infos[1].revocation_id);
+    }
+
+    #[tokio::test]
+    async fn check_chain_bounds_concurrency_to_client_limit() {
+        let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        let first_entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let req0_entered = Arc::clone(&first_entered);
+        let req0_release = Arc::clone(&release_rx);
+        let req0_in_flight = Arc::clone(&in_flight);
+        let req0_max = Arc::clone(&max_in_flight);
+        server.set_response(
+            0,
+            CrlTestResponse::OnRequest {
+                callback: Arc::new(move || {
+                    let active = req0_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    req0_max.fetch_max(active, Ordering::SeqCst);
+                    req0_entered.notify_one();
+                    let _ = req0_release.lock().unwrap().recv();
+                    req0_in_flight.fetch_sub(1, Ordering::SeqCst);
+                }),
+                response: Box::new(CrlTestResponse::Raw(CrlTestServer::ok(
+                    &pki.sign_regional_crl(&opts),
+                ))),
+            },
+        );
+        let req1_in_flight = Arc::clone(&in_flight);
+        let req1_max = Arc::clone(&max_in_flight);
+        server.set_response(
+            1,
+            CrlTestResponse::OnRequest {
+                callback: Arc::new(move || {
+                    let active = req1_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    req1_max.fetch_max(active, Ordering::SeqCst);
+                    req1_in_flight.fetch_sub(1, Ordering::SeqCst);
+                }),
+                response: Box::new(CrlTestResponse::Raw(CrlTestServer::ok(
+                    &pki.sign_zonal_crl(&opts),
+                ))),
+            },
+        );
+
+        let client = server.crl_client_with_concurrency(1);
+        let check = tokio::spawn(async move {
+            client.check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await.is_clean()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), first_entered.notified())
+            .await
+            .expect("first CRL fetch should enter server");
+        // Hold the first request open so any concurrent second fetch would hit the server.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            server.request_count(),
+            1,
+            "second CRL fetch must block while concurrency-1 slot is held"
+        );
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+        let _ = release_tx.send(());
+        let clean = tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .expect("chain check should complete")
+            .unwrap();
+        assert!(clean);
+        assert_eq!(server.request_count(), 2);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     }
 }
