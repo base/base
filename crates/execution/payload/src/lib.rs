@@ -20,7 +20,7 @@ extern crate alloc;
 mod affordability;
 pub use affordability::CoinbaseTipAffordability;
 pub mod builder;
-pub use builder::{BasePayloadBuilder, BuildRole};
+pub use builder::{BasePayloadBuilder, BuildRole, LookaheadDropReporter};
 pub mod config;
 pub use config::{BuilderStateProvider, ResourceMeteringConfig};
 mod rejection_cache;

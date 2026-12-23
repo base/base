@@ -18,8 +18,8 @@ use std::{
 
 use alloy_primitives::{B256, TxHash};
 use base_execution_lookahead::{
-    InFlightTx, LookaheadDrop, LookaheadExecutor, LookaheadFailureKind, LookaheadFeed,
-    LookaheadMetrics, LookaheadProgress, LookaheadTruncationCause,
+    InFlightTx, LookaheadAdmission, LookaheadDrop, LookaheadExecutor, LookaheadFailureKind,
+    LookaheadFeed, LookaheadMetrics, LookaheadProgress, LookaheadTruncationCause,
 };
 use base_execution_txpool::DormancyBuild;
 use crossbeam_channel::Sender;
@@ -28,7 +28,7 @@ use tracing::warn;
 
 use crate::{
     LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput, RejectionCache,
-    RejectionCacheMetrics,
+    RejectionCacheMetrics, SharedMeteringProvider,
 };
 
 /// Result produced by one scout run.
@@ -125,13 +125,19 @@ impl DormancyDisposer {
         Self { sender, held: Arc::default(), discards: Arc::default() }
     }
 
-    /// Wraps `index` so that dropping it unsealed discards it on the disposal thread.
-    pub fn guard(&self, index: DormancyBuild) -> ScoutDormancy {
-        ScoutDormancy {
-            index: Some((index, DormancyHold::new(Arc::clone(&self.held)))),
+    /// Takes an index with `begin` and wraps it so that dropping it unsealed discards it on the
+    /// disposal thread.
+    ///
+    /// The hold is counted before `begin` runs, so the pool never lends an index that
+    /// [`Self::held`] does not show yet.
+    pub fn guard(&self, begin: impl FnOnce() -> Option<DormancyBuild>) -> Option<ScoutDormancy> {
+        let hold = DormancyHold::new(Arc::clone(&self.held));
+        let index = begin()?;
+        Some(ScoutDormancy {
+            index: Some((index, hold)),
             sender: self.sender.clone(),
             discards: Arc::clone(&self.discards),
-        }
+        })
     }
 
     /// Returns the number of guarded indexes not yet returned to their pool.
@@ -191,9 +197,9 @@ impl Drop for ScoutDormancy {
     fn drop(&mut self) {
         if let Some(index) = self.index.take() {
             self.discards.fetch_add(1, Ordering::AcqRel);
-            LookaheadMetrics.record_dormancy_discard();
             // The disposal thread runs for as long as this sender exists.
             let _ = self.sender.send(index);
+            LookaheadMetrics.record_dormancy_discard();
         }
     }
 }
@@ -202,64 +208,72 @@ impl Drop for ScoutDormancy {
 #[derive(Clone)]
 pub struct LookaheadDropEviction {
     rejection_cache: RejectionCache,
+    metering: SharedMeteringProvider,
     remove: Arc<dyn Fn(Vec<TxHash>) + Send + Sync>,
+    report: Arc<dyn Fn(TxHash, bool) + Send + Sync>,
 }
 
 impl LookaheadDropEviction {
-    /// Creates an eviction that marks hashes in `rejection_cache` and takes them out of the pool
-    /// with `remove`.
+    /// Creates an eviction that marks hashes in `rejection_cache`, discards their `metering` data,
+    /// and takes them out of the pool with `remove`.
+    ///
+    /// `report` is called once per dropped candidate, with whether it was evicted.
     pub fn new(
         rejection_cache: RejectionCache,
+        metering: SharedMeteringProvider,
         remove: impl Fn(Vec<TxHash>) + Send + Sync + 'static,
+        report: impl Fn(TxHash, bool) + Send + Sync + 'static,
     ) -> Self {
-        Self { rejection_cache, remove: Arc::new(remove) }
+        Self { rejection_cache, metering, remove: Arc::new(remove), report: Arc::new(report) }
     }
 
-    /// Evicts the drops that exceeded the deadline on state the follower confirmed, and counts the
-    /// other over-deadline drops.
+    /// Evicts the drops made on state the follower confirmed, and counts the others.
     ///
-    /// `confirmed` is the number of the scout's accepted transactions that the follower committed
-    /// with matching results, or `None` if the follower diverged or never reported. A drop made after
-    /// that point ran on state the block does not have, so its timing is no evidence against it.
-    ///
-    /// Stopping a scout interrupts its current transaction the same way an expired deadline does.
-    /// Such a transaction did not run for the whole deadline and is neither evicted nor counted.
+    /// Each drop is a transaction hash with the number of transactions the scout had accepted before
+    /// it. `confirmed` is the number of those that the follower committed with matching results, or
+    /// `None` if the follower diverged or never reported. A drop made after that point ran on state
+    /// the block does not have, so its timing is no evidence against it.
     pub fn evict_confirmed(
         &self,
         runtime: &LookaheadRuntime,
-        drops: &[LookaheadDrop],
+        drops: impl IntoIterator<Item = (TxHash, u64)>,
         confirmed: Option<u64>,
     ) {
         let mut evicted = Vec::new();
-        let mut unconfirmed = 0;
-        for dropped in drops {
-            if dropped.evm_duration < runtime.config().deadline {
-                continue;
-            }
-            if confirmed.is_some_and(|confirmed| dropped.accepted_before <= confirmed) {
-                evicted.push(dropped.tx_hash);
+        let mut unconfirmed = Vec::new();
+        for (tx_hash, accepted_before) in drops {
+            if confirmed.is_some_and(|confirmed| accepted_before <= confirmed) {
+                evicted.push(tx_hash);
             } else {
-                unconfirmed += 1;
+                unconfirmed.push(tx_hash);
             }
         }
-        if unconfirmed > 0 {
-            runtime.record_unconfirmed_drops(unconfirmed);
+        self.evict(runtime, &evicted);
+        if !unconfirmed.is_empty() {
+            runtime.record_unconfirmed_drops(unconfirmed.len() as u64);
         }
-        self.evict(runtime, evicted);
+        for tx_hash in evicted {
+            (self.report)(tx_hash, true);
+        }
+        for tx_hash in unconfirmed {
+            (self.report)(tx_hash, false);
+        }
     }
 
     /// Marks `hashes` as rejected at once and queues their pool removal without blocking.
     ///
     /// Later builds skip the hashes even if the removal is delayed or dropped.
-    pub fn evict(&self, runtime: &LookaheadRuntime, hashes: Vec<TxHash>) {
+    pub fn evict(&self, runtime: &LookaheadRuntime, hashes: &[TxHash]) {
         if hashes.is_empty() {
             return;
         }
         let count = hashes.len();
-        self.rejection_cache.mark_rejected(&hashes);
+        self.rejection_cache.mark_rejected(hashes);
+        self.metering.remove(hashes);
         RejectionCacheMetrics::insertions().increment(count as u64);
         RejectionCacheMetrics::size().set(self.rejection_cache.entry_count() as f64);
         let remove = Arc::clone(&self.remove);
+        let hashes = hashes.to_vec();
         runtime.enqueue_eviction("enforce_drop", count, move || remove(hashes));
     }
 }
@@ -324,18 +338,20 @@ pub struct ScoutRunState {
 /// before it releases its slot. The lock decides which side it is, so each item is accounted for
 /// exactly once.
 ///
-/// The lock is a leaf: nothing is accounted for or freed while it is held.
+/// The lock is a leaf: nothing is accounted for or freed while it is held. Metrics and logs come
+/// after the state they describe has been settled, so a panic in one cannot leave a run unsettled.
 #[derive(Debug)]
 pub struct ScoutRun {
     runtime: Arc<LookaheadRuntime>,
+    admission: LookaheadAdmission,
     state: Mutex<ScoutRunState>,
     drop_eviction: Option<LookaheadDropEviction>,
 }
 
 impl ScoutRun {
-    /// Creates a run that reports to `runtime`.
-    pub fn new(runtime: Arc<LookaheadRuntime>) -> Self {
-        Self { runtime, state: Mutex::default(), drop_eviction: None }
+    /// Creates a run that reports to `runtime`, for the build admitted as `admission`.
+    pub fn new(runtime: Arc<LookaheadRuntime>, admission: LookaheadAdmission) -> Self {
+        Self { runtime, admission, state: Mutex::default(), drop_eviction: None }
     }
 
     /// Evicts candidates that exceeded the deadline, whichever side accounts for them.
@@ -395,21 +411,22 @@ impl ScoutRun {
         state.handled.push(stuck.tx_hash);
         let confirmed = state.confirmed;
         drop(state);
-        if confirmed.is_some_and(|confirmed| stuck.accepted_before <= confirmed) {
-            eviction.evict(&self.runtime, vec![stuck.tx_hash]);
-        } else {
-            self.runtime.record_unconfirmed_drops(1);
-        }
+        eviction.evict_confirmed(
+            &self.runtime,
+            [(stuck.tx_hash, stuck.accepted_before)],
+            confirmed,
+        );
     }
 
-    /// Records how far `drops` overshot the deadline and evicts those the follower confirmed.
+    /// Evicts the `drops` the follower confirmed and records how far each overshot the deadline.
     ///
     /// The metrics consumer already counted each drop when it happened.
     pub fn settle_drops(&self, drops: &[LookaheadDrop], confirmed: Option<u64>) {
-        self.record_overshoot(drops);
         if let Some(eviction) = &self.drop_eviction {
+            let drops = drops.iter().map(|dropped| (dropped.tx_hash, dropped.accepted_before));
             eviction.evict_confirmed(&self.runtime, drops, confirmed);
         }
+        self.record_overshoot(drops);
     }
 
     /// Records how far each of `drops` ran past the deadline.
@@ -438,13 +455,13 @@ impl ScoutRun {
             // end either, so the result is no evidence of success.
             Ok(output) => output.record_metrics(committed),
             Err(error) => {
+                self.fail(error.failure_kind());
                 warn!(
                     target: "payload_builder",
                     error = ?error,
                     "lookahead scout returned an error after its build finished"
                 );
                 LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
-                self.fail(error.failure_kind());
             }
         }
     }
@@ -458,22 +475,21 @@ impl ScoutRun {
         }
         let outcome_received = state.outcome_received;
         drop(state);
-        let kind = match exit {
+        match exit {
             Err(message) => {
+                self.fail(LookaheadFailureKind::Panic);
                 warn!(
                     target: "payload_builder",
                     panic = %message,
                     "lookahead scout panicked after its build finished"
                 );
-                LookaheadFailureKind::Panic
             }
             Ok(()) if outcome_received => return,
-            Ok(()) => LookaheadFailureKind::Disconnected,
-        };
+            Ok(()) => self.fail(LookaheadFailureKind::Disconnected),
+        }
         if !outcome_received {
             LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
         }
-        self.fail(kind);
     }
 
     /// Ends the build's part in this run without waiting, and returns what the scout has reported.
@@ -497,23 +513,30 @@ impl ScoutRun {
     }
 
     /// Ends the build's part in this run when the build failed before following the scout.
-    pub fn abandon(&self, breaker_epoch: u64) {
+    pub fn abandon(&self) {
         let snapshot = self.seal(0, false, None);
+        let failure = snapshot.failure();
+        self.record_verdict(
+            failure.map_or(LookaheadVerdict::Inconclusive, LookaheadVerdict::Failure),
+        );
         self.settle_drops(&snapshot.drops, None);
+        if failure.is_some() {
+            LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
+        }
         if let Some(Ok(output)) = &snapshot.outcome {
             output.record_metrics(0);
         }
-        let verdict = snapshot.failure().map_or(LookaheadVerdict::Inconclusive, |kind| {
-            LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
-            LookaheadVerdict::Failure(kind)
-        });
-        self.runtime.record_verdict(verdict, breaker_epoch);
+    }
+
+    /// Records the verdict of the build that sealed this run on the circuit breaker.
+    pub fn record_verdict(&self, verdict: LookaheadVerdict) {
+        self.runtime.record_verdict(verdict, self.admission);
     }
 
     /// Attributes a failure to this run and records it, unless the run already has one.
     pub fn fail(&self, kind: LookaheadFailureKind) {
         if !std::mem::replace(&mut self.lock().failed, true) {
-            self.runtime.record_failure(kind);
+            self.runtime.record_failure(self.admission, kind);
         }
     }
 }
@@ -530,7 +553,7 @@ mod tests {
     fn scout_run() -> Arc<ScoutRun> {
         let runtime =
             LookaheadRuntime::new(LookaheadConfig::default()).expect("valid lookahead config");
-        Arc::new(ScoutRun::new(Arc::new(runtime)))
+        Arc::new(ScoutRun::new(Arc::new(runtime), LookaheadAdmission::default()))
     }
 
     #[test]
@@ -584,13 +607,14 @@ mod tests {
     fn dormancy_guard_outlives_the_disposer() {
         let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
         let disposer = DormancyDisposer::new();
-        let guard = disposer.guard(DormancyBuild::new(
+        let index = DormancyBuild::new(
             1,
             base_execution_txpool::ValidityClock::new(Duration::ZERO),
             move |sealed| {
                 let _ = dropped_tx.send((sealed.is_some(), thread::current().id()));
             },
-        ));
+        );
+        let guard = disposer.guard(|| Some(index)).expect("index taken");
         drop(disposer);
         drop(guard);
         let (sealed, dropped_on) =
