@@ -10,25 +10,25 @@ use crate::{ChainConfig, Upgrades};
 /// `base-common-chains`. Bring this trait into scope to call them.
 pub trait BaseUpgradeExt: Sized {
     /// Returns the execution fork ladder with activation conditions for the given chain config.
-    fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 14];
+    fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 15];
 
     /// Base mainnet list of execution upgrades.
-    fn mainnet() -> [(BaseUpgrade, ForkCondition); 14] {
+    fn mainnet() -> [(BaseUpgrade, ForkCondition); 15] {
         Self::forks_for(ChainConfig::mainnet())
     }
 
     /// Base Sepolia list of execution upgrades.
-    fn sepolia() -> [(BaseUpgrade, ForkCondition); 14] {
+    fn sepolia() -> [(BaseUpgrade, ForkCondition); 15] {
         Self::forks_for(ChainConfig::sepolia())
     }
 
     /// Devnet list of execution upgrades.
-    fn devnet() -> [(BaseUpgrade, ForkCondition); 14] {
+    fn devnet() -> [(BaseUpgrade, ForkCondition); 15] {
         Self::forks_for(ChainConfig::devnet())
     }
 
     /// Base Zeronet list of execution upgrades.
-    fn zeronet() -> [(BaseUpgrade, ForkCondition); 14] {
+    fn zeronet() -> [(BaseUpgrade, ForkCondition); 15] {
         Self::forks_for(ChainConfig::zeronet())
     }
 
@@ -39,7 +39,7 @@ pub trait BaseUpgradeExt: Sized {
 }
 
 impl BaseUpgradeExt for BaseUpgrade {
-    fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 14] {
+    fn forks_for(cfg: &ChainConfig) -> [(BaseUpgrade, ForkCondition); 15] {
         let azul = cfg.azul_timestamp.map_or(ForkCondition::Never, ForkCondition::Timestamp);
         let beryl = cfg.beryl_timestamp.map_or(ForkCondition::Never, ForkCondition::Timestamp);
         let cobalt = cfg.cobalt_timestamp.map_or(ForkCondition::Never, ForkCondition::Timestamp);
@@ -60,6 +60,7 @@ impl BaseUpgradeExt for BaseUpgrade {
             (Self::Cobalt, cobalt),
             (Self::Denim, denim),
             (Self::Everest, everest),
+            (Self::DeferredStateRoot, cfg.deferred_state_root_timestamp.map_or(ForkCondition::Never, ForkCondition::Timestamp)),
         ]
     }
 
@@ -230,7 +231,9 @@ mod tests {
         assert!(BaseUpgrade::Everest.is_contract_backed());
         assert!(BaseUpgrade::Everest.is_execution());
         assert_eq!(BaseUpgrade::from_contract_fork_name("everest"), Some(BaseUpgrade::Everest));
-        assert_eq!(BaseUpgrade::EXECUTION_VARIANTS.last(), Some(&BaseUpgrade::Everest));
+        assert_eq!(BaseUpgrade::EXECUTION_VARIANTS[13], BaseUpgrade::Everest, "Everest retains its execution-ladder index");
+        assert_eq!(BaseUpgrade::EXECUTION_VARIANTS[12], BaseUpgrade::Denim, "Everest immediately follows Denim");
+        assert_eq!(BaseUpgrade::EXECUTION_VARIANTS.last(), Some(&BaseUpgrade::DeferredStateRoot), "experimental root upgrade appends without changing existing indices");
         assert_eq!(BaseUpgrade::CONTRACT_VARIANTS.last(), Some(&BaseUpgrade::Everest));
     }
 
