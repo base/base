@@ -16,7 +16,10 @@ mod error;
 pub use error::{RpcError, RpcResult};
 
 mod transport;
-pub use transport::RedactingTransport;
+pub use transport::{HttpResponsePacket, RedactingTransport};
+
+mod retry;
+pub use retry::RetryingTransport;
 
 mod traits;
 pub use traits::{L1Provider, L2Provider, RollupProvider};

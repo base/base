@@ -20,6 +20,17 @@ const REDACTED_BODY: &str = "<redacted response body>";
 const BODY_READ_FAILED: &str = "<failed to read response body>";
 const BODY_READ_TIMED_OUT: &str = "<failed to read response body: timeout>";
 
+/// Parsed JSON-RPC response paired with HTTP status and `Retry-After` metadata.
+#[derive(Debug)]
+pub struct HttpResponsePacket {
+    /// Parsed JSON-RPC response packet.
+    pub packet: ResponsePacket,
+    /// HTTP status code returned by the server.
+    pub status: u16,
+    /// Parsed `Retry-After` delay header, if present.
+    pub retry_after: Option<Duration>,
+}
+
 /// Tower [`Service`] HTTP transport backed by [`Client`] that redacts endpoint credentials,
 /// paths, and queries to origin-only in tracing spans, `Debug` output, and transport errors.
 ///
@@ -56,11 +67,40 @@ impl RedactingTransport {
         }
     }
 
+    /// Formats up to three JSON-RPC method names from `req` for tracing fields.
+    pub fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
+        fmt::from_fn(|f| {
+            for (idx, method) in req.method_names().take(3).enumerate() {
+                if idx > 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str(method)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Sends `req` and returns the parsed JSON-RPC response along with HTTP status and `Retry-After`
+    /// metadata so retrying transports can classify non-2xx JSON-RPC error responses.
+    pub async fn send_http_request(
+        &self,
+        req: RequestPacket,
+    ) -> TransportResult<HttpResponsePacket> {
+        let span = debug_span!(
+            "RedactingTransport",
+            origin = %self.origin,
+            method_names = %Self::method_names_display(&req),
+        );
+        Self::send_request(self.client.clone(), self.url.clone(), req)
+            .instrument(span.or_current())
+            .await
+    }
+
     async fn send_request(
         client: Client,
         url: Url,
         req: RequestPacket,
-    ) -> TransportResult<ResponsePacket> {
+    ) -> TransportResult<HttpResponsePacket> {
         let resp = client
             .post(url)
             .json(&req)
@@ -99,10 +139,10 @@ impl RedactingTransport {
         debug!(bytes = body.len(), "retrieved response body");
 
         if !status.is_success() {
-            if let Ok(response) = serde_json::from_slice::<ResponsePacket>(&body)
-                && response.is_error()
+            if let Ok(packet) = serde_json::from_slice::<ResponsePacket>(&body)
+                && packet.is_error()
             {
-                return Ok(response);
+                return Ok(HttpResponsePacket { packet, status: status.as_u16(), retry_after });
             }
             return Err(TransportErrorKind::http_error_with_retry_after(
                 status.as_u16(),
@@ -111,10 +151,11 @@ impl RedactingTransport {
             ));
         }
 
-        serde_json::from_slice(&body).map_err(|err| AlloyRpcError::DeserError {
+        let packet = serde_json::from_slice(&body).map_err(|err| AlloyRpcError::DeserError {
             err: Self::redact_packet_deser_error(err),
             text: Self::redact_body(!body.is_empty()),
-        })
+        })?;
+        Ok(HttpResponsePacket { packet, status: status.as_u16(), retry_after })
     }
 
     fn redact_body(has_content: bool) -> String {
@@ -147,24 +188,8 @@ impl Service<RequestPacket> for RedactingTransport {
     }
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
-        let method_names = fmt::from_fn(|f| {
-            for (idx, method) in req.method_names().take(3).enumerate() {
-                if idx > 0 {
-                    f.write_str(", ")?;
-                }
-                f.write_str(method)?;
-            }
-            Ok(())
-        });
-        let span = debug_span!(
-            "RedactingTransport",
-            origin = %self.origin,
-            %method_names,
-        );
-        Box::pin(
-            Self::send_request(self.client.clone(), self.url.clone(), req)
-                .instrument(span.or_current()),
-        )
+        let this = self.clone();
+        Box::pin(async move { this.send_http_request(req).await.map(|resp| resp.packet) })
     }
 }
 

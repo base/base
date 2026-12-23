@@ -7,7 +7,7 @@ use base_retry::RetryConfig;
 use reqwest::Client;
 use url::Url;
 
-use crate::{RedactingTransport, RpcError, RpcResult};
+use crate::{RedactingTransport, RetryingTransport, RpcError, RpcResult};
 
 /// Default LRU cache size for RPC responses.
 pub const DEFAULT_CACHE_SIZE: usize = 1000;
@@ -73,8 +73,8 @@ impl RpcClientConfig {
         self
     }
 
-    /// Builds an HTTP [`RpcClient`] configured with the endpoint, timeout, and TLS settings.
-    pub fn build_client(&self) -> RpcResult<RpcClient> {
+    /// Builds a [`RedactingTransport`] configured with the endpoint, timeout, and TLS settings.
+    fn build_transport(&self) -> RpcResult<RedactingTransport> {
         let mut builder = Client::builder().timeout(self.timeout);
 
         if self.skip_tls_verify {
@@ -89,7 +89,23 @@ impl RpcClientConfig {
             .build()
             .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
 
-        let transport = RedactingTransport::new(client, self.endpoint.clone());
+        Ok(RedactingTransport::new(client, self.endpoint.clone()))
+    }
+
+    /// Builds an HTTP [`RpcClient`] without transport-level retries.
+    ///
+    /// Use this for transaction submission providers (such as `SimpleTxManager`) or callers that
+    /// manage retries externally.
+    pub fn build_client(&self) -> RpcResult<RpcClient> {
+        Ok(RpcClient::new(self.build_transport()?, false))
+    }
+
+    /// Builds a read-only HTTP [`RpcClient`] configured with the endpoint, timeout, TLS settings,
+    /// and transport-level retries using [`Self::retry_config`].
+    ///
+    /// Only use this for read-only clients; never use it on transaction submission providers.
+    pub fn build_retrying_client(&self) -> RpcResult<RpcClient> {
+        let transport = RetryingTransport::new(self.build_transport()?, self.retry_config);
         Ok(RpcClient::new(transport, false))
     }
 }
