@@ -116,18 +116,13 @@ impl L1Provider for L1Client {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::Ordering;
 
     use base_retry::RetryConfig;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-    };
+    use tokio::net::TcpListener;
 
     use super::*;
+    use crate::test_utils::{http_response, json_rpc_result_body, spawn_http_sequence};
 
     #[tokio::test(start_paused = true)]
     async fn build_provider_enforces_configured_timeout() {
@@ -176,63 +171,17 @@ mod tests {
         drop(listener);
     }
 
-    async fn read_http_request_body(stream: &mut TcpStream) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        let header_end = loop {
-            let n = stream.read(&mut chunk).await.expect("read request headers");
-            assert!(n > 0, "unexpected EOF before end of HTTP headers");
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len() < header_end + content_length {
-            let n = stream.read(&mut chunk).await.expect("read request body");
-            assert!(n > 0, "unexpected EOF before end of HTTP body");
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        buf.split_off(header_end)
-    }
-
     #[tokio::test]
     async fn build_provider_does_not_retry_while_l1_client_retries_transient_errors() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let server_calls = Arc::clone(&calls);
-
-        let server = tokio::spawn(async move {
-            // Expect 1 call from build_provider (503, no retry) + 2 calls from L1Client (503 -> 200).
-            for attempt in 0..3 {
-                let (mut stream, _) = listener.accept().await.expect("accept");
-                server_calls.fetch_add(1, Ordering::SeqCst);
-                let body = read_http_request_body(&mut stream).await;
-                let response = if attempt < 2 {
-                    "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                        .to_string()
-                } else {
-                    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
-                    let body = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"0x1"}}"#, json["id"]);
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                stream.write_all(response.as_bytes()).await.expect("write response");
-                let _ = stream.shutdown().await;
-            }
-        });
+        let (addr, calls, server) = spawn_http_sequence(vec![
+            Box::new(|_| http_response("503 Service Unavailable", "", "")),
+            Box::new(|_| http_response("503 Service Unavailable", "", "")),
+            Box::new(|body| {
+                let ok = json_rpc_result_body(&body, "0x1");
+                http_response("200 OK", "content-type: application/json\r\n", &ok)
+            }),
+        ])
+        .await;
 
         let endpoint = Url::parse(&format!("http://{addr}")).expect("valid url");
         let raw_provider =

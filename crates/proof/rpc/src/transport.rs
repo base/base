@@ -20,17 +20,6 @@ const REDACTED_BODY: &str = "<redacted response body>";
 const BODY_READ_FAILED: &str = "<failed to read response body>";
 const BODY_READ_TIMED_OUT: &str = "<failed to read response body: timeout>";
 
-/// Parsed JSON-RPC response paired with HTTP status and `Retry-After` metadata.
-#[derive(Debug)]
-pub struct HttpResponsePacket {
-    /// Parsed JSON-RPC response packet.
-    pub packet: ResponsePacket,
-    /// HTTP status code returned by the server.
-    pub status: u16,
-    /// Parsed `Retry-After` delay header, if present.
-    pub retry_after: Option<Duration>,
-}
-
 /// Tower [`Service`] HTTP transport backed by [`Client`] that redacts endpoint credentials,
 /// paths, and queries to origin-only in tracing spans, `Debug` output, and transport errors.
 ///
@@ -68,7 +57,7 @@ impl RedactingTransport {
     }
 
     /// Formats up to three JSON-RPC method names from `req` for tracing fields.
-    pub fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
+    pub(crate) fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
         fmt::from_fn(|f| {
             for (idx, method) in req.method_names().take(3).enumerate() {
                 if idx > 0 {
@@ -82,10 +71,10 @@ impl RedactingTransport {
 
     /// Sends `req` and returns the parsed JSON-RPC response along with HTTP status and `Retry-After`
     /// metadata so retrying transports can classify non-2xx JSON-RPC error responses.
-    pub async fn send_http_request(
+    pub(crate) async fn send_http_request(
         &self,
         req: RequestPacket,
-    ) -> TransportResult<HttpResponsePacket> {
+    ) -> TransportResult<(ResponsePacket, u16, Option<Duration>)> {
         let span = debug_span!(
             "RedactingTransport",
             origin = %self.origin,
@@ -100,7 +89,7 @@ impl RedactingTransport {
         client: Client,
         url: Url,
         req: RequestPacket,
-    ) -> TransportResult<HttpResponsePacket> {
+    ) -> TransportResult<(ResponsePacket, u16, Option<Duration>)> {
         let resp = client
             .post(url)
             .json(&req)
@@ -142,7 +131,7 @@ impl RedactingTransport {
             if let Ok(packet) = serde_json::from_slice::<ResponsePacket>(&body)
                 && packet.is_error()
             {
-                return Ok(HttpResponsePacket { packet, status: status.as_u16(), retry_after });
+                return Ok((packet, status.as_u16(), retry_after));
             }
             return Err(TransportErrorKind::http_error_with_retry_after(
                 status.as_u16(),
@@ -155,7 +144,7 @@ impl RedactingTransport {
             err: Self::redact_packet_deser_error(err),
             text: Self::redact_body(!body.is_empty()),
         })?;
-        Ok(HttpResponsePacket { packet, status: status.as_u16(), retry_after })
+        Ok((packet, status.as_u16(), retry_after))
     }
 
     fn redact_body(has_content: bool) -> String {
@@ -189,33 +178,27 @@ impl Service<RequestPacket> for RedactingTransport {
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let this = self.clone();
-        Box::pin(async move { this.send_http_request(req).await.map(|resp| resp.packet) })
+        Box::pin(async move { this.send_http_request(req).await.map(|(packet, _, _)| packet) })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::SocketAddr,
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicU64, Ordering},
-        },
-    };
+    use std::net::SocketAddr;
 
     use alloy_network::Ethereum;
     use alloy_provider::{Provider, RootProvider};
     use serde::Deserialize;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        sync::oneshot,
-        task::JoinHandle,
-    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot};
     use tracing::instrument::WithSubscriber;
 
     use super::*;
-    use crate::{RpcClientConfig, RpcError};
+    use crate::{
+        RpcClientConfig, RpcError,
+        test_utils::{
+            SpanCapture, http_response, read_http_request_body, req_id, spawn_http_server,
+        },
+    };
 
     const SECRETS: [&str; 4] = ["user", "pass", "secret-key", "token=abc"];
 
@@ -242,71 +225,12 @@ mod tests {
         None
     }
 
-    async fn read_http_request_body(stream: &mut TcpStream) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        let header_end = loop {
-            let n = stream.read(&mut chunk).await.expect("read request headers");
-            assert!(n > 0, "unexpected EOF before end of HTTP headers");
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len() < header_end + content_length {
-            let n = stream.read(&mut chunk).await.expect("read request body");
-            assert!(n > 0, "unexpected EOF before end of HTTP body");
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        buf.split_off(header_end)
-    }
-
-    async fn spawn_http_server(
-        respond: impl FnOnce(Vec<u8>) -> Vec<u8> + Send + 'static,
-    ) -> (SocketAddr, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept connection");
-            let body = read_http_request_body(&mut stream).await;
-            stream.write_all(&respond(body)).await.expect("write mock response");
-            let _ = stream.shutdown().await;
-        });
-        (addr, handle)
-    }
-
-    fn http_response(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 {status}\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
-    }
-
     fn test_provider(addr: SocketAddr, timeout: Duration) -> RootProvider<Ethereum> {
         let client = RpcClientConfig::new(secret_url(addr))
             .with_timeout(timeout)
             .build_client()
             .expect("build client");
         RootProvider::new(client)
-    }
-
-    fn req_id(req_body: &[u8]) -> serde_json::Value {
-        serde_json::from_slice::<serde_json::Value>(req_body)
-            .expect("valid json-rpc request")
-            .get("id")
-            .expect("request id")
-            .clone()
     }
 
     #[tokio::test]
@@ -511,54 +435,6 @@ mod tests {
         }
     }
 
-    struct SpanFieldVisitor(Vec<String>);
-
-    impl tracing::field::Visit for SpanFieldVisitor {
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0.push(format!("{}={value}", field.name()));
-        }
-
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-            self.0.push(format!("{}={value:?}", field.name()));
-        }
-    }
-
-    struct SpanCapture {
-        next_id: AtomicU64,
-        spans: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl tracing::Subscriber for SpanCapture {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.level() <= &tracing::Level::TRACE
-        }
-
-        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            let mut visitor = SpanFieldVisitor(Vec::new());
-            span.record(&mut visitor);
-            self.spans.lock().expect("lock spans").push(format!(
-                "{}({})",
-                span.metadata().name(),
-                visitor.0.join(", ")
-            ));
-            tracing::span::Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut visitor = SpanFieldVisitor(Vec::new());
-            event.record(&mut visitor);
-            self.spans.lock().expect("lock spans").push(format!(
-                "event:{}({})",
-                event.metadata().name(),
-                visitor.0.join(", ")
-            ));
-        }
-        fn enter(&self, _span: &tracing::span::Id) {}
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
-
     #[tokio::test]
     async fn call_span_redacts_url_and_records_methods() {
         // With no global default subscriber in unit tests, `tracing-core`'s `has_just_one`
@@ -567,8 +443,7 @@ mod tests {
         // multi-dispatcher interest evaluation while `capture` is active.
         let _multi_dispatch_guard =
             tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let spans = Arc::new(Mutex::new(Vec::new()));
-        let capture = SpanCapture { next_id: AtomicU64::new(1), spans: Arc::clone(&spans) };
+        let (capture, spans) = SpanCapture::new();
         let (addr, server) = spawn_http_server(|_| {
             http_response("404 Not Found", "", "Cannot POST /v2/secret-key?token=abc")
         })

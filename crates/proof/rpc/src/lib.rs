@@ -16,7 +16,7 @@ mod error;
 pub use error::{RpcError, RpcResult};
 
 mod transport;
-pub use transport::{HttpResponsePacket, RedactingTransport};
+pub use transport::RedactingTransport;
 
 mod retry;
 pub use retry::RetryingTransport;
@@ -35,3 +35,6 @@ pub use rollup_client::RollupClient;
 
 mod types;
 pub use types::{BaseHeader, HttpProvider, L2HttpProvider};
+
+#[cfg(test)]
+pub mod test_utils;

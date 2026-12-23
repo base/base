@@ -1,6 +1,9 @@
 //! Retrying HTTP transport layer for read-only proof RPC clients.
 
-use std::task::{Context, Poll};
+use std::{
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use alloy_json_rpc::{ErrorPayload, RequestPacket, ResponsePacket};
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut};
@@ -9,7 +12,7 @@ use base_retry::RetryConfig;
 use tower::Service;
 use tracing::debug;
 
-use crate::{HttpResponsePacket, RedactingTransport};
+use crate::{RedactingTransport, RpcError};
 
 /// EIP-1474 JSON-RPC error code for EVM execution reverts.
 const EXECUTION_REVERTED_CODE: i64 = 3;
@@ -17,11 +20,12 @@ const EXECUTION_REVERTED_CODE: i64 = 3;
 /// Tower [`Service`] transport wrapper that retries transient failures on read-only RPC calls
 /// using exponential backoff configured by [`RetryConfig`].
 ///
-/// Retries connection, timeout, request, and body failures in the HTTP client, dropped backends,
-/// missing batch responses, HTTP 408/429 and 5xx responses other than 501 (including non-2xx
-/// responses carrying JSON-RPC error bodies), and Alloy-classified retryable JSON-RPC errors (such
-/// as rate limits and `header not found`) across single and batch packets. Execution reverts and
-/// non-retryable application errors are never retried.
+/// Retries connection, timeout, request, and body failures in the HTTP client, HTTP 408/429 and
+/// 5xx responses other than 501 (including non-2xx responses carrying JSON-RPC error bodies), and
+/// Alloy-classified retryable JSON-RPC errors (such as rate limits and `header not found`) on
+/// single responses. HTTP 200 batch responses preserve per-item outcomes without replaying the
+/// whole batch, while transport failures and retryable non-2xx responses replay the batch.
+/// Execution reverts and non-retryable application errors are never retried.
 ///
 /// Only attach this transport to read-only RPC clients; never use it on transaction submission
 /// providers.
@@ -37,13 +41,11 @@ impl RetryingTransport {
         Self { inner, retry_config }
     }
 
-    /// Returns whether an HTTP `status` code represents a transient failure safe to retry.
-    pub const fn is_retryable_http_status(status: u16) -> bool {
+    const fn is_retryable_http_status(status: u16) -> bool {
         matches!(status, 408 | 429) || (status >= 500 && status < 600 && status != 501)
     }
 
-    /// Returns whether `payload` reports an EVM execution revert.
-    pub fn is_execution_revert(payload: &ErrorPayload) -> bool {
+    fn is_execution_revert(payload: &ErrorPayload) -> bool {
         const REVERT: &[u8] = b"revert";
         payload.code == EXECUTION_REVERTED_CODE
             || payload
@@ -53,52 +55,52 @@ impl RetryingTransport {
                 .any(|window| window.eq_ignore_ascii_case(REVERT))
     }
 
-    /// Returns whether `payload` is a transient JSON-RPC error safe to retry on read calls.
-    ///
-    /// Execution reverts (`code == 3` or any revert message) are never retried, even when a
-    /// contract revert reason contains rate-limit phrasing.
-    pub fn should_retry_payload(payload: &ErrorPayload) -> bool {
+    fn should_retry_payload(payload: &ErrorPayload) -> bool {
         !Self::is_execution_revert(payload) && payload.is_retry_err()
     }
 
-    /// Returns whether an HTTP JSON-RPC response packet should be retried.
-    ///
-    /// Execution reverts are never retried, even when wrapped in a non-2xx HTTP status. Otherwise
-    /// retryable HTTP statuses (408/429/5xx except 501) and retryable JSON-RPC error payloads in
-    /// single or batch responses trigger a retry.
-    pub fn should_retry_response(response: &HttpResponsePacket) -> bool {
-        if response.packet.iter_errors().any(Self::is_execution_revert) {
+    fn should_retry_response(packet: &ResponsePacket, status: u16) -> bool {
+        if packet.iter_errors().any(Self::is_execution_revert) {
             return false;
         }
-        Self::is_retryable_http_status(response.status)
-            || response.packet.iter_errors().any(Self::should_retry_payload)
+        if Self::is_retryable_http_status(status) {
+            return true;
+        }
+        match packet {
+            ResponsePacket::Single(response) => {
+                response.payload.as_error().is_some_and(Self::should_retry_payload)
+            }
+            ResponsePacket::Batch(_) => false,
+        }
     }
 
-    /// Returns whether `error` is a transient transport or JSON-RPC failure safe to retry.
-    pub fn should_retry_error(error: &TransportError) -> bool {
-        match error {
-            TransportError::ErrorResp(payload) => Self::should_retry_payload(payload),
-            TransportError::Transport(kind) => {
-                if let Some(http) = kind.as_http_error() {
-                    return Self::is_retryable_http_status(http.status);
-                }
-                match kind {
-                    TransportErrorKind::Custom(error) => {
-                        error.downcast_ref::<reqwest::Error>().is_some_and(|err| {
-                            !err.is_builder()
-                                && (err.is_connect()
-                                    || err.is_timeout()
-                                    || err.is_request()
-                                    || err.is_body())
-                        })
-                    }
-                    TransportErrorKind::BackendGone
-                    | TransportErrorKind::MissingBatchResponse(_) => true,
-                    _ => false,
-                }
+    fn should_retry_error(error: &TransportError) -> bool {
+        let TransportError::Transport(kind) = error else {
+            return false;
+        };
+        if let Some(http) = kind.as_http_error() {
+            return Self::is_retryable_http_status(http.status);
+        }
+        match kind {
+            TransportErrorKind::Custom(error) => {
+                error.downcast_ref::<reqwest::Error>().is_some_and(|err| {
+                    !err.is_builder()
+                        && (err.is_connect()
+                            || err.is_timeout()
+                            || err.is_request()
+                            || err.is_body())
+                })
             }
             _ => false,
         }
+    }
+
+    fn compute_retry_delay(
+        backoff_delay: Duration,
+        retry_after: Option<Duration>,
+        max_delay: Duration,
+    ) -> Duration {
+        retry_after.map_or(backoff_delay, |hint| backoff_delay.max(hint)).min(max_delay)
     }
 }
 
@@ -123,32 +125,39 @@ impl Service<RequestPacket> for RetryingTransport {
             loop {
                 let attempt = inner.send_http_request(req.clone()).await;
                 let retry_after = match &attempt {
-                    Ok(response) if Self::should_retry_response(response) => response.retry_after,
+                    Ok((packet, status, retry_after))
+                        if Self::should_retry_response(packet, *status) =>
+                    {
+                        *retry_after
+                    }
                     Err(error) if Self::should_retry_error(error) => {
                         error.as_transport_err().and_then(TransportErrorKind::retry_after)
                     }
-                    _ => return attempt.map(|response| response.packet),
+                    _ => return attempt.map(|(packet, _, _)| packet),
                 };
 
                 let Some(delay) = backoff.next() else {
-                    return attempt.map(|response| response.packet);
+                    return attempt.map(|(packet, _, _)| packet);
                 };
 
-                let delay = retry_after.map_or(delay, |hint| delay.max(hint)).min(max_delay);
+                let delay = Self::compute_retry_delay(delay, retry_after, max_delay);
                 let methods = RedactingTransport::method_names_display(&req);
                 match &attempt {
-                    Ok(response) => {
-                        let first_error = response.packet.as_error();
+                    Ok((packet, status, _)) => {
+                        let first_error = packet.as_error();
+                        let error_message =
+                            first_error.map(|err| RpcError::truncate_msg(err.message.to_string()));
                         debug!(
-                            status = response.status,
+                            status = *status,
                             error_code = first_error.map(|err| err.code),
-                            error_message = first_error.map(|err| err.message.as_ref()),
+                            error_message = error_message.as_deref(),
                             delay = ?delay,
                             %methods,
                             "retrying RPC read"
                         );
                     }
                     Err(error) => {
+                        let error = RpcError::truncate_msg(error.to_string());
                         debug!(
                             error = %error,
                             delay = ?delay,
@@ -167,7 +176,6 @@ impl Service<RequestPacket> for RetryingTransport {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::VecDeque,
         net::SocketAddr,
         sync::{
             Arc,
@@ -180,91 +188,18 @@ mod tests {
     use alloy_network::Ethereum;
     use alloy_provider::{Provider, RootProvider};
     use serde_json::value::to_raw_value;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream},
-        task::JoinHandle,
-    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use tracing::instrument::WithSubscriber;
     use url::Url;
 
     use super::*;
-    use crate::RpcClientConfig;
-
-    type MockResponder = Box<dyn FnOnce(Vec<u8>) -> Vec<u8> + Send>;
-
-    async fn read_http_request_body(stream: &mut TcpStream) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 1024];
-        let header_end = loop {
-            let n = stream.read(&mut chunk).await.expect("read request headers");
-            assert!(n > 0, "unexpected EOF before end of HTTP headers");
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&buf[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while buf.len() < header_end + content_length {
-            let n = stream.read(&mut chunk).await.expect("read request body");
-            assert!(n > 0, "unexpected EOF before end of HTTP body");
-            buf.extend_from_slice(&chunk[..n]);
-        }
-        buf.split_off(header_end)
-    }
-
-    async fn spawn_http_sequence(
-        responders: Vec<MockResponder>,
-    ) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let server_calls = Arc::clone(&calls);
-        let mut queue = VecDeque::from(responders);
-
-        let handle = tokio::spawn(async move {
-            while let Some(respond) = queue.pop_front() {
-                let (mut stream, _) = listener.accept().await.expect("accept connection");
-                server_calls.fetch_add(1, Ordering::SeqCst);
-                let body = read_http_request_body(&mut stream).await;
-                stream.write_all(&respond(body)).await.expect("write mock response");
-                let _ = stream.shutdown().await;
-            }
-        });
-
-        (addr, calls, handle)
-    }
-
-    fn http_response(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 {status}\r\n{extra_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
-    }
-
-    fn json_rpc_error_body(req_body: &[u8], code: i64, message: &str) -> String {
-        let json: serde_json::Value =
-            serde_json::from_slice(req_body).expect("valid json-rpc request");
-        format!(
-            r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":"{message}"}}}}"#,
-            json["id"]
-        )
-    }
-
-    fn json_rpc_result_body(req_body: &[u8], result: &str) -> String {
-        let json: serde_json::Value =
-            serde_json::from_slice(req_body).expect("valid json-rpc request");
-        format!(r#"{{"jsonrpc":"2.0","id":{},"result":"{result}"}}"#, json["id"])
-    }
+    use crate::{
+        RpcClientConfig,
+        test_utils::{
+            MockResponder, SpanCapture, http_response, json_rpc_error_body, json_rpc_result_body,
+            read_http_request_body, spawn_http_sequence,
+        },
+    };
 
     fn fast_retry(max_attempts: u32) -> RetryConfig {
         RetryConfig::new(max_attempts, Duration::from_millis(1), Duration::from_millis(10))
@@ -353,13 +288,9 @@ mod tests {
             (-32601, "method not found", false),
             (-32602, "invalid params", false),
         ] {
-            let err = TransportError::ErrorResp(ErrorPayload {
-                code,
-                message: message.into(),
-                data: None,
-            });
+            let payload = ErrorPayload { code, message: message.into(), data: None };
             assert_eq!(
-                RetryingTransport::should_retry_error(&err),
+                RetryingTransport::should_retry_payload(&payload),
                 expected,
                 "code={code}, message={message:?}"
             );
@@ -368,54 +299,33 @@ mod tests {
 
     #[test]
     fn classifies_http_response_packets() {
-        let packet_503_json_rpc = HttpResponsePacket {
-            packet: ResponsePacket::Single(error_response(1, -32000, "upstream unavailable")),
-            status: 503,
-            retry_after: Some(Duration::from_secs(2)),
-        };
-        assert!(RetryingTransport::should_retry_response(&packet_503_json_rpc));
+        let packet_503_json_rpc =
+            ResponsePacket::Single(error_response(1, -32000, "upstream unavailable"));
+        assert!(RetryingTransport::should_retry_response(&packet_503_json_rpc, 503));
 
-        let packet_500_revert = HttpResponsePacket {
-            packet: ResponsePacket::Single(error_response(1, 3, "execution reverted")),
-            status: 500,
-            retry_after: None,
-        };
-        assert!(!RetryingTransport::should_retry_response(&packet_500_revert));
+        let packet_500_revert = ResponsePacket::Single(error_response(1, 3, "execution reverted"));
+        assert!(!RetryingTransport::should_retry_response(&packet_500_revert, 500));
 
-        let packet_400_non_retryable = HttpResponsePacket {
-            packet: ResponsePacket::Single(error_response(1, -32000, "filter not found")),
-            status: 400,
-            retry_after: None,
-        };
-        assert!(!RetryingTransport::should_retry_response(&packet_400_non_retryable));
+        let packet_400_non_retryable =
+            ResponsePacket::Single(error_response(1, -32000, "filter not found"));
+        assert!(!RetryingTransport::should_retry_response(&packet_400_non_retryable, 400));
 
-        let batch_with_rate_limit = HttpResponsePacket {
-            packet: ResponsePacket::Batch(vec![
-                ok_response(1, "0x1"),
-                error_response(2, -32005, "rate limit exceeded"),
-            ]),
-            status: 200,
-            retry_after: None,
-        };
-        assert!(RetryingTransport::should_retry_response(&batch_with_rate_limit));
+        let batch_with_rate_limit = ResponsePacket::Batch(vec![
+            ok_response(1, "0x1"),
+            error_response(2, -32005, "rate limit exceeded"),
+        ]);
+        assert!(!RetryingTransport::should_retry_response(&batch_with_rate_limit, 200));
+        assert!(RetryingTransport::should_retry_response(&batch_with_rate_limit, 503));
 
-        let batch_with_revert = HttpResponsePacket {
-            packet: ResponsePacket::Batch(vec![
-                error_response(1, 3, "execution reverted"),
-                error_response(2, -32005, "rate limit exceeded"),
-            ]),
-            status: 200,
-            retry_after: None,
-        };
-        assert!(!RetryingTransport::should_retry_response(&batch_with_revert));
+        let batch_with_revert = ResponsePacket::Batch(vec![
+            error_response(1, 3, "execution reverted"),
+            error_response(2, -32005, "rate limit exceeded"),
+        ]);
+        assert!(!RetryingTransport::should_retry_response(&batch_with_revert, 503));
     }
 
     #[test]
-    fn classifies_transport_kinds() {
-        assert!(RetryingTransport::should_retry_error(&TransportErrorKind::backend_gone()));
-        assert!(RetryingTransport::should_retry_error(
-            &TransportErrorKind::missing_batch_response(Id::Number(1))
-        ));
+    fn rejects_non_retryable_transport_errors() {
         assert!(!RetryingTransport::should_retry_error(&TransportErrorKind::non_retryable_str(
             "bad config"
         )));
@@ -541,24 +451,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_batch_with_retryable_error_and_preserves_non_retryable_batch() {
+    async fn batch_preserves_http_200_item_errors_and_retries_non_2xx() {
         let (addr, calls, server) = spawn_http_sequence(vec![
+            Box::new(|_| http_response("503 Service Unavailable", "", "")),
             Box::new(|body| {
                 let reqs: Vec<serde_json::Value> =
                     serde_json::from_slice(&body).expect("batch request");
                 let resp = serde_json::json!([
                     {"jsonrpc": "2.0", "id": reqs[0]["id"], "result": "0x2105"},
                     {"jsonrpc": "2.0", "id": reqs[1]["id"], "error": {"code": -32005, "message": "rate limit exceeded"}}
-                ])
-                .to_string();
-                http_response("200 OK", "content-type: application/json\r\n", &resp)
-            }),
-            Box::new(|body| {
-                let reqs: Vec<serde_json::Value> =
-                    serde_json::from_slice(&body).expect("batch request");
-                let resp = serde_json::json!([
-                    {"jsonrpc": "2.0", "id": reqs[0]["id"], "result": "0x2105"},
-                    {"jsonrpc": "2.0", "id": reqs[1]["id"], "error": {"code": -32000, "message": "block not found"}}
                 ])
                 .to_string();
                 http_response("200 OK", "content-type: application/json\r\n", &resp)
@@ -584,20 +485,57 @@ mod tests {
             chain_id_call.await.expect("first item succeeded"),
             alloy_primitives::U64::from(0x2105)
         );
-        let err = block_call.await.expect_err("second item returned non-retryable error");
-        assert_eq!(err.as_error_resp().map(|e| e.code), Some(-32000));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let err = block_call.await.expect_err("second item error should be preserved");
+        assert_eq!(err.as_error_resp().map(|e| e.code), Some(-32005));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "must retry 503 then not replay HTTP 200 batch"
+        );
         server.await.expect("server task");
+    }
+
+    #[test]
+    fn computes_retry_delay_with_retry_after_and_max_delay_bound() {
+        let max_delay = Duration::from_secs(10);
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(Duration::from_millis(100), None, max_delay),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(
+                Duration::from_secs(2),
+                Some(Duration::from_secs(1)),
+                max_delay,
+            ),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(
+                Duration::from_millis(100),
+                Some(Duration::from_secs(3)),
+                max_delay,
+            ),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(
+                Duration::from_millis(100),
+                Some(Duration::from_secs(60)),
+                max_delay,
+            ),
+            max_delay
+        );
     }
 
     #[tokio::test]
     async fn respects_retry_after_bounded_by_max_delay_for_empty_and_json_rpc_429() {
-        let max_delay = Duration::from_millis(80);
+        let max_delay = Duration::from_millis(50);
         for (label, first_response) in [
             (
                 "empty 429 body",
                 Box::new(|_: Vec<u8>| {
-                    http_response("429 Too Many Requests", "retry-after: 1\r\n", "")
+                    http_response("429 Too Many Requests", "retry-after: 60\r\n", "")
                 }) as MockResponder,
             ),
             (
@@ -606,7 +544,7 @@ mod tests {
                     let err = json_rpc_error_body(&body, -32005, "rate limit exceeded");
                     http_response(
                         "429 Too Many Requests",
-                        "retry-after: 1\r\ncontent-type: application/json\r\n",
+                        "retry-after: 60\r\ncontent-type: application/json\r\n",
                         &err,
                     )
                 }) as MockResponder,
@@ -630,11 +568,60 @@ mod tests {
             assert_eq!(chain_id, 1, "{label}");
             assert_eq!(calls.load(Ordering::SeqCst), 2, "{label}");
             assert!(
-                elapsed >= max_delay && elapsed < Duration::from_millis(500),
-                "{label}: expected elapsed in [{max_delay:?}, 500ms), got {elapsed:?}"
+                elapsed >= max_delay && elapsed < Duration::from_secs(10),
+                "{label}: expected elapsed in [{max_delay:?}, 10s), got {elapsed:?}"
             );
             server.await.expect("server task");
         }
+    }
+
+    #[tokio::test]
+    async fn retry_debug_log_truncates_oversized_json_rpc_error_message() {
+        let _multi_dispatch_guard =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let (capture, records) = SpanCapture::new();
+        let oversized = "x".repeat(RpcError::MAX_ERROR_MSG_LEN * 3);
+
+        let (addr, calls, server) = spawn_http_sequence(vec![
+            Box::new(move |body| {
+                let err = json_rpc_error_body(&body, -32000, &oversized);
+                http_response("503 Service Unavailable", "content-type: application/json\r\n", &err)
+            }),
+            Box::new(|body| {
+                let ok = json_rpc_result_body(&body, "0x2105");
+                http_response("200 OK", "content-type: application/json\r\n", &ok)
+            }),
+        ])
+        .await;
+
+        let provider = retrying_provider(addr, fast_retry(1));
+        let chain_id = provider
+            .get_chain_id()
+            .with_subscriber(capture)
+            .await
+            .expect("should recover after retry");
+        assert_eq!(chain_id, 0x2105);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.await.expect("server task");
+
+        let retry_events: Vec<String> = records
+            .lock()
+            .expect("lock spans")
+            .iter()
+            .filter(|line| line.contains("retrying RPC read"))
+            .cloned()
+            .collect();
+        assert_eq!(retry_events.len(), 1, "expected one retry event: {retry_events:?}");
+        assert!(
+            retry_events[0].contains("... (truncated)"),
+            "expected truncated error_message in retry log: {}",
+            retry_events[0]
+        );
+        assert!(
+            retry_events[0].len() < RpcError::MAX_ERROR_MSG_LEN + 250,
+            "retry event was not bounded: len={}",
+            retry_events[0].len()
+        );
     }
 
     #[tokio::test]
