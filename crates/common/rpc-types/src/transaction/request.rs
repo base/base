@@ -801,7 +801,7 @@ mod tests {
                 .to_base_tx_simulation_tx(
                     8453,
                     30_000_000,
-                    base_common_evm2::TxBaseSimulationMode::Estimate,
+                    base_common_evm::TxBaseSimulationMode::Estimate,
                 )
                 .err(),
             Some(crate::TxBaseSimulationRequestError::Structural(

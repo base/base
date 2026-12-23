@@ -7,7 +7,7 @@ use alloy_primitives::{Address, B256, Bytes, TxKind, U256, bytes, keccak256, uin
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types::{AccessList, AccessListItem, AccessListResult};
 use alloy_sol_types::{SolCall, SolError, SolValue};
-use base_common_evm2::BaseSpecId;
+use base_common_evm::BaseSpecId;
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     ActivationFeature, ActivationRegistryStorage, B20Variant, IActivationRegistry, IB20,

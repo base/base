@@ -4,8 +4,8 @@
 //! reap-protection stub by the [`Everest`](crate::Everest) transition) that persists per-`(account,
 //! nonce_key)` 2D sequence nonces in the state trie. The engine-neutral slot layout — the
 //! system-account address, the ERC-7201 base slots, and the mapping-slot derivation — lives in
-//! [`base_common_base_tx::NonceManagerSlots`], shared with the revm path so the two engines cannot
-//! diverge. This module provides the EVM2-specific access layer over that layout: the untracked
+//! [`base_common_base_tx::NonceManagerSlots`], shared with the precompile so both layers use one
+//! slot layout. This module provides the EVM2-specific access layer over that layout: the untracked
 //! reads and the channel-nonce increment against an [`Evm`] state. The remaining precompile surface
 //! (ABI dispatch and the nonce-free replay ring buffer) is layered on with the Base transaction
 //! track.

@@ -161,7 +161,7 @@ base-common-chains = { path = "crates/common/chains" }
 base-common-network = { path = "crates/common/network" }
 base-common-rpc-types = { path = "crates/common/rpc-types" }
 base-precompile-macros = { path = "crates/common/precompile-macros" }
-base-common-evm2 = { path = "crates/common/evm2", default-features = false }
+base-common-evm = { path = "crates/common/evm", default-features = false }
 base-common-flz = { path = "crates/common/flz", default-features = false }
 base-common-blobs = { path = "crates/common/blobs", default-features = false }
 base-common-l1-fees = { path = "crates/common/l1-fees", default-features = false }

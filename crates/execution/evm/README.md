@@ -5,7 +5,7 @@ EVM configuration and execution for Base.
 ## Overview
 
 Orchestrates Base block execution for Reth on the EVM2 engine. The execution rules live in
-`base-common-evm2`; this crate adapts them to Reth's execution traits:
+`base-common-evm`; this crate adapts them to Reth's execution traits:
 
 - `BaseEvmConfig` implements Reth's `ConfigureEvm` (and `ConfigureEngineEvm` for engine payloads
   under `std`). It resolves the active Base upgrade from the block timestamp and builds a
@@ -23,7 +23,7 @@ Orchestrates Base block execution for Reth on the EVM2 engine. The execution rul
   pre-execution and transition changes, to Reth's state hook. Execution errors map onto Reth's
   block-validation errors; invalid transactions are classified through `BaseInvalidTxError` so
   payload building can skip them. Base transactions execute through the shared engine (see
-  `base-common-evm2`).
+  `base-common-evm`).
 - `BaseBlockAssembler` assembles the header: the receipts root (without Regolith deposit nonces
   before Canyon), the Isthmus withdrawals root (the `L2ToL1MessagePasser` storage root), the
   empty requests hash from Isthmus, and from Jovian the block's DA footprint in `blob_gas_used`.

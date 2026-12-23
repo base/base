@@ -38,7 +38,7 @@ use alloy_primitives::{
     map::B256Map,
 };
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned, Predeploys};
-use base_common_evm2::BaseBlockExecutionCtx;
+use base_common_evm::BaseBlockExecutionCtx;
 use base_execution_evm::{BaseEvmConfig, BaseEvmEnv};
 use evm2::evm::InMemoryDB;
 use fixture::{MAINNET_MIX, MainnetBlock};

@@ -6,7 +6,7 @@ use alloy_eips::eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE};
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{B256, Bytes, U256, bytes, keccak256};
 use base_common_consensus::Predeploys;
-use base_common_evm2::L1Block;
+use base_common_evm::L1Block;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;

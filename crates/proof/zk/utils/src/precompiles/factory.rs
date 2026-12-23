@@ -1,7 +1,7 @@
 //! Guest execution precompile selection.
 
 use alloy_primitives::Address;
-use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+use base_common_evm::{BaseEvmTypes, BaseSpecId};
 use base_proof_executor::EvmFactory;
 use evm2::precompile::PrecompileProvider;
 

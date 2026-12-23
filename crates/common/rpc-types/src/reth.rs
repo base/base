@@ -7,7 +7,7 @@ use alloy_network::TxSigner;
 use alloy_primitives::{Address, Bytes};
 use alloy_signer::Signature;
 use base_common_consensus::{BaseTransactionInfo, BaseTxEnvelope};
-use base_common_evm2::BaseTxEnvelope as BaseTxEnv;
+use base_common_evm::BaseTxEnvelope as BaseTxEnv;
 use evm2::ethereum::TxEnvelope as Evm2TxEnvelope;
 use reth_evm::EvmEnv;
 use reth_rpc_convert::{
@@ -144,7 +144,7 @@ mod tests {
     use alloy_consensus::Transaction as _;
     use alloy_primitives::address;
     use base_common_consensus::{TxBaseConstants, TxBaseSigned, TxBaseStructuralError};
-    use base_common_evm2::TxBaseSimulationMode;
+    use base_common_evm::TxBaseSimulationMode;
     use reth_evm_ethereum::EthEvmEnv;
     use serde_json::json;
 
@@ -182,7 +182,7 @@ mod tests {
 
     fn standard_tx_env(request: serde_json::Value) -> Result<Recovered<BaseTxEnv>, BaseTxEnvError> {
         let request: BaseTransactionRequest = serde_json::from_value(request).unwrap();
-        request.try_into_tx_env(&EthEvmEnv::<base_common_evm2::BaseEvmTypes>::default())
+        request.try_into_tx_env(&EthEvmEnv::<base_common_evm::BaseEvmTypes>::default())
     }
 
     /// The standard call paths cannot represent Base transaction fields, so they reject
@@ -210,7 +210,7 @@ mod tests {
     /// can afford, while the EVM charges base fee + tip, or the base fee when no tip is given.
     #[test]
     fn standard_tx_env_keeps_the_fee_cap_as_price() {
-        let mut env = EthEvmEnv::<base_common_evm2::BaseEvmTypes>::default();
+        let mut env = EthEvmEnv::<base_common_evm::BaseEvmTypes>::default();
         env.block_env_mut().basefee = alloy_primitives::U256::from(7);
         let convert = |request: serde_json::Value| {
             let request: BaseTransactionRequest = serde_json::from_value(request).unwrap();

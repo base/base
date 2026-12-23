@@ -14,7 +14,7 @@ use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::{BaseFeature, BaseUpgrade, BaseUpgradeExt, Upgrades};
 use base_common_consensus::{DEPOSIT_TX_TYPE_ID, DepositReceiptExt, Predeploys};
-use base_common_evm2::{BaseTime, L1Block, MeteredGasEvmTypes, MeteredGasReport};
+use base_common_evm::{BaseTime, L1Block, MeteredGasEvmTypes, MeteredGasReport};
 use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
@@ -2040,7 +2040,7 @@ mod tests {
     use base_common_consensus::{
         BasePrimitives, BaseTxEnvelope, Call, Predeploys, TxBase, TxBaseSigned, TxDeposit,
     };
-    use base_common_evm2::{BaseTime, L1Block};
+    use base_common_evm::{BaseTime, L1Block};
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{

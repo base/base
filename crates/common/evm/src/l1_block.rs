@@ -11,9 +11,8 @@ use crate::BaseEvmTypes;
 /// The `L1Block` predeploy, which stores the L1 attributes posted by each block's L1-info deposit.
 ///
 /// Non-deposit transactions price their L1 data fee, operator fee, and Jovian DA footprint from
-/// these attributes. Like the revm reference (`L1BlockInfo::try_fetch`), they are read once per
-/// block, at the block's first non-deposit transaction, so they reflect the L1-info deposit that
-/// opened the block.
+/// these attributes. They are read once per block, at the block's first non-deposit transaction,
+/// so they reflect the L1-info deposit that opened the block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct L1Block;
 

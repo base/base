@@ -24,7 +24,7 @@ impl FromTxWithEncoded<BaseTransactionSigned> for BaseTxEnvelope {
 
 /// Simulation overrides (for example `eth_estimateGas` and `eth_createAccessList`) keep the
 /// transaction's original EIP-2718 bytes, so the L1 data fee is priced over the transaction as
-/// signed, matching the revm reference.
+/// signed.
 impl TransactionEnvMut for BaseTxEnvelope {
     fn set_gas_limit(&mut self, gas_limit: u64) {
         match self {

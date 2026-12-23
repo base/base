@@ -1,7 +1,7 @@
 use alloy_consensus::Header;
 use alloy_primitives::U256;
 use base_common_chains::{BaseUpgrade, BaseUpgradeExt, Upgrades};
-use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+use base_common_evm::{BaseEvmTypes, BaseSpecId};
 #[cfg(feature = "std")]
 use base_common_rpc_types_engine::ExecutionData;
 use evm2::env::BlockEnv;
@@ -84,7 +84,7 @@ impl BaseEvmEnvBuilder {
     ///
     /// Every Base upgrade is post-merge, so `DIFFICULTY` reads `prevrandao` and the difficulty
     /// field stays zero. Base has no blobs, so `BLOBBASEFEE` (Cancun onwards) reads the default
-    /// minimum blob base fee of 1, matching the revm reference. The L1 fee parameters extension
+    /// minimum blob base fee of 1. The L1 fee parameters extension
     /// is loaded from the `L1Block` predeploy during execution.
     pub fn from_block(
         chain_spec: &(impl Upgrades + EthChainSpec),

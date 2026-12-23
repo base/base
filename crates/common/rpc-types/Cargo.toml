@@ -34,7 +34,7 @@ serde = { workspace = true, features = ["derive", "alloc"] }
 # reth
 evm2 = { workspace = true, optional = true }
 reth-evm = { workspace = true, optional = true }
-base-common-evm2 = { workspace = true, optional = true }
+base-common-evm = { workspace = true, optional = true }
 reth-rpc-convert = { workspace = true, optional = true }
 reth-primitives-traits = { workspace = true, optional = true }
 
@@ -99,7 +99,7 @@ serde = [
 	"reth-primitives-traits?/serde",
 ]
 network = [ "dep:alloy-network" ]
-base-tx = [ "dep:base-common-evm2", "dep:thiserror", "std" ]
+base-tx = [ "dep:base-common-evm", "dep:thiserror", "std" ]
 reth = [
 	"base-tx",
 	"dep:alloy-signer",

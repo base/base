@@ -1,8 +1,8 @@
 //! Enshrined Base transaction (account-abstraction, type `0x79`) transaction execution.
 //!
-//! [`TxBaseHandler`] runs a Base transaction through the engine-neutral pipeline shared with
-//! the revm reference ([`TxBasePipeline`] and [`TxBaseCalls`], documented in
-//! `base-execution-base-tx`), supplying the EVM2 state, call frames, and OP-stack fee routing.
+//! [`TxBaseHandler`] runs a Base transaction through the engine-neutral pipeline
+//! ([`TxBasePipeline`] and [`TxBaseCalls`], documented in `base-execution-base-tx`),
+//! supplying the EVM2 state, call frames, and OP-stack fee routing.
 //!
 //! Preparation (also the pool-validation path) checks the transaction against the block, runs the
 //! storage-backed pre-call pipeline over a gas-free [`Evm2JournalStorageProvider`], and pre-charges
@@ -14,8 +14,8 @@
 //! priority fee, the L1 data fee, and the operator fee are credited to their recipients.
 //!
 //! A read-only simulation ([`TxBaseSimulation`]) resolves the sender from the recovered signer
-//! without verifying any signature or validating the nonce, and never charges or settles fees. As
-//! in revm, it advances the nonce as inclusion would, so the calls see the bumped nonce, then
+//! without verifying any signature or validating the nonce, and never charges or settles fees.
+//! It advances the nonce as inclusion would, so the calls see the bumped nonce, then
 //! rolls every state change back, the nonce included, while keeping the logs of the reported run.
 
 use alloy_primitives::{Address, U256};
@@ -120,7 +120,7 @@ impl TxBaseHandler {
         }
 
         TxBasePipeline::check_chain_id(tx.signed.tx(), block.chain_id).map_err(Self::reject)?;
-        // Checked only on the verified path, as in revm: a simulation never reads the time.
+        // Checked only on the verified path: a simulation never reads the time.
         let now = TxBasePipeline::block_timestamp(host.block().timestamp).map_err(Self::reject)?;
         // `eth_call`, `eth_estimateGas` and unvalidated `eth_simulateV1` disable fee charging:
         // nothing is pre-charged or settled and the payer's balance is not checked.
@@ -216,7 +216,7 @@ impl TxBaseHandler {
     ///
     /// Other transaction types always touch their sender by bumping its nonce and charging it the
     /// fee, but a sponsored Base transaction on a 2D or nonce-free channel does neither. Touching
-    /// the sender here matches REVM and clears it at commit if it is empty (EIP-161).
+    /// the sender here clears it at commit if it is empty (EIP-161).
     fn consume_sender_nonce(
         host: &mut Evm<'_, BaseEvmTypes>,
         outcome: &TxBaseOutcome,
@@ -484,7 +484,7 @@ impl TxBaseCallHost for Evm2CallHost<'_, '_> {
         };
         // The executed frame's gas is settled: a halt has consumed all of it, and a failed frame's
         // refund is dropped. A frame that failed before running (insufficient value, call depth)
-        // is a revert that returns its gas, as revm classifies it.
+        // is a revert that returns its gas.
         let result = Host::execute_message(self.host, &mut message)?;
         Ok(TxBaseCallFrame {
             status: if result.stop.is_success() {

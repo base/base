@@ -68,7 +68,7 @@ impl BaseEvmTypes {
         // Type 3 (EIP-4844 blob transactions) is intentionally not registered:
         // Base rejects blob transactions, so no handler exists for them.
         // Set-code transactions activate with Prague (Isthmus on Base), matching upstream
-        // `ethereum_tx_registry` and the revm reference's `Eip7702NotSupported` rejection.
+        // `ethereum_tx_registry`.
         if SpecId::from(spec).enables(SpecId::PRAGUE) {
             registry.register(
                 4,
@@ -108,10 +108,9 @@ impl BaseEvmTypes {
         // deposit's contract-address derivation.
         let nonce = Self::prepare_deposit_sender(host, tx)?;
 
-        // A failed deposit keeps only the mint and nonce bump: revm's `catch_error` discards the
-        // transaction and re-applies just those. So the simulation-only lift to `value` (balance
-        // checks disabled, as in revm) comes after this checkpoint, which every failure rolls
-        // back to.
+        // A failed deposit keeps only the mint and nonce bump. So the simulation-only lift to
+        // `value` (when balance checks are disabled) comes after this checkpoint, which every
+        // failure rolls back to.
         let start = host.state().checkpoint();
         if !host.feature(EvmFeatures::BALANCE_CHECK) {
             let mut account = host.state_mut().account(&tx.from)?;
@@ -141,9 +140,8 @@ impl BaseEvmTypes {
         }
         let execution_gas = tx.gas_limit - intrinsic;
         let mut tx_gas = GasTracker::new_with_execution_gas_and_reservoir(execution_gas, 0);
-        // Deposits cannot fail fatally per the OP-stack spec (the revm reference catches every
-        // transaction-level error in `catch_error` and returns a failed deposit); only a database
-        // or unrecoverable execution error is genuinely fatal and propagates; any other handler
+        // Deposits cannot fail fatally per the OP-stack spec; only a database or unrecoverable
+        // execution error is genuinely fatal and propagates; any other handler
         // error settles as a failed deposit.
         let frame = match prepare_initial_frame(
             host,
@@ -399,7 +397,7 @@ mod tests {
     #[test]
     fn halted_call_deposit_rolls_back_value_transfer() {
         // Deploy `INVALID` at the target so a call to it halts *after* the value transfer,
-        // exercising that the transfer is unwound (relied on for parity with the revm reference).
+        // exercising that the transfer is unwound.
         let mut db = InMemoryDB::default();
         db.insert_account_info(
             &TARGET,
