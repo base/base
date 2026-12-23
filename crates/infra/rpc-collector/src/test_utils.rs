@@ -5,13 +5,20 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use alloy_consensus::{Header, SignableTransaction, TxEip1559, transaction::Recovered};
 use alloy_network::Network;
+use alloy_primitives::{Address, Signature};
 use alloy_provider::RootProvider;
 use alloy_rpc_client::RpcClient;
+use alloy_rpc_types_eth::{Block, BlockTransactions};
 use alloy_transport::mock::Asserter;
+use axum::{Router, http::StatusCode};
+use base_common_consensus::{BaseTransactionInfo, BaseTxEnvelope, TxDeposit};
+use base_common_network::Base;
 use cadence::MetricSink;
+use tokio::net::TcpListener;
 
-use crate::{DefaultTags, Metrics, RpcCollectorArgs};
+use crate::{DefaultTags, Metrics, Rpc, RpcCollectorArgs};
 
 /// Records emitted `StatsD` lines instead of sending them.
 #[derive(Debug)]
@@ -60,6 +67,74 @@ impl MockRpc {
     /// Creates a provider served by `asserter`, which also records the requests.
     pub fn provider<N: Network>(asserter: &Asserter) -> RootProvider<N> {
         RootProvider::new(RpcClient::mocked(asserter.clone()))
+    }
+
+    /// Creates a provider whose endpoint answers every request with `status`.
+    pub async fn failing<N: Network>(status: u16) -> RootProvider<N> {
+        let status = StatusCode::from_u16(status).unwrap();
+        let url = TestServer::serve(Router::new().fallback(async move || status)).await;
+        Rpc::connect(&url.parse().unwrap(), Rpc::PROBE_TIMEOUT).unwrap()
+    }
+}
+
+/// HTTP servers on localhost.
+#[derive(Debug)]
+pub struct TestServer;
+
+impl TestServer {
+    /// Serves `app` until the test ends and returns its base URL.
+    pub async fn serve(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}")
+    }
+}
+
+/// L2 blocks as returned by an RPC node.
+#[derive(Debug)]
+pub struct TestBlock;
+
+impl TestBlock {
+    /// Base fee of the blocks in wei.
+    pub const BASE_FEE: u64 = 1_000_000_000;
+
+    /// Creates a block without transactions.
+    pub fn empty(number: u64, timestamp: u64) -> <Base as Network>::BlockResponse {
+        Self::with_tips(number, timestamp, &[])
+    }
+
+    /// Creates a block with one transaction per priority fee, or a deposit for `None`.
+    pub fn with_tips(
+        number: u64,
+        timestamp: u64,
+        tips: &[Option<u128>],
+    ) -> <Base as Network>::BlockResponse {
+        let transaction = |tip: &Option<u128>| {
+            let envelope: BaseTxEnvelope = tip.map_or_else(
+                || TxDeposit::default().into(),
+                |tip| {
+                    let transaction = TxEip1559 {
+                        max_priority_fee_per_gas: tip,
+                        max_fee_per_gas: tip + u128::from(Self::BASE_FEE),
+                        ..Default::default()
+                    };
+                    transaction.into_signed(Signature::test_signature()).into()
+                },
+            );
+            <Base as Network>::TransactionResponse::from_transaction(
+                Recovered::new_unchecked(envelope, Address::ZERO),
+                BaseTransactionInfo::default(),
+            )
+        };
+        let header = Header {
+            number,
+            timestamp,
+            base_fee_per_gas: Some(Self::BASE_FEE),
+            ..Default::default()
+        };
+        Block::empty(alloy_rpc_types_eth::Header::new(header).into())
+            .with_transactions(BlockTransactions::Full(tips.iter().map(transaction).collect()))
     }
 }
 

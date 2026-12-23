@@ -6,8 +6,9 @@ use std::{
     time::Duration,
 };
 
+use alloy_eips::BlockNumberOrTag;
 use alloy_json_rpc::{RequestPacket, ResponsePacket, RpcError};
-use alloy_network::Network;
+use alloy_network::{BlockResponse, Network};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::ClientBuilder;
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut, utils::guess_local_url};
@@ -39,6 +40,12 @@ impl RpcUrl {
         let (_, rest) = self.raw.split_once("://").unwrap_or_default();
         let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
         authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+    }
+
+    /// Scheme, host and port exactly as configured, free of credentials.
+    pub fn origin(&self) -> String {
+        let (scheme, _) = self.raw.split_once("://").unwrap_or_default();
+        format!("{scheme}://{}", self.host())
     }
 }
 
@@ -163,6 +170,23 @@ impl Rpc {
         )
     }
 
+    /// Fetches the header of the latest block.
+    pub async fn latest_header<N: Network>(
+        provider: &RootProvider<N>,
+    ) -> Result<N::HeaderResponse, TransportError> {
+        let block =
+            provider.get_block_by_number(BlockNumberOrTag::Latest).await.map_err(|error| {
+                match error {
+                    // The default message repeats the whole block.
+                    RpcError::DeserError { err, .. } => {
+                        RpcError::DeserError { err, text: "[omitted]".to_string() }
+                    }
+                    error => error,
+                }
+            })?;
+        block.map(|block| block.header().clone()).ok_or(RpcError::NullResp)
+    }
+
     /// Fetches a block with full transactions, or `None` when it does not exist yet.
     pub async fn block_by_number<N: Network>(
         provider: &RootProvider<N>,
@@ -201,12 +225,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case("https://node.example.com/secret-key", "node.example.com")]
-    #[case("https://node.example.com:443?key=secret-key", "node.example.com:443")]
-    #[case("https://user:secret-key@node.example.com:8545/?key=1", "node.example.com:8545")]
-    fn url_exposes_host_without_credentials(#[case] value: &str, #[case] host: &str) {
+    #[case("https://node.example.com/secret-key", "node.example.com", "https://node.example.com")]
+    #[case(
+        "https://node.example.com:443?key=secret-key",
+        "node.example.com:443",
+        "https://node.example.com:443"
+    )]
+    #[case(
+        "https://user:secret-key@node.example.com:8545/?key=1",
+        "node.example.com:8545",
+        "https://node.example.com:8545"
+    )]
+    fn url_exposes_host_and_origin_without_credentials(
+        #[case] value: &str,
+        #[case] host: &str,
+        #[case] origin: &str,
+    ) {
         let url: RpcUrl = value.parse().unwrap();
         assert_eq!(url.host(), host);
+        assert_eq!(url.origin(), origin);
         assert_eq!(url.as_str(), value);
         assert!(!format!("{url:?}").contains("secret-key"));
     }

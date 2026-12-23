@@ -11,6 +11,11 @@ endpoints and reports chain and node metrics to Datadog over `DogStatsD`.
   service is down are not replayed.
 - A recorder that fails is logged and skipped for that block. A failed block fetch, including the
   first one, is retried on the next poll.
+- [`NodeHealthChecker`] compares the head of each configured node with its grace period and, on L2,
+  with the sequencer. L2 nodes are skipped for a round in which the sequencer cannot be read.
+- Each canary builder gets a [`ShadowBuilderMonitor`] for liveness and a [`ShadowBlockComposer`]
+  that measures the blocks it built before it reorgs to the canonical chain.
+- [`SnapshotsCollector`] checks the age and size of published snapshots hourly, if configured.
 - [`RpcCollector`] builds the recorders and runs all services in a [`TaskGroup`]. If any service
   stops or panics, the others are cancelled and the process exits with an error. Shutdown waits up to
   15 seconds.

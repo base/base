@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 url.workspace = true
+serde.workspace = true
 tower.workspace = true
 anyhow.workspace = true
 cadence.workspace = true
@@ -19,6 +20,7 @@ futures.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
 async-trait.workspace = true
+alloy-eips.workspace = true
 alloy-network.workspace = true
 alloy-provider.workspace = true
 alloy-json-rpc.workspace = true

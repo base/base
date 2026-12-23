@@ -5993,6 +5993,7 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-contract",
+ "alloy-eips 2.8.0",
  "alloy-json-rpc 2.8.0",
  "alloy-network 2.8.0",
  "alloy-primitives",
@@ -6012,6 +6013,7 @@ dependencies = [
  "mockall",
  "reqwest 0.13.4",
  "rstest",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",

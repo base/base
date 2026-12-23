@@ -1,3 +1,5 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use alloy_primitives::U256;
 
 /// Conversions from wei to the floating-point units that metrics report.
@@ -13,6 +15,22 @@ impl Wei {
     /// Converts wei to gwei.
     pub fn to_gwei(wei: U256) -> f64 {
         f64::from(wei) / 1e9
+    }
+}
+
+/// Helpers for Unix timestamps in seconds.
+#[derive(Debug, Clone, Copy)]
+pub struct UnixTime;
+
+impl UnixTime {
+    /// Seconds passed since `timestamp`, negative when it lies in the future.
+    pub fn age_seconds(timestamp: u64) -> f64 {
+        Self::now().as_secs_f64() - timestamp as f64
+    }
+
+    /// Time passed since the Unix epoch.
+    pub fn now() -> Duration {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
     }
 }
 

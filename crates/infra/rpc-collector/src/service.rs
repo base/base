@@ -6,8 +6,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
-    BalanceRecorder, Collector, HealthServer, LatestBlockRecorder, MetricNames, Metrics, Recorder,
-    Rpc, RpcCollectorArgs, TaskGroup,
+    BalanceRecorder, Collector, HealthServer, LatestBlockRecorder, MetricNames, Metrics,
+    NodeHealthChecker, Recorder, Rpc, RpcCollectorArgs, ShadowBlockComposer, ShadowBuilderMonitor,
+    SnapshotsCollector, TaskGroup,
 };
 
 /// The collector process: wires configuration, recorders and services together.
@@ -36,6 +37,39 @@ impl RpcCollector {
         let mut tasks = TaskGroup::new(cancel);
         tasks.spawn("L1 collector", |cancel| l1_collector.run(cancel));
         tasks.spawn("L2 collector", |cancel| l2_collector.run(cancel));
+
+        let l1_nodes = NodeHealthChecker::l1(&args, metrics.clone())?;
+        let l2_nodes = NodeHealthChecker::l2(&args, metrics.clone())?;
+        tasks.spawn("L1 node health checks", |cancel| l1_nodes.run(cancel));
+        tasks.spawn("L2 node health checks", |cancel| l2_nodes.run(cancel));
+
+        for builder in &args.canary_builders.0 {
+            let provider = Rpc::connect::<Base>(&builder.rpc_url, Rpc::PROBE_TIMEOUT)?;
+            let monitor = ShadowBuilderMonitor::new(
+                builder,
+                provider.clone(),
+                args.poll_shadow_builder_interval,
+                args.shadow_builder_grace_period,
+                metrics.clone(),
+            );
+            let composer = ShadowBlockComposer::new(
+                builder.name.clone(),
+                provider,
+                args.poll_shadow_builder_interval,
+                metrics.clone(),
+            );
+            tasks.spawn(format!("shadow builder monitor {}", builder.name), |cancel| {
+                monitor.run(cancel)
+            });
+            tasks.spawn(format!("shadow block composer {}", builder.name), |cancel| {
+                composer.run(cancel)
+            });
+        }
+
+        if let Some(snapshots) = SnapshotsCollector::from_args(&args, metrics.clone())? {
+            tasks.spawn("snapshots collector", |cancel| snapshots.run(cancel));
+        }
+
         tasks.spawn("health server", |cancel| health.run(cancel));
         tasks.spawn("metrics flusher", |cancel| metrics.run_flusher(cancel));
         tasks.run().await

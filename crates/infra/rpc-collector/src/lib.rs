@@ -23,7 +23,7 @@ mod rpc;
 pub use rpc::{HttpTransport, Rpc, RpcUrl};
 
 mod units;
-pub use units::Wei;
+pub use units::{UnixTime, Wei};
 
 mod collector;
 #[cfg(test)]
@@ -38,6 +38,18 @@ pub use health::HealthServer;
 
 mod tasks;
 pub use tasks::TaskGroup;
+
+mod node_health;
+pub use node_health::{Node, NodeHealthChecker};
+
+mod shadow_builder;
+pub use shadow_builder::ShadowBuilderMonitor;
+
+mod shadow_block;
+pub use shadow_block::ShadowBlockComposer;
+
+mod snapshots;
+pub use snapshots::{ProfileSizes, SnapshotsCollector, V2Component, V2Snapshot};
 
 mod service;
 pub use service::RpcCollector;
