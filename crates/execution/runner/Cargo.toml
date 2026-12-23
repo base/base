@@ -25,6 +25,7 @@ reth-engine-tree.workspace = true
 reth-stages-types.workspace = true
 reth-chainspec.workspace = true
 reth-node-builder.workspace = true
+reth-storage-overlay.workspace = true
 reth-tracing = { workspace = true, optional = true }
 reth-node-core = { workspace = true, optional = true }
 reth-rpc-layer = { workspace = true, optional = true }
@@ -75,6 +76,7 @@ tracing-subscriber = { workspace = true, optional = true }
 tempfile.workspace = true
 reth-db-common.workspace = true
 base-protocol.workspace = true
+reth-prune-types.workspace = true
 evm2.workspace = true
 base-common-evm.workspace = true
 base-common-genesis.workspace = true

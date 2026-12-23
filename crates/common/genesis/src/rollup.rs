@@ -219,7 +219,9 @@ impl RollupConfig {
             BaseUpgrade::Denim => self.is_denim_active(timestamp),
             BaseUpgrade::Everest => self.is_everest_active(timestamp),
             BaseUpgrade::Zenith => self.is_zenith_active(timestamp),
-            BaseUpgrade::DeferredStateRoot => self.upgrades.base.deferred_state_root.is_some_and(|at| timestamp >= at),
+            BaseUpgrade::DeferredStateRoot => {
+                self.upgrades.base.deferred_state_root.is_some_and(|at| timestamp >= at)
+            }
         }
     }
 

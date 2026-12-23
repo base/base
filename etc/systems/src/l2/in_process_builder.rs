@@ -16,10 +16,16 @@ use base_execution_txpool::{
     BasePooledTransaction, BuilderApiImpl, BuilderApiServer, CanonicalBuilderHead,
     DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
 };
-use base_node_core::{args::RollupArgs, node::BasePoolBuilder};
-use base_node_runner::{BaseNode, BaseNodeExtension, BaseProvider, FromExtensionConfig, NodeHooks};
+use base_node_core::{
+    BaseDeferredEngineValidatorBuilder, BasePayloadValidatorBuilder, args::RollupArgs,
+    node::BasePoolBuilder,
+};
+use base_node_runner::{
+    BaseNode, BaseNodeExtension, BaseProvider, DeferredStateRootBackfillBuilder,
+    DeferredStateRootPrepared, FromExtensionConfig, NodeHooks,
+};
 use base_txpool_rpc::{SendRawTransactionValidityConfig, SendRawTransactionValidityExtension};
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, ensure};
 use reth_db::{
     ClientVersion,
     mdbx::{DatabaseArguments, GIGABYTE, KILOBYTE, MaxReadTransactionDuration},
@@ -31,7 +37,7 @@ use super::{
     InProcessExecutionLaunch, InProcessExecutionNode, InProcessExecutionSettings,
     InProcessNodeRuntime,
 };
-use crate::{config::BUILDER, setup::BUILDER_ENODE_ID};
+use crate::{SnapshotRootExperiment, config::BUILDER, setup::BUILDER_ENODE_ID};
 
 /// Configuration for starting an in-process builder.
 #[derive(Debug)]
@@ -73,6 +79,8 @@ pub struct InProcessBuilderConfig {
     pub txpool_max_size_mb: Option<usize>,
     /// Optional maximum number of transaction slots retained per sender.
     pub txpool_max_account_slots: Option<usize>,
+    /// Optional deferred state root experiment, admitted against the caller-owned datadir.
+    pub root_experiment: Option<SnapshotRootExperiment>,
 }
 
 impl InProcessBuilderConfig {
@@ -113,6 +121,7 @@ impl InProcessBuilder {
     pub async fn start(config: InProcessBuilderConfig) -> Result<Self> {
         Self::clear_otel_env_vars();
 
+        let caller_owned_datadir = config.datadir.is_some();
         let mut launch = InProcessExecutionLaunch::new(InProcessExecutionSettings {
             role: "builder",
             runtime: config.runtime,
@@ -147,36 +156,74 @@ impl InProcessBuilder {
         if let Some(max_account_slots) = config.txpool_max_account_slots {
             node_config.txpool.max_account_slots = max_account_slots;
         }
+        if config.root_experiment.is_some() {
+            // Root experiment admission refuses the default witness invalid-block hook.
+            node_config.debug.invalid_block_hook = None;
+        }
         let p2p_port = node_config.network.port;
 
-        let db = launch.open_database(
-            DatabaseArguments::new(ClientVersion::default())
-                .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
-                // This is a virtual MDBX map limit rather than an eagerly allocated file. A 4 MiB
-                // map can overflow during the high-concurrency fresh-devnet benchmarks before
-                // their duration elapses, killing the Engine API and leaving the consensus task
-                // retrying.
-                .with_geometry_max_size(Some(4 * GIGABYTE))
-                .with_growth_step(Some(4 * KILOBYTE)),
-        )?;
+        let rollup_args =
+            config.root_experiment.as_ref().map_or_else(RollupArgs::default, |experiment| {
+                RollupArgs {
+                    deferred_state_root_disposable: true,
+                    deferred_state_root_snapshot: experiment.snapshot_manifest.clone(),
+                    deferred_state_root_trusted_restore: experiment.snapshot_manifest.is_none(),
+                    root_experiment_cohort: Some(experiment.cohort),
+                    ..Default::default()
+                }
+            });
+
+        let (db, prepared) = if caller_owned_datadir {
+            DeferredStateRootPrepared::prepare_database(
+                &launch.node_config,
+                &rollup_args,
+                launch.runtime.clone(),
+            )
+            .wrap_err("Failed to open builder database")?
+        } else {
+            let db = launch.open_database(
+                DatabaseArguments::new(ClientVersion::default())
+                    .with_max_read_transaction_duration(Some(MaxReadTransactionDuration::Unbounded))
+                    // This is a virtual MDBX map limit rather than an eagerly allocated file. A 4
+                    // MiB map can overflow during the high-concurrency fresh-devnet benchmarks
+                    // before their duration elapses, killing the Engine API and leaving the
+                    // consensus task retrying.
+                    .with_geometry_max_size(Some(4 * GIGABYTE))
+                    .with_growth_step(Some(4 * KILOBYTE)),
+            )?;
+            (db, None)
+        };
+        let admission = prepared
+            .map(|prepared| {
+                prepared.consume(&launch.node_config, &rollup_args, config.extra_extensions.len())
+            })
+            .transpose()?;
+        ensure!(
+            admission.is_some() == config.root_experiment.is_some(),
+            "root experiments require an admitted snapshot builder datadir"
+        );
+        if let Some(admission) = &admission {
+            admission.verify_before_launch(&launch.node_config, db.clone(), launch.runtime.clone())?;
+        }
 
         let builder_config = BuilderConfig { ..Default::default() };
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
 
-        let rollup_args = RollupArgs::default();
-        let base_node = BaseNode::new(rollup_args.clone());
+        let mut base_node = BaseNode::new(rollup_args.clone());
+        base_node.deferred_state_root =
+            admission.as_ref().map(|admission| Arc::clone(&admission.service));
 
-        let addons: base_node_core::BaseAddOns<
-            _,
-            base_execution_rpc::BaseEthApiBuilder,
-            base_node_core::BasePayloadValidatorBuilder,
-        > = base_node
+        let addons = base_node
             .add_ons_builder()
             .with_sequencer(rollup_args.sequencer.clone())
             .with_da_config(da_config)
             .with_gas_limit_config(gas_limit_config)
-            .build();
+            .build::<_, _, _, BaseDeferredEngineValidatorBuilder<BasePayloadValidatorBuilder>>()
+            .with_engine_validator(BaseDeferredEngineValidatorBuilder {
+                payload_validator_builder: BasePayloadValidatorBuilder::default(),
+                service: base_node.deferred_state_root.clone(),
+            });
 
         let hooks = Box::new(SendRawTransactionValidityExtension::from_config(
             SendRawTransactionValidityConfig {
@@ -207,24 +254,26 @@ impl InProcessBuilder {
             .with_launch_context(launch.runtime.clone())
             .with_types::<BaseNode>();
 
-        let handle = config
-            .extra_extensions
-            .into_iter()
-            .fold(hooks, |hooks, ext| ext.apply(hooks))
-            .apply_to(
+        let builder =
+            config.extra_extensions.into_iter().fold(hooks, |hooks, ext| ext.apply(hooks)).apply_to(
                 node_builder
                     .with_components(
                         base_node
                             .components()
                             .pool(BasePoolBuilder::<BasePooledTransaction>::default())
-                            .payload(NativePayloadServiceBuilder::new(builder_config)),
+                            .payload(NativePayloadServiceBuilder {
+                                builder_config,
+                                deferred_state_root: base_node.deferred_state_root.clone(),
+                            }),
                     )
                     .with_add_ons(addons)
                     .on_component_initialized(move |_ctx| Ok(())),
-            )
-            .launch()
-            .await
-            .wrap_err("Failed to launch builder node")?;
+            );
+        let launcher = builder
+            .engine_api_launcher()
+            .with_backfill(DeferredStateRootBackfillBuilder { admission });
+        let handle =
+            builder.launch_with(launcher).await.wrap_err("Failed to launch builder node")?;
 
         let provider = handle.node.provider.clone();
         Ok(Self { provider, node: launch.finish(handle)?, p2p_port })

@@ -34,7 +34,8 @@ pub struct NativePayloadServiceBuilder {
     /// Optional notifications for frozen sequencer payloads.
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
     /// Admitted shared service supplied by the disposable runner, never inferred from headers.
-    pub deferred_state_root: Option<std::sync::Arc<base_execution_payload_builder::PostStateRootService>>,
+    pub deferred_state_root:
+        Option<std::sync::Arc<base_execution_payload_builder::PostStateRootService>>,
 }
 
 impl NativePayloadServiceBuilder {

@@ -63,6 +63,7 @@ async fn standalone_sequencer_paces_historical_denim_activation() -> Result<()> 
         txpool_max_transactions: None,
         txpool_max_size_mb: None,
         txpool_max_account_slots: None,
+        root_experiment: None,
     })
     .await?;
     let provider = RootProvider::<Base>::new_http(builder.rpc_url()?);
