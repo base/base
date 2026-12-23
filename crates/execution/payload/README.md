@@ -33,7 +33,8 @@ When `--builder.lookahead-mode` is set to `observe` or `enforce`, `BasePayloadBu
 
 - Scout and follower use separate `CancelOnDrop` handles and separate `ValidityClock` instances so the scout never mutates build-job state or shares a single-writer clock across threads.
 - `BuildRole` gates per-candidate and inclusion telemetry so each metric is emitted once per transaction.
-- On a strict prefix (seal before exhausting accepted transactions, divergence, or cancellation), the scout's dormancy handle is discarded (`base_builder_lookahead_dormancy_discards_total`) and scout-side evictions are skipped for that build. In `enforce` mode, policy-dropped and stuck transactions are evicted and marked in `rejection_cache` only separately from scout-side lists and only when the follower did not diverge.
+- On a strict prefix (seal before exhausting accepted transactions, divergence, or cancellation), the scout's dormancy handle is discarded (`base_builder_lookahead_dormancy_discards_total`) and scout-side evictions are skipped for that build. In `enforce` mode, policy-dropped and stuck transactions are handled separately from those lists. One is evicted from the pool and marked in `rejection_cache` only if the follower did not diverge and had confirmed every transaction the scout accepted before it.
+- In both lookahead modes, transactions the build finds permanently rejected or already used (nonce too low) are removed from the pool on a background thread. Direct builds remove them on the build thread. A scout from an earlier build can still hold a pool lock, and waiting for it would delay the build.
 - See `crates/execution/lookahead/README.md` for modes, CLI flags, metrics, failure handling, and rollback.
 
 ## License

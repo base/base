@@ -21,8 +21,8 @@ use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_lookahead::{
-    DeadlineInspector, DeadlinePolicy, LookaheadBuildPath, LookaheadChannel, LookaheadMetrics,
-    LookaheadProgress, LookaheadStopHandle, LookaheadTruncationCause,
+    DeadlineInspector, DeadlinePolicy, LookaheadAdmission, LookaheadBuildPath, LookaheadChannel,
+    LookaheadMetrics, LookaheadProgress, LookaheadStopHandle, LookaheadTruncationCause,
 };
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
@@ -110,6 +110,48 @@ macro_rules! emit_native_validity_event {
             );
         }
     };
+}
+
+/// Journals `BUILDER_REJECTED` for validity-gated candidates that an enforce-mode scout dropped.
+///
+/// Whether such a drop is permanent is known only once its run is settled, which can be after the
+/// build has finished, so this keeps what the event needs from the build.
+#[derive(Debug)]
+pub struct LookaheadDropReporter<N: NodePrimitives> {
+    /// Parent of the block being built.
+    pub parent: Arc<SealedHeaderFor<N>>,
+    /// Payload job that ran the scout.
+    pub payload_id: PayloadId,
+    /// Consideration indexes of the build's validity-gated candidates.
+    pub considerations: LookaheadConsiderations,
+}
+
+impl<N: NodePrimitives> LookaheadDropReporter<N> {
+    /// Returns the parent of the block being built.
+    pub fn parent(&self) -> &SealedHeaderFor<N> {
+        self.parent.as_ref()
+    }
+
+    /// Returns the id of the payload job that ran the scout.
+    pub const fn payload_id(&self) -> PayloadId {
+        self.payload_id
+    }
+
+    /// Journals the drop of `tx_hash` if it is validity-gated. `permanent` is whether it was evicted.
+    pub fn report(&self, tx_hash: TxHash, permanent: bool) {
+        let Some(consideration_index) = self.considerations.get(&tx_hash) else { return };
+        emit_native_validity_event!(
+            self,
+            TransactionEventType::BuilderRejected,
+            tx_hash,
+            consideration_index,
+            {
+                "rejection_reason" => "execution_policy_dropped",
+                "rejection_detail" => "transaction was dropped by the execution policy",
+                "permanent" => permanent,
+            }
+        );
+    }
 }
 
 /// Base payload builder
@@ -505,7 +547,7 @@ where
         &self,
         args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
         runtime: Arc<LookaheadRuntime>,
-        breaker_epoch: u64,
+        admission: LookaheadAdmission,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
         let build_start = Instant::now();
         let lookahead_config = *runtime.config();
@@ -517,14 +559,21 @@ where
         let slot: LookaheadCurrentSlot<Pool::Transaction> = Arc::new(Mutex::new(None));
         let considerations = LookaheadConsiderations::default();
         let scout_considerations = considerations.clone();
-        let mut run = ScoutRun::new(Arc::clone(&runtime));
+        let mut run = ScoutRun::new(Arc::clone(&runtime), admission);
         if lookahead_config.mode.is_enforce() {
             let eviction_pool = self.pool.clone();
+            let reporter = LookaheadDropReporter::<N> {
+                parent: Arc::clone(&args.config.parent_header),
+                payload_id: args.config.payload_id(),
+                considerations: considerations.clone(),
+            };
             run = run.with_drop_eviction(LookaheadDropEviction::new(
                 self.config.rejection_cache.clone(),
+                Arc::clone(&self.config.resource_metering.provider),
                 move |hashes| {
                     let _ = eviction_pool.remove_transactions(hashes);
                 },
+                move |tx_hash, evicted| reporter.report(tx_hash, evicted),
             ));
         }
         let run = Arc::new(run);
@@ -613,14 +662,14 @@ where
                 }
                 let mut dormancy = if scout_ctx.is_one_shot_building_active() {
                     scout_runtime.begin_dormancy(|| {
-                        scout_pool
-                            .begin_dormancy_build(
+                        scout_runtime.guard_dormancy(|| {
+                            scout_pool.begin_dormancy_build(
                                 scout_ctx.parent().hash(),
                                 scout_ctx.parent().number().saturating_add(1),
                                 scout_builder.evm_mut().db_mut().transition_state.as_ref(),
                                 scout_ctx.builder_config.predicate_eval_hard_cutoff,
                             )
-                            .map(|index| scout_runtime.guard_dormancy(index))
+                        })
                     })
                 } else {
                     None
@@ -679,7 +728,7 @@ where
                 worker
             }
             Err(_) => {
-                runtime.cancel_probe(breaker_epoch);
+                runtime.cancel_probe(admission);
                 runtime.record_build_path(LookaheadBuildPath::NoWorker);
                 LookaheadMetrics.record_truncated(LookaheadTruncationCause::StuckCap);
                 return self.build_no_pool_payload(args);
@@ -696,8 +745,7 @@ where
             Arc::clone(&progress),
             stuck_timeout,
             build_start,
-        )
-        .with_breaker_epoch(breaker_epoch);
+        );
 
         let BuildArguments {
             mut cached_reads,
@@ -890,10 +938,11 @@ where
                 }
                 LookaheadBuildPath::NoWorker => {
                     runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                    LookaheadMetrics.record_truncated(LookaheadTruncationCause::StuckCap);
                     self.build_no_pool_payload(args)?
                 }
                 LookaheadBuildPath::Lookahead => {
-                    self.try_build_lookahead(args, runtime, decision.epoch)?
+                    self.try_build_lookahead(args, runtime, decision.admission)?
                 }
             }
         } else {
@@ -2200,20 +2249,13 @@ where
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
                     if is_scout && executed_decision.is_none() {
+                        // Its validity event is journaled when the run is settled, because only
+                        // then is it known whether the transaction is evicted.
                         trace!(
                             target: "payload_builder",
                             tx_hash = %tx_hash,
                             "skipping transaction dropped by execution policy"
                         );
-                        if has_validity_predicates {
-                            self.emit_validity_rejection(
-                                tx_hash,
-                                validity_consideration_index,
-                                "execution_policy_dropped",
-                                "transaction was dropped by the execution policy",
-                                false,
-                            );
-                        }
                     } else {
                         resource_throttled += 1;
                         let is_permanent =
@@ -5591,7 +5633,7 @@ mod tests {
         let drop_cap = Arc::new(LookaheadDropCap::new(stop_token));
 
         let runtime = observe_runtime();
-        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime)));
+        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), LookaheadAdmission::default()));
         let recorder = PrometheusBuilder::new().build_recorder();
         let metrics_handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
@@ -5928,6 +5970,10 @@ mod tests {
 
     /// A transaction that always exceeds the deadline of [`enforce_runtime`].
     fn overrunning_call(sender: Address, nonce: u64) -> PooledCandidate {
+        pooled_candidate(overrunning_transaction(sender, nonce))
+    }
+
+    fn overrunning_transaction(sender: Address, nonce: u64) -> BasePooledTransaction {
         let envelope = BaseTxEnvelope::Eip1559(
             TxEip1559 {
                 chain_id: 8_453,
@@ -5941,10 +5987,99 @@ mod tests {
             .into_signed(Signature::test_signature()),
         );
         let encoded_len = envelope.encode_2718_len();
-        pooled_candidate(BasePooledTransaction::new(
-            Recovered::new_unchecked(envelope, sender),
-            encoded_len,
-        ))
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+    }
+
+    #[test]
+    fn lookahead_enforce_reports_evicted_validity_drop_as_permanent() {
+        let event_capture = TransactionEventCapture::install();
+        let chain_spec = lookahead_chain_spec();
+        let runtime = enforce_runtime(4);
+        let slow = overrunning_transaction(ACTIVE_SENDER, 0)
+            .with_validity_predicates(block_one_predicate());
+        let slow_hash = *slow.hash();
+        let pool = scripted_pool(vec![pooled_candidate(slow)]);
+        let samples = Arc::new(MapProvider(Mutex::new(HashMap::from([(
+            slow_hash,
+            meter_for(slow_hash, 21_000),
+        )]))));
+        let mut config = observe_config(&runtime);
+        config.resource_metering.provider = Arc::clone(&samples) as SharedMeteringProvider;
+        let rejection_cache = config.rejection_cache.clone();
+        let builder = lookahead_builder(&chain_spec, &pool, config);
+
+        let payload = built_payload(
+            builder.try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP)).expect("enforce build"),
+        );
+        wait_until_settled(&runtime);
+
+        assert!(block_hashes(&payload).is_empty());
+        assert!(rejection_cache.is_rejected(&slow_hash));
+        assert_eq!(pool.removed(), vec![slow_hash]);
+        assert!(samples.0.lock().unwrap().is_empty(), "metering data goes with the transaction");
+        let events = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(slow_hash))
+            .map(|event| {
+                (
+                    event.event_type,
+                    event.data["rejection_reason"].clone(),
+                    event.data["permanent"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [(
+                TransactionEventType::BuilderRejected,
+                "execution_policy_dropped".into(),
+                true.into()
+            )]
+        );
+    }
+
+    #[test]
+    fn lookahead_build_at_stuck_cap_is_counted_as_truncated() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = Arc::new(
+            LookaheadRuntime::new(LookaheadConfig {
+                mode: LookaheadMode::Observe,
+                max_stuck_workers: 1,
+                ..LookaheadConfig::default()
+            })
+            .expect("valid lookahead config"),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let worker = runtime
+            .try_spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .ok()
+            .expect("spawn scout");
+        assert!(runtime.mark_stuck(&worker));
+
+        let pool = scripted_pool(includable_candidates());
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        let payload = metrics::with_local_recorder(&recorder, || {
+            built_payload(
+                builder
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("build without a scout"),
+            )
+        });
+        assert!(block_hashes(&payload).is_empty());
+        assert_eq!(
+            rendered_counter(
+                &metrics_handle.render(),
+                "base_builder_lookahead_truncated_builds_total{cause=\"stuck_cap\"} "
+            ),
+            1
+        );
+        drop(release_tx);
+        wait_until_settled(&runtime);
     }
 
     #[rstest::rstest]

@@ -270,7 +270,9 @@ pub struct Args {
     #[arg(long = "builder.lookahead-stuck-grace-ms", default_value_t = DEFAULT_STUCK_GRACE_MS)]
     pub lookahead_stuck_grace_ms: u64,
 
-    /// Maximum concurrently abandoned scout workers before builds omit pool transactions.
+    /// Number of stuck scout workers at which builds stop starting scouts and omit pool transactions
+    /// (at least `1`). This is a dispatch threshold: a scout that is already running when it is
+    /// reached can also get stuck, so the number of stuck workers can exceed it by one.
     #[arg(
         long = "builder.lookahead-max-stuck-workers",
         default_value_t = DEFAULT_MAX_STUCK_WORKERS,
@@ -279,7 +281,8 @@ pub struct Args {
     pub lookahead_max_stuck_workers: usize,
 
     /// Maximum deadline drops per build before the scout stops selecting further candidates.
-    /// Applies to enforce mode only; observe mode never drops candidates.
+    /// Applies to enforce mode only, where it must be at least `1`; observe mode never drops
+    /// candidates.
     #[arg(
         long = "builder.lookahead-max-drops-per-build",
         default_value_t = DEFAULT_MAX_DROPS_PER_BUILD
