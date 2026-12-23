@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use ratatui::{
     prelude::*,
@@ -7,8 +7,8 @@ use ratatui::{
 
 use crate::{
     app::{DaTracker, L1Block, L1BlockFilter, LoadingState},
-    output::{COLOR_BASE_BLUE, COLOR_ROW_SELECTED, Format},
-    rpc::ConnectionMode,
+    output::{COLOR_BASE_BLUE, COLOR_ROW_HIGHLIGHTED, COLOR_ROW_SELECTED, Format},
+    rpc::{BlockDaInfo, ConnectionMode},
 };
 
 /// Gas below target fades from cool at zero to bright at the target, staying
@@ -80,6 +80,92 @@ pub fn build_gas_bar(
 /// backing list holds thousands of blocks.
 pub fn table_rows_to_build(table_state: &TableState, visible_rows: u16) -> usize {
     table_state.selected().unwrap_or(0).saturating_add(usize::from(visible_rows))
+}
+
+/// Parameters for rendering the L2 blocks DA table.
+#[derive(Debug)]
+pub struct L2DaBlocksTableParams<'a> {
+    /// L2 blocks to display, newest first.
+    pub blocks: &'a VecDeque<BlockDaInfo>,
+    /// Latest safe L2 block; blocks at or below it are dimmed.
+    pub safe_l2_block: u64,
+    /// Whether this panel is the active (focused) panel.
+    pub is_active: bool,
+    /// Table selection state.
+    pub table_state: &'a TableState,
+    /// Title displayed in the panel border.
+    pub title: String,
+    /// Block whose row is highlighted when it is not selected.
+    pub highlighted_block: Option<u64>,
+}
+
+/// Renders the L2 blocks table with each block's transaction count, DA bytes and age.
+pub fn render_l2_da_blocks_table(f: &mut Frame<'_>, area: Rect, params: L2DaBlocksTableParams<'_>) {
+    let border_color = if params.is_active { Color::Rgb(100, 255, 100) } else { Color::Green };
+
+    let block = Block::default()
+        .title(params.title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let fixed_cols_width = 8 + 5 + 6 + 4;
+    let block_col_width = inner.width.saturating_sub(fixed_cols_width).clamp(4, 10) as usize;
+
+    let header_style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let header = Row::new(vec![
+        Cell::from("Block").style(header_style),
+        Cell::from("Txs").style(header_style),
+        Cell::from("DA").style(header_style),
+        Cell::from("Age").style(header_style),
+    ]);
+
+    let selected_row = params.table_state.selected();
+
+    let rows: Vec<Row<'_>> = params
+        .blocks
+        .iter()
+        .take(table_rows_to_build(params.table_state, inner.height))
+        .enumerate()
+        .map(|(idx, contrib)| {
+            let is_selected = params.is_active && selected_row == Some(idx);
+            let is_highlighted = params.highlighted_block == Some(contrib.block_number);
+            let is_safe = contrib.block_number <= params.safe_l2_block;
+
+            let style = if is_selected {
+                Style::default().fg(Color::White).bg(COLOR_ROW_SELECTED)
+            } else if is_highlighted {
+                Style::default().fg(Color::White).bg(COLOR_ROW_HIGHLIGHTED)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            let block_style = if is_safe {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default().fg(Format::block_color(contrib.block_number))
+            };
+
+            let tx_str =
+                if contrib.tx_count > 0 { contrib.tx_count.to_string() } else { "-".to_string() };
+
+            Row::new(vec![
+                Cell::from(Format::truncate_block_number(contrib.block_number, block_col_width))
+                    .style(block_style),
+                Cell::from(tx_str),
+                Cell::from(Format::bytes(contrib.da_bytes)),
+                Cell::from(Format::duration(Duration::from_secs(contrib.age_seconds()))),
+            ])
+            .style(style)
+        })
+        .collect();
+
+    let widths =
+        [Constraint::Max(10), Constraint::Length(5), Constraint::Length(8), Constraint::Min(6)];
+    let table = Table::new(rows, widths).header(header);
+    f.render_stateful_widget(table, inner, &mut params.table_state.clone());
 }
 
 /// Parameters for rendering the L1 blocks table.
