@@ -184,7 +184,7 @@ build-enclave-eif-and-cli STAGE1_DIR BOOTSTRAP_DIR OUT_DIR:
         --build-time "1970-01-01T00:00:00+00:00" \
         --output "$OUT_DIR/eif.bin"
 
-    # 3. Build nitro-cli from the pinned upstream commit and apply our patch
+    # 3. Build nitro-cli from the pinned upstream commit using our pinned Cargo.lock, and apply our patch
     #    to bootstrap/nitro-cli-config (the patch is applied to the cloned tree,
     #    then the patched binary is copied to OUT_DIR).
     mkdir -p "$WORK_DIR/nitro-cli-src"
@@ -193,6 +193,7 @@ build-enclave-eif-and-cli STAGE1_DIR BOOTSTRAP_DIR OUT_DIR:
     git remote add origin "{{ nitro_cli_repo }}"
     git fetch --depth=1 origin "{{ nitro_cli_commit }}"
     git reset --hard FETCH_HEAD
+    cp "$REPO_ROOT/etc/docker/nitro-enclave/aws-nitro-enclaves-cli.Cargo.lock" Cargo.lock
     cargo build --release --locked
     git apply "$REPO_ROOT/etc/docker/nitro-enclave/nitro-cli-config.patch"
     cp target/release/nitro-cli "$OUT_DIR/"

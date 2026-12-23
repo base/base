@@ -111,6 +111,7 @@ RUN git init && \
     git fetch --depth=1 origin $COMMIT && \
     git reset --hard FETCH_HEAD
 
+COPY etc/docker/nitro-enclave/aws-nitro-enclaves-cli.Cargo.lock Cargo.lock
 RUN --mount=type=cache,target=/root/.cargo/registry,id=nitro-cli-registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,id=nitro-cli-git,sharing=locked \
     --mount=type=cache,target=/app/target,id=nitro-cli-target,sharing=locked \
