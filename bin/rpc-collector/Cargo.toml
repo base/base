@@ -1,0 +1,23 @@
+[package]
+name = "base-rpc-collector-bin"
+description = "Chain and node metrics collector service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rpc-collector"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio-util.workspace = true
+base-cli-utils.workspace = true
+base-rpc-collector.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "json"] }

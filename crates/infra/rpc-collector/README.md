@@ -1,0 +1,41 @@
+# base-rpc-collector
+
+Library behind `rpc-collector`, a monitoring service that polls L1 (Ethereum) and L2 (Base) JSON-RPC
+endpoints and reports chain and node metrics to Datadog over `DogStatsD`.
+
+## How it works
+
+- One [`Collector`] per chain starts at the current head and walks forward block by block. Every
+  [`Recorder`] of that chain runs concurrently on each block. When the collector is behind, it
+  processes all available blocks without waiting for the next poll. Blocks produced while the
+  service is down are not replayed.
+- A recorder that fails is logged and skipped for that block. A failed block fetch, including the
+  first one, is retried on the next poll.
+- [`RpcCollector`] builds the recorders and runs all services in a [`TaskGroup`]. If any service
+  stops or panics, the others are cancelled and the process exits with an error. Shutdown waits up to
+  15 seconds.
+- `GET /_health` on port 3001 returns `{"status":"healthy"}` while the process runs. It does not
+  reflect the state of the RPC endpoints.
+
+## Configuration
+
+Every option of [`RpcCollectorArgs`] is a flag and an environment variable; run
+`rpc-collector --help` for the list. Lists are comma-separated, and surrounding whitespace, double
+quotes and empty entries are ignored. An empty string leaves an optional value unset.
+
+RPC endpoints must use HTTP or HTTPS. Endpoint URLs can carry credentials, so [`RpcUrl`] hides them
+in debug output, and errors from [`Rpc`] providers never include them.
+
+Metrics go to `STATSD_ADDRESS` (`host:port` or `unix:///path/to/socket`), or else to port 8125 of
+`DD_AGENT_HOST`, or else to `127.0.0.1:8125`. An empty `STATSD_ADDRESS` disables them.
+`STATSD_DEFAULT_TAGS` is a JSON object of tags added to every metric.
+
+## Metrics
+
+[`MetricNames`] lists every metric with its type and unit. Dashboards and alerts depend on the exact
+names, types and tags.
+
+## Adding a recorder or service
+
+Implement [`Recorder`] and add it to `RpcCollector::l1_recorders` or `RpcCollector::l2_recorders`.
+Services that do not follow a chain block by block are spawned in `RpcCollector::run`.
