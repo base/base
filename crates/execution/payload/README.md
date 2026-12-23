@@ -7,9 +7,9 @@ Payload builder for Base.
 Implements Base payload building and validation for the Base execution node. The
 `BasePayloadBuilder` assembles new execution payloads from transaction pool contents and
 `BasePayloadBuilderAttributes` received from the consensus layer. `BaseExecutionPayloadValidator`
-verifies
-built payloads against consensus rules. Also provides data availability configuration via
-`BaseDAConfig` for fee calculation.
+verifies built payloads against consensus rules. If the parallel state-root task fails, the
+builder computes the root synchronously from the executed state before sealing. `BaseDAConfig`
+provides data availability configuration for fee calculation.
 
 ## Usage
 

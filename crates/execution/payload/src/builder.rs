@@ -2036,12 +2036,12 @@ mod tests {
         Address, B64, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256,
     };
     use base_bundles::{MeterBundleResponse, OpcodeGas, TransactionResult};
-    use base_common_chains::{BaseUpgrade, ChainConfig};
+    use base_common_chains::{BaseUpgrade, ChainConfig, ChainUpgrades};
     use base_common_consensus::{
         BasePrimitives, BaseTxEnvelope, Call, Predeploys, TxBase, TxBaseSigned, TxDeposit,
     };
     use base_common_evm::{BaseTime, L1Block};
-    use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
+    use base_execution_chainspec::{BaseChainSpec, ChainUpgradesExt};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_txpool::{
         BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityClock,
@@ -2066,8 +2066,12 @@ mod tests {
         PoolTransaction, TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
     };
     use reth_trie_common::{HashedPostState, updates::TrieUpdates};
-    use reth_trie_parallel::state_root_task::{
-        PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle, StateRootTaskCancelGuard,
+    use reth_trie_parallel::{
+        error::StateRootTaskError,
+        state_root_task::{
+            PayloadStateRootHandle, StateRootComputeOutcome, StateRootHandle,
+            StateRootTaskCancelGuard,
+        },
     };
 
     #[cfg(feature = "metrics")]
@@ -2081,62 +2085,49 @@ mod tests {
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
+        state_root_result(Ok(StateRootComputeOutcome {
+            state_root: B256::repeat_byte(0x42),
+            trie_updates: Arc::new(TrieUpdates::default()),
+            hashed_state: Arc::new(HashedPostState::default()),
+        }))
+    }
+
+    fn state_root_result(
+        result: Result<StateRootComputeOutcome, StateRootTaskError>,
+    ) -> PayloadStateRootHandle {
         let (updates_tx, _updates_rx) = crossbeam_channel::unbounded();
         let (cancel_guard, _cancel_rx) = StateRootTaskCancelGuard::channel();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let (_hashed_state_tx, hashed_state_rx) = std::sync::mpsc::channel();
-        result_tx
-            .send(Ok(StateRootComputeOutcome {
-                state_root: B256::repeat_byte(0x42),
-                trie_updates: Arc::new(TrieUpdates::default()),
-                hashed_state: Arc::new(HashedPostState::default()),
-            }))
-            .unwrap();
+        result_tx.send(result).unwrap();
         StateRootHandle::new(B256::ZERO, updates_tx, cancel_guard, result_rx, hashed_state_rx)
             .into_payload_state_root_handle()
     }
 
-    fn build_empty_payload(state_root_handle: PayloadStateRootHandle) -> B256 {
-        let chain_spec = Arc::new(BaseChainSpec::from(ChainSpec::default()));
-        let parent = Arc::new(SealedHeader::seal_slow(Header {
-            gas_limit: 30_000_000,
-            ..Default::default()
-        }));
-        let payload_id = PayloadId::new([0; 8]);
-        let attributes = BasePayloadBuilderAttributes::<BaseTxEnvelope> {
-            payload_attributes: EthPayloadBuilderAttributes {
-                id: payload_id,
-                parent: parent.hash(),
-                timestamp: 2,
-                parent_beacon_block_root: Some(B256::ZERO),
-                ..Default::default()
-            },
-            no_tx_pool: true,
-            gas_limit: Some(parent.gas_limit),
-            ..Default::default()
-        };
-        let ctx = BasePayloadBuilderCtx {
-            evm_config: BaseEvmConfig::<_, BasePrimitives>::base(Arc::clone(&chain_spec)),
-            builder_config: BaseBuilderConfig::default(),
-            chain_spec,
-            config: PayloadConfig::new(parent, attributes, payload_id),
-            cancel: Default::default(),
-            best_payload: None,
-        };
-        let provider = NoopProvider::default();
+    const PROVIDER_ROOT: B256 = B256::repeat_byte(0x77);
+
+    fn build_replay(
+        root: Option<PayloadStateRootHandle>,
+    ) -> crate::BaseBuiltPayload<BasePrimitives> {
+        let transaction = pool_transaction_to(0, Address::repeat_byte(0x65), U256::ONE);
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.config.attributes.no_tx_pool = true;
+        ctx.config.attributes.transactions = vec![sequencer_attribute_tx(&transaction)];
+        let provider = funded_provider(&[transaction.sender()]);
+        provider.add_state_root(PROVIDER_ROOT);
         let builder = Builder::new(|_, _| NoopPayloadTransactions::<PooledCandidate>::default());
         let outcome = builder
             .build(
                 StateProviderDatabase::new((&provider).into_evm_state_provider()),
                 &provider,
-                Some(state_root_handle),
+                root,
                 ctx,
             )
-            .expect("empty payload must build");
+            .expect("replay must build");
         let BuildOutcomeKind::Freeze(payload) = outcome else {
             panic!("no-tx-pool payload must freeze")
         };
-        payload.block().state_root
+        payload
     }
 
     /// The block gas reservation must include Base transaction `payer_auth` on top of the
@@ -2224,12 +2215,9 @@ mod tests {
         let deposit = WithEncoded::new(deposit.encoded_2718().into(), deposit);
         let build = |sequencer_tx: WithEncoded<BaseTxEnvelope>| {
             let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
-            let chain_spec = Arc::new(
-                BaseChainSpecBuilder::base_mainnet()
-                    .with_fork(BaseUpgrade::Jovian, ForkCondition::Timestamp(0))
-                    .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
-                    .build(),
-            );
+            let mut chain_spec = ctx.chain_spec.as_ref().clone();
+            chain_spec.set_fork(BaseUpgrade::Jovian, ForkCondition::Timestamp(0));
+            let chain_spec = Arc::new(chain_spec);
             ctx.evm_config = BaseEvmConfig::<_, BasePrimitives>::base(Arc::clone(&chain_spec));
             ctx.chain_spec = chain_spec;
             ctx.config.attributes.gas_limit = Some(BLOCK_GAS_LIMIT);
@@ -2266,8 +2254,15 @@ mod tests {
     }
 
     #[test]
-    fn parallel_state_root_is_used() {
-        assert_eq!(build_empty_payload(state_root_handle()), B256::repeat_byte(0x42));
+    fn replay_uses_the_parallel_root_or_falls_back_to_the_provider() {
+        let parallel = build_replay(Some(state_root_handle()));
+        assert_eq!(parallel.block().state_root, B256::repeat_byte(0x42));
+
+        let direct = build_replay(None);
+        assert_eq!(direct.block().state_root, PROVIDER_ROOT);
+        assert_eq!(direct.block().body().transactions.len(), 1);
+        let failed = state_root_result(Err(StateRootTaskError::Stalled));
+        assert_eq!(build_replay(Some(failed)).block().hash(), direct.block().hash());
     }
 
     #[cfg(feature = "metrics")]
@@ -2309,7 +2304,7 @@ mod tests {
         let handle = recorder.handle();
 
         metrics::with_local_recorder(&recorder, || {
-            build_empty_payload(state_root_handle());
+            build_replay(Some(state_root_handle()));
             let rendered = handle.render();
             assert!(!rendered.contains("txs_included_per_block"));
             assert!(!rendered.contains("native_payload"));
@@ -2335,11 +2330,20 @@ mod tests {
     const DENIM_TIMESTAMP: u64 = 1;
 
     fn pool_payload_context(timestamp: u64) -> BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec> {
-        let chain_spec = Arc::new(
-            BaseChainSpecBuilder::base_mainnet()
-                .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
-                .build(),
+        // Tests provide their own parent and accounts, so only the fork schedule is needed.
+        let config = ChainConfig::MAINNET;
+        let mut spec = BaseChainSpec::new(
+            ChainSpec {
+                chain: config.chain_id.into(),
+                hardforks: ChainUpgrades::mainnet().to_chain_upgrades(),
+                paris_block_and_final_difficulty: Some((0, U256::ZERO)),
+                ..Default::default()
+            },
+            config.beryl_activation_admin_address(),
+            Some(config.block_time),
         );
+        spec.set_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP));
+        let chain_spec = Arc::new(spec);
         let parent = Arc::new(SealedHeader::seal_slow(Header {
             gas_limit: 30_000_000,
             ..Default::default()
