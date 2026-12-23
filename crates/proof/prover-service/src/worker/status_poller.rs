@@ -26,12 +26,12 @@ impl WorkerQueueConfig {
     /// Default for [`Self::abandon_cooldown_base_seconds`].
     pub const DEFAULT_ABANDON_COOLDOWN_BASE_SECONDS: u32 = 30;
 
-    /// Checks worker-queue tuning invariants without panicking.
+    /// Validates worker-queue tuning invariants without panicking.
     ///
     /// # Errors
     ///
     /// Returns a static message describing the violated bound.
-    pub const fn check(&self) -> Result<(), &'static str> {
+    pub const fn validate(&self) -> Result<(), &'static str> {
         if self.reclaim_attempts == 0 {
             return Err("worker_queue.reclaim_attempts must be greater than 0");
         }
