@@ -1,4 +1,9 @@
-use std::{fmt, path::Path, time::Duration};
+use std::{
+    fmt,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use alloy_eips::eip7825::MAX_TX_GAS_LIMIT_OSAKA;
 use alloy_primitives::{Address, U256};
@@ -15,11 +20,11 @@ use super::{
 use crate::{
     metrics::ConfigSummary,
     rpc::MAX_BATCH_RPC_SIZE,
-    runner::{TxConfig, TxType},
+    runner::LoadConfig,
     utils::{BaselineError, Result},
     workload::{
         AaBundlePayload, DEFAULT_REVERT_ARB_GAS_LIMIT, MAX_TOKEN_MOVE_TRANSFERS_PER_TX,
-        RealTokenSetup, StoragePayload, UniswapV3Hop,
+        RealTokenSetup, TokenMoveContext, UniswapV3Hop, X402Context,
     },
 };
 
@@ -261,7 +266,10 @@ pub enum ReverseAmounts {
     Auto,
 }
 
-/// Transaction type configuration.
+/// Transaction type configuration, used both as parsed from YAML and at runtime.
+///
+/// Fields marked `#[serde(skip)]` hold runtime state that never appears in YAML or the config
+/// summary; [`TestConfig::to_load_config`] fills them when lowering.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TxTypeConfig {
@@ -272,7 +280,11 @@ pub enum TxTypeConfig {
     Eip8430Transfer,
 
     /// Facilitator-paid real USDC EIP-3009 settlement on a mainnet snapshot.
-    X402,
+    X402 {
+        /// Snapshot signing state shared across calibration and measured generators.
+        #[serde(skip)]
+        context: Arc<OnceLock<X402Context>>,
+    },
 
     /// ETH transfer with random calldata.
     Calldata {
@@ -318,6 +330,9 @@ pub enum TxTypeConfig {
         /// Number of token transfers per transaction.
         #[serde(default = "default_token_move_transfers_per_tx")]
         transfers_per_tx: u32,
+        /// Token and recipients shared across calibration and measured generators.
+        #[serde(skip)]
+        context: Arc<OnceLock<TokenMoveContext>>,
     },
 
     /// ERC-4337 `handleOps` stand-in; setup deploys the bundle contract. The resulting gas limit
@@ -352,6 +367,9 @@ pub enum TxTypeConfig {
         /// Number of iterations per transaction. Requires `looper_contract` when > 1.
         #[serde(default = "default_iterations")]
         iterations: u32,
+        /// Looper contract, copied from [`TestConfig::looper_contract`] when lowering.
+        #[serde(skip)]
+        looper_contract: Option<Address>,
     },
 
     /// Osaka (Base Azul) opcode or precompile transaction.
@@ -475,7 +493,7 @@ impl TxTypeConfig {
     /// [`Payload::prepare`]: crate::workload::Payload::prepare
     pub const fn requires_chain_preparation(&self) -> bool {
         match self {
-            Self::X402
+            Self::X402 { .. }
             | Self::TokenMove { .. }
             | Self::AaBundle { .. }
             | Self::UniswapV3 { .. }
@@ -492,6 +510,143 @@ impl TxTypeConfig {
             | Self::Precompile { .. }
             | Self::Osaka { .. } => false,
         }
+    }
+
+    /// Returns true for workloads signed as native EIP-8430 envelopes.
+    pub const fn is_native(&self) -> bool {
+        matches!(self, Self::Eip8430Transfer | Self::UniswapV3 { native: true, .. })
+    }
+
+    /// Validates this transaction type's parameters, including that swap addresses are set.
+    ///
+    /// Runs from [`LoadConfig::validate`], after harness flows auto-wire swap addresses.
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Storage { slots_per_tx, new_slot_ratio, .. } => {
+                if !(1..=MAX_STORAGE_SLOTS_PER_TX).contains(slots_per_tx) {
+                    return Err(BaselineError::Config(format!(
+                        "storage slots_per_tx must be 1..={MAX_STORAGE_SLOTS_PER_TX}"
+                    )));
+                }
+                if !(0.0..=1.0).contains(new_slot_ratio) {
+                    return Err(BaselineError::Config(
+                        "storage new_slot_ratio must be between 0.0 and 1.0".into(),
+                    ));
+                }
+            }
+            Self::TokenMove { transfers_per_tx, .. } => {
+                if !(1..=MAX_TOKEN_MOVE_TRANSFERS_PER_TX).contains(transfers_per_tx) {
+                    return Err(BaselineError::Config(format!(
+                        "token_move transfers_per_tx must be 1..={MAX_TOKEN_MOVE_TRANSFERS_PER_TX}"
+                    )));
+                }
+            }
+            Self::AaBundle { ops_per_bundle, padding_bytes } => {
+                if *ops_per_bundle == 0 {
+                    return Err(BaselineError::Config(
+                        "aa_bundle ops_per_bundle must be > 0".into(),
+                    ));
+                }
+                let gas_limit = AaBundlePayload::gas_limit(*ops_per_bundle, *padding_bytes);
+                if gas_limit > MAX_TX_GAS_LIMIT_OSAKA {
+                    return Err(BaselineError::Config(format!(
+                        "aa_bundle ops_per_bundle {ops_per_bundle} with padding_bytes {padding_bytes} needs a {gas_limit} gas limit, above the {MAX_TX_GAS_LIMIT_OSAKA} per-tx cap"
+                    )));
+                }
+            }
+            Self::RevertArb { gas_limit, .. } => {
+                if !(MIN_REVERT_ARB_GAS_LIMIT..=MAX_TX_GAS_LIMIT_OSAKA).contains(gas_limit) {
+                    return Err(BaselineError::Config(format!(
+                        "revert_arb gas_limit must be within {MIN_REVERT_ARB_GAS_LIMIT}..={MAX_TX_GAS_LIMIT_OSAKA} (the EIP-7623 floor and the EIP-7825 per-tx cap)"
+                    )));
+                }
+            }
+            Self::Precompile { iterations, looper_contract, .. } => {
+                if *iterations > 1 && looper_contract.is_none() {
+                    return Err(BaselineError::Config(
+                        "looper_contract required when precompile iterations > 1".into(),
+                    ));
+                }
+            }
+            Self::UniswapV3 {
+                native,
+                router,
+                token_in,
+                token_out,
+                fee,
+                min_amount,
+                max_amount,
+                reverse_min_amount,
+                reverse_max_amount,
+                reverse_amounts,
+                via,
+            } => {
+                let max_u24: u32 = (1 << 24) - 1;
+                for fee in via.iter().map(|hop| &hop.fee).chain([fee]) {
+                    if *fee > max_u24 {
+                        return Err(BaselineError::Config(format!(
+                            "uniswap_v3 fee {fee} exceeds u24 max ({max_u24})"
+                        )));
+                    }
+                }
+                if *native && !via.is_empty() {
+                    return Err(BaselineError::Config(
+                        "uniswap_v3 via cannot be combined with native".into(),
+                    ));
+                }
+                validate_swap_amounts(*min_amount, *max_amount, "uniswap_v3")?;
+                if reverse_amounts.is_some()
+                    && (reverse_min_amount.is_some() || reverse_max_amount.is_some())
+                {
+                    return Err(BaselineError::Config(
+                        "uniswap_v3 reverse_amounts: auto cannot be combined with reverse_min_amount or reverse_max_amount".into(),
+                    ));
+                }
+                validate_swap_amounts(
+                    reverse_min_amount.unwrap_or(*min_amount),
+                    reverse_max_amount.unwrap_or(*max_amount),
+                    "uniswap_v3 reverse",
+                )?;
+                require_address(*router, "uniswap_v3 router")?;
+                require_address(*token_in, "uniswap_v3 token_in")?;
+                require_address(*token_out, "uniswap_v3 token_out")?;
+            }
+            Self::AerodromeCl {
+                router,
+                token_in,
+                token_out,
+                tick_spacing,
+                min_amount,
+                max_amount,
+                reverse_min_amount,
+                reverse_max_amount,
+            } => {
+                validate_swap_amounts(*min_amount, *max_amount, "aerodrome_cl")?;
+                validate_swap_amounts(
+                    reverse_min_amount.unwrap_or(*min_amount),
+                    reverse_max_amount.unwrap_or(*max_amount),
+                    "aerodrome_cl reverse",
+                )?;
+                if !(-8_388_608..=8_388_607).contains(tick_spacing) {
+                    return Err(BaselineError::Config(format!(
+                        "aerodrome_cl tick_spacing {tick_spacing} exceeds i24 range"
+                    )));
+                }
+                require_address(*router, "aerodrome_cl router")?;
+                require_address(*token_in, "aerodrome_cl token_in")?;
+                require_address(*token_out, "aerodrome_cl token_out")?;
+            }
+            Self::UniswapV3Liquidity(payload) => payload.validate()?,
+            Self::Transfer
+            | Self::Eip8430Transfer
+            | Self::X402 { .. }
+            | Self::Calldata { .. }
+            | Self::Erc20 { .. }
+            | Self::DoubleCounter { .. }
+            | Self::B20
+            | Self::Osaka { .. } => {}
+        }
+        Ok(())
     }
 }
 
@@ -524,11 +679,11 @@ fn default_swap_max_amount() -> U256 {
     U256::from(10_000_000_000_000_000u64)
 }
 
-const fn default_uniswap_v3_fee() -> u32 {
+pub(super) const fn default_uniswap_v3_fee() -> u32 {
     3000
 }
 
-const fn default_aerodrome_tick_spacing() -> i32 {
+pub(super) const fn default_aerodrome_tick_spacing() -> i32 {
     100
 }
 
@@ -574,8 +729,19 @@ impl TestConfig {
         if self.in_flight_per_sender == 0 {
             return Err(BaselineError::Config("in_flight_per_sender must be > 0".into()));
         }
+        if self.max_total_in_flight == Some(0) {
+            return Err(BaselineError::Config("max_total_in_flight must be > 0 when set".into()));
+        }
+        if self.max_concurrent_submit_requests == Some(0) {
+            return Err(BaselineError::Config(
+                "max_concurrent_submit_requests must be > 0 when set".into(),
+            ));
+        }
         if self.batch_size == 0 {
             return Err(BaselineError::Config("batch_size must be > 0".into()));
+        }
+        if self.target_gps == Some(0) {
+            return Err(BaselineError::Config("target_gps must be > 0 when set".into()));
         }
         if self.parse_duration()? == Some(Duration::ZERO) {
             return Err(BaselineError::Config(
@@ -622,6 +788,18 @@ impl TestConfig {
         }
 
         self.validity.validate()?;
+
+        let needs_real_tokens = self.transactions.iter().find_map(|tx| match tx.tx_type {
+            TxTypeConfig::X402 { .. } => Some("x402"),
+            TxTypeConfig::TokenMove { .. } => Some("token_move"),
+            TxTypeConfig::UniswapV3Liquidity(_) => Some("uniswap_v3_liquidity"),
+            _ => None,
+        });
+        if let Some(name) = needs_real_tokens
+            && !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled)
+        {
+            return Err(BaselineError::Config(format!("{name} requires enabled real_token_setup")));
+        }
 
         Ok(())
     }
@@ -784,11 +962,9 @@ impl TestConfig {
         }
     }
 
-    /// Converts this test config into a `LoadConfig` for runtime use.
-    pub fn to_load_config(
-        &self,
-        fallback_chain_id: Option<u64>,
-    ) -> Result<crate::runner::LoadConfig> {
+    /// Validates this config and lowers it into a `LoadConfig` for runtime use.
+    pub fn to_load_config(&self, fallback_chain_id: Option<u64>) -> Result<LoadConfig> {
+        self.validate()?;
         let resolved_chain_id = self.chain_id.or(fallback_chain_id).ok_or_else(|| {
             BaselineError::Config("chain_id must be provided in config or fetched from RPC".into())
         })?;
@@ -797,17 +973,16 @@ impl TestConfig {
         let primary_submission_rpc = self.primary_submission_rpc()?.clone();
         let query_rpc = self.query_rpc.clone().unwrap_or(primary_submission_rpc);
 
-        let duration = self.parse_duration()?;
-        let block_time = self.parse_block_time()?;
-        let steady_submission_interval = self.parse_steady_submission_interval()?;
-
         let transactions = if self.transactions.is_empty() {
-            vec![TxConfig { weight: 100, tx_type: TxType::Transfer }]
+            vec![WeightedTxType { weight: 100, tx_type: TxTypeConfig::Transfer }]
         } else {
-            self.transactions.iter().map(|t| self.convert_tx_type(t)).collect::<Result<Vec<_>>>()?
+            self.transactions
+                .iter()
+                .map(|tx| WeightedTxType { weight: tx.weight, tx_type: self.lower(&tx.tx_type) })
+                .collect()
         };
 
-        Ok(crate::runner::LoadConfig {
+        let load_config = LoadConfig {
             transaction_submission_rpcs,
             query_rpc,
             txpool_nodes: self.txpool_nodes.clone(),
@@ -819,10 +994,10 @@ impl TestConfig {
             transactions,
             target_gps: self.target_gps,
             block_gas_limit: None,
-            block_time,
-            steady_submission_interval,
+            block_time: self.parse_block_time()?,
+            steady_submission_interval: self.parse_steady_submission_interval()?,
             separate_setup: None,
-            duration,
+            duration: self.parse_duration()?,
             measurement_blocks: self.measurement_blocks,
             max_in_flight_per_sender: self.in_flight_per_sender as usize,
             max_total_in_flight: self.max_total_in_flight.map(|max| max as usize),
@@ -835,7 +1010,7 @@ impl TestConfig {
             fresh_recipient_ratio: self.fresh_recipient_ratio,
             validity_ratio: self.validity.ratio,
             validity_signing: self.validity.signing,
-            validity_predicates: self.validity.to_templates()?,
+            validity_predicates: self.validity.predicates.clone(),
             validity_priority_lead_ratio: self.validity.priority_lead_ratio,
             validity_priority_lead_multiplier: self.validity.priority_lead_multiplier,
             validity_priority_fee_divisor: self.validity.priority_fee_divisor,
@@ -843,218 +1018,24 @@ impl TestConfig {
                 .validity
                 .priority_lead_payload
                 .as_ref()
-                .map(|payload| self.convert_tx_type_config(payload))
-                .transpose()?,
-        })
-    }
-
-    fn convert_tx_type(&self, weighted: &WeightedTxType) -> Result<TxConfig> {
-        Ok(TxConfig {
-            weight: weighted.weight,
-            tx_type: self.convert_tx_type_config(&weighted.tx_type)?,
-        })
-    }
-
-    fn convert_tx_type_config(&self, tx_type: &TxTypeConfig) -> Result<TxType> {
-        let tx_type = match tx_type {
-            TxTypeConfig::Transfer => TxType::Transfer,
-            TxTypeConfig::Eip8430Transfer => TxType::Eip8430Transfer,
-            TxTypeConfig::X402 => {
-                if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
-                    return Err(BaselineError::Config(
-                        "x402 requires enabled real_token_setup".into(),
-                    ));
-                }
-                TxType::X402 { context: Default::default() }
-            }
-            TxTypeConfig::Calldata { max_size, repeat_count } => {
-                TxType::Calldata { max_size: *max_size, repeat_count: *repeat_count }
-            }
-            TxTypeConfig::Erc20 { contract } => TxType::Erc20 { contract: *contract },
-            TxTypeConfig::Storage { contract, slots_per_tx, new_slot_ratio } => {
-                if !(1..=MAX_STORAGE_SLOTS_PER_TX).contains(slots_per_tx) {
-                    return Err(BaselineError::Config(format!(
-                        "storage slots_per_tx must be 1..={MAX_STORAGE_SLOTS_PER_TX}"
-                    )));
-                }
-                if !(0.0..=1.0).contains(new_slot_ratio) {
-                    return Err(BaselineError::Config(
-                        "storage new_slot_ratio must be between 0.0 and 1.0".into(),
-                    ));
-                }
-                TxType::Storage {
-                    contract: contract.unwrap_or_else(StoragePayload::default_contract),
-                    slots_per_tx: *slots_per_tx,
-                    new_slot_ratio: *new_slot_ratio,
-                }
-            }
-            TxTypeConfig::DoubleCounter { contract } => {
-                TxType::DoubleCounter { contract: *contract }
-            }
-            TxTypeConfig::TokenMove { transfers_per_tx } => {
-                if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
-                    return Err(BaselineError::Config(
-                        "token_move requires enabled real_token_setup".into(),
-                    ));
-                }
-                if !(1..=MAX_TOKEN_MOVE_TRANSFERS_PER_TX).contains(transfers_per_tx) {
-                    return Err(BaselineError::Config(format!(
-                        "token_move transfers_per_tx must be 1..={MAX_TOKEN_MOVE_TRANSFERS_PER_TX}"
-                    )));
-                }
-                TxType::TokenMove {
-                    transfers_per_tx: *transfers_per_tx,
-                    context: Default::default(),
-                }
-            }
-            TxTypeConfig::AaBundle { ops_per_bundle, padding_bytes } => {
-                if *ops_per_bundle == 0 {
-                    return Err(BaselineError::Config(
-                        "aa_bundle ops_per_bundle must be > 0".into(),
-                    ));
-                }
-                let gas_limit = AaBundlePayload::gas_limit(*ops_per_bundle, *padding_bytes);
-                if gas_limit > MAX_TX_GAS_LIMIT_OSAKA {
-                    return Err(BaselineError::Config(format!(
-                        "aa_bundle ops_per_bundle {ops_per_bundle} with padding_bytes {padding_bytes} needs a {gas_limit} gas limit, above the {MAX_TX_GAS_LIMIT_OSAKA} per-tx cap"
-                    )));
-                }
-                TxType::AaBundle { ops_per_bundle: *ops_per_bundle, padding_bytes: *padding_bytes }
-            }
-            TxTypeConfig::RevertArb { contract, gas_limit } => {
-                if !(MIN_REVERT_ARB_GAS_LIMIT..=MAX_TX_GAS_LIMIT_OSAKA).contains(gas_limit) {
-                    return Err(BaselineError::Config(format!(
-                        "revert_arb gas_limit must be within {MIN_REVERT_ARB_GAS_LIMIT}..={MAX_TX_GAS_LIMIT_OSAKA} (the EIP-7623 floor and the EIP-7825 per-tx cap)"
-                    )));
-                }
-                TxType::RevertArb { contract: *contract, gas_limit: *gas_limit }
-            }
-            TxTypeConfig::Precompile { target, iterations } => {
-                let looper_contract = if *iterations > 1 {
-                    Some(self.looper_contract.ok_or_else(|| {
-                        BaselineError::Config(
-                            "looper_contract required when precompile iterations > 1".into(),
-                        )
-                    })?)
-                } else {
-                    None
-                };
-                TxType::Precompile {
-                    target: target.to_precompile_id(),
-                    blake2f_rounds: target.blake2f_rounds(),
-                    iterations: *iterations,
-                    looper_contract,
-                }
-            }
-            TxTypeConfig::B20 => TxType::B20,
-            TxTypeConfig::Osaka { target } => TxType::Osaka { target: target.clone() },
-            TxTypeConfig::UniswapV3 {
-                native,
-                router,
-                token_in,
-                token_out,
-                fee,
-                min_amount,
-                max_amount,
-                reverse_min_amount,
-                reverse_max_amount,
-                reverse_amounts,
-                via,
-            } => {
-                let max_u24: u32 = (1 << 24) - 1;
-                for fee in via.iter().map(|hop| &hop.fee).chain([fee]) {
-                    if *fee > max_u24 {
-                        return Err(BaselineError::Config(format!(
-                            "uniswap_v3 fee {fee} exceeds u24 max ({max_u24})"
-                        )));
-                    }
-                }
-                if *native && !via.is_empty() {
-                    return Err(BaselineError::Config(
-                        "uniswap_v3 via cannot be combined with native".into(),
-                    ));
-                }
-                validate_swap_amounts(*min_amount, *max_amount, "uniswap_v3")?;
-                let derive_reverse_amounts = reverse_amounts.is_some();
-                if derive_reverse_amounts
-                    && (reverse_min_amount.is_some() || reverse_max_amount.is_some())
-                {
-                    return Err(BaselineError::Config(
-                        "uniswap_v3 reverse_amounts: auto cannot be combined with reverse_min_amount or reverse_max_amount".into(),
-                    ));
-                }
-                let reverse_min_amount = reverse_min_amount.unwrap_or(*min_amount);
-                let reverse_max_amount = reverse_max_amount.unwrap_or(*max_amount);
-                validate_swap_amounts(
-                    reverse_min_amount,
-                    reverse_max_amount,
-                    "uniswap_v3 reverse",
-                )?;
-                let router = require_address(*router, "uniswap_v3 router")?;
-                let token_in = require_address(*token_in, "uniswap_v3 token_in")?;
-                let token_out = require_address(*token_out, "uniswap_v3 token_out")?;
-                TxType::UniswapV3 {
-                    native: *native,
-                    router,
-                    token_in,
-                    token_out,
-                    fee: *fee,
-                    min_amount: *min_amount,
-                    max_amount: *max_amount,
-                    reverse_min_amount,
-                    reverse_max_amount,
-                    derive_reverse_amounts,
-                    via: via.clone(),
-                }
-            }
-            TxTypeConfig::AerodromeCl {
-                router,
-                token_in,
-                token_out,
-                tick_spacing,
-                min_amount,
-                max_amount,
-                reverse_min_amount,
-                reverse_max_amount,
-            } => {
-                validate_swap_amounts(*min_amount, *max_amount, "aerodrome_cl")?;
-                let reverse_min_amount = reverse_min_amount.unwrap_or(*min_amount);
-                let reverse_max_amount = reverse_max_amount.unwrap_or(*max_amount);
-                validate_swap_amounts(
-                    reverse_min_amount,
-                    reverse_max_amount,
-                    "aerodrome_cl reverse",
-                )?;
-                if !(-8_388_608..=8_388_607).contains(tick_spacing) {
-                    return Err(BaselineError::Config(format!(
-                        "aerodrome_cl tick_spacing {tick_spacing} exceeds i24 range"
-                    )));
-                }
-                let router = require_address(*router, "aerodrome_cl router")?;
-                let token_in = require_address(*token_in, "aerodrome_cl token_in")?;
-                let token_out = require_address(*token_out, "aerodrome_cl token_out")?;
-                TxType::AerodromeCl {
-                    router,
-                    token_in,
-                    token_out,
-                    tick_spacing: *tick_spacing,
-                    min_amount: *min_amount,
-                    max_amount: *max_amount,
-                    reverse_min_amount,
-                    reverse_max_amount,
-                }
-            }
-            TxTypeConfig::UniswapV3Liquidity(payload) => {
-                if !self.real_token_setup.as_ref().is_some_and(|setup| setup.enabled) {
-                    return Err(BaselineError::Config(
-                        "uniswap_v3_liquidity requires enabled real_token_setup".into(),
-                    ));
-                }
-                payload.validate()?;
-                TxType::UniswapV3Liquidity(payload.clone())
-            }
+                .map(|payload| self.lower(payload)),
         };
-        Ok(tx_type)
+        load_config.validate()?;
+        Ok(load_config)
+    }
+
+    /// Clones `tx_type` with fresh per-run shared setup state and the configured looper contract.
+    fn lower(&self, tx_type: &TxTypeConfig) -> TxTypeConfig {
+        let mut tx_type = tx_type.clone();
+        match &mut tx_type {
+            TxTypeConfig::X402 { context } => *context = Arc::default(),
+            TxTypeConfig::TokenMove { context, .. } => *context = Arc::default(),
+            TxTypeConfig::Precompile { looper_contract, .. } => {
+                *looper_contract = self.looper_contract;
+            }
+            _ => {}
+        }
+        tx_type
     }
 }
 
@@ -1095,6 +1076,10 @@ mod tests {
     use alloy_primitives::address;
 
     use super::*;
+    use crate::{
+        config::WorkloadConfig,
+        workload::{StoragePayload, WorkloadGenerator},
+    };
 
     /// Minimal valid config with the primary RPC set, plus `extra`.
     fn config_yaml(extra: &str) -> String {
@@ -1298,7 +1283,7 @@ transactions:
         assert_eq!(config.transactions.len(), 4);
 
         match &config.transactions[0].tx_type {
-            TxTypeConfig::Precompile { target, iterations } => {
+            TxTypeConfig::Precompile { target, iterations, .. } => {
                 assert!(matches!(target, PrecompileTarget::Sha256));
                 assert_eq!(*iterations, 1);
             }
@@ -1306,7 +1291,7 @@ transactions:
         }
 
         match &config.transactions[1].tx_type {
-            TxTypeConfig::Precompile { target, iterations } => {
+            TxTypeConfig::Precompile { target, iterations, .. } => {
                 assert!(matches!(target, PrecompileTarget::Blake2f { rounds: None }));
                 assert_eq!(*iterations, 1);
             }
@@ -1314,7 +1299,7 @@ transactions:
         }
 
         match &config.transactions[2].tx_type {
-            TxTypeConfig::Precompile { target, iterations } => {
+            TxTypeConfig::Precompile { target, iterations, .. } => {
                 assert!(matches!(target, PrecompileTarget::Blake2f { rounds: Some(1000) }));
                 assert_eq!(*iterations, 1);
             }
@@ -1322,7 +1307,7 @@ transactions:
         }
 
         match &config.transactions[3].tx_type {
-            TxTypeConfig::Precompile { target, iterations } => {
+            TxTypeConfig::Precompile { target, iterations, .. } => {
                 assert!(matches!(target, PrecompileTarget::Ecrecover));
                 assert_eq!(*iterations, 1);
             }
@@ -1347,7 +1332,7 @@ transactions:
         assert_eq!(config.transactions.len(), 1);
 
         match &config.transactions[0].tx_type {
-            TxTypeConfig::Precompile { target, iterations } => {
+            TxTypeConfig::Precompile { target, iterations, .. } => {
                 assert!(matches!(target, PrecompileTarget::Sha256));
                 assert_eq!(*iterations, 50);
             }
@@ -1385,16 +1370,16 @@ transactions:
         let load_config = config.to_load_config(Some(1337)).unwrap();
         assert_eq!(load_config.transactions.len(), 1);
         match &load_config.transactions[0].tx_type {
-            TxType::Storage { contract, slots_per_tx, new_slot_ratio } => {
+            TxTypeConfig::Storage { contract, slots_per_tx, new_slot_ratio } => {
                 assert_eq!(
                     *contract,
-                    "0x1234567890123456789012345678901234567890".parse::<Address>().unwrap(),
+                    Some("0x1234567890123456789012345678901234567890".parse::<Address>().unwrap()),
                     "storage contract address must round-trip through conversion"
                 );
                 assert_eq!(*slots_per_tx, 25, "slots_per_tx must be preserved");
                 assert_eq!(*new_slot_ratio, 0.25, "new_slot_ratio must be preserved");
             }
-            _ => panic!("expected TxType::Storage after conversion"),
+            _ => panic!("expected TxTypeConfig::Storage after conversion"),
         }
     }
 
@@ -1415,12 +1400,12 @@ transactions:
             }
             _ => panic!("expected Storage"),
         }
-        match &config.to_load_config(Some(1337)).unwrap().transactions[0].tx_type {
-            TxType::Storage { contract, .. } => {
-                assert_eq!(*contract, StoragePayload::default_contract());
-            }
-            _ => panic!("expected TxType::Storage"),
-        }
+        let load = config.to_load_config(Some(1337)).unwrap();
+        let mut generator =
+            WorkloadGenerator::from_tx_configs(WorkloadConfig::default(), &load.transactions, None)
+                .unwrap();
+        let request = generator.generate_payload(Address::ZERO, Address::ZERO).unwrap();
+        assert_eq!(request.to, Some(StoragePayload::default_contract().into()));
     }
 
     #[test]
@@ -1450,7 +1435,7 @@ transactions:
         let load_config = parse("").unwrap();
         assert!(matches!(
             load_config.transactions[0].tx_type,
-            TxType::AaBundle { ops_per_bundle: 12, padding_bytes: 0 }
+            TxTypeConfig::AaBundle { ops_per_bundle: 12, padding_bytes: 0 }
         ));
         assert!(parse("    ops_per_bundle: 0\n").is_err());
         // 40k + 60k * 278 = 16,720,000 and 40k + 60k + 40 * 416,930 = 16,777,200 fit 2^24.
@@ -1492,13 +1477,13 @@ transactions:
                     panic!("slots_per_tx {slots_per_tx} must be accepted, got: {e}")
                 });
                 match &load_config.transactions[0].tx_type {
-                    TxType::Storage { slots_per_tx: parsed, .. } => {
+                    TxTypeConfig::Storage { slots_per_tx: parsed, .. } => {
                         assert_eq!(
                             *parsed, slots_per_tx,
                             "slots_per_tx {slots_per_tx} must be preserved"
                         );
                     }
-                    _ => panic!("expected TxType::Storage for slots_per_tx {slots_per_tx}"),
+                    _ => panic!("expected TxTypeConfig::Storage for slots_per_tx {slots_per_tx}"),
                 }
             } else {
                 let err = result.unwrap_err();
@@ -1629,7 +1614,7 @@ transactions:
         }
     }
 
-    fn uniswap_v3_reverse(reverse: &str) -> Result<TxType> {
+    fn uniswap_v3_reverse(reverse: &str) -> Result<TxTypeConfig> {
         let yaml = config_yaml(&format!(
             r#"
 transactions:
@@ -1649,7 +1634,15 @@ transactions:
     #[test]
     fn uniswap_v3_reverse_amounts_auto_defers_reverse_range_to_setup() {
         let tx = uniswap_v3_reverse("    reverse_amounts: auto\n").unwrap();
-        assert!(matches!(tx, TxType::UniswapV3 { derive_reverse_amounts: true, .. }));
+        assert!(matches!(
+            tx,
+            TxTypeConfig::UniswapV3 {
+                reverse_amounts: Some(ReverseAmounts::Auto),
+                reverse_min_amount: None,
+                reverse_max_amount: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1667,24 +1660,21 @@ transactions:
             "    reverse_min_amount: \"10000\"\n    reverse_max_amount: \"100000\"\n",
         )
         .unwrap();
-        let TxType::UniswapV3 {
-            reverse_min_amount,
-            reverse_max_amount,
-            derive_reverse_amounts,
-            ..
+        let TxTypeConfig::UniswapV3 {
+            reverse_min_amount, reverse_max_amount, reverse_amounts, ..
         } = tx
         else {
             panic!("expected UniswapV3");
         };
-        assert_eq!(reverse_min_amount, U256::from(10_000));
-        assert_eq!(reverse_max_amount, U256::from(100_000));
-        assert!(!derive_reverse_amounts);
+        assert_eq!(reverse_min_amount, Some(U256::from(10_000)));
+        assert_eq!(reverse_max_amount, Some(U256::from(100_000)));
+        assert_eq!(reverse_amounts, None);
     }
 
     #[test]
     fn uniswap_v3_via_parses_and_validates_hops() {
         let hop = "    via:\n      - token: \"0x3333333333333333333333333333333333333333\"\n        fee: 500\n";
-        let TxType::UniswapV3 { via, .. } = uniswap_v3_reverse(hop).unwrap() else {
+        let TxTypeConfig::UniswapV3 { via, .. } = uniswap_v3_reverse(hop).unwrap() else {
             panic!("expected UniswapV3");
         };
         assert_eq!(via, vec![UniswapV3Hop { token: Address::repeat_byte(0x33), fee: 500 }]);
@@ -1805,7 +1795,7 @@ validity:
         assert_eq!(load.validity_priority_lead_ratio, 0.2);
         assert_eq!(load.validity_priority_lead_multiplier, 4);
         assert_eq!(load.validity_priority_fee_divisor, 3);
-        assert!(matches!(load.transactions[0].tx_type, TxType::DoubleCounter { .. }));
+        assert!(matches!(load.transactions[0].tx_type, TxTypeConfig::DoubleCounter { .. }));
         assert_eq!(config.to_summary().validity_priority_fee_divisor, 3);
         assert_eq!(config.to_summary().validity_priority_lead_ratio, 0.2);
         assert_eq!(config.to_summary().validity_priority_lead_multiplier, 4);
@@ -1843,10 +1833,10 @@ validity:
         load.validate().unwrap();
         assert!(matches!(
             load.validity_priority_lead_payload,
-            Some(TxType::RevertArb { contract: c, gas_limit: 2_000_000 }) if c == contract
+            Some(TxTypeConfig::RevertArb { contract: c, gas_limit: 2_000_000 }) if c == contract
         ));
         assert!(
-            matches!(load.transactions[0].tx_type, TxType::DoubleCounter { .. }),
+            matches!(load.transactions[0].tx_type, TxTypeConfig::DoubleCounter { .. }),
             "the weighted mix stays on the regular payload"
         );
     }
@@ -1864,7 +1854,7 @@ transactions:
         let load = TestConfig::from_yaml(&yaml).unwrap().to_load_config(Some(1337)).unwrap();
         assert!(matches!(
             load.transactions[0].tx_type,
-            TxType::RevertArb { gas_limit: DEFAULT_REVERT_ARB_GAS_LIMIT, .. }
+            TxTypeConfig::RevertArb { gas_limit: DEFAULT_REVERT_ARB_GAS_LIMIT, .. }
         ));
 
         let yaml = config_yaml(

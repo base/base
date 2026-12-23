@@ -232,7 +232,7 @@ async fn wait_for_funder<P: alloy_provider::Provider>(provider: &P, funder: Addr
 
 #[cfg(test)]
 mod tests {
-    use base_load_tests::{TxTypeConfig, ValidityPredicateConfig};
+    use base_load_tests::{PredicateAddress, TxTypeConfig, ValidityPredicateTemplate};
 
     use super::*;
 
@@ -276,15 +276,11 @@ transactions:
             rendered.transactions[0].tx_type,
             TxTypeConfig::DoubleCounter { contract } if contract == deployed
         ));
-        match &rendered.validity.predicates[0] {
-            ValidityPredicateConfig::Storage { address, .. } => {
-                assert!(matches!(
-                    address.to_template().unwrap(),
-                    base_load_tests::PredicateAddress::Fixed(fixed) if fixed == deployed
-                ));
-            }
-            other => panic!("expected storage predicate, got {other:?}"),
-        }
+        assert!(matches!(
+            rendered.validity.predicates[0],
+            ValidityPredicateTemplate::Storage { address: PredicateAddress::Fixed(fixed), .. }
+                if fixed == deployed
+        ));
         rendered.validate().unwrap();
     }
 

@@ -417,10 +417,7 @@ mod tests {
     use alloy_primitives::LogData;
 
     use super::*;
-    use crate::{
-        config::{TestConfig, TxTypeConfig},
-        runner::TxType,
-    };
+    use crate::config::{TestConfig, TxTypeConfig};
 
     const MANAGER: Address = Address::repeat_byte(0x10);
     const SENDER: Address = Address::repeat_byte(0x33);
@@ -565,7 +562,8 @@ mod tests {
             + "  - {weight: 1, type: uniswap_v3_liquidity, position_manager: \"0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1\",\n      token0: \"0x4200000000000000000000000000000000000006\", token1: \"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913\", # gitleaks:allow\n      fee: 500, amount0: \"10000000000000\", amount1: \"23000\", ops: {multicall: 2}}\n";
         let config: TestConfig = serde_yaml::from_str(&yaml).expect("liquidity config parses");
         let load = config.to_load_config(None).expect("liquidity config converts");
-        let TxType::UniswapV3Liquidity(parsed) = &load.transactions.last().unwrap().tx_type else {
+        let TxTypeConfig::UniswapV3Liquidity(parsed) = &load.transactions.last().unwrap().tx_type
+        else {
             panic!("expected uniswap_v3_liquidity");
         };
         assert_eq!(

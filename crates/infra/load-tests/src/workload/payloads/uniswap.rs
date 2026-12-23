@@ -354,7 +354,7 @@ mod tests {
             assert!(
                 matches!(
                     load.transactions[0].tx_type,
-                    crate::runner::TxType::UniswapV3 { native: true, .. }
+                    crate::config::TxTypeConfig::UniswapV3 { native: true, .. }
                 ),
                 "native option survives config conversion"
             );
@@ -408,7 +408,7 @@ mod tests {
         let load = config.to_load_config(None).expect("native swap converts");
         let mut mixed = load;
         let mut ordinary = mixed.transactions[0].clone();
-        if let crate::runner::TxType::UniswapV3 { native, .. } = &mut ordinary.tx_type {
+        if let crate::config::TxTypeConfig::UniswapV3 { native, .. } = &mut ordinary.tx_type {
             *native = false;
         }
         mixed.transactions.push(ordinary);
@@ -421,9 +421,10 @@ mod tests {
         mixed.transactions[1].weight = 0;
         assert!(mixed.validate().is_ok(), "zero-weight ordinary swaps cannot consume allowance");
         mixed.transactions[1].weight = 100;
-        if let crate::runner::TxType::UniswapV3 { router, .. } = &mut mixed.transactions[1].tx_type
+        if let crate::config::TxTypeConfig::UniswapV3 { router, .. } =
+            &mut mixed.transactions[1].tx_type
         {
-            *router = Address::repeat_byte(0x99);
+            *router = Some(Address::repeat_byte(0x99));
         }
         assert!(mixed.validate().is_ok(), "different routers have separate allowances");
         mixed.transactions[1] = mixed.transactions[0].clone();

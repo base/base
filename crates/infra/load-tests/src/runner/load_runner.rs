@@ -18,12 +18,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument};
 
 use super::{
-    LoadConfig, LoadTestDisplay, LoadTestStage, SubmissionPipeline, TxType, ValidityRouter,
+    LoadConfig, LoadTestDisplay, LoadTestStage, SubmissionPipeline, ValidityRouter,
     submission::{Fees, PreparedTransaction, SubmitCohort},
 };
 use crate::{
     BaselineError, EIP8430_TRANSFER_GAS_LIMIT, Result,
-    config::WorkloadConfig,
+    config::{TxTypeConfig, WorkloadConfig},
     metrics::{ConfigSummary, MetricsCollector, MetricsSummary},
     rpc::{
         BaseFeeExt, BatchRpcClient, JSON_RPC_METHOD_NOT_FOUND, QueryProvider, RpcProviders,
@@ -273,7 +273,7 @@ impl LoadRunner {
                 self.b20_run_salt,
             )?;
             let sender_index = type_index % accounts.len();
-            let recipient_index = if matches!(tx_config.tx_type, TxType::B20) {
+            let recipient_index = if matches!(tx_config.tx_type, TxTypeConfig::B20) {
                 Self::b20_partner_index(sender_index, accounts.len())
             } else {
                 (sender_index + 1) % accounts.len()
@@ -349,7 +349,7 @@ impl LoadRunner {
                         (receipt.status(), receipt.gas_used)
                     };
                 // A revert arb reverts by design; its metered gas is still the right pacing input.
-                if !success && !matches!(tx_config.tx_type, TxType::RevertArb { .. }) {
+                if !success && !matches!(tx_config.tx_type, TxTypeConfig::RevertArb { .. }) {
                     return Err(BaselineError::Transaction(format!(
                         "calibration transaction type {type_index} ({:?}) reverted",
                         tx_config.tx_type
@@ -442,16 +442,16 @@ impl LoadRunner {
     pub(super) async fn derive_reverse_swap_amounts(&mut self) -> Result<()> {
         let mut derived = false;
         for tx in &mut self.config.transactions {
-            let TxType::UniswapV3 {
-                router,
-                token_in,
-                token_out,
+            let TxTypeConfig::UniswapV3 {
+                router: Some(router),
+                token_in: Some(token_in),
+                token_out: Some(token_out),
                 fee,
                 min_amount,
                 max_amount,
                 reverse_min_amount,
                 reverse_max_amount,
-                derive_reverse_amounts: derive @ true,
+                reverse_amounts: derive @ Some(_),
                 via,
                 ..
             } = &mut tx.tx_type
@@ -474,17 +474,17 @@ impl LoadRunner {
                 min = UniswapV3Payload::amount_at_price(min, sqrt_price_x96, input, output)?;
                 max = UniswapV3Payload::amount_at_price(max, sqrt_price_x96, input, output)?;
             }
-            *reverse_min_amount = min;
-            *reverse_max_amount = max;
-            *derive = false;
+            *reverse_min_amount = Some(min);
+            *reverse_max_amount = Some(max);
+            *derive = None;
             derived = true;
             info!(
                 token_in = %token_in,
                 token_out = %token_out,
                 fee = *fee,
                 pools = via.len() + 1,
-                reverse_min_amount = %reverse_min_amount,
-                reverse_max_amount = %reverse_max_amount,
+                reverse_min_amount = %min,
+                reverse_max_amount = %max,
                 "derived uniswap_v3 reverse swap amounts from pool price"
             );
         }
@@ -520,22 +520,24 @@ impl LoadRunner {
 
     /// Returns true when any configured transaction type is B-20.
     pub fn needs_b20_setup(&self) -> bool {
-        self.config.transactions.iter().any(|t| matches!(t.tx_type, TxType::B20))
+        self.config.transactions.iter().any(|t| matches!(t.tx_type, TxTypeConfig::B20))
     }
 
     /// Returns true when an `aa_bundle` workload, or a `storage` workload on the default
     /// `StorageFiller`, needs its contract deployed.
     pub fn needs_contract_setup(&self) -> bool {
         self.config.transactions.iter().any(|t| match t.tx_type {
-            TxType::AaBundle { .. } => true,
-            TxType::Storage { contract, .. } => contract == StoragePayload::default_contract(),
+            TxTypeConfig::AaBundle { .. } => true,
+            TxTypeConfig::Storage { contract, .. } => {
+                contract.is_none_or(|contract| contract == StoragePayload::default_contract())
+            }
             _ => false,
         })
     }
 
     /// Ensures B-20 workloads have even sender count so every alice has a funded bob.
     fn with_b20_pair_accounts(mut config: LoadConfig) -> LoadConfig {
-        if config.transactions.iter().any(|t| matches!(t.tx_type, TxType::B20))
+        if config.transactions.iter().any(|t| matches!(t.tx_type, TxTypeConfig::B20))
             && config.account_count % 2 == 1
         {
             config.account_count = config.account_count.saturating_add(1);
@@ -641,8 +643,8 @@ mod tests {
 
     use super::{LoadConfig, LoadRunner};
     use crate::{
-        LoadTestExecutor, LoadTestSetupAmounts, StoragePayload,
-        runner::{TxConfig, TxType},
+        LoadTestExecutor, LoadTestSetupAmounts, ReverseAmounts, StoragePayload, TxTypeConfig,
+        WeightedTxType,
         workload::{
             LiquidityOps, SenderPosition, UniswapPositions, UniswapV3Hop, UniswapV3LiquidityPayload,
         },
@@ -664,9 +666,9 @@ mod tests {
             query_rpc: query.endpoint_url(),
             chain_id: anvil.chain_id(),
             account_count: 1,
-            transactions: vec![TxConfig {
+            transactions: vec![WeightedTxType {
                 weight: 100,
-                tx_type: TxType::DoubleCounter { contract: counter },
+                tx_type: TxTypeConfig::DoubleCounter { contract: counter },
             }],
             ..LoadConfig::devnet()
         };
@@ -691,9 +693,13 @@ mod tests {
             query_rpc: anvil.endpoint_url(),
             chain_id: anvil.chain_id(),
             account_count: 1,
-            transactions: vec![TxConfig {
+            transactions: vec![WeightedTxType {
                 weight: 100,
-                tx_type: TxType::Storage { contract, slots_per_tx: 4, new_slot_ratio: 0.5 },
+                tx_type: TxTypeConfig::Storage {
+                    contract: Some(contract),
+                    slots_per_tx: 4,
+                    new_slot_ratio: 0.5,
+                },
             }],
             ..LoadConfig::devnet()
         };
@@ -753,9 +759,9 @@ mod tests {
                 query_rpc: anvil.endpoint_url(),
                 chain_id: anvil.chain_id(),
                 account_count: 1,
-                transactions: vec![TxConfig {
+                transactions: vec![WeightedTxType {
                     weight: 100,
-                    tx_type: TxType::UniswapV3Liquidity(payload.clone()),
+                    tx_type: TxTypeConfig::UniswapV3Liquidity(payload.clone()),
                 }],
                 ..LoadConfig::devnet()
             };
@@ -792,9 +798,9 @@ mod tests {
             query_rpc: anvil.endpoint_url(),
             chain_id: anvil.chain_id(),
             account_count: 1,
-            transactions: vec![TxConfig {
+            transactions: vec![WeightedTxType {
                 weight: 100,
-                tx_type: TxType::AaBundle { ops_per_bundle: 3, padding_bytes: 100 },
+                tx_type: TxTypeConfig::AaBundle { ops_per_bundle: 3, padding_bytes: 100 },
             }],
             ..LoadConfig::devnet()
         };
@@ -869,19 +875,19 @@ mod tests {
             query_rpc: anvil.endpoint_url(),
             chain_id: anvil.chain_id(),
             account_count: 1,
-            transactions: vec![TxConfig {
+            transactions: vec![WeightedTxType {
                 weight: 100,
-                tx_type: TxType::UniswapV3 {
+                tx_type: TxTypeConfig::UniswapV3 {
                     native: false,
-                    router,
-                    token_in: Address::repeat_byte(0x11),
-                    token_out: Address::repeat_byte(0x22),
+                    router: Some(router),
+                    token_in: Some(Address::repeat_byte(0x11)),
+                    token_out: Some(Address::repeat_byte(0x22)),
                     fee: 500,
                     min_amount: U256::from(10_000_000_000_000u64),
                     max_amount: U256::from(10_000_000_000_000u64),
-                    reverse_min_amount: U256::from(10_000_000_000_000u64),
-                    reverse_max_amount: U256::from(10_000_000_000_000u64),
-                    derive_reverse_amounts: true,
+                    reverse_min_amount: None,
+                    reverse_max_amount: None,
+                    reverse_amounts: Some(ReverseAmounts::Auto),
                     via: vec![],
                 },
             }],
@@ -891,13 +897,17 @@ mod tests {
 
         runner.derive_reverse_swap_amounts().await.expect("pool price is readable");
 
-        let TxType::UniswapV3 { reverse_min_amount, derive_reverse_amounts, .. } =
+        let TxTypeConfig::UniswapV3 { reverse_min_amount, reverse_amounts, .. } =
             runner.config.transactions[0].tx_type
         else {
             panic!("expected UniswapV3");
         };
-        assert_eq!(reverse_min_amount, U256::from(23_200), "forward amount at the pool price");
-        assert!(!derive_reverse_amounts, "amounts are derived once per run");
+        assert_eq!(
+            reverse_min_amount,
+            Some(U256::from(23_200)),
+            "forward amount at the pool price"
+        );
+        assert_eq!(reverse_amounts, None, "amounts are derived once per run");
         let amounts: std::collections::BTreeSet<_> = (0..32)
             .map(|_| {
                 let tx = runner.generator.generate_payload(Address::ZERO, Address::ZERO).unwrap();
@@ -913,27 +923,32 @@ mod tests {
 
         // Every stub pool has the same price, so 0x11 -> 0x22 -> 0x12 converts at the price and
         // back: the reverse leg is priced through both pools.
-        let TxType::UniswapV3 { token_out, derive_reverse_amounts, via, .. } =
+        let TxTypeConfig::UniswapV3 { token_out, reverse_amounts, via, .. } =
             &mut runner.config.transactions[0].tx_type
         else {
             panic!("expected UniswapV3");
         };
-        *token_out = Address::repeat_byte(0x12);
-        *derive_reverse_amounts = true;
+        *token_out = Some(Address::repeat_byte(0x12));
+        *reverse_amounts = Some(ReverseAmounts::Auto);
         *via = vec![UniswapV3Hop { token: Address::repeat_byte(0x22), fee: 500 }];
         runner.derive_reverse_swap_amounts().await.expect("route prices are readable");
-        let TxType::UniswapV3 { reverse_min_amount, .. } = runner.config.transactions[0].tx_type
+        let TxTypeConfig::UniswapV3 { reverse_min_amount, .. } =
+            runner.config.transactions[0].tx_type
         else {
             panic!("expected UniswapV3");
         };
-        assert_eq!(reverse_min_amount, U256::from(10_000_000_000_000u64), "chained pool prices");
+        assert_eq!(
+            reverse_min_amount,
+            Some(U256::from(10_000_000_000_000u64)),
+            "chained pool prices"
+        );
     }
 
     #[test]
     fn b20_odd_sender_count_adds_funded_partner() {
         let config = LoadConfig {
             account_count: 1,
-            transactions: vec![TxConfig { weight: 100, tx_type: TxType::B20 }],
+            transactions: vec![WeightedTxType { weight: 100, tx_type: TxTypeConfig::B20 }],
             ..LoadConfig::devnet()
         };
         let runner = LoadRunner::new(config).expect("valid config");
@@ -945,7 +960,7 @@ mod tests {
     fn b20_even_sender_count_unchanged() {
         let config = LoadConfig {
             account_count: 10,
-            transactions: vec![TxConfig { weight: 100, tx_type: TxType::B20 }],
+            transactions: vec![WeightedTxType { weight: 100, tx_type: TxTypeConfig::B20 }],
             ..LoadConfig::devnet()
         };
         let runner = LoadRunner::new(config).expect("valid config");

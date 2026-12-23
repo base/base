@@ -15,7 +15,4 @@ mod test_config;
 pub use test_config::{OsakaTarget, ReverseAmounts, TestConfig, TxTypeConfig, WeightedTxType};
 
 mod validity;
-pub use validity::{
-    PredicateAddressConfig, PredicateSlotConfig, PredicateValueConfig, ValidityConfig,
-    ValidityPredicateConfig, ValiditySigningMode,
-};
+pub use validity::{ValidityConfig, ValiditySigningMode};

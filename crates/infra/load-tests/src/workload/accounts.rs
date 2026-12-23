@@ -24,12 +24,6 @@ impl FundedAccount {
         Self { address, signer, balance: U256::ZERO, nonce: 0 }
     }
 
-    /// Sets the account nonce.
-    pub const fn with_nonce(mut self, nonce: u64) -> Self {
-        self.nonce = nonce;
-        self
-    }
-
     /// Gets the next nonce and increments.
     pub const fn next_nonce(&mut self) -> u64 {
         let nonce = self.nonce;

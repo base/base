@@ -2,11 +2,6 @@ use alloy_primitives::{Address, U256};
 
 use crate::utils::{BaselineError, Result};
 
-pub(super) fn parse_address(s: &str, field: &str) -> Result<Address> {
-    s.parse::<Address>()
-        .map_err(|e| BaselineError::Config(format!("invalid {field} address '{s}': {e}")))
-}
-
 pub(super) fn require_address(value: Option<Address>, label: &str) -> Result<Address> {
     value.ok_or_else(|| {
         BaselineError::Config(format!(
