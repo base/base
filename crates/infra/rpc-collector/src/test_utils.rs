@@ -5,9 +5,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use alloy_consensus::{Header, SignableTransaction, TxEip1559, transaction::Recovered};
+use alloy_consensus::{
+    Header, SignableTransaction, Signed, TxEip1559, TxLegacy, transaction::Recovered,
+};
 use alloy_network::Network;
-use alloy_primitives::{Address, Signature};
+use alloy_primitives::{Address, Bytes, Signature};
 use alloy_provider::RootProvider;
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{Block, BlockTransactions};
@@ -75,6 +77,16 @@ impl MockRpc {
         let url = TestServer::serve(Router::new().fallback(async move || status)).await;
         Rpc::connect(&url.parse().unwrap(), Rpc::PROBE_TIMEOUT).unwrap()
     }
+
+    /// Takes the oldest request, which must be an `eth_call`, and returns its target and block.
+    pub fn pop_call(asserter: &Asserter) -> (Address, String) {
+        let request = asserter.pop_request().unwrap();
+        assert_eq!(request.method(), "eth_call");
+        let params: serde_json::Value =
+            serde_json::from_str(request.params().unwrap().get()).unwrap();
+        let field = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+        (field(&params[0]["to"]).parse().unwrap(), field(&params[1]))
+    }
 }
 
 /// HTTP servers on localhost.
@@ -135,6 +147,47 @@ impl TestBlock {
         };
         Block::empty(alloy_rpc_types_eth::Header::new(header).into())
             .with_transactions(BlockTransactions::Full(tips.iter().map(transaction).collect()))
+    }
+}
+
+/// L2 blocks and transactions.
+#[derive(Debug)]
+pub struct L2Fixtures;
+
+impl L2Fixtures {
+    /// Creates a block with full transactions.
+    pub fn block(
+        base_fee: u64,
+        transactions: Vec<BaseTxEnvelope>,
+    ) -> <Base as Network>::BlockResponse {
+        let transactions = transactions.into_iter().map(|transaction| {
+            <Base as Network>::TransactionResponse::from_transaction(
+                Recovered::new_unchecked(transaction, Address::ZERO),
+                BaseTransactionInfo::default(),
+            )
+        });
+        let mut header = <Base as Network>::HeaderResponse::default();
+        header.inner.inner.base_fee_per_gas = Some(base_fee);
+        <Base as Network>::BlockResponse::new(header, transactions.collect::<Vec<_>>().into())
+    }
+
+    /// Creates a legacy transaction.
+    pub fn legacy(gas_price: u128) -> BaseTxEnvelope {
+        Self::signed(TxLegacy { gas_price, ..Default::default() })
+    }
+
+    /// Wraps a transaction with a placeholder signature.
+    pub fn signed<T>(transaction: T) -> BaseTxEnvelope
+    where
+        T: SignableTransaction<Signature>,
+        BaseTxEnvelope: From<Signed<T>>,
+    {
+        transaction.into_signed(Signature::test_signature()).into()
+    }
+
+    /// Creates a deposit transaction.
+    pub fn deposit(to: Address, input: Bytes) -> BaseTxEnvelope {
+        TxDeposit { to: to.into(), input, ..Default::default() }.into()
     }
 }
 

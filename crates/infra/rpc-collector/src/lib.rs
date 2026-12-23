@@ -31,7 +31,10 @@ pub use collector::MockRecorder;
 pub use collector::{Collector, Recorder};
 
 mod recorders;
-pub use recorders::{BalanceRecorder, LatestBlockRecorder};
+pub use recorders::{
+    BalanceRecorder, DaFootprintScalarRecorder, GasPriceOracleRecorder, GasTargetRecorder,
+    L2BlockRecorder, L2ReceiptsRecorder, LatestBlockRecorder,
+};
 
 mod health;
 pub use health::HealthServer;
