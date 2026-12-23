@@ -2,10 +2,9 @@
 //!
 //! The Canyon, Denim, and Everest block-boundary hooks apply *irregular* state changes — direct
 //! edits to account code and storage that are not the result of executing a transaction. This
-//! module provides the pieces they share: [`BaseForkActivations`], the revm-free fork-schedule
-//! input used to detect activation blocks; [`BaseBlockState`], the destination every block state
-//! change is committed through; and [`IrregularStateChange`], which commits an edit through it
-//! (the evm2 analogue of the reference's `DatabaseCommit::commit`).
+//! module provides the pieces they share: [`BaseForkActivations`], the minimal fork-schedule trait
+//! used to detect activation blocks; [`BaseBlockState`], the destination every block state change
+//! is committed through; and [`IrregularStateChange`], which commits an edit through it.
 
 use alloc::vec::Vec;
 
@@ -18,12 +17,11 @@ use evm2::{
 
 use crate::BaseEvmTypes;
 
-/// A revm-free view of a Base fork schedule, sufficient for the block-boundary transition hooks to
+/// A minimal view of a Base fork schedule, sufficient for the block-boundary transition hooks to
 /// detect whether an upgrade is active at a given L2 timestamp.
 ///
-/// Implemented for [`UpgradeConfig`] (the genesis activation schedule) so callers can drive the
-/// hooks without pulling in `base-common-chains`/revm. Node integrations that hold a richer
-/// schedule type can implement this trait for it.
+/// Implemented for [`UpgradeConfig`] and [`RollupConfig`] so both genesis-based proof executors
+/// and richer node chain-spec wrappers can drive transition hooks through one interface.
 pub trait BaseForkActivations {
     /// Returns whether `upgrade` is active at `timestamp`.
     fn is_active_at_timestamp(&self, upgrade: BaseUpgrade, timestamp: u64) -> bool;

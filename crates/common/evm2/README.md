@@ -1,10 +1,7 @@
 # base-common-evm2
 
-Base's execution engine on [EVM2](https://github.com/alloy-rs/evm2), the EVM that Reth uses
-in place of revm from Reth v2.12. It is the node-side counterpart of the revm engine in
-`base-common-evm`, which the proof stack keeps using until its EVM2 migration lands. The two
-engines must agree byte for byte on every consensus-relevant result, so this crate is
-differentially tested against `base-common-evm`.
+Base's execution engine on [EVM2](https://github.com/alloy-rs/evm2), used across the Base node,
+builder, and proof stack.
 
 EVM2 composes an engine from one associated-type family, [`evm2::EvmTypesHost`], plus a
 transaction registry and static handler hooks. This crate defines that family for Base as
@@ -12,8 +9,7 @@ transaction registry and static handler hooks. This crate defines that family fo
 
 ## Implemented
 
-- **Fork schedule**: [`BaseSpecId`] wraps a `BaseUpgrade` and maps it to the EVM2 spec,
-  matching the revm mapping.
+- **Fork schedule**: [`BaseSpecId`] wraps a `BaseUpgrade` and maps it to the EVM2 spec.
 - **Deposit transactions** (type `0x7e`): the mint is credited and kept whatever the outcome,
   system transactions are rejected (Regolith rules), halts are charged the full gas limit, and
   no L2 fees are charged.
@@ -25,7 +21,7 @@ transaction registry and static handler hooks. This crate defines that family fo
   `eth_estimateGas`).
 - **L1 fee parameters**: [`L1Block`] reads them from the `L1Block` predeploy into the block
   environment extension once per block, at the block's first non-deposit transaction (after the
-  L1-info deposit has run), like the revm reference's `L1BlockInfo` cache. An EVM built with
+  L1-info deposit has run). An EVM built with
   [`BaseEvmExt::l1_fee_params`] already holding the block number and the block environment's
   parameters uses the extension as given.
 - **Block executor**: [`BaseBlockExecutor`] runs the EIP-4788 and EIP-2935 pre-execution
@@ -44,12 +40,11 @@ transaction registry and static handler hooks. This crate defines that family fo
 - **Precompiles**: Fjord `P256VERIFY`, the Granite and Jovian bn254 pairing input caps, and the
   Isthmus and Jovian BLS12-381 input caps, all selected by `BaseEvmTypes::precompiles`. Azul's
   EIP-7825 per-transaction gas cap comes from the Osaka spec. `BaseEvmTypes::native_precompiles`
-  layers the stateful native precompiles on top, gated like the revm `BasePrecompiles`: the B-20
+  layers the stateful native precompiles on top: the B-20
   factory and tokens, the policy registry, and the activation registry from Beryl, and the
   Base transaction `TxContext` and `NonceManager` from Cobalt.
 - **Base transactions** (type `0x79`, Everest onward): [`TxBaseHandler`] executes them
-  through the engine-neutral pipeline in `base-execution-base-tx` (shared with the revm
-  reference): sender/payer and account-change authorization, account creation, configuration
+  through the engine-neutral pipeline in `base-execution-base-tx`: sender/payer and account-change authorization, account creation, configuration
   changes and delegation, the 2D nonce manager and the nonce-free replay ring with the
   millisecond validity window, the Base transaction intrinsic gas schedule, a worst-case payer pre-charge
   (gas, L1 data fee, operator fee), phased calls that commit or revert in order, and settlement
@@ -69,21 +64,18 @@ transaction registry and static handler hooks. This crate defines that family fo
 - **Base transaction primitives**: the [`NonceManager`] storage layout (untracked reads and increment)
   and the intrinsic-gas schedule re-exported from `base-common-base-tx`.
 
-## Pending
+## Tracing
 
-- **Base transaction tracing**: an inspector sees each Base transaction call as its own top-level frame, and
-  estimation probes are inspected too. The revm reference wraps the calls in one synthetic root
-  frame and hides the probes.
+- **Base transaction tracing**: under EVM2, an inspector observes each Base transaction call as its
+  own top-level frame, and estimation probes are inspected as well.
 
-## Parity tests
+## Integration tests
 
-The `tests/*_parity.rs` harnesses run the same input through both engines and compare the
-results across the execution fork ladder (`BaseUpgrade::EXECUTION_VARIANTS`):
+The `tests/` harnesses exercise execution across the Base fork ladder
+(`BaseUpgrade::EXECUTION_VARIANTS`):
 
 - `deposit_parity`: deposit outcome, gas, logs, created address, and post-state, including
-  pre-Regolith system deposits, which both engines execute like any other deposit (neither
-  implements the historical Bedrock gas rules because Base launched with Regolith active).
-- `standard_fee_parity`: gas used and every fee recipient's balance for a standard transaction.
-- `block_parity`: per-transaction success and cumulative gas for a block of a deposit followed
-  by standard transactions.
-- `transition_parity`: the state each transition-block hook installs.
+  pre-Regolith system deposits.
+- `standard_fee`: gas used and every fee recipient's balance for a standard transaction.
+- `transition_hooks`: the state each transition-block hook installs and its idempotency.
+- `base_tx_parity` / `eip7702_parity`: Base transaction (type `0x79`) and EIP-7702 execution.

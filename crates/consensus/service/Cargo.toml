@@ -51,7 +51,6 @@ base-common-rpc-types-engine = { workspace = true, features = ["std"] }
 # general
 url.workspace = true
 http.workspace = true
-revm-primitives.workspace = true
 redb.workspace = true
 serde.workspace = true
 tower = { workspace = true, features = ["limit", "load-shed"] }
@@ -84,8 +83,8 @@ reqwest = { workspace = true, default-features = true }
 metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
+evm2.workspace = true
 rand.workspace = true
-revm.workspace = true
 rstest.workspace = true
 anyhow.workspace = true
 mockall.workspace = true
@@ -93,6 +92,7 @@ httpmock.workspace = true
 tempfile.workspace = true
 arbitrary.workspace = true
 alloy-network.workspace = true
+base-common-evm2.workspace = true
 tracing-subscriber.workspace = true
 base-common-rpc-types.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

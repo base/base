@@ -136,7 +136,7 @@ jobs:
               crates/common/chains/
               crates/common/consensus/
               crates/common/base-tx/
-              crates/common/evm/
+              crates/common/evm2/
               crates/common/flz/
               crates/common/genesis/
               crates/common/l1-fees/

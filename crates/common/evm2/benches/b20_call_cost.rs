@@ -1,4 +1,5 @@
-//! End-to-end CPU cost of native precompile calls through the Base EVM, normalized per unit of gas.
+//! End-to-end CPU cost of native precompile calls through the Base EVM2 engine, normalized per
+//! unit of gas.
 //!
 //! Each arm runs one transaction into a loop contract that `STATICCALL`s a target a fixed number
 //! of times. Criterion throughput is set to the transaction's gas used, so the reported
@@ -7,21 +8,19 @@
 
 use std::hint::black_box;
 
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_consensus::{TxEip1559, transaction::Recovered};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use alloy_sol_types::{SolCall, SolValue};
-use base_common_evm::{BaseEvm, BaseSpecId, BaseTransaction, BaseUpgrade, Builder, DefaultBase};
+use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     ActivationFeature, ActivationRegistryStorage, B20FactoryStorage, B20Variant,
     IActivationRegistry, IB20, IB20Asset, IB20Factory, PolicyRegistryStorage,
 };
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use revm::{
-    Context, ExecuteCommitEvm, ExecuteEvm,
-    bytecode::Bytecode,
-    context::{BlockEnv, CfgEnv, TxEnv},
-    database::InMemoryDB,
-    primitives::TxKind,
-    state::AccountInfo,
+use evm2::{
+    AccountInfo, Evm, EvmFeatures, ExecutionConfig, Version, bytecode::Bytecode, env::BlockEnv,
+    ethereum::TxEnvelope, evm::InMemoryDB,
 };
 
 /// Calldata layout: `iterations | target | forwarded gas | payload`. Copies the payload to memory
@@ -72,28 +71,30 @@ impl B20CallBench {
     }
 
     fn insert_code(db: &mut InMemoryDB, address: Address, code: &[u8]) {
-        let code = Bytes::copy_from_slice(code);
+        let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(code));
         db.insert_account_info(
-            address,
+            &address,
             AccountInfo {
-                code_hash: keccak256(&code),
-                code: Some(Bytecode::new_raw(code)),
+                code_hash: bytecode.hash_slow(),
+                code: Some(bytecode),
                 ..Default::default()
             },
         );
     }
 
-    fn tx(nonce: u64, to: Address, data: Vec<u8>) -> BaseTransaction<TxEnv> {
-        BaseTransaction::builder()
-            .base(
-                TxEnv::builder()
-                    .caller(Self::sender())
-                    .nonce(nonce)
-                    .kind(TxKind::Call(to))
-                    .data(data.into())
-                    .gas_limit(TX_GAS_LIMIT),
-            )
-            .build_fill()
+    fn tx(nonce: u64, to: Address, data: Vec<u8>) -> Recovered<BaseTxEnvelope> {
+        let tx = TxEnvelope::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce,
+            gas_limit: TX_GAS_LIMIT,
+            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0,
+            to: TxKind::Call(to),
+            value: U256::ZERO,
+            input: data.into(),
+            access_list: Default::default(),
+        });
+        Recovered::new_unchecked(BaseTxEnvelope::standard(tx, Bytes::new()), Self::sender())
     }
 
     fn loop_calldata(target: Address, forwarded_gas: u64, payload: &[u8]) -> Vec<u8> {
@@ -102,12 +103,13 @@ impl B20CallBench {
         data
     }
 
-    /// Builds an Everest EVM with B-20 assets activated, one asset token created, and the loop and
-    /// control contracts deployed. Returns the EVM, the next sender nonce, and the token address.
-    fn setup() -> (BaseEvm<InMemoryDB, (), alloy_evm::precompiles::PrecompilesMap>, u64, Address) {
+    /// Builds an Everest EVM2 with B-20 assets activated, one asset token created, and the loop
+    /// and control contracts deployed. Returns the EVM, the next sender nonce, and the token
+    /// address.
+    fn setup() -> (Evm<'static, BaseEvmTypes>, u64, Address) {
         let mut db = InMemoryDB::default();
         db.insert_account_info(
-            Self::sender(),
+            &Self::sender(),
             AccountInfo { balance: U256::from(10u128.pow(30)), ..Default::default() },
         );
         Self::insert_code(&mut db, Self::loop_address(), LOOP_CODE);
@@ -115,28 +117,32 @@ impl B20CallBench {
         Self::insert_code(&mut db, Self::return_word_address(), RETURN_WORD_CODE);
         Self::insert_code(&mut db, Self::revert_address(), REVERT_CODE);
 
-        let mut evm = Context::base()
-            .with_db(db)
-            .with_cfg({
-                // Everest bills the whole gas limit; disabling the fee charge keeps metered gas,
-                // as `eth_estimateGas` does, so throughput reflects the work each arm does.
-                let mut cfg = CfgEnv::new_with_spec(BaseSpecId::new(BaseUpgrade::Everest));
-                cfg.disable_fee_charge = true;
-                cfg
-            })
-            .with_block(BlockEnv {
-                number: U256::from(1u64),
-                timestamp: U256::from(1_000u64),
-                gas_limit: 1_000_000_000,
-                ..Default::default()
-            })
-            .build_base_with_activation_admin_address(Some(Self::sender()));
+        let spec = BaseSpecId::new(BaseUpgrade::Everest);
+        // Everest bills the whole gas limit; disabling the fee charge keeps metered gas, as
+        // `eth_estimateGas` does, so throughput reflects the work each arm does.
+        let mut version = Version::new(spec.into());
+        version.features.remove(EvmFeatures::FEE_CHARGE);
+        let block = BlockEnv::<BaseEvmTypes> {
+            number: U256::from(1u64),
+            timestamp: U256::from(1_000u64),
+            gas_limit: U256::from(1_000_000_000u64),
+            ..Default::default()
+        };
+        let mut evm = Evm::new_with_execution_config(
+            ExecutionConfig::for_spec_and_version(spec, version),
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            BaseEvmTypes::native_precompiles(spec, Some(Self::sender())),
+        );
 
         let activate =
             IActivationRegistry::activateCall { feature: ActivationFeature::B20Asset.id() };
         let result = evm
-            .transact_commit(Self::tx(0, ActivationRegistryStorage::ADDRESS, activate.abi_encode()))
-            .unwrap();
+            .transact(&Self::tx(0, ActivationRegistryStorage::ADDRESS, activate.abi_encode()))
+            .unwrap()
+            .commit();
         assert!(result.is_success(), "activation failed: {result:?}");
 
         let salt = B256::repeat_byte(0x22);
@@ -154,8 +160,9 @@ impl B20CallBench {
             initCalls: Vec::new(),
         };
         let result = evm
-            .transact_commit(Self::tx(1, B20FactoryStorage::ADDRESS, create.abi_encode()))
-            .unwrap();
+            .transact(&Self::tx(1, B20FactoryStorage::ADDRESS, create.abi_encode()))
+            .unwrap()
+            .commit();
         assert!(result.is_success(), "createB20 failed: {result:?}");
 
         let (token, _) = B20Variant::Asset.compute_address(Self::sender(), salt);
@@ -191,9 +198,9 @@ fn b20_call_cost(c: &mut Criterion) {
     for (name, target, forwarded_gas, payload) in arms {
         if forwarded_gas == ALL_GAS && !payload.is_empty() {
             let direct = B20CallBench::tx(nonce, target, payload.to_vec());
-            let result = evm.transact(direct).unwrap().result;
+            let result = evm.call_tx(&direct).unwrap();
             assert!(
-                result.is_success() && result.output().is_some_and(|out| out.len() >= 32),
+                result.is_success() && result.output.len() >= 32,
                 "{name} direct call must return data: {result:?}"
             );
         }
@@ -201,14 +208,14 @@ fn b20_call_cost(c: &mut Criterion) {
         let data = B20CallBench::loop_calldata(target, forwarded_gas, payload);
         let tx = B20CallBench::tx(nonce, B20CallBench::loop_address(), data);
 
-        let result = evm.transact(tx.clone()).unwrap().result;
+        let result = evm.call_tx(&tx).unwrap();
         assert!(result.is_success(), "{name} loop failed: {result:?}");
         group.throughput(Throughput::Elements(result.tx_gas_used()));
 
         group.bench_function(name, |b| {
             b.iter(|| {
-                let result = evm.transact(black_box(tx.clone())).unwrap();
-                black_box(result);
+                let result = evm.call_tx(black_box(&tx)).unwrap();
+                let _ = black_box(result);
             });
         });
     }

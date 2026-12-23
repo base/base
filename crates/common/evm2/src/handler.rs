@@ -25,9 +25,9 @@ use crate::{BaseEvmTypes, L1Block, transaction::BaseTxEnvelope};
 /// funded on L1 and exempt (and never routed through these hooks).
 ///
 /// With [`EvmFeatures::BALANCE_CHECK`] off (simulation), [`EvmFeatures::BALANCE_TOP_UP`] must be
-/// off too, or the transaction fails: revm never tops the caller up, and these hooks apply its
-/// rule themselves, charging the fees from the caller's own balance and lifting it to at least
-/// `value` only when fees are charged. [`BaseTxHandlerHooks::disable_balance_check`] clears both.
+/// off too, or the transaction fails: these hooks never top the caller up before charging fees,
+/// instead debiting fees from the caller's own balance and lifting it to at least `value` only
+/// when fees are charged. [`BaseTxHandlerHooks::disable_balance_check`] clears both.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BaseTxHandlerHooks;
 
@@ -70,10 +70,10 @@ impl BaseTxHandlerHooks {
     /// The framework's `validate_sender_and_bump_nonce` already rejects a caller that cannot cover the gas cost
     /// and value, but it is unaware of the L1 and operator fees charged here, and
     /// [`charge_upfront`] saturates at zero. Without this guard an underfunded caller would be
-    /// charged its whole balance instead of the transaction failing; this mirrors the revm reference, which rejects such a caller with `LackOfFundForMaxFee`.
+    /// charged its whole balance instead of failing with `HandlerError::InsufficientFunds`.
     ///
     /// With balance checks disabled (simulation) the caller only has to cover the L1 and operator
-    /// fees, as in revm. A no-op for deposits (funded on L1 and exempt).
+    /// fees. A no-op for deposits (funded on L1 and exempt).
     fn ensure_can_pay_fees(
         host: &mut Evm<'_, BaseEvmTypes>,
         envelope: &BaseTxEnvelope,
@@ -144,8 +144,8 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
             caller,
             upfront_fee.saturating_add(l1_fee).saturating_add(operator_fee),
         )?;
-        // With balance checks disabled and fees charged, revm keeps the caller able to send
-        // `value` after the charge (it is not consensus critical; simulation relies on it).
+        // With balance checks disabled and fees charged, keep the caller able to send `value`
+        // after the charge (not consensus critical; simulation relies on it).
         if !host.feature(EvmFeatures::BALANCE_CHECK) {
             let value = envelope.as_standard().map_or(U256::ZERO, |tx| tx.value());
             let mut account = host.state_mut().account(&caller)?;
@@ -177,7 +177,7 @@ impl TxHandlerHooks<BaseEvmTypes> for BaseTxHandlerHooks {
         // Gas-limit billing: a non-deposit transaction is billed, and reported, for the whole
         // `gas_limit` it reserved. Spending the remaining gas and dropping the refund counter
         // before settlement makes every fee, refund and receipt path below observe
-        // `gas_used == gas_limit`, matching the revm reference's `BaseHandler::refund`.
+        // `gas_used == gas_limit`.
         // Fee-charge-disabled simulation (`eth_call`, `eth_estimateGas`) keeps metered gas so
         // estimation still finds the gas a call needs.
         let bill_gas_limit =

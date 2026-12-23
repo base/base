@@ -12,6 +12,6 @@ transaction and therefore do not depend on any particular EVM implementation:
 
 It operates purely over the engine-neutral Base transaction types from `base-common-consensus`, with
 `alloy-primitives` for primitive types. It supports `no_std` when default
-features are disabled. The revm execution path (`base-execution-base-tx`, `base-common-precompiles`)
-and the EVM2 execution path (`base-common-evm2`) both consume these primitives so the two engines
-cannot diverge on intrinsic-gas pricing or nonce-slot layout.
+features are disabled. `base-execution-base-tx`, `base-common-precompiles`, and `base-common-evm2`
+all consume these primitives from one source of truth for intrinsic-gas pricing and nonce-slot
+layout.

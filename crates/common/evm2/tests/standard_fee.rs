@@ -1,23 +1,23 @@
-//! Standalone standard-transaction fee tests for `base-common-evm2`.
+//! Standard-transaction fee tests for `base-common-evm2`.
 //!
-//! Unlike [`standard_fee_parity`](standard_fee_parity.rs), these tests do not compare against the
-//! revm-based `base-common-evm` reference: they assert evm2's fee *routing* directly, computing the
-//! expected fees from the engine-neutral [`L1FeeParams`] (the fee-math source of truth, which has
-//! its own unit tests and survives the eventual removal of `base-common-evm`). They therefore keep
-//! standard-transaction fee coverage once the differential harness is deleted.
+//! Asserts evm2's fee routing directly, computing the expected fees from the engine-neutral
+//! [`L1FeeParams`] (the fee-math source of truth).
 //!
-//! Swept across Ecotone, Fjord, Isthmus, and Jovian to exercise each L1-cost branch (linear vs
-//! `FastLZ`) and the Isthmus/Jovian operator-fee formulas.
+//! Swept across Bedrock, Regolith, Canyon, Ecotone, Fjord, Isthmus, and Jovian to exercise each
+//! L1-cost branch (pre-Ecotone overhead/scalar, linear Ecotone, `FastLZ` Fjord) and the
+//! Isthmus/Jovian operator-fee formulas.
 
 use alloy_consensus::{TxEip1559, transaction::Recovered};
-use alloy_primitives::{Address, Bytes, TxKind, U256};
-use base_common_consensus::Predeploys;
-use base_common_evm2::{BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, L1Block};
+use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
+use base_common_consensus::{Predeploys, TxDeposit};
+use base_common_evm2::{
+    BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, L1Block,
+};
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
 use evm2::{
-    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, env::BlockEnv, ethereum::TxEnvelope,
-    evm::InMemoryDB, registry::HandlerError,
+    Evm, EvmFeatures, ExecutionConfig, Precompiles, Version, bytecode::Bytecode, env::BlockEnv,
+    ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError,
 };
 
 const SENDER: Address = Address::repeat_byte(0x11);
@@ -29,13 +29,22 @@ const MAX_FEE: u128 = 1_000;
 const PRIORITY_FEE: u128 = 100;
 const BASEFEE: u64 = 500;
 const L1_BASE_FEE: u64 = 1_000_000_000;
+const L1_FEE_OVERHEAD: u64 = 188;
 const L1_BASE_FEE_SCALAR: u64 = 1_000;
 const OPERATOR_FEE_SCALAR: u64 = 2_000;
 const OPERATOR_FEE_CONSTANT: u64 = 7;
-// Ecotone (linear L1 cost), Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and
-// Jovian (operator fee × multiplier) — exercising each distinct fee branch.
-const FORKS: [BaseUpgrade; 4] =
-    [BaseUpgrade::Ecotone, BaseUpgrade::Fjord, BaseUpgrade::Isthmus, BaseUpgrade::Jovian];
+// Bedrock/Regolith/Canyon (pre-Ecotone overhead/scalar L1 cost), Ecotone (linear L1 cost),
+// Fjord (FastLZ-estimated L1 cost), Isthmus (operator fee), and Jovian (operator fee ×
+// multiplier) — exercising each distinct fee branch.
+const FORKS: [BaseUpgrade; 7] = [
+    BaseUpgrade::Bedrock,
+    BaseUpgrade::Regolith,
+    BaseUpgrade::Canyon,
+    BaseUpgrade::Ecotone,
+    BaseUpgrade::Fjord,
+    BaseUpgrade::Isthmus,
+    BaseUpgrade::Jovian,
+];
 
 /// Arbitrary EIP-2718-shaped bytes that drive the L1 data-fee byte count.
 fn enveloped() -> Bytes {
@@ -45,6 +54,7 @@ fn enveloped() -> Bytes {
 fn l1_fee_params() -> L1FeeParams {
     L1FeeParams {
         l1_base_fee: U256::from(L1_BASE_FEE),
+        l1_fee_overhead: Some(U256::from(L1_FEE_OVERHEAD)),
         l1_base_fee_scalar: U256::from(L1_BASE_FEE_SCALAR),
         operator_fee_scalar: Some(U256::from(OPERATOR_FEE_SCALAR)),
         operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONSTANT)),
@@ -97,9 +107,8 @@ const fn operator_fee_active(upgrade: BaseUpgrade) -> bool {
     (upgrade as u8) >= (BaseUpgrade::Isthmus as u8)
 }
 
-/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
-/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
-/// them instead of reading the (empty) `L1Block` predeploy.
+/// Marks `block`'s L1 fee parameters as already loaded for its number so execution prices fees
+/// from them instead of reading the (empty) `L1Block` predeploy.
 fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
     BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
@@ -118,6 +127,7 @@ fn fee_distribution_routes_each_fee_to_its_vault() {
         // Expected fees, computed independently from the surviving L1FeeParams. This guards evm2's
         // routing (which sink each fee lands in), not the fee math itself.
         let expected_l1 = params.calculate_tx_l1_cost(&enveloped(), upgrade);
+        assert!(expected_l1 > U256::ZERO, "L1 fee must be nonzero @ {upgrade:?}");
         let expected_base = U256::from(BASEFEE) * gas_used;
         // Effective priority = min(max_priority, max_fee - basefee) = 100 here.
         let expected_priority = U256::from(PRIORITY_FEE) * gas_used;
@@ -261,11 +271,57 @@ fn l1_fee_is_priced_from_the_l1_block_predeploy() {
     let expected = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Ecotone);
     assert!(expected > U256::ZERO);
     assert_eq!(balance(&mut evm, Predeploys::L1_FEE_VAULT), expected);
+
+    // Pre-Ecotone (Bedrock/Regolith/Canyon): reads overhead (slot 5) and scalar (slot 6).
+    for upgrade in [BaseUpgrade::Bedrock, BaseUpgrade::Regolith, BaseUpgrade::Canyon] {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            evm2::AccountInfo { balance: initial, ..Default::default() },
+        );
+        db.insert_account_info(&Predeploys::L1_BLOCK_INFO, evm2::AccountInfo::default());
+        for (slot, value) in [
+            (L1Block::L1_BASE_FEE_SLOT, U256::from(L1_BASE_FEE)),
+            (L1Block::L1_OVERHEAD_SLOT, U256::from(L1_FEE_OVERHEAD)),
+            (L1Block::L1_SCALAR_SLOT, U256::from(L1_BASE_FEE_SCALAR)),
+        ] {
+            db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+        }
+        let spec = BaseSpecId::new(upgrade);
+        let block = BlockEnv::<BaseEvmTypes> {
+            beneficiary: COINBASE,
+            basefee: U256::from(BASEFEE),
+            ..Default::default()
+        };
+        let mut evm = Evm::new(
+            spec,
+            block,
+            BaseEvmTypes::tx_registry(spec),
+            db,
+            Precompiles::base(spec.into()),
+        );
+        let _ =
+            evm.transact(&Recovered::new_unchecked(eip1559_envelope(), SENDER)).unwrap().commit();
+
+        let pre_params = L1FeeParams {
+            l1_base_fee: U256::from(L1_BASE_FEE),
+            l1_fee_overhead: Some(U256::from(L1_FEE_OVERHEAD)),
+            l1_base_fee_scalar: U256::from(L1_BASE_FEE_SCALAR),
+            ..Default::default()
+        };
+        let expected_pre = pre_params.calculate_tx_l1_cost(&enveloped(), upgrade);
+        assert!(expected_pre > U256::ZERO, "pre-Ecotone L1 fee must be nonzero @ {upgrade:?}");
+        assert_eq!(
+            balance(&mut evm, Predeploys::L1_FEE_VAULT),
+            expected_pre,
+            "pre-Ecotone L1 fee vault @ {upgrade:?}",
+        );
+    }
 }
 
 #[test]
 fn balance_top_up_without_balance_check_is_fatal() {
-    // The hooks apply revm's simulation rule themselves, so a version that turns off the balance
+    // The hooks apply the simulation rule themselves, so a version that turns off the balance
     // check but leaves the top-up on would charge fees the caller never had: it fails instead,
     // whether or not fee charging is enabled.
     let balance_before = U256::from(10u128.pow(18));
@@ -353,4 +409,306 @@ fn fee_charge_disabled_skips_l1_block_reads_and_fee_computation() {
     assert_eq!(balance(&mut evm, Predeploys::L1_FEE_VAULT), U256::ZERO);
     assert_eq!(balance(&mut evm, Predeploys::BASE_FEE_VAULT), U256::ZERO);
     assert_eq!(balance(&mut evm, Predeploys::OPERATOR_FEE_VAULT), U256::ZERO);
+    // Everest gas-limit billing stays metered when FEE_CHARGE is disabled.
+    assert_eq!(result.tx_gas_used(), 21_000);
+}
+
+#[test]
+fn everest_gas_limit_billing_bills_full_gas_limit_ignores_refunds_and_exempts_deposits() {
+    // Contract that clears slot 0 (which yields an SSTORE refund before Everest).
+    let refund_target = Address::repeat_byte(0x44);
+    let initial = U256::from(10u128.pow(18));
+    let params = l1_fee_params();
+
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(&SENDER, evm2::AccountInfo { balance: initial, ..Default::default() });
+    let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0x55, 0x00]));
+    db.insert_account_info(
+        &refund_target,
+        evm2::AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+    );
+    db.insert_account_storage(&refund_target, &U256::ZERO, &U256::from(1));
+
+    let spec = BaseSpecId::new(BaseUpgrade::Everest);
+    let block = BlockEnv::<BaseEvmTypes> {
+        beneficiary: COINBASE,
+        basefee: U256::from(BASEFEE),
+        ext: params,
+        ..Default::default()
+    };
+    let mut evm =
+        Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
+            .with_ext(preloaded_l1_fee_params(&block));
+
+    let tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce: 0,
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: MAX_FEE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        to: TxKind::Call(refund_target),
+        value: U256::ZERO,
+        input: Bytes::new(),
+        access_list: Default::default(),
+    });
+    let result = evm
+        .transact(&Recovered::new_unchecked(BaseTxEnvelope::standard(tx, enveloped()), SENDER))
+        .unwrap()
+        .commit();
+    assert!(result.is_success());
+    // Everest bills the full gas_limit and ignores SSTORE refunds, while reporting metered gas.
+    assert_eq!(result.tx_gas_used(), GAS_LIMIT);
+    assert_eq!(result.ext.metered_gas_used, Some(21_206));
+    let expected_l1_fee = params.calculate_tx_l1_cost(&enveloped(), BaseUpgrade::Everest);
+    let expected_op_fee =
+        params.operator_fee_charge(&enveloped(), U256::from(GAS_LIMIT), BaseUpgrade::Everest);
+    let expected_exec_fee = U256::from(u128::from(BASEFEE) + PRIORITY_FEE) * U256::from(GAS_LIMIT);
+    assert_eq!(balance(&mut evm, COINBASE), U256::from(PRIORITY_FEE) * U256::from(GAS_LIMIT));
+    assert_eq!(
+        balance(&mut evm, Predeploys::BASE_FEE_VAULT),
+        U256::from(BASEFEE) * U256::from(GAS_LIMIT),
+    );
+    assert_eq!(balance(&mut evm, Predeploys::OPERATOR_FEE_VAULT), expected_op_fee);
+    assert_eq!(
+        balance(&mut evm, SENDER),
+        initial - expected_l1_fee - expected_op_fee - expected_exec_fee,
+    );
+
+    // Calldata-heavy tx under Everest: still bills GAS_LIMIT, while metered_gas_used reports the
+    // EIP-7623 calldata floor (21_000 + 1_000 * 40 = 61_000).
+    let calldata_tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce: 1,
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: MAX_FEE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        to: TxKind::Call(TARGET),
+        value: U256::ZERO,
+        input: Bytes::from(vec![0xff; 1_000]),
+        access_list: Default::default(),
+    });
+    let floor_res = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::standard(calldata_tx, enveloped()),
+            SENDER,
+        ))
+        .unwrap()
+        .commit();
+    assert!(floor_res.is_success());
+    assert_eq!(floor_res.tx_gas_used(), GAS_LIMIT);
+    assert_eq!(floor_res.ext.metered_gas_used, Some(61_000));
+
+    // Deposits remain exempt from Everest gas-limit billing.
+    let deposit = BaseTxEnvelope::Deposit(TxDeposit {
+        source_hash: B256::ZERO,
+        from: SENDER,
+        to: TxKind::Call(TARGET),
+        mint: 0,
+        value: U256::ZERO,
+        gas_limit: GAS_LIMIT,
+        is_system_transaction: false,
+        input: Bytes::new(),
+    });
+    let dep_result = evm.transact(&Recovered::new_unchecked(deposit, SENDER)).unwrap().commit();
+    assert!(dep_result.is_success());
+    assert_eq!(dep_result.tx_gas_used(), 21_000);
+}
+
+#[test]
+fn sstore_refund_and_eip7623_calldata_floor_settlement() {
+    // 1. Pre-Everest (Azul): clearing a non-zero slot earns an EIP-3529 refund (capped at gas/5).
+    let refund_target = Address::repeat_byte(0x45);
+    let initial = U256::from(10u128.pow(18));
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(&SENDER, evm2::AccountInfo { balance: initial, ..Default::default() });
+    let code = Bytecode::new_raw(Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0x55, 0x00]));
+    db.insert_account_info(
+        &refund_target,
+        evm2::AccountInfo { code_hash: code.hash_slow(), code: Some(code), ..Default::default() },
+    );
+    db.insert_account_storage(&refund_target, &U256::ZERO, &U256::from(1));
+
+    let spec = BaseSpecId::new(BaseUpgrade::Azul);
+    let block = BlockEnv::<BaseEvmTypes> {
+        beneficiary: COINBASE,
+        basefee: U256::from(BASEFEE),
+        ext: l1_fee_params(),
+        ..Default::default()
+    };
+    let mut evm =
+        Evm::new(spec, block, BaseEvmTypes::tx_registry(spec), db, Precompiles::base(spec.into()))
+            .with_ext(preloaded_l1_fee_params(&block));
+
+    let clear_tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce: 0,
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: MAX_FEE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        to: TxKind::Call(refund_target),
+        value: U256::ZERO,
+        input: Bytes::new(),
+        access_list: Default::default(),
+    });
+    let clear_res = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::standard(clear_tx, enveloped()),
+            SENDER,
+        ))
+        .unwrap()
+        .commit();
+    assert!(clear_res.is_success());
+    // 21_000 intrinsic + 2_100 cold slot + 2_900 clear + 6 PUSH1*2 = 26_006; refund is min(4800, 26006/5=5201) = 4800 -> 21_206.
+    assert_eq!(clear_res.tx_gas_used(), 21_206);
+    assert_eq!(balance(&mut evm, COINBASE), U256::from(PRIORITY_FEE) * U256::from(21_206u64));
+
+    // 2. Calldata-heavy tx settles at EIP-7623 floor (21_000 + 1000 * 4 * 10 = 61_000).
+    let mut evm = build_evm2(BaseUpgrade::Azul, initial);
+    let calldata_tx = TxEnvelope::Eip1559(TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce: 0,
+        gas_limit: GAS_LIMIT,
+        max_fee_per_gas: MAX_FEE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        to: TxKind::Call(TARGET),
+        value: U256::ZERO,
+        input: Bytes::from(vec![0x01u8; 1_000]),
+        access_list: Default::default(),
+    });
+    let floor_res = evm
+        .transact(&Recovered::new_unchecked(
+            BaseTxEnvelope::standard(calldata_tx, enveloped()),
+            SENDER,
+        ))
+        .unwrap()
+        .commit();
+    assert!(floor_res.is_success());
+    assert_eq!(floor_res.tx_gas_used(), 61_000);
+    assert_eq!(balance(&mut evm, COINBASE), U256::from(PRIORITY_FEE) * U256::from(61_000u64));
+}
+
+#[test]
+fn balance_check_disabled_simulation_across_funding_levels() {
+    let params = l1_fee_params();
+    let upgrade = BaseUpgrade::Isthmus;
+    let value = U256::from(1_000_000);
+    let max_fee = 10_000_000;
+    let fees = params.calculate_tx_l1_cost(&enveloped(), upgrade)
+        + params.operator_fee_charge(&enveloped(), U256::from(GAS_LIMIT), upgrade);
+    let effective_gas_price = U256::from(u128::from(BASEFEE) + PRIORITY_FEE);
+    let gas_cost = U256::from(GAS_LIMIT) * effective_gas_price;
+    let actual_exec_fee = U256::from(21_000u64) * effective_gas_price;
+    let actual_op_fee = params.operator_fee_charge(&enveloped(), U256::from(21_000u64), upgrade);
+    let actual_l1_fee = params.calculate_tx_l1_cost(&enveloped(), upgrade);
+    let total_actual_fee = actual_l1_fee + actual_exec_fee + actual_op_fee;
+
+    // Empty, short of L1+operator fees, exact L1+operator fees, and overfunded.
+    let levels = [
+        ("empty", U256::ZERO),
+        ("underfunded", fees / U256::from(2)),
+        ("exact_fees", fees),
+        ("overfunded", fees + gas_cost * U256::from(2) + value),
+    ];
+
+    for fee_charge in [true, false] {
+        for (label, initial_balance) in levels {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(
+                &SENDER,
+                evm2::AccountInfo { balance: initial_balance, nonce: 0, ..Default::default() },
+            );
+            let spec = BaseSpecId::new(upgrade);
+            let mut version = Version::new(spec.into());
+            BaseTxHandlerHooks::disable_balance_check(&mut version);
+            version.features.set(EvmFeatures::FEE_CHARGE, fee_charge);
+            let block = BlockEnv::<BaseEvmTypes> {
+                beneficiary: COINBASE,
+                basefee: U256::from(BASEFEE),
+                ext: params,
+                ..Default::default()
+            };
+            let mut evm = Evm::new_with_execution_config(
+                ExecutionConfig::for_spec_and_version(spec, version),
+                spec,
+                block,
+                BaseEvmTypes::tx_registry(spec),
+                db,
+                Precompiles::base(spec.into()),
+            )
+            .with_ext(preloaded_l1_fee_params(&block));
+
+            let tx = TxEnvelope::Eip1559(TxEip1559 {
+                chain_id: CHAIN_ID,
+                gas_limit: GAS_LIMIT,
+                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: PRIORITY_FEE,
+                to: TxKind::Call(TARGET),
+                value,
+                ..Default::default()
+            });
+            let outcome = evm.transact(&Recovered::new_unchecked(
+                BaseTxEnvelope::standard(tx, enveloped()),
+                SENDER,
+            ));
+
+            if fee_charge && initial_balance < fees {
+                let err = outcome.err().unwrap_or_else(|| {
+                    panic!("{label} (fee_charge=true) must reject when balance < L1+operator fees")
+                });
+                assert!(
+                    matches!(
+                        err,
+                        HandlerError::InsufficientFunds { fee, balance }
+                            if fee == fees && balance == initial_balance
+                    ),
+                    "{label}: unexpected error {err:?}",
+                );
+                continue;
+            }
+
+            let result = outcome.expect(label).commit();
+            if fee_charge {
+                assert!(result.is_success(), "{label} fee_charge=true");
+                assert_eq!(result.tx_gas_used(), 21_000, "{label} fee_charge=true");
+                assert_eq!(balance(&mut evm, TARGET), value, "{label} fee_charge=true");
+                if label == "overfunded" {
+                    assert_eq!(
+                        balance(&mut evm, SENDER),
+                        initial_balance - total_actual_fee - value,
+                        "{label} fee_charge=true",
+                    );
+                } else {
+                    // Exact L1+operator fees: upfront saturates to 0, lifted to `value` for the
+                    // transfer, then unused gas + operator fee delta are refunded.
+                    assert_eq!(
+                        balance(&mut evm, SENDER),
+                        U256::from(GAS_LIMIT - 21_000) * effective_gas_price
+                            + (fees - actual_l1_fee - actual_op_fee),
+                        "{label} fee_charge=true",
+                    );
+                }
+            } else {
+                // With FEE_CHARGE disabled, no fees are charged and balance is not lifted for
+                // value transfers, so only callers with `balance >= value` succeed.
+                assert_eq!(balance(&mut evm, COINBASE), U256::ZERO, "{label} fee_charge=false");
+                if initial_balance >= value {
+                    assert!(result.is_success(), "{label} fee_charge=false");
+                    assert_eq!(balance(&mut evm, TARGET), value, "{label} fee_charge=false");
+                    assert_eq!(
+                        balance(&mut evm, SENDER),
+                        initial_balance - value,
+                        "{label} fee_charge=false",
+                    );
+                } else {
+                    assert!(!result.is_success(), "{label} fee_charge=false");
+                    assert_eq!(balance(&mut evm, TARGET), U256::ZERO, "{label} fee_charge=false");
+                    assert_eq!(
+                        balance(&mut evm, SENDER),
+                        initial_balance,
+                        "{label} fee_charge=false",
+                    );
+                }
+            }
+        }
+    }
 }

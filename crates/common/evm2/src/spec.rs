@@ -57,9 +57,8 @@ impl From<BaseUpgrade> for BaseSpecId {
 impl From<BaseSpecId> for SpecId {
     /// Maps a Base upgrade to the EVM2 spec that governs execution at that upgrade.
     ///
-    /// Mirrors the revm-side mapping (`base-common-chains`' `BaseUpgrade::into_eth_spec`),
-    /// duplicated here rather than reused because that mapping targets revm's `SpecId` and
-    /// pulls in revm, which this crate deliberately avoids.
+    /// Contract-only upgrades inherit the execution spec of the surrounding era: `Delta` behaves
+    /// like `Canyon` (Shanghai) and `PectraBlobSchedule` like `Holocene` (Cancun).
     fn from(spec: BaseSpecId) -> Self {
         match spec.0 {
             BaseUpgrade::Bedrock | BaseUpgrade::Regolith => Self::MERGE,
@@ -70,8 +69,8 @@ impl From<BaseSpecId> for SpecId {
             | BaseUpgrade::Holocene
             | BaseUpgrade::PectraBlobSchedule => Self::CANCUN,
             BaseUpgrade::Isthmus | BaseUpgrade::Jovian => Self::PRAGUE,
-            // Azul, Beryl, Cobalt, Denim, Everest, Zenith, and newer upgrades inherit the latest known
-            // Ethereum spec until explicitly mapped.
+            // Azul, Beryl, Cobalt, Denim, Everest, Zenith, and newer Base upgrades inherit the
+            // latest known Ethereum spec until explicitly mapped.
             _ => Self::OSAKA,
         }
     }
@@ -86,5 +85,32 @@ mod tests {
         let spec = BaseSpecId::new(BaseUpgrade::Fjord);
         assert_eq!(spec.upgrade(), BaseUpgrade::Fjord);
         assert_eq!(BaseSpecId::from(BaseUpgrade::Fjord), spec);
+    }
+
+    #[test]
+    fn maps_every_base_upgrade_to_expected_eth_spec() {
+        let test_cases = [
+            (BaseUpgrade::Bedrock, SpecId::MERGE),
+            (BaseUpgrade::Regolith, SpecId::MERGE),
+            (BaseUpgrade::Canyon, SpecId::SHANGHAI),
+            (BaseUpgrade::Delta, SpecId::SHANGHAI),
+            (BaseUpgrade::Ecotone, SpecId::CANCUN),
+            (BaseUpgrade::Fjord, SpecId::CANCUN),
+            (BaseUpgrade::Granite, SpecId::CANCUN),
+            (BaseUpgrade::Holocene, SpecId::CANCUN),
+            (BaseUpgrade::PectraBlobSchedule, SpecId::CANCUN),
+            (BaseUpgrade::Isthmus, SpecId::PRAGUE),
+            (BaseUpgrade::Jovian, SpecId::PRAGUE),
+            (BaseUpgrade::Azul, SpecId::OSAKA),
+            (BaseUpgrade::Beryl, SpecId::OSAKA),
+            (BaseUpgrade::Cobalt, SpecId::OSAKA),
+            (BaseUpgrade::Denim, SpecId::OSAKA),
+            (BaseUpgrade::Everest, SpecId::OSAKA),
+            (BaseUpgrade::Zenith, SpecId::OSAKA),
+        ];
+
+        for (base_upgrade, eth_spec) in test_cases {
+            assert_eq!(SpecId::from(BaseSpecId::new(base_upgrade)), eth_spec);
+        }
     }
 }

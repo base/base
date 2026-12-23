@@ -42,7 +42,7 @@ alloy-rpc-types-engine = { workspace = true, features = ["std"] }
 # base-common
 base-common-network.workspace = true
 base-common-rpc-types-engine = { workspace = true, features = ["std"] }
-base-common-consensus = { workspace = true, features = ["std", "evm"] }
+base-common-consensus = { workspace = true, features = ["std"] }
 
 # base
 base-runtime.workspace = true
