@@ -400,7 +400,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
     ///
     /// `eth_simulateV1` passes a non-deposit transaction with an empty envelope. With fee charging on,
     /// `da_fallback` supplies the EIP-2718 bytes that price its L1 data fee, operator fee, and
-    /// Jovian DA footprint, as in revm. With fee charging off, the envelope stays empty so no fee
+    /// Jovian DA footprint. With fee charging off, the envelope stays empty so no fee
     /// is credited, and `da_fallback` only sizes the DA footprint.
     pub fn execute_transaction_without_commit_with_da_fallback(
         &mut self,

@@ -25,7 +25,7 @@ base-common-consensus.workspace = true
 evm2.workspace = true
 rstest.workspace = true
 alloy-consensus.workspace = true
-base-common-evm2.workspace = true
+base-common-evm.workspace = true
 base-common-genesis.workspace = true
 alloy-primitives = { workspace = true, features = ["rand", "arbitrary"] }
 

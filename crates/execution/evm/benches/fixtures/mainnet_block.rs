@@ -34,7 +34,7 @@ use base_common_consensus::{
     BaseReceipt, BaseTransactionSigned, Deployers, L1BlockInfoJovian, Predeploys, SystemAddresses,
     TxDeposit,
 };
-use base_common_evm2::{BaseBlockExecutionCtx, BaseTxEnvelope};
+use base_common_evm::{BaseBlockExecutionCtx, BaseTxEnvelope};
 use base_consensus_upgrades::Jovian;
 use base_execution_chainspec::BaseChainSpecBuilder;
 use base_execution_evm::{BaseEvmConfig, BaseEvmEnv};

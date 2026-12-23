@@ -1,6 +1,6 @@
-//! Integration tests for enshrined Base transaction (type `0x79`) execution on `base-common-evm2`.
+//! Integration tests for enshrined Base transaction (type `0x79`) execution on `base-common-evm`.
 //!
-//! [`TxBaseHandler`]: base_common_evm2::TxBaseHandler
+//! [`TxBaseHandler`]: base_common_evm::TxBaseHandler
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +11,7 @@ use base_common_consensus::{
     AccountChange, BaseReceipt, BaseTxEnvelope as ConsensusEnvelope, Call, Delegation, Predeploys,
     TxBase, TxBaseConstants, TxBaseSigned,
 };
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, L1Block,
     TxBaseSimulation, TxBaseSimulationMode,
 };
@@ -554,8 +554,8 @@ fn empty_envelope_is_priced_from_da_fallback() {
     );
 }
 
-/// A transaction rejected after its pre-call writes leaves no trace, as revm's
-/// `discard_transaction_state` guarantees. The sponsored payer covers the pipeline's worst-case
+/// A transaction rejected after its pre-call writes leaves no trace. The sponsored payer covers
+/// the pipeline's worst-case
 /// gas check but not the L1 and operator fees added by the pre-charge, so the transaction is
 /// rejected only after it installed its delegation and bumped the sender's nonce. The sender's
 /// next transaction must then see neither.
@@ -612,7 +612,7 @@ fn rejected_tx_discards_pre_call_writes() {
 
 /// Sponsored Base transactions on 2D and nonce-free channels neither bump the sender's protocol
 /// nonce nor debit the sender for fees. `consume_sender_nonce` must still touch the sender so
-/// empty senders are pruned under EIP-161 at commit, matching REVM.
+/// empty senders are pruned under EIP-161 at commit.
 #[test]
 fn sponsored_tx_touches_sender_on_all_nonce_channels() {
     let sender = eoa_address(&Case::sender_key());
@@ -848,7 +848,7 @@ fn base_tx_enforces_base_time_millisecond_window() {
     }
     db.insert_account_storage(
         &Predeploys::BASE_TIME,
-        &base_common_evm2::BaseTime::TIMESTAMP_MILLIS_PART_SLOT,
+        &base_common_evm::BaseTime::TIMESTAMP_MILLIS_PART_SLOT,
         &U256::from(millis_part),
     );
     let spec = BaseSpecId::new(UPGRADE);

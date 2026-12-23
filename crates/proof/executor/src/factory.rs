@@ -1,7 +1,7 @@
 //! Proof-specific selection of native or guest-instrumented Base precompiles.
 
 use alloy_primitives::Address;
-use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+use base_common_evm::{BaseEvmTypes, BaseSpecId};
 use evm2::precompile::PrecompileProvider;
 
 /// Installs the proof environment's precompiles for a block.

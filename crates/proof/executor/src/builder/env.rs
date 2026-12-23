@@ -3,7 +3,7 @@
 use alloy_consensus::{BlockHeader, Header};
 use alloy_eips::{calc_next_block_base_fee, eip1559::BaseFeeParams};
 use alloy_primitives::U256;
-use base_common_evm2::{BaseEvmTypes, BaseFeature, BaseSpecId};
+use base_common_evm::{BaseEvmTypes, BaseFeature, BaseSpecId};
 use base_common_genesis::RollupConfig;
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::TrieHinter;
@@ -145,7 +145,7 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_eips::eip1559::BaseFeeParams;
     use alloy_primitives::{Sealable, U256};
-    use base_common_evm2::BaseSpecId;
+    use base_common_evm::BaseSpecId;
     use base_common_genesis::{BaseUpgrade, RollupConfig};
     use base_common_rpc_types_engine::BasePayloadAttributes;
     use base_proof_mpt::NoopTrieHinter;

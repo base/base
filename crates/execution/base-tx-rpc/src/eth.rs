@@ -6,7 +6,7 @@ use alloy_rpc_types::{
     BlockOverrides,
     state::{EvmOverrides, StateOverride},
 };
-use base_common_evm2::BaseEvmTypes;
+use base_common_evm::BaseEvmTypes;
 use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseNextBlockEnvAttributes;

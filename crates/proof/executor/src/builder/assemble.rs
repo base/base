@@ -7,7 +7,7 @@ use alloy_eips::{Encodable2718, eip7685::EMPTY_REQUESTS_HASH};
 use alloy_primitives::{B256, Sealable, U256, logs_bloom};
 use alloy_trie::EMPTY_ROOT_HASH;
 use base_common_consensus::{BaseReceipt, Predeploys};
-use base_common_evm2::{BaseEvmTypes, BlockExecutionResult};
+use base_common_evm::{BaseEvmTypes, BlockExecutionResult};
 use base_common_genesis::{BaseFeature, RollupConfig};
 use base_common_rpc_types_engine::BasePayloadAttributes;
 use base_proof_mpt::{TrieHinter, ordered_trie_with_encoder};

@@ -8,7 +8,7 @@ use alloc::string::String;
 
 use alloy_primitives::Address;
 use base_common_consensus::EIP1559ParamError;
-use base_common_evm2::BaseBlockExecutor;
+use base_common_evm::BaseBlockExecutor;
 use base_proof_mpt::TrieNodeError;
 use evm2::registry::HandlerError;
 use thiserror::Error;
@@ -241,7 +241,7 @@ impl From<EIP1559ParamError> for ExecutorError {
 
 #[cfg(test)]
 mod tests {
-    use base_common_evm2::{
+    use base_common_evm::{
         BaseTimeTransitionError, BaseTxSimulationInBlock, BlockGasLimitExceeded,
         CumulativeGasOverflow, DaFootprintAboveGasLimit, NonceOverflow, PreExecutionError,
     };

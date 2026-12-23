@@ -8,7 +8,7 @@ use alloy_rpc_types_eth::{
 };
 use base_common_chains::{BaseFeature, BaseUpgrade, BaseUpgradeExt, Upgrades};
 use base_common_consensus::Predeploys;
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTime, Everest};
+use base_common_evm::{BaseEvmTypes, BaseSpecId, BaseTime, Everest};
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecError};
 use evm2::{
     BlockStateAccumulator, Evm, Precompiles,

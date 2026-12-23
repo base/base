@@ -5,7 +5,7 @@ use std::fmt::Display;
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types::state::EvmOverrides;
-use base_common_evm2::{BaseEvmTypes, BaseTxEnvelope as BaseTxEnv, TxBaseSimulationMode};
+use base_common_evm::{BaseEvmTypes, BaseTxEnvelope as BaseTxEnv, TxBaseSimulationMode};
 use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
 use base_execution_base_tx::NonceValidator;
 use base_execution_chainspec::BaseChainSpec;
@@ -22,7 +22,7 @@ use reth_rpc_eth_types::{
 };
 
 /// Estimates gas for a Base transaction `eth_estimateGas` request by running a single
-/// read-only Base transaction simulation ([`base_common_evm2::TxBaseSimulation`]) at the block state.
+/// read-only Base transaction simulation ([`base_common_evm::TxBaseSimulation`]) at the block state.
 ///
 /// The Base transaction pipeline prices a deterministic, signature-independent amount
 /// (intrinsic + phased-call gas + payer authentication), so a single simulation

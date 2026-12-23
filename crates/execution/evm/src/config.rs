@@ -9,7 +9,7 @@ use base_common_chains::Upgrades;
 use base_common_consensus::{
     BasePrimitives, BaseReceipt, BaseTransactionSigned, EIP1559ParamError,
 };
-use base_common_evm2::BaseBlockExecutionCtx;
+use base_common_evm::BaseBlockExecutionCtx;
 #[cfg(not(feature = "std"))]
 use base_common_rpc_types_engine as _;
 #[cfg(feature = "std")]
@@ -242,7 +242,7 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_genesis::Genesis;
     use alloy_primitives::U256;
-    use base_common_evm2::BaseSpecId;
+    use base_common_evm::BaseSpecId;
     use base_common_genesis::BaseUpgrade;
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use evm2::evm::InMemoryDB;
@@ -416,7 +416,7 @@ mod tests {
         let evm_config = BaseEvmConfig::base(Arc::new(BaseChainSpec::mainnet()));
         let env = BaseEvmEnv::new(
             BaseSpecId::new(BaseUpgrade::Ecotone),
-            evm2::env::BlockEnv::<base_common_evm2::BaseEvmTypes> {
+            evm2::env::BlockEnv::<base_common_evm::BaseEvmTypes> {
                 basefee: U256::from(1000),
                 gas_limit: U256::from(10_000_000),
                 number: U256::from(42),

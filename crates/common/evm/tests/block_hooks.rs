@@ -1,4 +1,4 @@
-//! Pre-execution block-hook tests for `base-common-evm2`.
+//! Pre-execution block-hook tests for `base-common-evm`.
 //!
 //! Validates that [`BaseBlockExecutor::apply_pre_execution`] fires the EIP-4788 (beacon root)
 //! and EIP-2935 (block hashes) system calls at the correct fork and with the correct data, and
@@ -8,7 +8,7 @@
 //! depending on the real system-contract bytecode.
 
 use alloy_primitives::{Address, B256, U256};
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, PreExecutionError,
 };
 use base_common_genesis::BaseUpgrade;

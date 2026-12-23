@@ -14,7 +14,7 @@ use base_common_chains::BaseUpgrade;
 use base_common_consensus::{
     BaseReceipt, BaseTransactionSigned, Predeploys, SystemAddresses, TxDeposit,
 };
-use base_common_evm2::BaseTime;
+use base_common_evm::BaseTime;
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
 use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
 use base_protocol::BaseTimeUpdateTx;

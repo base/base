@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, B256, U256};
 use base_common_consensus::Predeploys;
-use base_common_evm2::L1Block;
+use base_common_evm::L1Block;
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::Account;
 use serde_json::{Value, json};

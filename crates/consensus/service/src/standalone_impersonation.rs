@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn impersonation_gas_matches_evm2_across_specs() {
         for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
-            let spec = SpecId::from(base_common_evm2::BaseSpecId::new(upgrade));
+            let spec = SpecId::from(base_common_evm::BaseSpecId::new(upgrade));
             assert_eq!(
                 StandaloneImpersonationQueue::MAX_INITCODE_SIZE,
                 Version::base(spec).max_initcode_size

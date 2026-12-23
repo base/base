@@ -4,7 +4,7 @@
 use alloy_primitives::{Address, U256};
 use base_common_chains::{BaseFeature, BaseUpgrade};
 use base_common_consensus::Predeploys;
-use base_common_evm2::L1Block;
+use base_common_evm::L1Block;
 use base_common_l1_fees::L1FeeParams;
 use base_execution_base_tx::FeeCheck;
 use base_execution_txpool::BasePooledTx;

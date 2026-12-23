@@ -114,10 +114,8 @@ impl<T: EvmTypes> Evm2PrecompileStorageProvider<'_, '_, T> {
         Ok(account)
     }
 
-    /// Code hash of a loaded account, reporting accounts without code as [`KECCAK256_EMPTY`].
-    ///
-    /// evm2 reports a zero code hash for accounts absent from state, where revm reports the empty
-    /// code hash.
+    /// Code hash of a loaded account, normalizing absent accounts' zero code hash to
+    /// [`KECCAK256_EMPTY`].
     fn code_hash(account: &AccountLoad) -> B256 {
         if account.code_hash.is_zero() { KECCAK256_EMPTY } else { account.code_hash }
     }
@@ -242,8 +240,7 @@ where
                 let skip_cold = this.gas.remaining() < cold_cost;
                 // A storage access has one cold surcharge, determined by the slot, not its
                 // account. Use the same affordability gate for prerequisite account metadata,
-                // and mirror revm's account warming so later account reads see the same warm
-                // state on both engines.
+                // warming the account so later account reads see consistent warmth.
                 this.load_account(address, false, skip_cold)?;
                 let slot = Host::<T>::sload(this.evm, &address, &key, skip_cold)?;
                 if slot.is_cold {
@@ -251,8 +248,8 @@ where
                 }
                 return Ok(slot.value);
             }
-            // revm loads (and warms) the account before reading a slot; mirror it so later
-            // account reads see the same warm state on both engines.
+            // Load and warm the account before reading a slot so later account reads see
+            // consistent warmth.
             this.load_account(address, false, false)?;
             let slot = Host::<T>::sload(this.evm, &address, &key, false)?;
 
@@ -287,8 +284,8 @@ where
         }
         self.atomically(|this| {
             this.load_account(address, false, false)?;
-            // revm's sstore materializes and touches the account (EIP-161); evm2's host sstore
-            // does neither. Inside `atomically`, an out-of-gas revert also undoes both.
+            // Materialize and touch the account (EIP-161) since evm2's host sstore does neither.
+            // Inside `atomically`, an out-of-gas revert also undoes both.
             {
                 let mut account =
                     this.evm.state_mut().account(&address).map_err(Self::host_failure)?;
@@ -681,7 +678,7 @@ mod tests {
     }
 
     /// An sstore to an absent account materializes and touches it so EIP-161 finalization wipes
-    /// the written slot instead of persisting orphan storage, matching revm.
+    /// the written slot instead of persisting orphan storage.
     #[test]
     fn sstore_on_absent_account_does_not_persist_orphan_storage() {
         let registry = TxRegistry::new().with_handler(

@@ -12,7 +12,7 @@ use alloy_primitives::{Address, B64, B256, Bytes, map::AddressSet};
 use alloy_rlp::encode;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::{BasePrimitives, BaseTransaction, BaseTxEnvelope};
-use base_common_evm2::MeteredGasEvmTypes;
+use base_common_evm::MeteredGasEvmTypes;
 use base_common_rpc_types_engine::{BasePayloadAttributes, ExecutionData, PayloadReady};
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_consensus::BaseBeaconConsensus;

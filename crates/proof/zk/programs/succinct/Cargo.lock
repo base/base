@@ -657,7 +657,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "base-common-evm2"
+name = "base-common-evm"
 version = "0.0.0"
 dependencies = [
  "alloy-consensus",
@@ -858,7 +858,7 @@ dependencies = [
  "alloy-rlp",
  "alloy-trie",
  "base-common-consensus",
- "base-common-evm2",
+ "base-common-evm",
  "base-common-genesis",
  "base-common-rpc-types-engine",
  "base-proof-mpt",
@@ -927,7 +927,7 @@ dependencies = [
  "alloy-sol-types",
  "anyhow",
  "async-trait",
- "base-common-evm2",
+ "base-common-evm",
  "base-common-genesis",
  "base-common-precompiles",
  "base-consensus-derive",
