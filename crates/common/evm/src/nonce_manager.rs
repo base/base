@@ -67,7 +67,7 @@ impl NonceManager {
 
     /// Increments the 2D channel nonce for `account` at `nonce_key`, returning the new value, or
     /// `None` for the reserved protocol nonce key (`0`). Writes to the transaction state overlay
-    /// (the increment commits with the transaction), mirroring the reference's in-execution write.
+    /// so the increment commits with the transaction.
     pub fn increment_nonce(
         evm: &mut Evm<'_, BaseEvmTypes>,
         account: Address,

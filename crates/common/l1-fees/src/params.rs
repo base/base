@@ -82,7 +82,6 @@ impl L1FeeParams {
     /// The footprint is the FastLZ-estimated compressed size (scaled by `1e6`, as
     /// [`tx_estimated_size_fjord`] returns) divided back down by `1e6` and multiplied by the
     /// DA-footprint gas scalar. Returns zero when no scalar is set (pre-Jovian or unconfigured).
-    /// Mirrors the reference `jovian_da_footprint_estimation`.
     pub fn jovian_da_footprint(&self, input: &[u8]) -> u64 {
         if self.da_footprint_gas_scalar.is_none() {
             return 0;
@@ -236,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn data_gas_non_zero_bytes_matches_reference() {
+    fn data_gas_non_zero_bytes() {
         let input = alloy_primitives::bytes!("FACADE");
         assert_eq!(L1FeeParams::data_gas(&input, BaseUpgrade::Bedrock), U256::from(1136));
         assert_eq!(L1FeeParams::data_gas(&input, BaseUpgrade::Regolith), U256::from(48));
@@ -244,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn data_gas_zero_bytes_matches_reference() {
+    fn data_gas_zero_bytes() {
         let input = alloy_primitives::bytes!("FA00CA00DE");
         assert_eq!(L1FeeParams::data_gas(&input, BaseUpgrade::Bedrock), U256::from(1144));
     }

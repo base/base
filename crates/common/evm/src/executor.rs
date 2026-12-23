@@ -75,11 +75,10 @@ impl core::error::Error for PreExecutionError {}
 
 /// Error returned when a transaction's reserved gas exceeds the block's remaining gas.
 ///
-/// Mirrors the reference `BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas`: a
-/// transaction whose reserved gas is larger than the block's unused gas cannot be included. The
+/// A transaction whose reserved gas is larger than the block's unused gas cannot be included. The
 /// reserved gas is the transaction's gas limit, plus — for a Base transaction — the payer's
 /// authentication gas ([`IntrinsicGas::payer_auth_cost_of`]), which is metered on top
-/// of the sender-signed gas limit (matching the reference `reserved_block_gas`).
+/// of the sender-signed gas limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockGasLimitExceeded {
     /// The transaction's reserved gas (gas limit, plus Base transaction payer-auth reservation).
@@ -103,9 +102,8 @@ impl core::error::Error for BlockGasLimitExceeded {}
 /// Error returned when a transaction's Jovian DA footprint exceeds the block's remaining DA
 /// footprint budget.
 ///
-/// Mirrors the reference `BaseBlockExecutionError::TransactionDaFootprintAboveGasLimit`: from
-/// Jovian, each non-deposit transaction's DA footprint (its FastLZ-estimated compressed size times
-/// the DA-footprint gas scalar) is metered against the block gas limit.
+/// From Jovian, each non-deposit transaction's DA footprint (its FastLZ-estimated compressed size
+/// times the DA-footprint gas scalar) is metered against the block gas limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaFootprintAboveGasLimit {
     /// The transaction's DA footprint.
@@ -149,8 +147,8 @@ pub struct BlockExecutionResult {
     pub receipts: Vec<BaseReceipt>,
     /// The block's cumulative gas used (the last receipt's cumulative gas, or zero).
     pub gas_used: u64,
-    /// The block's accumulated Jovian DA footprint (zero before Jovian). Surfaced in the block
-    /// result as `blob_gas_used`, mirroring the reference.
+    /// The block's accumulated Jovian DA footprint (zero before Jovian), surfaced in the block
+    /// result as `blob_gas_used`.
     pub blob_gas_used: u64,
 }
 
@@ -282,12 +280,12 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         Self { evm, ctx, block_state, receipts: Vec::new(), gas_used: 0, da_footprint_used: 0 }
     }
 
-    /// Applies the block-boundary pre-execution system calls, in the reference order: the
+    /// Applies the block-boundary pre-execution system calls in order: the
     /// EIP-2935 block-hashes call (Prague onwards) then the EIP-4788 beacon-roots call (Cancun
     /// onwards). Each is a system call whose state changes are committed into the block state; if
     /// the target system contract is not deployed, the call is a no-op.
     ///
-    /// The genesis block (number 0) runs neither call, matching the reference: EIP-2935 no-ops at
+    /// The genesis block (number 0) runs neither call: EIP-2935 no-ops at
     /// genesis, and EIP-4788 requires the genesis beacon root to be zero and performs no system
     /// call. A post-Cancun block that carries no parent beacon block root, or a Cancun genesis
     /// block whose beacon root is non-zero, is rejected as invalid ([`PreExecutionError`]).
@@ -325,7 +323,7 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         Ok(())
     }
 
-    /// Applies the Base transition-block irregular state changes, in the reference order: the
+    /// Applies the Base transition-block irregular state changes in activation order: the
     /// Canyon create2-deployer force-deploy, the Denim `BaseTime` predeploy install, then the
     /// Everest Base transaction system-account stub. Each is fork-gated on `chain_spec` at this
     /// block's timestamp and commits its state into the block state. Must run after
@@ -433,9 +431,8 @@ impl<'a, S: BaseBlockState> BaseBlockExecutor<'a, S> {
         let spec = self.evm.config_spec_id();
 
         // A transaction's reserved gas must fit in the block's remaining gas. For a Base transaction
-        // the reservation adds the payer's authentication gas, metered on
-        // top of the sender-signed gas limit (the reference `reserved_block_gas`). Pre-Regolith
-        // deposits are exempt (the reference's `is_regolith || !is_deposit` guard).
+        // the reservation adds the payer's authentication gas, metered on top of the sender-signed
+        // gas limit. Pre-Regolith deposits are exempt.
         let mut reserved_gas = tx.gas_limit();
         if let Some(base_tx) = tx.as_base_tx() {
             reserved_gas =

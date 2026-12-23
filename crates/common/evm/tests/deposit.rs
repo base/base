@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-// shared consensus deposit type.
 use base_common_consensus::TxDeposit;
 use base_common_evm::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
@@ -468,7 +467,7 @@ fn value_exceeding_post_mint_balance_charges_full_gas_limit() {
 #[test]
 fn warm_account_access() {
     // The called contract runs `EXTCODESIZE(0x1)` — an account access whose EIP-2929 warm/cold
-    // gas only agrees with the reference if the deposit handler pre-warms the same base set
+    // gas is only charged as warm if the deposit handler pre-warms the same base set
     // (sender, coinbase, destination, precompiles) that the standard handlers do. This is the
     // account-warmth gas path the value-transfer/SSTORE fixtures never exercise.
     let target = Address::repeat_byte(0x55);
