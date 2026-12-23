@@ -1,6 +1,6 @@
 //! CLI definition for the prover-service JSON-RPC binary.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
@@ -208,11 +208,22 @@ impl Cli {
             ("requester_rpc_listen_addr", service_config.requester_rpc_listen_addr),
             ("worker_rpc_listen_addr", service_config.worker_rpc_listen_addr),
         ] {
-            if ProverServiceConfig::listen_addrs_conflict(metrics_addr, addr) {
+            if Self::listen_addrs_conflict(metrics_addr, addr) {
                 eyre::bail!("metrics_listen_addr ({metrics_addr}) conflicts with {name} ({addr})");
             }
         }
         Ok(())
+    }
+
+    fn listen_addrs_conflict(lhs: SocketAddr, rhs: SocketAddr) -> bool {
+        if lhs.port() == 0 || lhs.port() != rhs.port() {
+            return false;
+        }
+        match (lhs.ip(), rhs.ip()) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+            (IpAddr::V6(a), IpAddr::V6(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
+            (IpAddr::V4(_), IpAddr::V6(_)) | (IpAddr::V6(_), IpAddr::V4(_)) => false,
+        }
     }
 }
 

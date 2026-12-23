@@ -97,7 +97,7 @@ impl ProverServiceConfig {
     ///
     /// Cross-family IPv4/IPv6 dual-stack behavior depends on the OS `IPV6_V6ONLY` setting and is
     /// left to `bind()`.
-    pub fn listen_addrs_conflict(lhs: SocketAddr, rhs: SocketAddr) -> bool {
+    fn listen_addrs_conflict(lhs: SocketAddr, rhs: SocketAddr) -> bool {
         if lhs.port() == 0 || lhs.port() != rhs.port() {
             return false;
         }
@@ -200,7 +200,7 @@ impl ProverService {
                 info!("shutdown signal received before database connection initialized");
                 return self.finalize_shutdown(&health_cancel, Some(health_task), None).await;
             }
-            res = &mut health_task => return Self::health_exit_error(res),
+            res = &mut health_task => return Err(Self::health_exit_error(res)),
             res = init_repo => match res {
                 Ok(repo) => repo,
                 Err(err) => {
@@ -230,9 +230,9 @@ impl ProverService {
             return self.finalize_shutdown(&health_cancel, Some(health_task), Some(&repo)).await;
         }
         if health_task.is_finished() {
-            let outcome = Self::health_exit_error(health_task.await);
-            let finalize_res = self.finalize_shutdown(&health_cancel, None, Some(&repo)).await;
-            return outcome.and(finalize_res);
+            let err = Self::health_exit_error(health_task.await);
+            let _ = self.finalize_shutdown(&health_cancel, None, Some(&repo)).await;
+            return Err(err);
         }
 
         let (requester, worker) =
@@ -330,11 +330,11 @@ impl ProverService {
         Ok((server, local_addr))
     }
 
-    fn health_exit_error(res: Result<eyre::Result<()>, JoinError>) -> eyre::Result<()> {
+    fn health_exit_error(res: Result<eyre::Result<()>, JoinError>) -> eyre::Report {
         match res {
-            Ok(Ok(())) => Err(eyre!("health HTTP server exited unexpectedly")),
-            Ok(Err(err)) => Err(eyre!("health HTTP server failed: {err:#}")),
-            Err(err) => Err(eyre!("health HTTP server task panicked: {err}")),
+            Ok(Ok(())) => eyre!("health HTTP server exited unexpectedly"),
+            Ok(Err(err)) => eyre!("health HTTP server failed: {err:#}"),
+            Err(err) => eyre!("health HTTP server task panicked: {err}"),
         }
     }
 
@@ -367,7 +367,7 @@ impl ProverService {
                 info!("shutdown signal received, draining prover service");
                 (Ok(()), Some(health_task), Some(status))
             }
-            res = &mut health_task => (Self::health_exit_error(res), None, Some(status)),
+            res = &mut health_task => (Err(Self::health_exit_error(res)), None, Some(status)),
             res = &mut status => {
                 let err = match res {
                     Ok(()) => Err(eyre!("status poller exited unexpectedly")),
@@ -562,12 +562,8 @@ mod tests {
         }
     }
 
-    fn fast_timeout_service() -> ProverService {
-        ProverService {
-            config: ephemeral_config(),
-            drain_timeout: TEST_TIMEOUT,
-            finalize_timeout: TEST_TIMEOUT,
-        }
+    fn service_with_timeouts(drain_timeout: Duration, finalize_timeout: Duration) -> ProverService {
+        ProverService { config: ephemeral_config(), drain_timeout, finalize_timeout }
     }
 
     fn lazy_repo() -> (PgPool, ProofRequestRepo) {
@@ -913,6 +909,8 @@ mod tests {
         health_addr: Option<SocketAddr>,
         req_addr: SocketAddr,
         wrk_addr: SocketAddr,
+        req_handle: ServerHandle,
+        wrk_handle: ServerHandle,
     }
 
     async fn spawn_supervised(
@@ -938,6 +936,8 @@ mod tests {
         };
         let req_handle = req_srv.start(req_module);
         let wrk_handle = wrk_srv.start(RpcModule::new(()));
+        let req_ctrl = req_handle.clone();
+        let wrk_ctrl = wrk_handle.clone();
         let status = spawn_poller(poller_cancel.clone());
 
         let (task_ready, task_cancel) = (Arc::clone(&ready), cancel.clone());
@@ -954,7 +954,17 @@ mod tests {
                 .await
         });
 
-        SupervisedTest { handle, ready, cancel, pool, health_addr, req_addr, wrk_addr }
+        SupervisedTest {
+            handle,
+            ready,
+            cancel,
+            pool,
+            health_addr,
+            req_addr,
+            wrk_addr,
+            req_handle: req_ctrl,
+            wrk_handle: wrk_ctrl,
+        }
     }
 
     #[tokio::test]
@@ -1026,18 +1036,20 @@ mod tests {
         }
 
         // Unexpected health exit, error, and panic.
-        for (health_task, expected) in [
-            (tokio::spawn(async { Ok(()) }), "health HTTP server exited unexpectedly"),
-            (tokio::spawn(async { Err(eyre!("boom")) }), "health HTTP server failed: boom"),
+        type SpawnHealth = fn() -> JoinHandle<eyre::Result<()>>;
+        let health_cases: [(SpawnHealth, &str); 3] = [
+            (|| tokio::spawn(async { Ok(()) }), "health HTTP server exited unexpectedly"),
+            (|| tokio::spawn(async { Err(eyre!("boom")) }), "health HTTP server failed: boom"),
             (
-                tokio::spawn(async { panic!("simulated health panic") }),
+                || tokio::spawn(async { panic!("simulated health panic") }),
                 "health HTTP server task panicked",
             ),
-        ] {
+        ];
+        for (spawn_health, expected) in health_cases {
             let svc = spawn_supervised(
                 ProverService::new(ephemeral_config()),
                 RpcModule::new(()),
-                Some(health_task),
+                Some(spawn_health()),
                 |pc| tokio::spawn(async move { pc.cancelled().await }),
             )
             .await;
@@ -1046,6 +1058,36 @@ mod tests {
             assert!(!svc.ready.load(Ordering::Relaxed));
             assert!(svc.pool.is_closed());
             assert_closed(&[svc.req_addr, svc.wrk_addr]).await;
+        }
+
+        // Unexpected requester and worker RPC server stops.
+        for (stop_requester, expected) in [
+            (true, "requester RPC server stopped unexpectedly"),
+            (false, "worker RPC server stopped unexpectedly"),
+        ] {
+            let svc = spawn_supervised(
+                ProverService::new(ephemeral_config()),
+                RpcModule::new(()),
+                None,
+                |pc| tokio::spawn(async move { pc.cancelled().await }),
+            )
+            .await;
+            let health_addr = svc.health_addr.unwrap();
+            wait_health(health_addr, "/readyz", 200).await;
+            if stop_requester {
+                svc.req_handle.stop().expect("requester server should be running");
+            } else {
+                svc.wrk_handle.stop().expect("worker server should be running");
+            }
+            let err = tokio::time::timeout(Duration::from_secs(5), svc.handle)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "got: {err:#}");
+            assert!(!svc.ready.load(Ordering::Relaxed));
+            assert!(svc.pool.is_closed());
+            assert_closed(&[svc.req_addr, svc.wrk_addr, health_addr]).await;
         }
 
         // Poller panic during normal shutdown.
@@ -1073,18 +1115,19 @@ mod tests {
         assert_closed(&[svc.health_addr.unwrap()]).await;
 
         // Health error and panic during finalize_shutdown.
-        for (health_task, expected) in [
+        let finalize_cases: [(SpawnHealth, &str); 2] = [
             (
-                tokio::spawn(async { Err(eyre!("simulated health shutdown error")) }),
+                || tokio::spawn(async { Err(eyre!("simulated health shutdown error")) }),
                 "health HTTP server failed during shutdown",
             ),
             (
-                tokio::spawn(async { panic!("simulated health shutdown panic") }),
+                || tokio::spawn(async { panic!("simulated health shutdown panic") }),
                 "health HTTP server task panicked during shutdown",
             ),
-        ] {
+        ];
+        for (spawn_health, expected) in finalize_cases {
             let err = ProverService::new(ephemeral_config())
-                .finalize_shutdown(&CancellationToken::new(), Some(health_task), None)
+                .finalize_shutdown(&CancellationToken::new(), Some(spawn_health()), None)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "got: {err:#}");
@@ -1096,12 +1139,17 @@ mod tests {
         // Hung poller times out drain, is aborted, and closes health + DB.
         let poller_dropped = Arc::new(AtomicBool::new(false));
         let flag = DropFlag(Arc::clone(&poller_dropped));
-        let svc = spawn_supervised(fast_timeout_service(), RpcModule::new(()), None, move |_| {
-            tokio::spawn(async move {
-                let _flag = flag;
-                std::future::pending::<()>().await;
-            })
-        })
+        let svc = spawn_supervised(
+            service_with_timeouts(TEST_TIMEOUT, ProverService::SHUTDOWN_FINALIZE_TIMEOUT),
+            RpcModule::new(()),
+            None,
+            move |_| {
+                tokio::spawn(async move {
+                    let _flag = flag;
+                    std::future::pending::<()>().await;
+                })
+            },
+        )
         .await;
         wait_health(svc.health_addr.unwrap(), "/readyz", 200).await;
         svc.cancel.cancel();
@@ -1119,7 +1167,7 @@ mod tests {
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
         let svc = spawn_supervised(
-            fast_timeout_service(),
+            service_with_timeouts(TEST_TIMEOUT, ProverService::SHUTDOWN_FINALIZE_TIMEOUT),
             blocking_rpc_module("test_hung", Arc::clone(&entered), Arc::clone(&release)),
             None,
             |pc| tokio::spawn(async move { pc.cancelled().await }),
@@ -1150,7 +1198,7 @@ mod tests {
         let (pool, repo) = lazy_repo();
         let health_dropped = Arc::new(AtomicBool::new(false));
         let flag = DropFlag(Arc::clone(&health_dropped));
-        let err = fast_timeout_service()
+        let err = service_with_timeouts(ProverService::SHUTDOWN_DRAIN_TIMEOUT, TEST_TIMEOUT)
             .finalize_shutdown(
                 &CancellationToken::new(),
                 Some(tokio::spawn(async move {
