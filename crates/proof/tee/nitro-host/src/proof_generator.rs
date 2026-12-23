@@ -928,7 +928,7 @@ mod tests {
 
         // Even before the spawned task polls, the second claim must see no remaining enclave capacity.
         let second = discovery.claim_once().await.expect("second claim should succeed");
-        assert!(matches!(second, base_proof_worker::JobDiscoveryPollOutcome::Empty));
+        assert!(matches!(second, base_proof_worker::JobDiscoveryPollOutcome::NoCapacity));
         assert_eq!(discovery_client.get_next_requests().len(), 1);
         drop(task);
     }
