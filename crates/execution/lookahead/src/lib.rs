@@ -7,8 +7,8 @@ pub use block_builder::{
 
 mod breaker;
 pub use breaker::{
-    BreakerState, DEFAULT_BREAKER_WINDOW_BUILDS, LookaheadBreaker, LookaheadBreakerDecision,
-    LookaheadBreakerPermit, LookaheadFailureKind,
+    BreakerState, BreakerWindowEntry, DEFAULT_BREAKER_WINDOW_BUILDS, LookaheadAdmission,
+    LookaheadBreaker, LookaheadBreakerDecision, LookaheadBreakerPermit, LookaheadFailureKind,
 };
 
 mod config;

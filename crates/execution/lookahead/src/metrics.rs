@@ -80,9 +80,14 @@ impl fmt::Display for LookaheadDivergenceCause {
 pub struct LookaheadMetrics;
 
 impl LookaheadMetrics {
-    /// Records an observe-mode candidate that exceeded policy limits without being dropped.
-    pub fn record_would_drop(&self) {
-        metrics::counter!("base_builder_lookahead_deadline_would_drop_total").increment(1);
+    /// Records `count` observe-mode candidates that exceeded policy limits without being dropped.
+    pub fn record_would_drops(&self, count: u64) {
+        metrics::counter!("base_builder_lookahead_deadline_would_drop_total").increment(count);
+    }
+
+    /// Records an execution cut short because the build ended before its deadline.
+    pub fn record_stopped_execution(&self) {
+        metrics::counter!("base_builder_lookahead_stopped_executions_total").increment(1);
     }
 
     /// Records a deadline drop for the given reason.
@@ -245,7 +250,8 @@ mod tests {
             disposition: LookaheadDisposition::Dropped(LookaheadDropReason::Interrupted),
         };
         metrics.on_result(&result);
-        metrics.record_would_drop();
+        metrics.record_would_drops(2);
+        metrics.record_stopped_execution();
         metrics.record_build(LookaheadBuildPath::Lookahead);
         metrics.record_truncated(LookaheadTruncationCause::DropCap);
         metrics.record_divergence(LookaheadDivergenceCause::GasMismatch);
