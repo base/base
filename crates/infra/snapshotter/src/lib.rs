@@ -15,12 +15,8 @@ pub use base_snapshot_manifest::{
 
 mod config;
 pub use config::{
-    DEFAULT_MAX_STREAMING_ARCHIVES, DEFAULT_MAX_STREAMING_PART_UPLOADS, DEFAULT_TIP_THRESHOLD_SECS,
-    S3ConfigType, SnapshotterConfig,
+    DEFAULT_MAX_STREAMING_PART_UPLOADS, DEFAULT_TIP_THRESHOLD_SECS, S3ConfigType, SnapshotterConfig,
 };
-
-mod progress;
-pub use progress::UploadProgress;
 
 mod container;
 pub use container::{ContainerManager, DockerContainerManager};
@@ -29,10 +25,7 @@ mod tip;
 pub use tip::{RpcTipChecker, TipChecker, TipStatus};
 
 mod upload;
-pub use upload::{
-    SnapshotRun, SnapshotUploadParams, SnapshotUploader, StreamingMultipartUpload,
-    StreamingS3ArchiveSink, UploadStrategy,
-};
+pub use upload::{SnapshotRun, SnapshotUploader, StreamingMultipartUpload, StreamingS3ArchiveSink};
 
 mod orchestrator;
 pub use orchestrator::Snapshotter;
