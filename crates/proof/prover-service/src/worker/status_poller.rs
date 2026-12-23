@@ -99,33 +99,28 @@ impl StatusPoller {
         info!(poll_interval_secs = self.poll_interval_secs, "Starting status poller");
 
         loop {
-            if cancel.is_cancelled() {
+            if cancel.run_until_cancelled(self.poll_once()).await.is_none() {
                 break;
             }
-
-            self.poll_once(&cancel).await;
-
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                () = sleep(Duration::from_secs(self.poll_interval_secs)) => {}
+            if cancel
+                .run_until_cancelled(sleep(Duration::from_secs(self.poll_interval_secs)))
+                .await
+                .is_none()
+            {
+                break;
             }
         }
 
         info!("Status poller stopped");
     }
 
-    async fn poll_once(&self, cancel: &CancellationToken) {
-        let stuck_requests = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            res = self.repo.get_stuck_requests(self.stuck_timeout_mins) => match res {
-                Ok(requests) => requests,
-                Err(e) => {
-                    error!(error = %e, "Status poll failed");
-                    return;
-                }
-            },
+    async fn poll_once(&self) {
+        let stuck_requests = match self.repo.get_stuck_requests(self.stuck_timeout_mins).await {
+            Ok(requests) => requests,
+            Err(e) => {
+                error!(error = %e, "Status poll failed");
+                return;
+            }
         };
 
         if !stuck_requests.is_empty() {
@@ -136,9 +131,6 @@ impl StatusPoller {
             );
 
             for request in stuck_requests {
-                if cancel.is_cancelled() {
-                    return;
-                }
                 let span = info_span!(
                     "prover.stuck_request",
                     proof_request_id = %request.id,
@@ -193,10 +185,6 @@ impl StatusPoller {
             }
         }
 
-        if cancel.is_cancelled() {
-            return;
-        }
-
         self.reap_expired_claims().await;
     }
 
@@ -233,7 +221,11 @@ impl StatusPoller {
 
 #[cfg(test)]
 mod tests {
-    use sqlx::{PgPool, postgres::PgConnectOptions};
+    use sqlx::{
+        PgPool,
+        postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
 
     use super::*;
 
@@ -274,5 +266,43 @@ mod tests {
             .await
             .expect("poller sleeping between ticks should wake promptly on cancel")
             .expect("poller task should not panic");
+    }
+
+    #[tokio::test]
+    async fn run_exits_promptly_when_cancelled_during_stalled_db_query() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind blackhole listener");
+        let addr = listener.local_addr().expect("read listener addr");
+        let (connected_tx, connected_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.expect("accept postgres connection");
+            let _ = connected_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        let pool = PgPoolOptions::new().acquire_timeout(Duration::from_secs(30)).connect_lazy_with(
+            PgConnectOptions::new_without_pgpass()
+                .host("127.0.0.1")
+                .port(addr.port())
+                .ssl_mode(PgSslMode::Disable),
+        );
+        let repo = ProofRequestRepo::new(pool);
+        let poller = StatusPoller::new(repo, 30, 10, 3, WorkerQueueConfig::default());
+
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move { poller.run(task_cancel).await });
+
+        tokio::time::timeout(Duration::from_secs(2), connected_rx)
+            .await
+            .expect("poller should start postgres handshake")
+            .expect("accept task should notify");
+
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("poller blocked on stalled postgres query should exit promptly on cancel")
+            .expect("poller task should not panic");
+        server.abort();
     }
 }
