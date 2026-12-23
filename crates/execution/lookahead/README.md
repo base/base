@@ -34,7 +34,7 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 | `--builder.lookahead-deadline-check-interval-steps` | `64` | Interpreter steps between deadline clock checks (must be `>= 1`). |
 | `--builder.lookahead-deadline-min-gas-limit` | `0` | Minimum gas limit for interrupting execution at the deadline (`0` covers all candidates). `enforce` only. |
 | `--builder.lookahead-stuck-grace-ms` | `10` | Grace period past the deadline before treating a scout as stuck. No effect when the deadline is `0`. |
-| `--builder.lookahead-max-stuck-workers` | `2` | Cap on abandoned workers before builds omit pool transactions (must be `>= 1`; pool holds `max_stuck_workers + 1` total slots). |
+| `--builder.lookahead-max-stuck-workers` | `2` | Number of stuck workers at which builds stop starting scouts and omit pool transactions (must be `>= 1`). The pool has one more slot than this, and a scout already running when the threshold is reached can also get stuck, so up to `max_stuck_workers + 1` workers can be stuck at once. A stuck worker has no time limit and keeps its slot until it returns. |
 | `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting. `enforce` only (must be `>= 1`). |
 | `--builder.lookahead-queue-capacity` | `32` | Bounded channel capacity between scout and follower (must be `>= 1`). |
 | `--builder.lookahead-breaker-failures` | `3` | Breaker-eligible failures (`panic`, `setup`, `execution`, `disconnected`, `divergence`) within the rolling window (`100` builds) that open the circuit breaker (must be `>= 1`). |
@@ -43,8 +43,9 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 ## Failure and Fallback Policy
 
 - Only worker `panic`, `setup`, `execution`, `disconnected`, and follower `divergence` failures count toward the circuit breaker (tracked in a rolling window of `DEFAULT_BREAKER_WINDOW_BUILDS`, default 100). When open, builds fall back to direct mode until the cooloff window expires.
-- Sealing never waits for the scout. A run that is still returning when its build finishes is accounted for later, so a late failure still reaches the circuit breaker and a late deadline drop is still evicted.
-- A build counts as a success for the circuit breaker only if the follower consumed everything the scout accepted. A build sealed earlier is inconclusive.
+- Sealing never waits for the scout. The build and its scout share one record of the run, and whichever finishes last accounts for what the other could not see. A late failure therefore reaches the circuit breaker, and a late deadline drop is evicted or counted, without waiting for another build.
+- A build counts as a success for the circuit breaker only if the follower consumed everything the scout accepted. A build sealed earlier, or one that found no free worker, is inconclusive.
+- A failure that arrives after its build finished counts against the breaker's state at that moment: it is counted when the breaker is closed, reopens it when half-open, and changes nothing when it is already open. A success from an earlier state changes nothing.
 - A deadline drop is evicted only if the follower committed everything the scout had accepted before it. Other over-deadline drops stay in the pool and are counted in `unconfirmed_drops_total`.
 - Stopping a scout is cooperative, so an earlier scout can still hold the pool's dormancy index when the next build needs it. That build runs without the index and is counted in `dormancy_held_builds_total`.
 - Stalls, stuck workers, and deadline drops do **not** open the circuit breaker and do **not** fall back to direct mode. When no worker slot is free, builds record `no_worker` / `stuck_cap` and build a no-pool payload (sequencer transactions and deposits only; neither is bounded by lookahead deadlines).

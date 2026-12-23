@@ -161,14 +161,13 @@ impl LookaheadBreaker {
         }
     }
 
-    /// Records a worker failure for the given admission `epoch`.
+    /// Records a worker failure against the current state, whenever its build was admitted.
     ///
-    /// Outcomes from an earlier epoch are ignored. Returns `true` if this call opened (or
-    /// re-opened) the breaker.
-    pub fn record_failure(&mut self, _kind: LookaheadFailureKind, epoch: u64) -> bool {
-        if epoch != self.epoch {
-            return false;
-        }
+    /// Counts the failure when `Closed`, re-opens when `HalfOpen`, and changes nothing when `Open`.
+    /// A failure has no admission epoch because builds overlap: another build can move the breaker
+    /// to a new epoch before a failing scout returns, and that failure must still count. Returns
+    /// `true` if this call opened (or re-opened) the breaker.
+    pub fn record_failure(&mut self, _kind: LookaheadFailureKind) -> bool {
         match self.state {
             BreakerState::HalfOpen => {
                 self.state = BreakerState::Open { remaining_builds: self.cooloff_builds };
@@ -211,9 +210,15 @@ impl LookaheadBreaker {
         }
     }
 
-    /// Returns the current admission epoch.
-    pub const fn epoch(&self) -> u64 {
-        self.epoch
+    /// Records a build that never reached a worker, so earlier failures still age out.
+    ///
+    /// Advances the rolling window with a non-failure entry when `Closed`. Such a build was not
+    /// admitted by this breaker, so it changes nothing otherwise and cannot end another build's
+    /// probe.
+    pub fn record_skipped(&mut self) {
+        if self.state == BreakerState::Closed {
+            self.push_outcome(false);
+        }
     }
 
     /// Returns `true` while the breaker is open or awaiting a probe outcome.
@@ -263,9 +268,9 @@ mod tests {
         assert_eq!(permit.decision, LookaheadBreakerDecision::Allow);
         assert!(!breaker.is_open());
 
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, permit.epoch));
-        assert!(!breaker.record_failure(LookaheadFailureKind::Disconnected, permit.epoch));
-        assert!(breaker.record_failure(LookaheadFailureKind::Divergence, permit.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Disconnected));
+        assert!(breaker.record_failure(LookaheadFailureKind::Divergence));
         assert!(breaker.is_open());
         assert_eq!(breaker.remaining_cooloff_builds(), 2);
 
@@ -286,7 +291,7 @@ mod tests {
     fn failed_probe_reopens_for_full_cooloff() {
         let mut breaker = LookaheadBreaker::new(1, 3);
         let permit = breaker.acquire();
-        assert!(breaker.record_failure(LookaheadFailureKind::Panic, permit.epoch));
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
 
         for _ in 0..3 {
             assert_eq!(breaker.acquire().decision, LookaheadBreakerDecision::SkipBreakerOpen);
@@ -294,7 +299,7 @@ mod tests {
         let probe = breaker.acquire();
         assert_eq!(probe.decision, LookaheadBreakerDecision::Probe);
 
-        assert!(breaker.record_failure(LookaheadFailureKind::Setup, probe.epoch));
+        assert!(breaker.record_failure(LookaheadFailureKind::Setup));
         assert!(breaker.is_open());
         assert_eq!(breaker.remaining_cooloff_builds(), 3);
     }
@@ -303,12 +308,12 @@ mod tests {
     fn opens_on_non_consecutive_failures_within_rolling_window() {
         let mut breaker = LookaheadBreaker::with_window(3, 5, 2);
         let p = breaker.acquire();
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
         breaker.record_success(p.epoch);
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
         breaker.record_success(p.epoch);
         assert_eq!(breaker.window_failures(), 2);
-        assert!(breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
         assert!(breaker.is_open());
     }
 
@@ -316,8 +321,8 @@ mod tests {
     fn ages_out_old_failures_beyond_rolling_window() {
         let mut breaker = LookaheadBreaker::with_window(3, 4, 2);
         let p = breaker.acquire();
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
         assert_eq!(breaker.window_failures(), 2);
         breaker.record_success(p.epoch);
         breaker.record_success(p.epoch);
@@ -325,23 +330,22 @@ mod tests {
         breaker.record_success(p.epoch);
         assert_eq!(breaker.window_failures(), 1);
         // Pushing a failure drops the second original failure, leaving 1 failure in the window.
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
         assert_eq!(breaker.window_failures(), 1);
         assert!(!breaker.is_open());
     }
 
     #[test]
-    fn stale_build_from_before_half_open_cannot_close_reopen_or_cancel_probe() {
+    fn stale_build_from_before_half_open_cannot_close_or_cancel_probe() {
         let mut breaker = LookaheadBreaker::new(1, 0);
         let stale = breaker.acquire();
-        assert!(breaker.record_failure(LookaheadFailureKind::Panic, stale.epoch));
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
         let probe = breaker.acquire();
         assert_eq!(probe.decision, LookaheadBreakerDecision::Probe);
 
         // Stale outcomes from the pre-open epoch must leave HalfOpen untouched.
         breaker.record_success(stale.epoch);
         assert!(breaker.is_open());
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, stale.epoch));
         breaker.cancel_probe(stale.epoch);
         assert_eq!(breaker.acquire().decision, LookaheadBreakerDecision::SkipBreakerOpen);
 
@@ -355,8 +359,8 @@ mod tests {
     fn inconclusive_builds_advance_rolling_window_and_age_out_old_failures() {
         let mut breaker = LookaheadBreaker::with_window(3, 3, 2);
         let p = breaker.acquire();
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
         assert_eq!(breaker.window_failures(), 2);
         // First inconclusive build fills the 3-build window without opening or clearing.
         breaker.cancel_probe(p.epoch);
@@ -368,8 +372,44 @@ mod tests {
         breaker.cancel_probe(p.epoch);
         assert_eq!(breaker.window_failures(), 0);
         // A new failure now stays well below the threshold of 3.
-        assert!(!breaker.record_failure(LookaheadFailureKind::Panic, p.epoch));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
         assert_eq!(breaker.window_failures(), 1);
+        assert!(!breaker.is_open());
+    }
+
+    #[test]
+    fn failure_from_before_half_open_reopens_and_outlasts_the_probe() {
+        let mut breaker = LookaheadBreaker::new(1, 0);
+        // Two overlapping builds are admitted, and the first failure opens the breaker.
+        breaker.acquire();
+        breaker.acquire();
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic), "already open");
+        let probe = breaker.acquire();
+        assert_eq!(probe.decision, LookaheadBreakerDecision::Probe);
+
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
+        breaker.record_success(probe.epoch);
+        assert!(breaker.is_open(), "the probe ended before its success was recorded");
+    }
+
+    #[test]
+    fn skipped_builds_age_out_failures_without_ending_a_probe() {
+        let mut breaker = LookaheadBreaker::with_window(2, 3, 0);
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
+        for _ in 0..3 {
+            breaker.record_skipped();
+        }
+        assert_eq!(breaker.window_failures(), 0);
+
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
+        breaker.record_skipped();
+        let probe = breaker.acquire();
+        assert_eq!(probe.decision, LookaheadBreakerDecision::Probe);
+        breaker.record_skipped();
+        assert_eq!(breaker.acquire().decision, LookaheadBreakerDecision::SkipBreakerOpen);
+        breaker.record_success(probe.epoch);
         assert!(!breaker.is_open());
     }
 }
