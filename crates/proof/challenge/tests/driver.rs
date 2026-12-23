@@ -11,7 +11,7 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes};
 use base_challenger::{
     AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
-    DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
+    DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator, RetryBackoffKind,
     test_utils::{
         CaptureEvents, DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier,
         MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockZkProofProvider,
@@ -2288,6 +2288,7 @@ async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_pro
     assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
     assert_eq!(h.driver.proof_manager.backed_off_games_len(), 1);
     let first_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(first_backoff.kind, RetryBackoffKind::CorruptZk);
     assert_eq!(first_backoff.backoff_count, 1);
     assert!(
         first_backoff.retry_at
@@ -2315,6 +2316,7 @@ async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_pro
     h.driver.step().await.unwrap();
     assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
     let second_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(second_backoff.kind, RetryBackoffKind::CorruptZk);
     assert_eq!(second_backoff.backoff_count, 2);
     assert!(
         second_backoff.retry_at
@@ -2323,6 +2325,26 @@ async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_pro
                     * 2
     );
     assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+
+    // A transient prove_block_range error on probe must keep the CorruptZk schedule, not drop to 30s..15m.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.zk.state
+        .lock()
+        .unwrap()
+        .prove_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    let before_probe_error_backoff = Instant::now();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    let probe_error_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(probe_error_backoff.kind, RetryBackoffKind::CorruptZk);
+    assert_eq!(probe_error_backoff.backoff_count, 3);
+    assert!(
+        probe_error_backoff.retry_at
+            >= before_probe_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+                    * 4
+    );
 
     // Prover is fixed: next backoff expiry deletes the stale corrupt row, reproves, and submits.
     h.driver.proof_manager.expire_backoff(addr(0));

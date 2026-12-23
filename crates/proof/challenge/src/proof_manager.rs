@@ -30,12 +30,23 @@ use crate::{
     DropReason, Event, Need, OutputValidator, SessionReset, ZkFallback,
 };
 
-/// Per-game retry cooldown after exhausting proof retries.
+/// Backoff schedule governing a game's retry cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryBackoffKind {
+    /// Standard proof-retry exhaustion schedule (`30s..15m`).
+    RetryExhausted,
+    /// Repeated corrupt `Succeeded` ZK proof schedule (`15m..6h`).
+    CorruptZk,
+}
+
+/// Per-game retry cooldown after exhausting proof retries or corrupt-session resets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryBackoff {
+    /// Schedule governing this cooldown.
+    pub kind: RetryBackoffKind,
     /// Monotonic instant when the game may be probed again.
     pub retry_at: Instant,
-    /// Number of consecutive retry exhaustions for this game.
+    /// Number of consecutive backoffs recorded under `kind` for this game.
     pub backoff_count: u32,
     /// Consecutive scans that omitted this game while no probe was active.
     pub missed_scans: u32,
@@ -343,12 +354,8 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    if self.backed_off_games.contains_key(&game_address) {
-                        self.record_retry_backoff(
-                            game_address,
-                            Self::INITIAL_RETRY_BACKOFF,
-                            Self::MAX_RETRY_BACKOFF,
-                        );
+                    if let Some(entry) = self.backed_off_games.get(&game_address) {
+                        self.record_retry_backoff(game_address, entry.kind);
                     }
                     return Err(error.into());
                 }
@@ -576,11 +583,24 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         }
     }
 
-    fn record_retry_backoff(&mut self, game_address: Address, initial: Duration, max: Duration) {
-        let backoff_count = self
-            .backed_off_games
-            .get(&game_address)
-            .map_or(1, |entry| entry.backoff_count.saturating_add(1));
+    fn record_retry_backoff(&mut self, game_address: Address, kind: RetryBackoffKind) {
+        let (kind, backoff_count) = match self.backed_off_games.get(&game_address) {
+            Some(entry) if entry.kind == kind => (kind, entry.backoff_count.saturating_add(1)),
+            // Once a game enters corrupt-ZK backoff, transient probe failures keep its longer
+            // schedule so they cannot shorten the cooldown or reset its count.
+            Some(entry) if entry.kind == RetryBackoffKind::CorruptZk => {
+                (RetryBackoffKind::CorruptZk, entry.backoff_count.saturating_add(1))
+            }
+            _ => (kind, 1),
+        };
+        let (initial, max) = match kind {
+            RetryBackoffKind::RetryExhausted => {
+                (Self::INITIAL_RETRY_BACKOFF, Self::MAX_RETRY_BACKOFF)
+            }
+            RetryBackoffKind::CorruptZk => {
+                (Self::INITIAL_CORRUPT_ZK_BACKOFF, Self::MAX_CORRUPT_ZK_BACKOFF)
+            }
+        };
         let backoff = RetryBackoff::next_duration(backoff_count, initial, max);
         let retry_at = Instant::now() + backoff;
         if !self.backed_off_games.contains_key(&game_address)
@@ -591,9 +611,10 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             self.backed_off_games.remove(&evict_game);
         }
         self.backed_off_games
-            .insert(game_address, RetryBackoff { retry_at, backoff_count, missed_scans: 0 });
+            .insert(game_address, RetryBackoff { kind, retry_at, backoff_count, missed_scans: 0 });
         warn!(
             game = %game_address,
+            kind = ?kind,
             backoff_count,
             backoff_secs = backoff.as_secs(),
             "dispute attempt entering retry backoff"
@@ -680,14 +701,11 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                         match reason {
                             DropReason::RetriesExhausted { .. } => self.record_retry_backoff(
                                 game_address,
-                                Self::INITIAL_RETRY_BACKOFF,
-                                Self::MAX_RETRY_BACKOFF,
+                                RetryBackoffKind::RetryExhausted,
                             ),
-                            DropReason::ZkCorruptProof { .. } => self.record_retry_backoff(
-                                game_address,
-                                Self::INITIAL_CORRUPT_ZK_BACKOFF,
-                                Self::MAX_CORRUPT_ZK_BACKOFF,
-                            ),
+                            DropReason::ZkCorruptProof { .. } => {
+                                self.record_retry_backoff(game_address, RetryBackoffKind::CorruptZk)
+                            }
                             _ => {
                                 self.backed_off_games.remove(&game_address);
                             }
@@ -799,11 +817,7 @@ mod tests {
         );
 
         for i in 0..=TestManager::MAX_BACKED_OFF_GAMES {
-            manager.record_retry_backoff(
-                addr(i as u64),
-                TestManager::INITIAL_RETRY_BACKOFF,
-                TestManager::MAX_RETRY_BACKOFF,
-            );
+            manager.record_retry_backoff(addr(i as u64), RetryBackoffKind::RetryExhausted);
         }
 
         assert_eq!(manager.backed_off_games_len(), TestManager::MAX_BACKED_OFF_GAMES);
@@ -821,11 +835,7 @@ mod tests {
             3,
         );
         let game = addr(1);
-        manager.record_retry_backoff(
-            game,
-            TestManager::INITIAL_RETRY_BACKOFF,
-            TestManager::MAX_RETRY_BACKOFF,
-        );
+        manager.record_retry_backoff(game, RetryBackoffKind::RetryExhausted);
         let empty = HashSet::new();
         let present = HashSet::from([game]);
 
@@ -844,6 +854,47 @@ mod tests {
         }
         assert!(manager.retry_backoff(game).is_none());
         assert_eq!(manager.backed_off_games_len(), 0);
+    }
+
+    #[test]
+    fn retry_backoff_schedule_transitions_isolate_corrupt_zk_from_retry_exhaustion() {
+        let mut manager = TestManager::new(
+            OutputValidator::new(Arc::new(MockL2Provider::default())),
+            Arc::new(MockZkProofProvider::default()),
+            Arc::new(MockL1::failure("unused")),
+            Arc::new(MockAggregateVerifier::new(HashMap::new())),
+            Duration::from_secs(60),
+            3,
+        );
+        let game = addr(9);
+
+        // Exhaust normal retry backoff to its cap (count 6 -> 15m).
+        for _ in 0..6 {
+            manager.record_retry_backoff(game, RetryBackoffKind::RetryExhausted);
+        }
+        assert_eq!(manager.retry_backoff(game).unwrap().backoff_count, 6);
+        assert_eq!(manager.retry_backoff(game).unwrap().kind, RetryBackoffKind::RetryExhausted);
+
+        // First corrupt-ZK drop must start at count 1 (15m), not jump to 6h via the old count.
+        let before_corrupt = Instant::now();
+        manager.record_retry_backoff(game, RetryBackoffKind::CorruptZk);
+        let corrupt = manager.retry_backoff(game).unwrap();
+        assert_eq!(corrupt.kind, RetryBackoffKind::CorruptZk);
+        assert_eq!(corrupt.backoff_count, 1);
+        assert!(corrupt.retry_at >= before_corrupt + TestManager::INITIAL_CORRUPT_ZK_BACKOFF);
+        assert!(corrupt.retry_at < before_corrupt + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 2);
+
+        // A transient probe failure (RetryExhausted) while in CorruptZk backoff must keep the
+        // CorruptZk schedule instead of dropping back to 30s..15m or resetting the count.
+        let before_probe_failure = Instant::now();
+        manager.record_retry_backoff(game, RetryBackoffKind::RetryExhausted);
+        let after_probe_failure = manager.retry_backoff(game).unwrap();
+        assert_eq!(after_probe_failure.kind, RetryBackoffKind::CorruptZk);
+        assert_eq!(after_probe_failure.backoff_count, 2);
+        assert!(
+            after_probe_failure.retry_at
+                >= before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 2
+        );
     }
 
     #[cfg(feature = "metrics")]
@@ -957,6 +1008,118 @@ mod tests {
                     None
                 });
             assert_eq!(count, Some(1), "ZK InvalidProof must increment its counter once");
+        }
+
+        #[test]
+        fn poll_corrupt_zk_proof_logs_error_emits_metrics_and_backs_off() {
+            let game = addr(43);
+            let (events, _subscriber) = CaptureEvents::install();
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    let mut manager = TestManager::new(
+                        OutputValidator::new(Arc::new(MockL2Provider::default())),
+                        Arc::new(MockZkProofProvider {
+                            state: Mutex::new(MockZkProofState {
+                                proof_status: ProofStatus::Succeeded,
+                                proof: vec![0xDE, 0xAD],
+                                generation: Some(5),
+                                ..Default::default()
+                            }),
+                        }),
+                        Arc::new(MockL1::failure("unused")),
+                        Arc::new(MockAggregateVerifier::new(HashMap::from([(
+                            game,
+                            MockGameState { tee_prover: addr(1), ..Default::default() },
+                        )]))),
+                        Duration::from_secs(60),
+                        3,
+                    );
+                    manager.attempts.insert(
+                        game,
+                        DisputeAttempt::awaiting_zk(
+                            "corrupt-session".to_owned(),
+                            DisputeTarget {
+                                invalid_index: 9,
+                                expected_root: B256::repeat_byte(0xbb),
+                            },
+                            SnarkPlonkProofRequest {
+                                proof: ZkProofRequest {
+                                    start_block_number: 0,
+                                    number_of_blocks_to_prove: 1,
+                                    sequence_window: None,
+                                    l1_head: None,
+                                    schedule_l2_block_number: None,
+                                    intermediate_block_interval: NonZeroU64::MIN,
+                                    zk_vm: ZkVm::Sp1,
+                                    zk_backend: ZkBackend::Cluster,
+                                },
+                                prover_address: Address::ZERO,
+                            },
+                            DisputeIntent::Challenge,
+                            manager.attempt_limits_for(game),
+                            Instant::now(),
+                        ),
+                    );
+                    let submitter = ChallengeSubmitter::new(MockTxManager::with_responses(vec![]));
+
+                    // Tick 1 detects corrupt bytes, deletes the session, and reproves.
+                    manager.poll_pending_proofs(&submitter).await;
+                    assert_eq!(manager.pending_proofs_len(), 1);
+                    assert!(manager.retry_backoff(game).is_none());
+
+                    // Tick 2 polls corrupt bytes again and drops into CorruptZk backoff.
+                    manager.poll_pending_proofs(&submitter).await;
+                    assert_eq!(manager.pending_proofs_len(), 0);
+                    assert!(!manager.is_ignored(game));
+                    let backoff = manager.retry_backoff(game).expect("expected corrupt-ZK backoff");
+                    assert_eq!(backoff.kind, RetryBackoffKind::CorruptZk);
+                    assert_eq!(backoff.backoff_count, 1);
+                });
+            });
+
+            let events = events.lock().unwrap();
+            let errors: Vec<_> =
+                events.iter().filter(|event| event.level == Level::ERROR).collect();
+            assert_eq!(errors.len(), 1, "expected one ERROR event, got {events:?}");
+            assert_eq!(
+                errors[0].fields["message"],
+                "ZK proof receipt still undecodable after session reset; backing off for retry"
+            );
+            assert_eq!(errors[0].fields["game"], game.to_string());
+            assert_eq!(errors[0].fields["invalid_index"], "9");
+            assert!(errors[0].fields.contains_key("session_id"));
+            assert!(errors[0].fields.contains_key("error"));
+
+            let entries = snapshotter.snapshot().into_vec();
+            let counter_for = |name: &str, reason: Option<&str>| {
+                entries.iter().find_map(|(key, _, _, value)| {
+                    let reason_matches = reason.is_none_or(|expected| {
+                        key.key().labels().any(|l| l.key() == "reason" && l.value() == expected)
+                    });
+                    if key.kind() == MetricKind::Counter
+                        && key.key().name() == name
+                        && reason_matches
+                        && let DebugValue::Counter(count) = value
+                    {
+                        return Some(*count);
+                    }
+                    None
+                })
+            };
+            assert_eq!(
+                counter_for(
+                    "base_challenger.proof_session_failures_total",
+                    Some(ChallengerMetrics::PROOF_FAILURE_ZK_DECODE),
+                ),
+                Some(2),
+            );
+            assert_eq!(counter_for("base_challenger.proof_retries_total", None), Some(1));
+            assert_eq!(counter_for("base_challenger.zk_corrupt_proof_total", None), Some(1));
+            assert_eq!(counter_for("base_challenger.proof_retries_exhausted_total", None), Some(1));
         }
 
         #[test]

@@ -246,7 +246,7 @@ impl AttemptReporter {
                     target: "base_challenger::pending",
                     game = %game,
                     error = %error,
-                    "ZK proof receipt decoding failed, treating as retryable failure"
+                    "ZK proof receipt decoding failed"
                 );
                 ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
             }

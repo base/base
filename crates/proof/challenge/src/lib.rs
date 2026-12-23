@@ -30,7 +30,7 @@ mod attempt_reporter;
 pub use attempt_reporter::AttemptReporter;
 
 mod proof_manager;
-pub use proof_manager::{DisputeProofManager, RetryBackoff};
+pub use proof_manager::{DisputeProofManager, RetryBackoff, RetryBackoffKind};
 
 mod proof_adapter;
 pub use proof_adapter::ChallengerProofAdapter;
