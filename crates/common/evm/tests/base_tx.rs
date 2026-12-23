@@ -554,11 +554,10 @@ fn empty_envelope_is_priced_from_da_fallback() {
     );
 }
 
-/// A transaction rejected after its pre-call writes leaves no trace. The sponsored payer covers
-/// the pipeline's worst-case
-/// gas check but not the L1 and operator fees added by the pre-charge, so the transaction is
-/// rejected only after it installed its delegation and bumped the sender's nonce. The sender's
-/// next transaction must then see neither.
+/// A transaction rejected after its pre-call writes leaves no trace. The sponsored payer covers the
+/// pipeline's worst-case gas check but not the L1 and operator fees added by the pre-charge, so the
+/// transaction is rejected only after it installed its delegation and bumped the sender's nonce.
+/// The sender's next transaction must then see neither.
 #[test]
 fn rejected_tx_discards_pre_call_writes() {
     let sender = eoa_address(&Case::sender_key());

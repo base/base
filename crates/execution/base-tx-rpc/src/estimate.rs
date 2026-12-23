@@ -172,11 +172,10 @@ impl TxBaseGasEstimator {
             gas_cap = gas_cap.min(rpc_gas_cap);
         }
 
-        // Price an omitted `maxFeePerGas` as standard `eth_call` does (alloy-evm's
-        // `CallFees::ensure_fees`): with a tip, the cap is the simulated block's base
-        // fee plus the tip, so the tip is not checked against a zero cap. A `baseFee`
-        // block override is only applied to the env inside the state closure below,
-        // so it must be honored here explicitly.
+        // Price an omitted `maxFeePerGas` as standard `eth_call` does: with a tip,
+        // the cap is the simulated block's base fee plus the tip, so the tip is not checked
+        // against a zero cap. A `baseFee` block override is only applied to the env inside the
+        // state closure below, so it must be honored here explicitly.
         let fees = request.as_mut();
         if fees.max_fee_per_gas.is_none()
             && let Some(tip) = fees.max_priority_fee_per_gas

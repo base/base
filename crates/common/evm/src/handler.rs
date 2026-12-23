@@ -51,8 +51,8 @@ impl BaseTxHandlerHooks {
     /// Isthmus.
     ///
     /// The operator fee is an Isthmus feature; `L1FeeParams::operator_fee_charge` computes it
-    /// unconditionally, so the Isthmus gate is applied here (matching the reference, which gates
-    /// in its `reward_beneficiary`). The Base upgrade ladder is discriminant-ordered.
+    /// unconditionally, so the Isthmus gate is applied here. The Base upgrade ladder is
+    /// discriminant-ordered.
     fn operator_fee(host: &mut Evm<'_, BaseEvmTypes>, envelope: &BaseTxEnvelope, gas: u64) -> U256 {
         let Some(enveloped) = envelope.enveloped() else {
             return U256::ZERO;
