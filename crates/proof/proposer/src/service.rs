@@ -104,10 +104,7 @@ impl ProposerService {
             };
 
         let pipeline_cancel = cancel.clone();
-        let pipeline_handle =
-            tokio::spawn(
-                async move { pipeline.run(pipeline_cancel.clone(), pipeline_cancel).await },
-            );
+        let pipeline_handle = tokio::spawn(async move { pipeline.run(pipeline_cancel).await });
 
         let balance_monitor_handle = balance_monitor.map(|(sender_addr, provider)| {
             let (layer, mut rx) = BalanceMonitorLayer::new(
@@ -626,6 +623,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_until_shutdown_treats_raced_pipeline_exit_during_cancel_as_ok() {
+        let cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let pipeline_polls = AtomicUsize::new(0);
+        // Simulates cancellation occurring right after the `biased;` select polls
+        // `cancel.cancelled()` and `health_handle` as `Pending`, just before polling
+        // `pipeline_handle`.
+        let pipeline_future = poll_fn(|_| {
+            assert_eq!(
+                pipeline_polls.fetch_add(1, Ordering::SeqCst),
+                0,
+                "pipeline handle must not be polled a second time after exiting"
+            );
+            cancel.cancel();
+            Poll::Ready(Ok(Ok(())))
+        });
+        let health_stopped = Arc::new(AtomicBool::new(false));
+        let health_handle = {
+            let health_cancel = cancel.clone();
+            let health_stopped = Arc::clone(&health_stopped);
+            tokio::spawn(async move {
+                health_cancel.cancelled().await;
+                health_stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        };
+
+        let result = ProposerService::run_until_shutdown(
+            &cancel,
+            &ready,
+            pipeline_future,
+            || {},
+            health_handle,
+            None,
+        )
+        .await;
+
+        assert!(result.is_ok(), "raced pipeline exit during cancel should return Ok: {result:?}");
+        assert_eq!(pipeline_polls.load(Ordering::SeqCst), 1);
+        assert!(!ready.load(Ordering::SeqCst));
+        assert!(health_stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn run_until_shutdown_cancels_service_and_errors_on_unexpected_health_ok() {
         let cancel = CancellationToken::new();
         let ready = AtomicBool::new(true);
@@ -849,18 +890,25 @@ mod tests {
     async fn run_until_shutdown_cancels_service_and_errors_on_unexpected_pipeline_exit() {
         let cancel = CancellationToken::new();
         let ready = AtomicBool::new(true);
+        let tx_closed = Arc::new(AtomicBool::new(false));
+        let tx_closed_for_cb = Arc::clone(&tx_closed);
         let pipeline_handle = tokio::spawn(async { Ok(()) });
-        let health_cancel = cancel.clone();
-        let health_handle = tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        });
+        let health_stopped = Arc::new(AtomicBool::new(false));
+        let health_handle = {
+            let health_cancel = cancel.clone();
+            let health_stopped = Arc::clone(&health_stopped);
+            tokio::spawn(async move {
+                health_cancel.cancelled().await;
+                health_stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        };
 
         let err = ProposerService::run_until_shutdown(
             &cancel,
             &ready,
             pipeline_handle,
-            || {},
+            move || tx_closed_for_cb.store(true, Ordering::SeqCst),
             health_handle,
             None,
         )
@@ -870,25 +918,34 @@ mod tests {
         assert!(err.to_string().contains("proving pipeline exited unexpectedly"), "got: {err}");
         assert!(cancel.is_cancelled());
         assert!(!ready.load(Ordering::SeqCst));
+        assert!(tx_closed.load(Ordering::SeqCst));
+        assert!(health_stopped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
     async fn run_until_shutdown_propagates_pipeline_task_panic() {
         let cancel = CancellationToken::new();
         let ready = AtomicBool::new(true);
+        let tx_closed = Arc::new(AtomicBool::new(false));
+        let tx_closed_for_cb = Arc::clone(&tx_closed);
         let pipeline_handle: JoinHandle<std::result::Result<(), PipelinePanic>> =
             tokio::spawn(async { panic!("unexpected task panic") });
-        let health_cancel = cancel.clone();
-        let health_handle = tokio::spawn(async move {
-            health_cancel.cancelled().await;
-            Ok(())
-        });
+        let health_stopped = Arc::new(AtomicBool::new(false));
+        let health_handle = {
+            let health_cancel = cancel.clone();
+            let health_stopped = Arc::clone(&health_stopped);
+            tokio::spawn(async move {
+                health_cancel.cancelled().await;
+                health_stopped.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        };
 
         let err = ProposerService::run_until_shutdown(
             &cancel,
             &ready,
             pipeline_handle,
-            || {},
+            move || tx_closed_for_cb.store(true, Ordering::SeqCst),
             health_handle,
             None,
         )
@@ -898,6 +955,8 @@ mod tests {
         assert!(err.to_string().contains("proving pipeline task exited abnormally"), "got: {err}");
         assert!(cancel.is_cancelled());
         assert!(!ready.load(Ordering::SeqCst));
+        assert!(tx_closed.load(Ordering::SeqCst));
+        assert!(health_stopped.load(Ordering::SeqCst));
     }
 
     #[cfg(feature = "metrics")]
@@ -1131,10 +1190,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let pipeline_cancel = cancel.clone();
         let published = tx_published.notified();
-        let pipeline_handle =
-            tokio::spawn(
-                async move { pipeline.run(pipeline_cancel.clone(), pipeline_cancel).await },
-            );
+        let pipeline_handle = tokio::spawn(async move { pipeline.run(pipeline_cancel).await });
         tokio::time::timeout(Duration::from_secs(5), published)
             .await
             .expect("SimpleTxManager should publish the proposal transaction");
