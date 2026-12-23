@@ -211,6 +211,11 @@ impl LookaheadBreaker {
         }
     }
 
+    /// Returns the current admission epoch.
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Returns `true` while the breaker is open or awaiting a probe outcome.
     pub const fn is_open(&self) -> bool {
         !matches!(self.state, BreakerState::Closed)
