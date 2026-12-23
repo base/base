@@ -1,7 +1,8 @@
 //! Bounded serial post-state computation for disposable deferred-root experiments.
 //!
-//! Computation does not certify a block. Only the validator wrapper may publish a validated
-//! entry after every inner check succeeds. Builder and validator work never share certification.
+//! Computation does not certify a block. Only the validator wrapper may certify an entry, after
+//! every inner check succeeds, and certification never waits for the root. The validator adopts
+//! a selected builder root only when its re-executed finalized state is identical.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -50,18 +51,34 @@ impl std::str::FromStr for PostStateRootCohort {
 }
 
 /// Shared lazy root service for a builder/validator pair on one disposable custom chain.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PostStateRootService {
     /// Configuration-only activation timestamp. Unset means Never.
     pub activation: Option<u64>,
     /// Matched insertion/root-algorithm experiment; a scheduled fork selects D.
     pub cohort: PostStateRootCohort,
+    /// D commitment lag in blocks: header N carries root(max(N - lag, F - 1)), where F is the
+    /// first active block. EIP-7862 is 1.
+    pub lag: u64,
     /// Explicit admission, retention and deadline limits.
     pub limits: PostStateRootLimits,
     /// Constructed only when the first active operation is admitted.
     pub manager: OnceLock<Arc<PostStateRootManager>>,
     /// Serializes first initialization so concurrent callers never create extra workers.
     pub initializing: Mutex<()>,
+}
+
+impl Default for PostStateRootService {
+    fn default() -> Self {
+        Self {
+            activation: None,
+            cohort: PostStateRootCohort::default(),
+            lag: 1,
+            limits: PostStateRootLimits::default(),
+            manager: OnceLock::new(),
+            initializing: Mutex::new(()),
+        }
+    }
 }
 
 impl PostStateRootService {
@@ -265,7 +282,7 @@ pub struct PostStateRootEntries {
 #[derive(Debug)]
 pub struct PostStateRootCandidate {
     /// Exact authoritative state; duplicate identity may not hide different execution.
-    pub hashed: HashedPostState,
+    pub hashed: Arc<HashedPostState>,
     /// Shared payload ownership, excluding the worker and manager.
     pub lease: std::sync::Weak<PostStateRootCandidateLease>,
     /// Exported payloads remain protected even if a later FCU abandons them.
@@ -372,6 +389,8 @@ pub struct PostStateRootManager {
     pub ready: Mutex<PostStateRootEntries>,
     /// Outstanding builder identities; certification waits for these results.
     pub builders: Mutex<BTreeMap<PostStateRootKey, Instant>>,
+    /// Validated identities whose root is still computing, and the job that will certify it.
+    pub validators: Mutex<BTreeMap<PostStateRootKey, PostStateRootSource>>,
     /// Exact admitted operations, including unused work canceled before provider computation.
     pub admitted: AtomicUsize,
     /// Actual operations invoked by the worker, excluding canceled queued candidates.
@@ -443,6 +462,7 @@ impl PostStateRootManager {
             failed,
             ready: Mutex::default(),
             builders: Mutex::default(),
+            validators: Mutex::default(),
             admitted: AtomicUsize::new(0),
             computed,
             candidates: Mutex::default(),
@@ -538,7 +558,7 @@ impl PostStateRootManager {
     pub fn candidate(
         self: &Arc<Self>,
         key: PostStateRootKey,
-        hashed: &HashedPostState,
+        hashed: &Arc<HashedPostState>,
     ) -> ProviderResult<Arc<PostStateRootCandidateLease>> {
         self.check_health()?;
         if self
@@ -568,7 +588,7 @@ impl PostStateRootManager {
         candidates.insert(
             key,
             PostStateRootCandidate {
-                hashed: hashed.clone(),
+                hashed: Arc::clone(hashed),
                 lease: Arc::downgrade(&lease),
                 selected: false,
             },
@@ -594,6 +614,11 @@ impl PostStateRootManager {
                         candidate.selected || candidate.lease.strong_count() != 0
                     }) {
                         manager.publish(key, PostStateRootSource::Builder, data.clone())?;
+                    }
+                    let mut validators = manager.validators.lock().map_err(Self::error)?;
+                    if validators.get(&key) == Some(&PostStateRootSource::Builder) {
+                        validators.remove(&key);
+                        manager.publish(key, PostStateRootSource::Validator, data.clone())?;
                     }
                     Ok(data)
                 });
@@ -663,6 +688,129 @@ impl PostStateRootManager {
             return Err(Self::error("post-state root manager is unhealthy"));
         }
         Ok(())
+    }
+
+    /// Whether a selected builder payload with identical finalized state already owns a queued or
+    /// completed root for `key`. The root is a function of parent state and finalized state, so
+    /// equal state lets the validator adopt that root instead of computing a duplicate.
+    pub fn selected_builder_root(
+        &self,
+        key: PostStateRootKey,
+        hashed: &HashedPostState,
+    ) -> ProviderResult<bool> {
+        let candidates = self.candidates.lock().map_err(Self::error)?;
+        if !candidates
+            .get(&key)
+            .is_some_and(|candidate| candidate.selected && *candidate.hashed == *hashed)
+        {
+            return Ok(false);
+        }
+        Ok(self.builders.lock().map_err(Self::error)?.contains_key(&key)
+            || self.get(key, PostStateRootSource::Builder)?.is_some())
+    }
+
+    /// The block whose root a child of `parent` commits to: `lag - 1` certified ancestors above
+    /// `parent`. Pre-fork blocks are never certified, except the activation parent's recovered
+    /// root under a lag above 1, so the walk stops there for headers within `lag` of activation.
+    // ponytail: walks retained entries, so an evicted or restarted ancestor would shorten the
+    // lag. Runner admission keeps `lag` well inside ready retention and rejects reused datadirs;
+    // a durable hash index is the upgrade path if either ever changes.
+    pub fn committed_ancestor(
+        &self,
+        parent: PostStateRootKey,
+        lag: u64,
+    ) -> ProviderResult<PostStateRootKey> {
+        let mut committed = parent;
+        for _ in 1..lag {
+            let Some(ancestor) = self.certified(committed.parent_hash)? else { break };
+            committed = ancestor;
+        }
+        Ok(committed)
+    }
+
+    /// A certified validator identity by sealed hash, whether its root is ready or computing.
+    pub fn certified(&self, hash: B256) -> ProviderResult<Option<PostStateRootKey>> {
+        let validators = self.validators.lock().map_err(Self::error)?;
+        if let Some(key) = validators.keys().find(|key| key.hash == hash) {
+            return Ok(Some(*key));
+        }
+        drop(validators);
+        Ok(self
+            .ready
+            .lock()
+            .map_err(Self::error)?
+            .entries
+            .keys()
+            .find(|(key, source)| key.hash == hash && *source == PostStateRootSource::Validator)
+            .map(|(key, _)| *key))
+    }
+
+    /// Certifies a validated block without waiting for its root. `operation` queues the
+    /// validator's own root; `None` adopts the selected builder root found by
+    /// [`Self::selected_builder_root`]. Either job publishes the validator entry on completion.
+    pub fn certify_validator(
+        self: &Arc<Self>,
+        key: PostStateRootKey,
+        operation: Option<PostStateRootOperation>,
+    ) -> ProviderResult<()> {
+        let mut validators = self.validators.lock().map_err(Self::error)?;
+        let Some(operation) = operation else {
+            if let Some(data) = self.get(key, PostStateRootSource::Builder)? {
+                return self.publish(key, PostStateRootSource::Validator, data);
+            }
+            if !self.builders.lock().map_err(Self::error)?.contains_key(&key) {
+                self.failed.store(true, Ordering::Release);
+                return Err(Self::error("adopted builder root is neither queued nor ready"));
+            }
+            validators.insert(key, PostStateRootSource::Builder);
+            return Ok(());
+        };
+        validators.insert(key, PostStateRootSource::Validator);
+        drop(validators);
+        let manager = Arc::clone(self);
+        self.enqueue(Box::new(move || {
+            let data = operation()?;
+            let mut validators = manager.validators.lock().map_err(Self::error)?;
+            if validators.get(&key) == Some(&PostStateRootSource::Validator) {
+                validators.remove(&key);
+                manager.publish(key, PostStateRootSource::Validator, data.clone())?;
+            }
+            Ok(data)
+        }))?
+        .detach();
+        Ok(())
+    }
+
+    /// Returns the validator root for `key`, waiting while a certified job is still computing it.
+    /// `None` means the identity was never certified here, so callers recover it from state.
+    pub fn wait_validator(
+        &self,
+        key: PostStateRootKey,
+    ) -> ProviderResult<Option<PostStateRootData>> {
+        let deadline = Instant::now() + self.limits.timeout;
+        loop {
+            if let Some(data) = self.get(key, PostStateRootSource::Validator)? {
+                return Ok(Some(data));
+            }
+            if !self.validators.lock().map_err(Self::error)?.contains_key(&key) {
+                return self.get(key, PostStateRootSource::Validator);
+            }
+            self.check_health()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.failed.store(true, Ordering::Release);
+                return Err(Self::error("validator root completion timed out"));
+            }
+            // The worker notifies after every job, outside the queue lock, so a wakeup can land
+            // between the checks above and this wait; the short timeout bounds that miss.
+            let queue = self.queue.0.lock().map_err(Self::error)?;
+            drop(
+                self.queue
+                    .1
+                    .wait_timeout(queue, remaining.min(Duration::from_millis(1)))
+                    .map_err(Self::error)?,
+            );
+        }
     }
 
     /// Retrieves a previously certified branch root without interpreting a header as post-state.
@@ -1030,7 +1178,7 @@ mod tests {
             }))
             .unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        let candidate = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let candidate = manager.candidate(key(1), &Default::default()).unwrap();
         manager
             .enqueue_builder(
                 key(1),
@@ -1043,7 +1191,7 @@ mod tests {
             0,
             "queued unused generation must release pending identity immediately"
         );
-        let reacquired = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let reacquired = manager.candidate(key(1), &Default::default()).unwrap();
         manager.enqueue_builder(key(1), Box::new(|| Ok(data(1)))).unwrap();
         assert_eq!(
             manager.admitted.load(Ordering::Acquire),
@@ -1081,7 +1229,7 @@ mod tests {
     #[test]
     fn running_candidate_reacquisition_is_idempotent() {
         let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
-        let candidate = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let candidate = manager.candidate(key(1), &Default::default()).unwrap();
         let (entered, started) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         manager
@@ -1101,7 +1249,7 @@ mod tests {
             1,
             "running work must remain owned with its original deadline"
         );
-        let reacquired = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let reacquired = manager.candidate(key(1), &Default::default()).unwrap();
         manager
             .enqueue_builder(key(1), Box::new(|| panic!("running identity must not compute twice")))
             .unwrap();
@@ -1143,11 +1291,11 @@ mod tests {
             }))
             .unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
-        let candidate = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let candidate = manager.candidate(key(1), &Default::default()).unwrap();
         manager
             .enqueue_builder(key(1), Box::new(|| panic!("queued orphan must not execute")))
             .unwrap();
-        let next = manager.candidate(key(2), &HashedPostState::default()).unwrap();
+        let next = manager.candidate(key(2), &Default::default()).unwrap();
         let (done, admitted) = mpsc::channel();
         let waiting = manager.clone();
         let admission = thread::spawn(move || {
@@ -1201,11 +1349,11 @@ mod tests {
             })
             .unwrap(),
         );
-        let first = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let first = manager.candidate(key(1), &Default::default()).unwrap();
         first.select();
-        let second = manager.candidate(key(2), &HashedPostState::default()).unwrap();
+        let second = manager.candidate(key(2), &Default::default()).unwrap();
         second.select();
-        let third = manager.candidate(key(3), &HashedPostState::default()).unwrap();
+        let third = manager.candidate(key(3), &Default::default()).unwrap();
         third.select();
         let (entered, started) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -1328,11 +1476,11 @@ mod tests {
     #[test]
     fn duplicate_candidate_rejects_changed_finalized_input() {
         let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
-        let original = manager.candidate(key(1), &HashedPostState::default()).unwrap();
+        let original = manager.candidate(key(1), &Default::default()).unwrap();
         let mut changed = HashedPostState::default();
         changed.accounts.insert(B256::repeat_byte(1), Some(Default::default()));
         assert_eq!(
-            manager.candidate(key(1), &changed).unwrap_err().to_string(),
+            manager.candidate(key(1), &Arc::new(changed)).unwrap_err().to_string(),
             "duplicate builder identity has different finalized state",
             "same sealed identity must compare finalized input before coalescing any work"
         );
@@ -1341,6 +1489,107 @@ mod tests {
             "different finalized state for one identity must fail closed"
         );
         drop(original);
+        manager.drain().unwrap();
+    }
+
+    /// Certification never waits: adopted builder roots and queued validator roots publish the
+    /// validator entry on completion, whether the job finishes before or after certification.
+    #[test]
+    fn certification_publishes_when_the_root_completes() {
+        let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
+        let finished = manager.candidate(key(1), &Default::default()).unwrap();
+        finished.select();
+        manager.enqueue_builder(key(1), Box::new(|| Ok(data(1)))).unwrap();
+        manager.wait_builder(key(1)).unwrap();
+        assert!(manager.selected_builder_root(key(1), &HashedPostState::default()).unwrap());
+        manager.certify_validator(key(1), None).unwrap();
+        assert_eq!(
+            manager.get(key(1), PostStateRootSource::Validator).unwrap().unwrap().root,
+            data(1).root,
+            "adopting a finished builder root certifies it immediately"
+        );
+
+        let (release, blocked) = mpsc::channel();
+        let running = manager.candidate(key(2), &Default::default()).unwrap();
+        running.select();
+        manager
+            .enqueue_builder(
+                key(2),
+                Box::new(move || {
+                    blocked.recv().unwrap();
+                    Ok(data(2))
+                }),
+            )
+            .unwrap();
+        manager.certify_validator(key(2), None).unwrap();
+        manager.certify_validator(key(3), Some(Box::new(|| Ok(data(3))))).unwrap();
+        assert!(
+            manager.get(key(2), PostStateRootSource::Validator).unwrap().is_none(),
+            "certification must not publish a root that is still computing"
+        );
+        let waiting = Arc::clone(&manager);
+        let waiter = thread::spawn(move || waiting.wait_validator(key(3)));
+        release.send(()).unwrap();
+        assert_eq!(waiter.join().unwrap().unwrap().unwrap().root, data(3).root);
+        assert_eq!(manager.wait_validator(key(2)).unwrap().unwrap().root, data(2).root);
+        assert_eq!(
+            manager.admitted.load(Ordering::Acquire),
+            3,
+            "adopted builder roots must not queue a second computation"
+        );
+        assert!(
+            manager.wait_validator(key(4)).unwrap().is_none(),
+            "an identity never certified here must be recovered by the caller, not awaited"
+        );
+        drop((finished, running));
+        manager.check_health().unwrap();
+        manager.drain().unwrap();
+    }
+
+    /// A lagged commitment walks certified ancestry, including roots still computing, and stops
+    /// at the activation parent.
+    #[test]
+    fn committed_ancestor_walks_lag_and_stops_at_activation_parent() {
+        let manager = Arc::new(PostStateRootManager::new(PostStateRootLimits::default()).unwrap());
+        let chain: Vec<_> = (0..4u8)
+            .map(|i| PostStateRootKey {
+                hash: B256::repeat_byte(0x10 + i),
+                parent_hash: B256::repeat_byte(0x0f + i),
+                number: 10 + u64::from(i),
+            })
+            .collect();
+        for key in &chain[..3] {
+            manager.publish(*key, PostStateRootSource::Validator, data(key.hash[0])).unwrap();
+        }
+        let (release, blocked) = mpsc::channel();
+        manager
+            .certify_validator(
+                chain[3],
+                Some(Box::new(move || {
+                    blocked.recv().unwrap();
+                    Ok(data(0x13))
+                })),
+            )
+            .unwrap();
+        let child = PostStateRootKey {
+            hash: B256::repeat_byte(0x20),
+            parent_hash: chain[3].hash,
+            number: 14,
+        };
+        assert_eq!(manager.committed_ancestor(child, 1).unwrap(), child, "lag 1 is the parent");
+        assert_eq!(
+            manager.committed_ancestor(child, 2).unwrap(),
+            chain[3],
+            "an ancestor whose root is still computing is certified"
+        );
+        assert_eq!(manager.committed_ancestor(child, 4).unwrap(), chain[1], "lag 4 is N-4");
+        assert_eq!(
+            manager.committed_ancestor(child, 9).unwrap(),
+            chain[0],
+            "the walk stops at the uncertified-parent boundary"
+        );
+        release.send(()).unwrap();
+        assert_eq!(manager.wait_validator(chain[3]).unwrap().unwrap().root, data(0x13).root);
         manager.drain().unwrap();
     }
 

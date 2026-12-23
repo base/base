@@ -237,6 +237,15 @@ impl DeferredStateRootAdmission {
                 && args.root_experiment_timeout_ms > 0,
             "root experiment limits require positive queue/deadline and at least two ready entries"
         );
+        // Builder and validator entries share ready retention, so the lagged ancestor walk
+        // needs at most two entries per block.
+        ensure!(
+            args.root_experiment_lag == 1
+                || (cohort == PostStateRootCohort::Deferred
+                    && usize::try_from(args.root_experiment_lag)
+                        .is_ok_and(|lag| lag > 1 && lag < args.root_experiment_ready / 2)),
+            "a commitment lag other than 1 requires the deferred cohort and must stay below half of ready retention"
+        );
         ensure!(
             args.deferred_state_root_disposable,
             "DeferredStateRoot requires --rollup.deferred-state-root-disposable"
@@ -325,11 +334,12 @@ impl DeferredStateRootAdmission {
         let mut record = fs::OpenOptions::new().write(true).create_new(true).open(&marker)?;
         writeln!(
             record,
-            "chain={} genesis={} activation={:?} cohort={:?} queue={} ready={} timeout_ms={} snapshot={:?} trusted_restore={}",
+            "chain={} genesis={} activation={:?} cohort={:?} lag={} queue={} ready={} timeout_ms={} snapshot={:?} trusted_restore={}",
             config.chain.chain().id(),
             config.chain.genesis_hash(),
             activation,
             cohort,
+            args.root_experiment_lag,
             args.root_experiment_queue,
             args.root_experiment_ready,
             args.root_experiment_timeout_ms,
@@ -344,6 +354,7 @@ impl DeferredStateRootAdmission {
             service: Arc::new(PostStateRootService {
                 activation,
                 cohort,
+                lag: args.root_experiment_lag,
                 limits: PostStateRootLimits {
                     queued: args.root_experiment_queue,
                     ready: args.root_experiment_ready,
@@ -785,6 +796,21 @@ mod tests {
             error.to_string().contains("already been used"),
             "clean/crashed marker must reject before reth recovery: {error}"
         );
+    }
+
+    /// A lag above 1 reaches the deferred service only while the ancestor walk fits retention.
+    #[test]
+    fn commitment_lag_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        for (run, lag, admitted) in [(1, 0, false), (2, 64, false), (3, 5, true)] {
+            let config = config(&directory.path().join(format!("run{run}")));
+            let args = RollupArgs { root_experiment_lag: lag, ..args() };
+            let result = DeferredStateRootAdmission::preflight(&config, &args, 0);
+            assert_eq!(result.is_ok(), admitted, "lag {lag} admission");
+            if admitted {
+                assert_eq!(result.unwrap().unwrap().service.lag, lag, "admitted lag reaches D");
+            }
+        }
     }
 
     /// Configuring the fork rejects witness/debug bypass even when activation lies in the future.

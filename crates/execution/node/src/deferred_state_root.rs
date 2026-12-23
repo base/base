@@ -11,7 +11,7 @@ use base_common_consensus::{BaseBlock, BasePrimitives};
 use base_common_rpc_types_engine::ExecutionData;
 use base_execution_payload_builder::{
     BaseBuiltPayload, PostStateRootData, PostStateRootKey, PostStateRootManager,
-    PostStateRootService, PostStateRootSource,
+    PostStateRootOperation, PostStateRootService, PostStateRootSource,
 };
 use reth_chain_state::ExecutedBlock;
 use reth_engine_tree::tree::{
@@ -38,16 +38,38 @@ use reth_provider::{
 };
 use reth_storage_api::errors::ProviderResult;
 use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
-use reth_trie_common::HashedPostState;
+use reth_trie_common::{HashedPostState, LazyTrieData};
 use reth_trie_parallel::state_root_task::PayloadStateRootHandle;
 
-/// One privately completed validator result, not yet certified for tree insertion.
+/// One validator result, not yet certified for tree insertion.
 #[derive(Debug)]
 pub struct DeferredStateRootStaged {
     /// Exact sealed identity.
     pub key: PostStateRootKey,
-    /// Actual current-state data.
-    pub data: PostStateRootData,
+    /// How the actual current root is produced.
+    pub root: DeferredStateRootPending,
+    /// Recovered activation-parent root, kept for the later headers that still commit to it.
+    pub activation_parent: Option<(PostStateRootKey, PostStateRootData)>,
+}
+
+/// The actual current root of a validated block, complete or still to be computed.
+pub enum DeferredStateRootPending {
+    /// S/R: computed before the stock equality check, which needs the current root.
+    Computed(PostStateRootData),
+    /// D: queued on certification; validation never waits for it.
+    Queue(PostStateRootOperation),
+    /// D: adopts the selected builder root for identical finalized state.
+    Builder,
+}
+
+impl std::fmt::Debug for DeferredStateRootPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Computed(data) => f.debug_tuple("Computed").field(&data.root).finish(),
+            Self::Queue(_) => f.write_str("Queue"),
+            Self::Builder => f.write_str("Builder"),
+        }
+    }
 }
 
 /// Shared lazy state for one validator and its root strategy.
@@ -200,61 +222,101 @@ where
         base_execution_payload_builder::PostStateRootMetrics::validator_execution_duration()
             .record(self.execution_started.elapsed().as_secs_f64());
         let manager = self.state.service.manager()?;
+        let lag = self.state.service.lag;
+        let mut activation_parent = None;
         let parent_root = if !self.deferred {
             block.state_root
-        } else if let Some(parent) = manager.get(self.parent, PostStateRootSource::Validator)? {
-            parent.root
         } else {
-            let factory = self.factory.clone();
-            // Persisted/evicted parent recovery reads actual MPT plus ordered overlays. It never
-            // reads delayed parent.header.state_root as an actual root.
-            manager
-                .enqueue(Box::new(move || {
-                    let provider = factory.database_provider_ro()?;
-                    let root = provider.state_root(HashedPostState::default())?;
-                    Ok(PostStateRootData::new(
-                        root,
-                        &HashedPostState::default(),
-                        Default::default(),
-                    ))
-                }))?
-                .wait()?
-                .root
+            let committed = manager.committed_ancestor(self.parent, lag)?;
+            if let Some(data) = manager.wait_validator(committed)? {
+                data.root
+            } else if committed != self.parent {
+                return Err(PostStateRootManager::error(
+                    "committed ancestor root is no longer retained",
+                ));
+            } else {
+                let factory = self.factory.clone();
+                // Persisted/evicted parent recovery reads actual MPT plus ordered overlays. It
+                // never reads delayed parent.header.state_root as an actual root.
+                let data = manager
+                    .enqueue(Box::new(move || {
+                        let provider = factory.database_provider_ro()?;
+                        let root = provider.state_root(HashedPostState::default())?;
+                        Ok(PostStateRootData::new(
+                            root,
+                            &HashedPostState::default(),
+                            Default::default(),
+                        ))
+                    }))?
+                    .wait()?;
+                let root = data.root;
+                activation_parent = (lag > 1).then_some((self.parent, data));
+                root
+            }
         };
         if parent_root != block.state_root {
             // The stock equality check must see the computed parent on mismatch, never an echo.
             return Ok(StateRootJobOutcome::new(parent_root, Default::default()));
         }
         let hashed = hashed.get().clone();
-        let factory = self.factory.clone();
-        let data = manager
-            .enqueue(Box::new(move || {
-                base_execution_payload_builder::PostStateRootMetrics::current_roots_started(
-                    "validator",
-                )
-                .increment(1);
-                let provider = factory.database_provider_ro()?;
-                let start = std::time::Instant::now();
-                let (root, updates) = provider.state_root_with_updates((*hashed).clone())?;
-                base_execution_payload_builder::PostStateRootMetrics::calculation_duration()
-                    .record(start.elapsed().as_secs_f64());
-                Ok(PostStateRootData::new(root, &hashed, updates))
-            }))?
-            .wait()?;
-        if !self.deferred && data.root != block.state_root {
-            return Ok(StateRootJobOutcome::new(data.root, data.updates));
-        }
-        let updates = data.updates.clone();
         let key = PostStateRootKey {
             hash: block.hash(),
             parent_hash: block.parent_hash,
             number: block.number,
         };
+        if self.deferred {
+            // The header commits only to an ancestor, so N's root runs while later blocks
+            // execute. Consumers of N's trie data wait for it after certification.
+            let root = if manager.selected_builder_root(key, &hashed)? {
+                DeferredStateRootPending::Builder
+            } else {
+                DeferredStateRootPending::Queue(self.current_root(hashed))
+            };
+            *self.state.staged.lock().map_err(PostStateRootManager::error)? =
+                Some(DeferredStateRootStaged { key, root, activation_parent });
+            return Ok(StateRootJobOutcome::new(parent_root, Default::default()));
+        }
+        let data = manager.enqueue(self.current_root(hashed))?.wait()?;
+        if data.root != block.state_root {
+            return Ok(StateRootJobOutcome::new(data.root, data.updates));
+        }
+        let updates = Arc::clone(&data.updates);
         *self.state.staged.lock().map_err(PostStateRootManager::error)? =
-            Some(DeferredStateRootStaged { key, data });
-        // This is a commitment-height adapter, not the actual current root. The only successful
-        // path here follows independent parent equality and complete current-root materialization.
+            Some(DeferredStateRootStaged {
+                key,
+                root: DeferredStateRootPending::Computed(data),
+                activation_parent: None,
+            });
         Ok(StateRootJobOutcome::new(parent_root, updates))
+    }
+}
+
+impl<P> DeferredStateRootJob<P>
+where
+    P: DatabaseProviderFactory + Clone + Send + Sync + 'static,
+    P::Provider: BlockNumReader
+        + PruneCheckpointReader
+        + StageCheckpointReader
+        + ChangeSetReader
+        + StorageChangeSetReader
+        + StorageSettingsCache
+        + 'static,
+{
+    /// Owned job computing the actual current root over the pinned parent overlay.
+    pub fn current_root(&self, hashed: Arc<HashedPostState>) -> PostStateRootOperation {
+        let factory = self.factory.clone();
+        Box::new(move || {
+            base_execution_payload_builder::PostStateRootMetrics::current_roots_started(
+                "validator",
+            )
+            .increment(1);
+            let provider = factory.database_provider_ro()?;
+            let start = std::time::Instant::now();
+            let (root, updates) = provider.state_root_with_updates((*hashed).clone())?;
+            base_execution_payload_builder::PostStateRootMetrics::calculation_duration()
+                .record(start.elapsed().as_secs_f64());
+            Ok(PostStateRootData::new(root, &hashed, updates))
+        })
     }
 }
 
@@ -268,6 +330,43 @@ pub struct DeferredEngineValidator<V> {
 }
 
 impl<V> DeferredEngineValidator<V> {
+    /// Certifies a fully validated block and returns its trie data. S/R data is already
+    /// complete; D data resolves when the background root lands, which also holds persistence of
+    /// this block and every later one.
+    pub fn certify(
+        &self,
+        staged: DeferredStateRootStaged,
+        block: &RecoveredBlock<BaseBlock>,
+    ) -> ProviderResult<LazyTrieData> {
+        let manager = self.state.service.manager()?;
+        let key = staged.key;
+        if let Some((parent, data)) = staged.activation_parent {
+            manager.publish(parent, PostStateRootSource::Validator, data)?;
+        }
+        let operation = match staged.root {
+            DeferredStateRootPending::Computed(data) => {
+                manager.wait_builder(key)?;
+                manager.publish(key, PostStateRootSource::Validator, data.clone())?;
+                manager.complete_candidate(key)?;
+                tracing::info!(target: "base_root_experiment", hash = %block.hash(), number = block.number, commitment_root = %block.state_root, actual_current_root = %data.root, "ready validator output; Engine response and canonical acceptance follow");
+                return Ok(LazyTrieData::ready(data.sorted));
+            }
+            DeferredStateRootPending::Queue(operation) => Some(operation),
+            DeferredStateRootPending::Builder => None,
+        };
+        let adopted_builder_root = operation.is_none();
+        manager.certify_validator(key, operation)?;
+        manager.complete_candidate(key)?;
+        tracing::info!(target: "base_root_experiment", hash = %block.hash(), number = block.number, commitment_root = %block.state_root, adopted_builder_root, "certified validator output; current root follows in the background");
+        // The tree takes an infallible handle, so a failed root stops the node at its first
+        // reader, as the health monitor would.
+        Ok(LazyTrieData::deferred(move || match manager.wait_validator(key) {
+            Ok(Some(data)) => data.sorted,
+            Ok(None) => panic!("certified deferred state root {key:?} is no longer retained"),
+            Err(error) => panic!("deferred state root {key:?} failed: {error}"),
+        }))
+    }
+
     /// Publishes private ready data only after every inner validation check succeeded.
     pub fn publish(
         &self,
@@ -304,26 +403,17 @@ impl<V> DeferredEngineValidator<V> {
         {
             return Err(error("ready root identity mismatch").into());
         }
-        self.state
-            .service
-            .manager()
-            .and_then(|manager| {
-                manager.wait_builder(staged.key)?;
-                manager.publish(staged.key, PostStateRootSource::Validator, staged.data.clone())?;
-                manager.complete_candidate(staged.key)
-            })
-            .map_err(|e| {
-                InsertBlockError::new(output.executed_block.sealed_block().clone(), e.into())
-            })?;
+        let trie_data = self.certify(staged, block).map_err(|e| {
+            InsertBlockError::new(output.executed_block.sealed_block().clone(), e.into())
+        })?;
         // Do not read the stock pending handle. The runtime still owns its redundant sorting task;
         // replacing this handle does not cancel it or remove its cost from measurements.
         base_execution_payload_builder::PostStateRootMetrics::validator_ready_outputs()
             .increment(1);
-        tracing::info!(target: "base_root_experiment", hash = %block.hash(), number = block.number, commitment_root = %block.state_root, actual_current_root = %staged.data.root, "ready validator output; Engine response and canonical acceptance follow");
-        output.executed_block = ExecutedBlock::new(
+        output.executed_block = ExecutedBlock::with_deferred_trie_data(
             output.executed_block.recovered_block.clone(),
             output.executed_block.execution_output.clone(),
-            staged.data.sorted,
+            trie_data,
         )
         .with_bal(output.executed_block.bal.clone());
         Ok(output)
@@ -368,24 +458,58 @@ where
         &self,
         block: BuiltPayloadExecutedBlock<BasePrimitives>,
     ) -> ProviderResult<ExecutedBlock<BasePrimitives>> {
-        if self
-            .state
-            .service
-            .reexecution(block.recovered_block.timestamp, block.recovered_block.number)
-        {
+        let service = &self.state.service;
+        let (timestamp, number) = (block.recovered_block.timestamp, block.recovered_block.number);
+        let deferred = service.active(timestamp, number);
+        if !deferred && service.reexecution(timestamp, number) {
             return Err(PostStateRootManager::error(
-                "trusted insertion is unsupported for deferred state roots",
+                "trusted insertion is unsupported for serial re-execution",
             ));
         }
-        let controlled = self
-            .state
-            .service
-            .controlled(block.recovered_block.timestamp, block.recovered_block.number);
+        let controlled = service.controlled(timestamp, number);
         let key = PostStateRootKey {
             hash: block.recovered_block.hash(),
             parent_hash: block.recovered_block.parent_hash,
-            number: block.recovered_block.number,
+            number,
         };
+        if deferred {
+            // The sequencer trusts its own builder's execution, as ordinary insertion does;
+            // other nodes re-execute and check the commitment. A known ancestor root still
+            // guards against a header built under a different lag.
+            let manager = service.manager()?;
+            if let Some(parent) = manager.certified(key.parent_hash)? {
+                let committed = manager.committed_ancestor(parent, service.lag)?;
+                if manager
+                    .wait_validator(committed)?
+                    .is_some_and(|data| data.root != block.recovered_block.state_root)
+                {
+                    return Err(PostStateRootManager::error(
+                        "trusted block commitment differs from its lagged ancestor root",
+                    ));
+                }
+            }
+            // The stock hook saves the execution cache from the bundle, then sorts the hashed
+            // state into trie data that is replaced below; an empty state keeps that sort free.
+            let inserted = self.inner.on_inserted_executed_block(BuiltPayloadExecutedBlock {
+                hashed_state: Default::default(),
+                ..block
+            })?;
+            let trie_data = self.certify(
+                DeferredStateRootStaged {
+                    key,
+                    root: DeferredStateRootPending::Builder,
+                    activation_parent: None,
+                },
+                inserted.recovered_block(),
+            )?;
+            base_execution_payload_builder::PostStateRootMetrics::trusted_insertions().increment(1);
+            return Ok(ExecutedBlock::with_deferred_trie_data(
+                inserted.recovered_block,
+                inserted.execution_output,
+                trie_data,
+            )
+            .with_bal(inserted.bal));
+        }
         let inserted = self.inner.on_inserted_executed_block(block)?;
         if controlled {
             let manager = self.state.service.manager()?;

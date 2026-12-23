@@ -639,20 +639,53 @@ impl<Txs> Builder<'_, Txs> {
             .filter(|service| service.controlled(ctx.attributes().timestamp(), block_num));
         let deferred = serial_control.filter(|service| service.active(ctx.attributes().timestamp(), block_num));
         let root_snapshot = root_snapshot.map(|snapshot| Arc::new(Mutex::new(snapshot)));
-        let parent_root = if let Some(service) = deferred {
-            if root_snapshot.is_none() { return Err(PayloadBuilderError::other(crate::PostStateRootManager::error("active builder requires an owned parent snapshot"))); }
+        let commitment = if let Some(service) = deferred {
+            if root_snapshot.is_none() {
+                return Err(PayloadBuilderError::other(crate::PostStateRootManager::error(
+                    "active builder requires an owned parent snapshot",
+                )));
+            }
             let manager = service.manager()?;
             let parent = ctx.parent();
-            let key = PostStateRootKey { hash: parent.hash(), parent_hash: parent.parent_hash(), number: parent.number() };
-            Some(if let Some(data) = manager.get(key, PostStateRootSource::Validator)? { data.root }
-                else {
-                    let snapshot = root_snapshot.as_ref().expect("active snapshot checked above").clone();
-                    manager.enqueue(Box::new(move || {
+            let key = PostStateRootKey {
+                hash: parent.hash(),
+                parent_hash: parent.parent_hash(),
+                number: parent.number(),
+            };
+            let committed = manager.committed_ancestor(key, service.lag)?;
+            let root = if let Some(data) = manager.wait_validator(committed)? {
+                data.root
+            } else if committed != key {
+                return Err(PayloadBuilderError::other(crate::PostStateRootManager::error(
+                    "committed ancestor root is no longer retained",
+                )));
+            } else {
+                let snapshot =
+                    root_snapshot.as_ref().expect("active snapshot checked above").clone();
+                let data = manager
+                    .enqueue(Box::new(move || {
                         let root = snapshot.lock().state_root(HashedPostState::default())?;
-                        Ok(PostStateRootData::new(root, &HashedPostState::default(), Default::default()))
-                    }))?.wait()?.root
-                })
-        } else { None };
+                        Ok(PostStateRootData::new(
+                            root,
+                            &HashedPostState::default(),
+                            Default::default(),
+                        ))
+                    }))?
+                    .wait()?;
+                // Trusted insertion never re-executes the first active block, so the builder
+                // keeps the activation parent's root for later headers that commit to it.
+                if service.lag > 1 {
+                    manager.publish(key, PostStateRootSource::Validator, data.clone())?;
+                }
+                data.root
+            };
+            crate::metrics::PostStateRootMetrics::builder_commitment_wait()
+                .record(finalization_start.elapsed().as_secs_f64());
+            Some((root, committed.number))
+        } else {
+            None
+        };
+        let parent_root = commitment.map(|(root, _)| root);
 
         // Finishing drops the executor and its state hook, which closes the update stream so the
         // parallel state-root task can finish before its root is requested.
@@ -684,6 +717,7 @@ impl<Txs> Builder<'_, Txs> {
                 }
             }))
         };
+        let finish_start = Instant::now();
         let BlockBuilderOutcome {
             execution_result,
             execution_state,
@@ -693,20 +727,37 @@ impl<Txs> Builder<'_, Txs> {
             block_access_list,
         } = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish_with_state_root(state_provider, state_root))?;
+        if serial_control.is_some() {
+            crate::metrics::PostStateRootMetrics::builder_finish()
+                .record(finish_start.elapsed().as_secs_f64());
+        }
+        let hashed_state = Arc::new(hashed_state);
 
         // S/R use the same owned serial provider worker and finalized hash input as D. Their
         // temporary assembly root is never exposed: complete actual data before final sealing.
         let serial_data = if let Some(service) = serial_control.filter(|_| deferred.is_none()) {
-            let snapshot = root_snapshot.as_ref().ok_or_else(|| PayloadBuilderError::other(crate::PostStateRootManager::error("serial builder requires an owned parent snapshot")))?.clone();
-            let hashed = hashed_state.clone();
-            let data = service.manager()?.enqueue(Box::new(move || {
-                crate::metrics::PostStateRootMetrics::current_roots_started("builder").increment(1);
-                let start = Instant::now();
-                let snapshot = snapshot.lock();
-                let (root, updates) = snapshot.state_root_with_updates(hashed.clone())?;
-                crate::metrics::PostStateRootMetrics::calculation_duration().record(start.elapsed().as_secs_f64());
-                Ok(PostStateRootData::new(root, &hashed, updates))
-            }))?.wait()?;
+            let snapshot = root_snapshot
+                .as_ref()
+                .ok_or_else(|| {
+                    PayloadBuilderError::other(crate::PostStateRootManager::error(
+                        "serial builder requires an owned parent snapshot",
+                    ))
+                })?
+                .clone();
+            let hashed = Arc::clone(&hashed_state);
+            let data = service
+                .manager()?
+                .enqueue(Box::new(move || {
+                    crate::metrics::PostStateRootMetrics::current_roots_started("builder")
+                        .increment(1);
+                    let start = Instant::now();
+                    let snapshot = snapshot.lock();
+                    let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
+                    crate::metrics::PostStateRootMetrics::calculation_duration()
+                        .record(start.elapsed().as_secs_f64());
+                    Ok(PostStateRootData::new(root, &hashed, updates))
+                }))?
+                .wait()?;
             let (unsealed, senders) = block.split();
             let (mut header, body) = unsealed.split(); header.set_state_root(data.root);
             block = RecoveredBlock::new_unhashed(N::Block::new(header, body), senders);
@@ -725,13 +776,24 @@ impl<Txs> Builder<'_, Txs> {
         if serial_control.is_some() {
             crate::metrics::PostStateRootMetrics::builder_execution_duration().record(execution_duration.as_secs_f64());
             crate::metrics::PostStateRootMetrics::payloads_sealed().increment(1);
-            crate::metrics::PostStateRootMetrics::finalization_to_seal().record(finalization_start.elapsed().as_secs_f64());
-            tracing::info!(target: "base_root_experiment", hash = %sealed_block.hash(), number = block_num, commitment_root = %sealed_block.state_root(), gas = info.cumulative_gas_used, "immutable payload sealed; not Engine acceptance");
+            crate::metrics::PostStateRootMetrics::finalization_to_seal()
+                .record(finalization_start.elapsed().as_secs_f64());
+            tracing::info!(target: "base_root_experiment", hash = %sealed_block.hash(), number = block_num, commitment_root = %sealed_block.state_root(), commitment_number = ?commitment.map(|(_, number)| number), gas = info.cumulative_gas_used, "immutable payload sealed; not Engine acceptance");
         }
-        let candidate = serial_control.map(|service| {
-            let key = PostStateRootKey { hash: sealed_block.hash(), parent_hash: sealed_block.parent_hash(), number: block_num };
-            service.manager()?.candidate(key, &hashed_state)
-        }).transpose()?;
+        let candidate = serial_control
+            .map(|service| {
+                let key = PostStateRootKey {
+                    hash: sealed_block.hash(),
+                    parent_hash: sealed_block.parent_hash(),
+                    number: block_num,
+                };
+                let start = Instant::now();
+                let candidate = service.manager()?.candidate(key, &hashed_state);
+                crate::metrics::PostStateRootMetrics::builder_candidate()
+                    .record(start.elapsed().as_secs_f64());
+                candidate
+            })
+            .transpose()?;
         if deferred.is_none() {
             if let Some(service) = serial_control {
                 let key = PostStateRootKey { hash: sealed_block.hash(), parent_hash: sealed_block.parent_hash(), number: block_num };
@@ -740,28 +802,38 @@ impl<Txs> Builder<'_, Txs> {
         }
 
         // create the executed block data
-        let executed: Option<BuiltPayloadExecutedBlock<N>> = if let Some(service) = deferred {
-            let snapshot = root_snapshot.ok_or_else(|| PayloadBuilderError::other(crate::PostStateRootManager::error("missing owned deferred root snapshot")))?;
-            let key = PostStateRootKey { hash: sealed_block.hash(), parent_hash: sealed_block.parent_hash(), number: block_num };
+        if let Some(service) = deferred {
+            let snapshot = root_snapshot.ok_or_else(|| {
+                PayloadBuilderError::other(crate::PostStateRootManager::error(
+                    "missing owned deferred root snapshot",
+                ))
+            })?;
+            let key = PostStateRootKey {
+                hash: sealed_block.hash(),
+                parent_hash: sealed_block.parent_hash(),
+                number: block_num,
+            };
+            // Finalized output is authoritative for committed transactions and all system
+            // transitions. Borrowed speculative commit-condition views never enter this job.
+            let hashed = Arc::clone(&hashed_state);
             service.manager()?.enqueue_builder(key, Box::new(move || {
                 crate::metrics::PostStateRootMetrics::current_roots_started("builder").increment(1);
-                // Finalized output is authoritative for committed transactions and all system
-                // transitions. Borrowed speculative commit-condition views never enter this job.
-                let _finalized_output = execution_outcome;
                 let start = Instant::now();
                 let snapshot = snapshot.lock();
-                let (root, updates) = snapshot.state_root_with_updates(hashed_state.clone())?;
+                let (root, updates) = snapshot.state_root_with_updates((*hashed).clone())?;
                 crate::metrics::PostStateRootMetrics::calculation_duration().record(start.elapsed().as_secs_f64());
                 tracing::info!(target: "base_root_experiment", hash = %key.hash, number = key.number, actual_current_root = %root, "builder actual post-state root completed");
-                Ok(PostStateRootData::new(root, &hashed_state, updates))
+                Ok(PostStateRootData::new(root, &hashed, updates))
             }))?;
-            None
-        } else if reexecution { None } else { Some(BuiltPayloadExecutedBlock {
+        }
+        // R re-executes. D inserts trusted: the engine wrapper replaces the placeholder trie
+        // updates with the builder root above before the tree or persistence can read them.
+        let executed = (deferred.is_some() || !reexecution).then(|| BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block),
             execution_output: Arc::new(execution_outcome),
-            hashed_state: Arc::new(hashed_state),
+            hashed_state,
             trie_updates: Arc::new(trie_updates),
-        }) };
+        });
 
         let no_tx_pool = ctx.attributes().no_tx_pool();
 
