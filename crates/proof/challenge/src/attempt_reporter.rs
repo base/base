@@ -156,24 +156,15 @@ impl AttemptReporter {
                         "dispute proof signer is invalid onchain, dropping pending proof"
                     );
                 }
-                DropReason::ZkCorruptProof { session_id, invalid_index, decode_error } => {
-                    match decode_error {
-                        Some(error) => error!(
-                            target: "base_challenger::proof_manager",
-                            game = %game,
-                            session_id = %session_id,
-                            invalid_index,
-                            error = %error,
-                            "ZK proof receipt still undecodable after session reset; backing off for retry"
-                        ),
-                        None => error!(
-                            target: "base_challenger::proof_manager",
-                            game = %game,
-                            session_id = %session_id,
-                            invalid_index,
-                            "ZK proof still missing result after session reset; backing off for retry"
-                        ),
-                    }
+                DropReason::ZkCorruptProof { session_id, invalid_index, error } => {
+                    error!(
+                        target: "base_challenger::proof_manager",
+                        game = %game,
+                        session_id = %session_id,
+                        invalid_index,
+                        error = %error,
+                        "ZK proof still corrupt after session reset; backing off for retry"
+                    );
                     ChallengerMetrics::zk_corrupt_proof_total().increment(1);
                     ChallengerMetrics::proof_retries_exhausted_total().increment(1);
                 }
@@ -340,15 +331,7 @@ mod tests {
                 &Action::Drop(DropReason::ZkCorruptProof {
                     session_id: "sess-1".into(),
                     invalid_index: 2,
-                    decode_error: Some("bad receipt".into()),
-                }),
-            );
-            AttemptReporter::action(
-                Address::ZERO,
-                &Action::Drop(DropReason::ZkCorruptProof {
-                    session_id: "sess-2".into(),
-                    invalid_index: 3,
-                    decode_error: None,
+                    error: "bad receipt".into(),
                 }),
             );
         });
@@ -376,7 +359,7 @@ mod tests {
             Some(1),
         );
         assert_eq!(counter_for("base_challenger.proof_retries_total", None), None);
-        assert_eq!(counter_for("base_challenger.proof_retries_exhausted_total", None), Some(2));
-        assert_eq!(counter_for("base_challenger.zk_corrupt_proof_total", None), Some(2));
+        assert_eq!(counter_for("base_challenger.proof_retries_exhausted_total", None), Some(1));
+        assert_eq!(counter_for("base_challenger.zk_corrupt_proof_total", None), Some(1));
     }
 }

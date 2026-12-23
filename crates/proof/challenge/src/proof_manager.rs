@@ -39,6 +39,22 @@ pub enum RetryBackoffKind {
     CorruptZk,
 }
 
+impl RetryBackoffKind {
+    /// Initial and maximum backoff durations for this schedule.
+    pub const fn bounds(self) -> (Duration, Duration) {
+        match self {
+            Self::RetryExhausted => (Duration::from_secs(30), Duration::from_secs(15 * 60)),
+            Self::CorruptZk => (Duration::from_secs(15 * 60), Duration::from_secs(6 * 60 * 60)),
+        }
+    }
+
+    /// Computes the capped exponential backoff duration for `backoff_count` (1-indexed).
+    pub fn duration(self, backoff_count: u32) -> Duration {
+        let (initial, max) = self.bounds();
+        RetryBackoff::next_duration(backoff_count, initial, max)
+    }
+}
+
 /// Per-game retry cooldown after exhausting proof retries or corrupt-session resets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryBackoff {
@@ -93,16 +109,16 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     pub const MAX_PROOF_RETRIES: u32 = 3;
 
     /// Initial cooldown after exhausting proof retries before probing a game again.
-    pub const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+    pub const INITIAL_RETRY_BACKOFF: Duration = RetryBackoffKind::RetryExhausted.bounds().0;
 
     /// Maximum cooldown between retry probes after repeated exhaustion.
-    pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
+    pub const MAX_RETRY_BACKOFF: Duration = RetryBackoffKind::RetryExhausted.bounds().1;
 
     /// Initial cooldown after a ZK session still returns a corrupt `Succeeded` payload after reset.
-    pub const INITIAL_CORRUPT_ZK_BACKOFF: Duration = Duration::from_secs(15 * 60);
+    pub const INITIAL_CORRUPT_ZK_BACKOFF: Duration = RetryBackoffKind::CorruptZk.bounds().0;
 
     /// Maximum cooldown between corrupt-ZK probes after repeated corrupt `Succeeded` responses.
-    pub const MAX_CORRUPT_ZK_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
+    pub const MAX_CORRUPT_ZK_BACKOFF: Duration = RetryBackoffKind::CorruptZk.bounds().1;
 
     /// Maximum number of per-game retry backoff entries retained in memory.
     pub const MAX_BACKED_OFF_GAMES: usize = 10_000;
@@ -354,8 +370,25 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    if let Some(entry) = self.backed_off_games.get(&game_address) {
-                        self.record_retry_backoff(game_address, entry.kind);
+                    if let Some(entry) = self.backed_off_games.get(&game_address).copied() {
+                        match entry.kind {
+                            RetryBackoffKind::RetryExhausted => {
+                                self.record_retry_backoff(
+                                    game_address,
+                                    RetryBackoffKind::RetryExhausted,
+                                );
+                            }
+                            // A failed prove_block_range paid for no SNARK proof, so re-arm at the
+                            // initial corrupt-ZK interval without advancing backoff_count.
+                            RetryBackoffKind::CorruptZk => {
+                                self.store_retry_backoff(
+                                    game_address,
+                                    RetryBackoffKind::CorruptZk,
+                                    entry.backoff_count,
+                                    Self::INITIAL_CORRUPT_ZK_BACKOFF,
+                                );
+                            }
+                        }
                     }
                     return Err(error.into());
                 }
@@ -586,22 +619,23 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     fn record_retry_backoff(&mut self, game_address: Address, kind: RetryBackoffKind) {
         let (kind, backoff_count) = match self.backed_off_games.get(&game_address) {
             Some(entry) if entry.kind == kind => (kind, entry.backoff_count.saturating_add(1)),
-            // Once a game enters corrupt-ZK backoff, transient probe failures keep its longer
-            // schedule so they cannot shorten the cooldown or reset its count.
+            // Transient probe failures while in corrupt-ZK backoff keep the longer schedule
+            // without escalating its count; only another corrupt payload advances the exponent.
             Some(entry) if entry.kind == RetryBackoffKind::CorruptZk => {
-                (RetryBackoffKind::CorruptZk, entry.backoff_count.saturating_add(1))
+                (RetryBackoffKind::CorruptZk, entry.backoff_count)
             }
             _ => (kind, 1),
         };
-        let (initial, max) = match kind {
-            RetryBackoffKind::RetryExhausted => {
-                (Self::INITIAL_RETRY_BACKOFF, Self::MAX_RETRY_BACKOFF)
-            }
-            RetryBackoffKind::CorruptZk => {
-                (Self::INITIAL_CORRUPT_ZK_BACKOFF, Self::MAX_CORRUPT_ZK_BACKOFF)
-            }
-        };
-        let backoff = RetryBackoff::next_duration(backoff_count, initial, max);
+        self.store_retry_backoff(game_address, kind, backoff_count, kind.duration(backoff_count));
+    }
+
+    fn store_retry_backoff(
+        &mut self,
+        game_address: Address,
+        kind: RetryBackoffKind,
+        backoff_count: u32,
+        backoff: Duration,
+    ) {
         let retry_at = Instant::now() + backoff;
         if !self.backed_off_games.contains_key(&game_address)
             && self.backed_off_games.len() >= Self::MAX_BACKED_OFF_GAMES
@@ -774,11 +808,7 @@ mod tests {
             [(1, 30), (2, 60), (3, 120), (4, 240), (5, 480), (6, 900), (7, 900), (u32::MAX, 900)]
         {
             assert_eq!(
-                RetryBackoff::next_duration(
-                    count,
-                    TestManager::INITIAL_RETRY_BACKOFF,
-                    TestManager::MAX_RETRY_BACKOFF,
-                ),
+                RetryBackoffKind::RetryExhausted.duration(count),
                 Duration::from_secs(expected_secs),
                 "retry count {count}"
             );
@@ -794,11 +824,7 @@ mod tests {
             (u32::MAX, 6 * 60 * 60),
         ] {
             assert_eq!(
-                RetryBackoff::next_duration(
-                    count,
-                    TestManager::INITIAL_CORRUPT_ZK_BACKOFF,
-                    TestManager::MAX_CORRUPT_ZK_BACKOFF,
-                ),
+                RetryBackoffKind::CorruptZk.duration(count),
                 Duration::from_secs(expected_secs),
                 "corrupt zk count {count}"
             );
@@ -884,8 +910,12 @@ mod tests {
         assert!(corrupt.retry_at >= before_corrupt + TestManager::INITIAL_CORRUPT_ZK_BACKOFF);
         assert!(corrupt.retry_at < before_corrupt + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 2);
 
-        // A transient probe failure (RetryExhausted) while in CorruptZk backoff must keep the
-        // CorruptZk schedule instead of dropping back to 30s..15m or resetting the count.
+        // Advance corrupt-ZK backoff to count 2 (30m).
+        manager.record_retry_backoff(game, RetryBackoffKind::CorruptZk);
+        assert_eq!(manager.retry_backoff(game).unwrap().backoff_count, 2);
+
+        // A transient probe failure (RetryExhausted) while in CorruptZk backoff keeps the
+        // CorruptZk schedule and current interval (30m) without escalating backoff_count.
         let before_probe_failure = Instant::now();
         manager.record_retry_backoff(game, RetryBackoffKind::RetryExhausted);
         let after_probe_failure = manager.retry_backoff(game).unwrap();
@@ -894,6 +924,10 @@ mod tests {
         assert!(
             after_probe_failure.retry_at
                 >= before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 2
+        );
+        assert!(
+            after_probe_failure.retry_at
+                < before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 4
         );
     }
 
@@ -1087,7 +1121,7 @@ mod tests {
             assert_eq!(errors.len(), 1, "expected one ERROR event, got {events:?}");
             assert_eq!(
                 errors[0].fields["message"],
-                "ZK proof receipt still undecodable after session reset; backing off for retry"
+                "ZK proof still corrupt after session reset; backing off for retry"
             );
             assert_eq!(errors[0].fields["game"], game.to_string());
             assert_eq!(errors[0].fields["invalid_index"], "9");

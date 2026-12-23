@@ -228,8 +228,8 @@ pub enum DropReason {
         session_id: String,
         /// Index of the disputed intermediate root.
         invalid_index: u64,
-        /// Decode error detail, or `None` when the response omitted `result`.
-        decode_error: Option<String>,
+        /// Error describing why the `Succeeded` ZK response could not be used.
+        error: String,
     },
 }
 
@@ -369,8 +369,8 @@ pub enum AttemptPhase {
     NeedsCorruptZkDrop {
         /// Prover session id that returned the repeated corrupt response.
         session_id: String,
-        /// Decode error detail, or `None` when the response omitted `result`.
-        decode_error: Option<String>,
+        /// Error describing why the `Succeeded` ZK response could not be used.
+        error: String,
     },
     /// Reprove requested; count preserves pre-fallback reporting.
     Reproving {
@@ -578,11 +578,11 @@ impl DisputeAttempt {
                         }
                         Action::DeleteCorruptSession(corrupt)
                     }
-                    AttemptPhase::NeedsCorruptZkDrop { session_id, decode_error } => {
+                    AttemptPhase::NeedsCorruptZkDrop { session_id, error } => {
                         let reason = DropReason::ZkCorruptProof {
                             session_id: session_id.clone(),
                             invalid_index: self.target.invalid_index,
-                            decode_error: decode_error.clone(),
+                            error: error.clone(),
                         };
                         self.phase = AttemptPhase::Done;
                         Action::Drop(reason)
@@ -773,7 +773,10 @@ impl DisputeAttempt {
             }
             SessionReset::Spent => AttemptPhase::NeedsCorruptZkDrop {
                 session_id,
-                decode_error: decode_error.as_ref().map(ToString::to_string),
+                error: decode_error.as_ref().map_or_else(
+                    || "prover returned Succeeded without a result".to_owned(),
+                    ToString::to_string,
+                ),
             },
         };
         let reason = decode_error.map_or(RetryReason::Malformed, RetryReason::ZkDecode);
@@ -1461,11 +1464,12 @@ mod tests {
                 Action::Drop(DropReason::ZkCorruptProof {
                     ref session_id,
                     invalid_index,
-                    ref decode_error,
+                    ref error,
                 }) => {
                     assert_eq!(session_id, "second");
                     assert_eq!(invalid_index, target().invalid_index);
-                    assert_eq!(decode_error.is_none(), missing_result);
+                    assert!(!error.is_empty());
+                    assert_eq!(error.contains("without a result"), missing_result);
                 }
                 other => {
                     panic!("expected ZkCorruptProof drop after chain check, got {other:?}")
