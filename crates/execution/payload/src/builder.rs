@@ -2566,8 +2566,8 @@ mod tests {
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
     use base_execution_lookahead::{
-        AcceptedTx, DeadlineInspector, DeadlinePolicy, LookaheadChannel, LookaheadConfig,
-        LookaheadMetrics, LookaheadMode, LookaheadProgress, LookaheadStopHandle,
+        AcceptedTx, DeadlineInspector, DeadlinePolicy, LookaheadAdmission, LookaheadChannel,
+        LookaheadConfig, LookaheadMetrics, LookaheadMode, LookaheadProgress, LookaheadStopHandle,
     };
     use base_execution_txpool::{
         BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BasePooledTx, BaseTransactionPool,
