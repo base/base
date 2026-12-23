@@ -25,8 +25,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::{
-    ProofJobAttempt, ProofSessionHandle, ProofSubmitterRequest, ZkProofRequestKind, ZkProver,
-    ZkProverError, ZkSessionState,
+    ProofJobAttempt, ProofSessionHandle, ProofSubmitterRequest, SubmittedBackendSession,
+    ZkDownloadRequest, ZkProofRequestKind, ZkProver, ZkProverError, ZkSessionState,
 };
 
 /// Minimum delay between backend session polls.
@@ -198,7 +198,8 @@ where
                     ProofGeneratorError::Generate {
                         source: ZkProverError::BackendSessionFailed { .. }
                             | ZkProverError::BackendSessionNotFound { .. }
-                            | ZkProverError::BackendDownloadFailed { .. },
+                            | ZkProverError::BackendDownloadFailed { .. }
+                            | ZkProverError::Verification { .. },
                         ..
                     }
                 ) {
@@ -284,38 +285,100 @@ where
             ZkProofRequestKind::Compressed(proof) => proof,
             ZkProofRequestKind::SnarkPlonk(snark) => &snark.proof,
         };
-        let range_session_id = self
+        let range_session = self
             .drive_stage(
                 request,
                 &handle,
                 SessionType::Stark,
                 prover,
-                prover.submit(range_request, &request.claim.session_id, &request.job_attempt),
+                |resubmit_after| async move {
+                    prover
+                        .submit(
+                            range_request,
+                            &request.claim.session_id,
+                            &request.job_attempt,
+                            resubmit_after,
+                        )
+                        .await
+                        .map(SubmittedBackendSession::new)
+                },
             )
             .await?;
+        let range_session_id = range_session.backend_session_id;
 
         // PLONK requests aggregate the completed range proof into a SNARK; every other request
         // downloads the range proof directly.
         match &request.request {
             ZkProofRequestKind::SnarkPlonk(proof_request) => {
-                let snark_session_id = self
-                    .drive_stage(
+                let snark_session = match self
+                    .drive_stage(request, &handle, SessionType::Snark, prover, {
+                        let range_id = range_session_id.as_str();
+                        move |resubmit_after| async move {
+                            prover
+                                .submit_next(
+                                    proof_request,
+                                    &request.claim.session_id,
+                                    &request.job_attempt,
+                                    range_id,
+                                    resubmit_after,
+                                )
+                                .await
+                        }
+                    })
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.mark_session_for_resubmission(
+                            request,
+                            &handle,
+                            &error,
+                            &[(SessionType::Stark, range_session_id.as_str())],
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                let snark_session_id = snark_session.backend_session_id;
+                let result = prover
+                    .download(&ZkDownloadRequest::SnarkPlonk {
+                        request: proof_request.clone(),
+                        backend_session_id: snark_session_id.clone(),
+                        range_backend_session_id: range_session_id.clone(),
+                        expected_journal_digest: snark_session.expected_journal_digest,
+                    })
+                    .await;
+                if let Err(error) = &result {
+                    self.mark_session_for_resubmission(
                         request,
                         &handle,
-                        SessionType::Snark,
-                        prover,
-                        prover.submit_next(
-                            proof_request,
-                            &request.claim.session_id,
-                            &request.job_attempt,
-                            &range_session_id,
-                        ),
+                        error,
+                        &[
+                            (SessionType::Snark, snark_session_id.as_str()),
+                            (SessionType::Stark, range_session_id.as_str()),
+                        ],
                     )
-                    .await?;
-                prover.download(SessionType::Snark, &snark_session_id).await
+                    .await;
+                }
+                result
             }
-            ZkProofRequestKind::Compressed(_) => {
-                prover.download(SessionType::Stark, &range_session_id).await
+            ZkProofRequestKind::Compressed(proof_request) => {
+                let result = prover
+                    .download(&ZkDownloadRequest::Compressed {
+                        request: proof_request.clone(),
+                        backend_session_id: range_session_id.clone(),
+                    })
+                    .await;
+                if let Err(error) = &result {
+                    self.mark_session_for_resubmission(
+                        request,
+                        &handle,
+                        error,
+                        &[(SessionType::Stark, range_session_id.as_str())],
+                    )
+                    .await;
+                }
+                result
             }
         }
     }
@@ -325,15 +388,19 @@ where
     /// `submit` is awaited only when there is no reusable session. A session reported as already
     /// completed is returned as-is: the backend may have purged the finished proof, so re-polling
     /// could trigger a spurious resubmission of an already-finished stage.
-    async fn drive_stage(
+    async fn drive_stage<Submit, SubmitFut>(
         &self,
         request: &ProofGeneratorRequest,
         handle: &ProofSessionHandle<Client>,
         session_type: SessionType,
         prover: &Arc<dyn ZkProver>,
-        submit: impl Future<Output = Result<String, ZkProverError>>,
-    ) -> Result<String, ZkProverError> {
-        let backend_session_id = match handle
+        submit: Submit,
+    ) -> Result<SubmittedBackendSession, ZkProverError>
+    where
+        Submit: FnOnce(Option<String>) -> SubmitFut,
+        SubmitFut: Future<Output = Result<SubmittedBackendSession, ZkProverError>>,
+    {
+        let submitted = match handle
             .get(session_type)
             .await
             .map_err(|error| ZkProverError::Session(Box::new(error)))?
@@ -341,14 +408,14 @@ where
             Some(BackendSession {
                 backend_session_id,
                 state: BackendSessionState::Completed,
-                ..
+                expected_journal_digest,
             }) => {
-                return Ok(backend_session_id);
+                return Ok(SubmittedBackendSession { backend_session_id, expected_journal_digest });
             }
             Some(BackendSession {
                 backend_session_id,
                 state: BackendSessionState::Running,
-                ..
+                expected_journal_digest,
             }) => {
                 info!(
                     session_id = %request.claim.session_id,
@@ -356,16 +423,22 @@ where
                     ?session_type,
                     "resuming in-flight backend session"
                 );
-                backend_session_id
+                SubmittedBackendSession { backend_session_id, expected_journal_digest }
             }
-            None
+            existing @ (None
             | Some(BackendSession {
                 state: BackendSessionState::Submitting | BackendSessionState::Failed,
                 ..
-            }) => {
-                let backend_session_id = submit.await?;
+            })) => {
+                let resubmit_after = existing.map(|session| session.backend_session_id);
+                let submitted = submit(resubmit_after).await?;
                 if let Err(error) = handle
-                    .record(session_type, backend_session_id.clone(), BackendSessionState::Running)
+                    .record(
+                        session_type,
+                        submitted.backend_session_id.clone(),
+                        BackendSessionState::Running,
+                        submitted.expected_journal_digest,
+                    )
                     .await
                 {
                     // A cancel that lands between submit and record leaves this backend
@@ -375,7 +448,7 @@ where
                             request,
                             prover,
                             session_type,
-                            &backend_session_id,
+                            &submitted.backend_session_id,
                         )
                         .await;
                     }
@@ -383,11 +456,11 @@ where
                 }
                 info!(
                     session_id = %request.claim.session_id,
-                    backend_session_id = %backend_session_id,
+                    backend_session_id = %submitted.backend_session_id,
                     ?session_type,
                     "submitted backend session and recorded it"
                 );
-                backend_session_id
+                submitted
             }
         };
 
@@ -396,11 +469,16 @@ where
             session_id = %request.claim.session_id,
             session_type = ?session_type,
             zk_backend = %request.request.zk_backend(),
-            backend_session_id = %backend_session_id,
+            backend_session_id = %submitted.backend_session_id,
         );
-        self.poll_to_completion(request, handle, session_type, prover, backend_session_id)
+        let backend_session_id = self
+            .poll_to_completion(request, handle, session_type, prover, submitted.backend_session_id)
             .instrument(span)
-            .await
+            .await?;
+        Ok(SubmittedBackendSession {
+            backend_session_id,
+            expected_journal_digest: submitted.expected_journal_digest,
+        })
     }
 
     /// Poll a running backend session until it reaches a terminal state.
@@ -481,7 +559,12 @@ where
         // Worker upsert rejects terminal states; poll branches log the failure
         // detail, then Submitting makes the next claim replace this session.
         if let Err(error) = handle
-            .record(session_type, backend_session_id.to_owned(), BackendSessionState::Submitting)
+            .record(
+                session_type,
+                backend_session_id.to_owned(),
+                BackendSessionState::Submitting,
+                None,
+            )
             .await
         {
             warn!(
@@ -491,6 +574,32 @@ where
                 error = %error,
                 "failed to mark backend session for resubmission"
             );
+        }
+    }
+
+    async fn mark_session_for_resubmission(
+        &self,
+        request: &ProofGeneratorRequest,
+        handle: &ProofSessionHandle<Client>,
+        error: &ZkProverError,
+        candidates: &[(SessionType, &str)],
+    ) {
+        let (ZkProverError::BackendSessionFailed { backend_session_id, .. }
+        | ZkProverError::BackendSessionNotFound { backend_session_id }
+        | ZkProverError::BackendDownloadFailed { backend_session_id, .. }
+        | ZkProverError::Verification { backend_session_id, .. }) = error
+        else {
+            return;
+        };
+        for (index, &(_, candidate_id)) in candidates.iter().enumerate() {
+            if candidate_id == backend_session_id {
+                // Candidates are ordered downstream-first (for example `[Snark, Stark]`), so
+                // invalidating an upstream stage also marks any downstream stage built on it.
+                for &(reset_type, reset_id) in &candidates[..=index] {
+                    self.record_backend_resubmission(request, handle, reset_type, reset_id).await;
+                }
+                break;
+            }
         }
     }
 
@@ -713,7 +822,7 @@ pub enum ProofGeneratorError {
 mod tests {
     use std::num::NonZeroU64;
 
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, B256};
     use base_prover_service_protocol::{
         AbandonProofResponse, GetNextProofRequest, GetNextProofResponse, GetProofSessionRequest,
         GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse, ProofJobStatus, ProofRequest,
@@ -831,6 +940,15 @@ mod tests {
                 };
                 Ok(GetProofSessionResponse { session })
             });
+            handle_client.expect_record_proof_session().returning(|request| {
+                Ok(RecordProofSessionResponse {
+                    session: BackendSession {
+                        backend_session_id: request.backend_session_id,
+                        state: request.state,
+                        expected_journal_digest: request.expected_journal_digest,
+                    },
+                })
+            });
             handle_client
         });
         worker
@@ -863,7 +981,12 @@ mod tests {
 
         let mut prover = MockZkProver::new();
         prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
-        prover.expect_download().returning(|_, _| {
+        prover.expect_download().returning(|request| {
+            assert!(matches!(
+                request,
+                ZkDownloadRequest::Compressed { backend_session_id, .. }
+                    if backend_session_id == RANGE_BACKEND_SESSION_ID
+            ));
             Err(ZkProverError::BackendDownloadFailed {
                 backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
                 source: "proof artifact missing".into(),
@@ -907,7 +1030,7 @@ mod tests {
 
         let mut prover = MockZkProver::new();
         prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
-        prover.expect_submit_next().returning(|_, _, _, _| {
+        prover.expect_submit_next().returning(|_, _, _, _, _| {
             Err(ZkProverError::BackendDownloadFailed {
                 backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
                 source: "range artifact missing".into(),
@@ -945,7 +1068,7 @@ mod tests {
         prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
         prover
             .expect_download()
-            .returning(|_, _| Err(ZkProverError::Backend("transient cluster lookup error".into())));
+            .returning(|_| Err(ZkProverError::Backend("transient cluster lookup error".into())));
 
         let generator = ProofGenerator::new(
             HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
@@ -973,7 +1096,7 @@ mod tests {
 
         let mut prover = MockZkProver::new();
         prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
-        prover.expect_submit_next().returning(|_, _, _, _| {
+        prover.expect_submit_next().returning(|_, _, _, _, _| {
             Err(ZkProverError::Backend("transient cluster lookup error".into()))
         });
 
@@ -991,6 +1114,420 @@ mod tests {
         assert!(matches!(
             error,
             ProofGeneratorError::Generate { source: ZkProverError::Backend(_), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn completed_session_verification_failure_abandons_the_job() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let mut worker = worker_with_running_range_session();
+        worker.expect_abandon_proof().times(1).returning(move |request| {
+            assert_eq!(request.session_id, "session-1");
+            assert!(
+                request.error_message.contains("invalid PLONK proof"),
+                "abandon error should preserve verification cause: {}",
+                request.error_message
+            );
+            Ok(AbandonProofResponse { job: claimed_job(created_at, 0) })
+        });
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().returning(|_| {
+            Err(ZkProverError::Verification {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                source: "invalid PLONK proof".into(),
+            })
+        });
+
+        let generator = ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        );
+
+        let error = generator
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("verification failure should fail generation");
+
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::Verification { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == RANGE_BACKEND_SESSION_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn plonk_range_verification_failure_abandons_the_job() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+
+        let mut worker = worker_with_running_range_session();
+        worker.expect_abandon_proof().times(1).returning(move |request| {
+            assert_eq!(request.session_id, "session-1");
+            assert!(
+                request.error_message.contains("committed l2BlockNumber"),
+                "abandon error should preserve range verification cause: {}",
+                request.error_message
+            );
+            Ok(AbandonProofResponse { job: claimed_plonk_job(created_at, 0) })
+        });
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_submit_next().returning(|_, _, _, _, _| {
+            Err(ZkProverError::Verification {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                source: "committed l2BlockNumber mismatch".into(),
+            })
+        });
+
+        let generator = ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        );
+
+        let error = generator
+            .generate_and_submit(claimed_plonk_job(created_at, 0))
+            .await
+            .expect_err("range verification failure during submit_next should fail generation");
+
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::Verification { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == RANGE_BACKEND_SESSION_ID
+        ));
+    }
+
+    fn ok_record_response(request: RecordProofSessionRequest) -> RecordProofSessionResponse {
+        RecordProofSessionResponse {
+            session: BackendSession {
+                backend_session_id: request.backend_session_id,
+                state: request.state,
+                expected_journal_digest: request.expected_journal_digest,
+            },
+        }
+    }
+
+    fn build_generator(prover: MockZkProver, worker: MockWorker) -> ProofGenerator<MockWorker> {
+        ProofGenerator::new(
+            HashMap::from([(ZkBackend::Cluster, Arc::new(prover) as Arc<dyn ZkProver>)]),
+            ProofSubmitter::new(worker),
+            ProofGeneratorHeartbeatConfig::new(Duration::from_secs(3600), 0),
+        )
+    }
+
+    fn worker_with_sessions(
+        stark: Option<BackendSession>,
+        snark: Option<BackendSession>,
+        expected_records: Vec<(SessionType, String, BackendSessionState, Option<B256>)>,
+        abandon_job: ProofJob,
+    ) -> MockWorker {
+        let mut worker = MockWorker::new();
+        worker.expect_clone().returning(move || {
+            let stark = stark.clone();
+            let snark = snark.clone();
+            let mut handle_client = MockWorker::new();
+            handle_client.expect_get_proof_session().returning(move |request| {
+                let session = match request.session_type {
+                    SessionType::Stark => stark.clone(),
+                    SessionType::Snark => snark.clone(),
+                };
+                Ok(GetProofSessionResponse { session })
+            });
+            let mut seq = mockall::Sequence::new();
+            for (session_type, backend_session_id, state, expected_digest) in
+                expected_records.clone()
+            {
+                handle_client
+                    .expect_record_proof_session()
+                    .times(1)
+                    .in_sequence(&mut seq)
+                    .returning(move |request| {
+                        assert_eq!(request.session_type, session_type);
+                        assert_eq!(request.backend_session_id, backend_session_id);
+                        assert_eq!(request.state, state);
+                        assert_eq!(request.expected_journal_digest, expected_digest);
+                        Ok(ok_record_response(request))
+                    });
+            }
+            handle_client
+        });
+        worker
+            .expect_abandon_proof()
+            .times(1)
+            .returning(move |_| Ok(AbandonProofResponse { job: abandon_job.clone() }));
+        worker
+    }
+
+    #[tokio::test]
+    async fn plonk_download_passes_range_session_id() {
+        const SNARK_BACKEND_SESSION_ID: &str = "snark-session-1";
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let worker = worker_with_sessions(
+            Some(BackendSession {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                state: BackendSessionState::Completed,
+                expected_journal_digest: None,
+            }),
+            Some(BackendSession {
+                backend_session_id: SNARK_BACKEND_SESSION_ID.to_owned(),
+                state: BackendSessionState::Running,
+                expected_journal_digest: Some(B256::repeat_byte(0xcd)),
+            }),
+            vec![(
+                SessionType::Snark,
+                SNARK_BACKEND_SESSION_ID.to_owned(),
+                BackendSessionState::Submitting,
+                None,
+            )],
+            claimed_plonk_job(created_at, 0),
+        );
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().returning(|request| {
+            assert!(matches!(
+                request,
+                ZkDownloadRequest::SnarkPlonk {
+                    backend_session_id,
+                    range_backend_session_id,
+                    expected_journal_digest,
+                    ..
+                } if backend_session_id == SNARK_BACKEND_SESSION_ID
+                    && range_backend_session_id == RANGE_BACKEND_SESSION_ID
+                    && *expected_journal_digest == Some(B256::repeat_byte(0xcd))
+            ));
+            Err(ZkProverError::Verification {
+                backend_session_id: SNARK_BACKEND_SESSION_ID.to_owned(),
+                source: "digest mismatch".into(),
+            })
+        });
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_plonk_job(created_at, 0))
+            .await
+            .expect_err("SNARK verification failure should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::Verification { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == SNARK_BACKEND_SESSION_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn plonk_submit_next_records_and_forwards_expected_journal_digest() {
+        const SNARK_BACKEND_SESSION_ID: &str = "snark-session-fresh";
+        let expected_digest = B256::repeat_byte(0x42);
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let worker = worker_with_sessions(
+            Some(BackendSession {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                state: BackendSessionState::Completed,
+                expected_journal_digest: None,
+            }),
+            None,
+            vec![
+                (
+                    SessionType::Snark,
+                    SNARK_BACKEND_SESSION_ID.to_owned(),
+                    BackendSessionState::Running,
+                    Some(expected_digest),
+                ),
+                (
+                    SessionType::Snark,
+                    SNARK_BACKEND_SESSION_ID.to_owned(),
+                    BackendSessionState::Submitting,
+                    None,
+                ),
+            ],
+            claimed_plonk_job(created_at, 0),
+        );
+
+        let mut prover = MockZkProver::new();
+        prover.expect_submit_next().times(1).returning(move |_, _, _, _, _| {
+            Ok(SubmittedBackendSession {
+                backend_session_id: SNARK_BACKEND_SESSION_ID.to_owned(),
+                expected_journal_digest: Some(expected_digest),
+            })
+        });
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().times(1).returning(move |request| {
+            assert!(matches!(
+                request,
+                ZkDownloadRequest::SnarkPlonk {
+                    backend_session_id,
+                    range_backend_session_id,
+                    expected_journal_digest,
+                    ..
+                } if backend_session_id == SNARK_BACKEND_SESSION_ID
+                    && range_backend_session_id == RANGE_BACKEND_SESSION_ID
+                    && *expected_journal_digest == Some(expected_digest)
+            ));
+            Err(ZkProverError::Verification {
+                backend_session_id: SNARK_BACKEND_SESSION_ID.to_owned(),
+                source: "digest mismatch".into(),
+            })
+        });
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_plonk_job(created_at, 0))
+            .await
+            .expect_err("verification failure should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate { source: ZkProverError::Verification { .. }, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn download_not_found_marks_session_for_resubmission_before_abandoning() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let worker = worker_with_sessions(
+            Some(BackendSession {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                state: BackendSessionState::Running,
+                expected_journal_digest: None,
+            }),
+            None,
+            vec![(
+                SessionType::Stark,
+                RANGE_BACKEND_SESSION_ID.to_owned(),
+                BackendSessionState::Submitting,
+                None,
+            )],
+            claimed_job(created_at, 0),
+        );
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().times(1).returning(|_| {
+            Err(ZkProverError::BackendSessionNotFound {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+            })
+        });
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("missing session on download should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::BackendSessionNotFound { .. },
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn plonk_download_range_verification_failure_marks_snark_and_stark_for_resubmission() {
+        const SNARK_BACKEND_SESSION_ID: &str = "snark-session-bad-range";
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let worker = worker_with_sessions(
+            Some(BackendSession {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                state: BackendSessionState::Completed,
+                expected_journal_digest: None,
+            }),
+            Some(BackendSession {
+                backend_session_id: SNARK_BACKEND_SESSION_ID.to_owned(),
+                state: BackendSessionState::Running,
+                expected_journal_digest: None,
+            }),
+            vec![
+                (
+                    SessionType::Snark,
+                    SNARK_BACKEND_SESSION_ID.to_owned(),
+                    BackendSessionState::Submitting,
+                    None,
+                ),
+                (
+                    SessionType::Stark,
+                    RANGE_BACKEND_SESSION_ID.to_owned(),
+                    BackendSessionState::Submitting,
+                    None,
+                ),
+            ],
+            claimed_plonk_job(created_at, 0),
+        );
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().times(1).returning(|_| {
+            Err(ZkProverError::Verification {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                source: "range journal mismatch".into(),
+            })
+        });
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_plonk_job(created_at, 0))
+            .await
+            .expect_err("range verification failure on PLONK download should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::Verification { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == RANGE_BACKEND_SESSION_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn submitting_session_forwards_previous_backend_session_id_for_resubmission() {
+        const REJECTED_ID: &str = "range-session-bad";
+        const FRESH_ID: &str = "range-session-fresh";
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let worker = worker_with_sessions(
+            Some(BackendSession {
+                backend_session_id: REJECTED_ID.to_owned(),
+                state: BackendSessionState::Submitting,
+                expected_journal_digest: None,
+            }),
+            None,
+            vec![
+                (SessionType::Stark, FRESH_ID.to_owned(), BackendSessionState::Running, None),
+                (SessionType::Stark, FRESH_ID.to_owned(), BackendSessionState::Submitting, None),
+            ],
+            claimed_job(created_at, 0),
+        );
+
+        let mut prover = MockZkProver::new();
+        prover.expect_submit().times(1).returning(|_, _, _, resubmit_after| {
+            assert_eq!(resubmit_after.as_deref(), Some(REJECTED_ID));
+            Ok(FRESH_ID.to_owned())
+        });
+        prover.expect_poll().returning(|id| {
+            assert_eq!(id, FRESH_ID);
+            Ok(ZkSessionState::Completed)
+        });
+        prover.expect_download().times(1).returning(|request| {
+            assert_eq!(request.backend_session_id(), FRESH_ID);
+            Err(ZkProverError::Verification {
+                backend_session_id: FRESH_ID.to_owned(),
+                source: "simulated verification failure".into(),
+            })
+        });
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("verification failure should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate {
+                source: ZkProverError::Verification { ref backend_session_id, .. },
+                ..
+            } if backend_session_id == FRESH_ID
         ));
     }
 }

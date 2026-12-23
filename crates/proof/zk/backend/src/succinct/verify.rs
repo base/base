@@ -1,0 +1,1153 @@
+//! Pre-submission verification for downloaded Succinct SP1 proofs.
+
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock},
+};
+
+use alloy_primitives::{Address, B256, hex, keccak256};
+use alloy_sol_types::SolValue;
+use base_common_genesis::RollupConfig;
+use base_proof::{BootInfo, OracleProviderError};
+use base_proof_zk_host::{ZkDownloadRequest, ZkProverError};
+use base_proof_zk_utils::{
+    boot::{BootInfoStruct, hash_rollup_config},
+    types::AggregationOutputs,
+};
+use base_prover_service_protocol::{
+    ProofResult, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest, ZkProofResult,
+    ZkRangeError, ZkVm,
+};
+use sha2::{Digest, Sha256};
+use sp1_sdk::{
+    HashableKey, SP1Proof, SP1ProofWithPublicValues, SP1VerifyingKey,
+    blocking::{LightProver, Prover as _},
+};
+use thiserror::Error;
+
+/// Errors raised when a downloaded SP1 proof fails pre-submission verification.
+#[derive(Debug, Error)]
+pub enum ProofVerificationError {
+    /// The downloaded proof variant does not match the requested proving stage.
+    #[error("wrong proof stage: expected {expected}, got {actual}")]
+    WrongProofStage {
+        /// Expected SP1 proof variant name.
+        expected: &'static str,
+        /// Actual SP1 proof variant name.
+        actual: &'static str,
+    },
+    /// The downloaded receipt unexpectedly carries a TEE-2FA proof.
+    #[error("receipt carries a TEE-2FA proof; TEE-prefixed seals are not supported")]
+    TeeProofNotSupported,
+    /// The proof request range itself is invalid.
+    #[error("invalid proof request range: {0}")]
+    InvalidRequestRange(#[source] ZkRangeError),
+    /// The request or rollup config failed `BootInfo` schedule-timing validation.
+    #[error("invalid proof schedule configuration: {0}")]
+    InvalidSchedule(#[source] OracleProviderError),
+    /// The compressed proof public values could not be decoded into [`BootInfoStruct`].
+    #[error("failed to decode range proof public values: {0}")]
+    DecodePublicValues(#[source] bincode::error::DecodeError),
+    /// The committed proof journal violated a structural or request-binding check.
+    #[error("{0}")]
+    InvalidJournal(String),
+    /// The PLONK proof payload violated a structural or verifier-selector check.
+    #[error("{0}")]
+    InvalidPlonkProof(String),
+    /// Local SP1 cryptographic proof verification failed.
+    #[error("SP1 local proof verification failed: {0}")]
+    Sp1Verification(String),
+}
+
+/// Verifying keys and committed chain hash required to verify downloaded SP1 proofs.
+#[derive(Clone)]
+pub struct SuccinctVerificationKeys {
+    /// Range program verification key.
+    pub range_vk: Arc<SP1VerifyingKey>,
+    /// Aggregation program verification key.
+    pub aggregation_vk: Arc<SP1VerifyingKey>,
+    /// Effective rollup config mirroring `BootInfo::load`, used to derive `scheduleId`.
+    pub rollup_config: Arc<RollupConfig>,
+    /// Committed `PerChainConfig` hash expected in range proof `rollupConfigHash` journals.
+    pub committed_rollup_config_hash: B256,
+}
+
+impl SuccinctVerificationKeys {
+    /// Builds verification keys from `range_vk`, `aggregation_vk`, and an effective [`RollupConfig`].
+    pub fn new(
+        range_vk: SP1VerifyingKey,
+        aggregation_vk: SP1VerifyingKey,
+        rollup_config: RollupConfig,
+    ) -> Self {
+        let committed_rollup_config_hash = hash_rollup_config(&rollup_config);
+        Self {
+            range_vk: Arc::new(range_vk),
+            aggregation_vk: Arc::new(aggregation_vk),
+            rollup_config: Arc::new(rollup_config),
+            committed_rollup_config_hash,
+        }
+    }
+}
+
+impl std::fmt::Debug for SuccinctVerificationKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SuccinctVerificationKeys")
+            .field("range_vk", &self.range_vk.bytes32())
+            .field("aggregation_vk", &self.aggregation_vk.bytes32())
+            .field("chain_id", &self.rollup_config.l2_chain_id.id())
+            .field("committed_rollup_config_hash", &self.committed_rollup_config_hash)
+            .finish()
+    }
+}
+
+/// Validates downloaded SP1 proofs against their request before aggregation or submission.
+#[derive(Debug, Clone, Copy)]
+pub struct SuccinctProofVerifier;
+
+impl SuccinctProofVerifier {
+    /// Expected byte length of the aggregation (SNARK) journal digest (`keccak256`).
+    pub const SNARK_JOURNAL_DIGEST_LEN: usize = 32;
+    /// Maximum byte size allowed when bincode-decoding a compressed range proof's public values.
+    ///
+    /// Caps untrusted length prefixes (such as `BootInfoStruct::intermediateRoots`) before bincode
+    /// allocates memory, preventing a corrupt or hostile receipt from aborting the worker process.
+    pub const MAX_RANGE_PUBLIC_VALUES_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Returns a human-readable stage name for an [`SP1Proof`] variant.
+    pub const fn proof_stage_name(proof: &SP1Proof) -> &'static str {
+        match proof {
+            SP1Proof::Core(_) => "Core",
+            SP1Proof::Compressed(_) => "Compressed",
+            SP1Proof::Plonk(_) => "Plonk",
+            SP1Proof::Groth16(_) => "Groth16",
+        }
+    }
+
+    /// Returns the `sha256` hash of the pinned SP1 PLONK verifying key (`PLONK_VK_BYTES`).
+    pub fn expected_plonk_vkey_hash() -> B256 {
+        static PLONK_VK_HASH: OnceLock<B256> = OnceLock::new();
+        *PLONK_VK_HASH.get_or_init(|| {
+            let digest: [u8; 32] = Sha256::digest(*sp1_verifier::PLONK_VK_BYTES).into();
+            B256::from(digest)
+        })
+    }
+
+    /// Computes the 32-byte journal digest that the aggregation program commits for a single
+    /// verified range proof, matching `crates/proof/zk/programs/succinct/aggregation/src/main.rs`.
+    pub fn expected_aggregation_digest(
+        boot_info: &BootInfoStruct,
+        range_vk: &SP1VerifyingKey,
+        prover_address: Address,
+    ) -> B256 {
+        let outputs = AggregationOutputs {
+            proverAddress: prover_address,
+            l1Head: boot_info.l1Head,
+            l2PreRoot: boot_info.l2PreRoot,
+            startingL2SequenceNumber: boot_info.l2PreBlockNumber,
+            l2PostRoot: boot_info.l2PostRoot,
+            endingL2SequenceNumber: boot_info.l2BlockNumber,
+            intermediateRoots: boot_info.intermediateRoots.clone(),
+            rollupConfigHash: boot_info.rollupConfigHash,
+            imageHash: B256::from(range_vk.hash_bytes()),
+            scheduleId: boot_info.scheduleId,
+        };
+        keccak256(outputs.abi_encode_packed())
+    }
+
+    /// Returns the process-wide blocking [`LightProver`] used for local SP1 proof verification.
+    pub fn light_verifier() -> &'static LightProver {
+        static LIGHT_VERIFIER: OnceLock<LightProver> = OnceLock::new();
+        LIGHT_VERIFIER.get_or_init(LightProver::new)
+    }
+
+    /// Classifies a Tokio blocking-pool [`tokio::task::JoinError`].
+    ///
+    /// A panic inside local SP1 verification (for example unguarded assertions in
+    /// `sp1-hypercube`'s shard verifier on malformed compressed proofs) is classified as
+    /// [`ZkProverError::Verification`] so the worker marks the session for resubmission and
+    /// abandons the job instead of retrying the same corrupt artifact forever. Cancellation or
+    /// runtime shutdown stays transient [`ZkProverError::Backend`].
+    pub fn classify_join_error(
+        backend_session_id: &str,
+        stage: &'static str,
+        error: tokio::task::JoinError,
+    ) -> ZkProverError {
+        if error.is_panic() {
+            return ZkProverError::Verification {
+                backend_session_id: backend_session_id.to_owned(),
+                source: Box::new(ProofVerificationError::Sp1Verification(format!(
+                    "{stage} verification task panicked: {error}"
+                ))),
+            };
+        }
+
+        ZkProverError::Backend(
+            std::io::Error::other(format!("{stage} verification task cancelled: {error}")).into(),
+        )
+    }
+
+    /// Runs a blocking verification task on Tokio's blocking pool.
+    pub async fn run_blocking_task<T, F>(
+        backend_session_id: &str,
+        stage: &'static str,
+        task: F,
+    ) -> Result<T, ZkProverError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, ZkProverError> + Send + 'static,
+    {
+        tokio::task::spawn_blocking(task)
+            .await
+            .map_err(|error| Self::classify_join_error(backend_session_id, stage, error))?
+    }
+
+    fn verification_error(
+        backend_session_id: &str,
+        error: ProofVerificationError,
+    ) -> ZkProverError {
+        ZkProverError::Verification {
+            backend_session_id: backend_session_id.to_owned(),
+            source: Box::new(error),
+        }
+    }
+
+    /// Validates the stage, encoding, and committed [`BootInfoStruct`] of a compressed (STARK)
+    /// range proof against `request` and `keys`.
+    pub fn verify_compressed_journal(
+        proof: &SP1ProofWithPublicValues,
+        request: &ZkProofRequest,
+        keys: &SuccinctVerificationKeys,
+    ) -> Result<BootInfoStruct, ProofVerificationError> {
+        if proof.tee_proof.is_some() {
+            return Err(ProofVerificationError::TeeProofNotSupported);
+        }
+        if !matches!(proof.proof, SP1Proof::Compressed(_)) {
+            return Err(ProofVerificationError::WrongProofStage {
+                expected: "Compressed",
+                actual: Self::proof_stage_name(&proof.proof),
+            });
+        }
+
+        let expected_end_block =
+            request.validate_range().map_err(ProofVerificationError::InvalidRequestRange)?;
+
+        // SP1 guest `sp1_zkvm::io::commit` encodes public values with bincode v1 (legacy).
+        let raw_pv = proof.public_values.as_slice();
+        let (boot_info, decoded): (BootInfoStruct, usize) = bincode::serde::decode_from_slice(
+            raw_pv,
+            bincode::config::legacy().with_limit::<{ Self::MAX_RANGE_PUBLIC_VALUES_BYTES }>(),
+        )
+        .map_err(ProofVerificationError::DecodePublicValues)?;
+        if decoded != raw_pv.len() {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "range proof public values had trailing bytes: decoded {decoded} of {} bytes",
+                raw_pv.len()
+            )));
+        }
+
+        if boot_info.l2PreBlockNumber != request.start_block_number {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed l2PreBlockNumber {} does not match requested start block {}",
+                boot_info.l2PreBlockNumber, request.start_block_number
+            )));
+        }
+        if boot_info.l2BlockNumber != expected_end_block {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed l2BlockNumber {} does not match requested end block {expected_end_block}",
+                boot_info.l2BlockNumber
+            )));
+        }
+        if boot_info.intermediateBlockInterval != request.intermediate_block_interval.get() {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed intermediateBlockInterval {} does not match requested interval {}",
+                boot_info.intermediateBlockInterval,
+                request.intermediate_block_interval.get()
+            )));
+        }
+
+        for (field, value) in [
+            ("l1Head", boot_info.l1Head),
+            ("l2PreRoot", boot_info.l2PreRoot),
+            ("l2PostRoot", boot_info.l2PostRoot),
+            ("rollupConfigHash", boot_info.rollupConfigHash),
+        ] {
+            if value == B256::ZERO {
+                return Err(ProofVerificationError::InvalidJournal(format!(
+                    "committed journal field `{field}` must not be zero"
+                )));
+            }
+        }
+
+        if let Some(expected_l1_head) = request.l1_head
+            && boot_info.l1Head != expected_l1_head
+        {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed l1Head {} does not match requested l1_head {expected_l1_head}",
+                boot_info.l1Head
+            )));
+        }
+        if boot_info.rollupConfigHash != keys.committed_rollup_config_hash {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed rollupConfigHash {} does not match expected {}",
+                boot_info.rollupConfigHash, keys.committed_rollup_config_hash
+            )));
+        }
+
+        let expected_schedule_id = BootInfo::expected_schedule_id(
+            &keys.rollup_config,
+            expected_end_block,
+            request.schedule_l2_block_number,
+        )
+        .map_err(ProofVerificationError::InvalidSchedule)?;
+        if boot_info.scheduleId != expected_schedule_id {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed scheduleId {} does not match expected {expected_schedule_id}",
+                boot_info.scheduleId
+            )));
+        }
+
+        let expected_root_count =
+            request.number_of_blocks_to_prove / request.intermediate_block_interval;
+        let expected_roots_len = usize::try_from(expected_root_count)
+            .ok()
+            .and_then(|count| count.checked_mul(32))
+            .ok_or_else(|| {
+                ProofVerificationError::InvalidJournal(format!(
+                    "expected intermediateRoots byte length overflows usize for {expected_root_count} roots"
+                ))
+            })?;
+        if boot_info.intermediateRoots.len() != expected_roots_len {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed intermediateRoots length {} does not match expected {expected_roots_len} bytes",
+                boot_info.intermediateRoots.len()
+            )));
+        }
+
+        let final_root = B256::from_slice(&boot_info.intermediateRoots[expected_roots_len - 32..]);
+        if final_root != boot_info.l2PostRoot {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "final intermediate root {final_root} does not match committed l2PostRoot {}",
+                boot_info.l2PostRoot
+            )));
+        }
+
+        Ok(boot_info)
+    }
+
+    /// Validates a compressed (STARK) range proof's journal and runs local SP1 cryptographic
+    /// STARK verification against `keys.range_vk`.
+    pub fn verify_compressed(
+        proof: &SP1ProofWithPublicValues,
+        request: &ZkProofRequest,
+        keys: &SuccinctVerificationKeys,
+    ) -> Result<BootInfoStruct, ProofVerificationError> {
+        let boot_info = Self::verify_compressed_journal(proof, request, keys)?;
+
+        Self::light_verifier()
+            .verify(proof, &keys.range_vk, None)
+            .map_err(|e| ProofVerificationError::Sp1Verification(e.to_string()))?;
+
+        Ok(boot_info)
+    }
+
+    /// Runs [`Self::verify_compressed`] on Tokio's blocking thread pool and maps failures into
+    /// [`ZkProverError::Verification`].
+    pub async fn verify_compressed_async(
+        proof: SP1ProofWithPublicValues,
+        keys: &SuccinctVerificationKeys,
+        request: ZkProofRequest,
+        backend_session_id: &str,
+    ) -> Result<(SP1ProofWithPublicValues, BootInfoStruct), ZkProverError> {
+        let keys = keys.clone();
+        let session_id = backend_session_id.to_owned();
+        Self::run_blocking_task(backend_session_id, "compressed", move || {
+            let boot_info = Self::verify_compressed(&proof, &request, &keys)
+                .map_err(|e| Self::verification_error(&session_id, e))?;
+            Ok((proof, boot_info))
+        })
+        .await
+    }
+
+    /// Runs [`Self::verify_compressed_journal`] on Tokio's blocking thread pool and maps failures
+    /// into [`ZkProverError::Verification`].
+    pub async fn verify_compressed_journal_async(
+        proof: SP1ProofWithPublicValues,
+        keys: &SuccinctVerificationKeys,
+        request: ZkProofRequest,
+        backend_session_id: &str,
+    ) -> Result<BootInfoStruct, ZkProverError> {
+        let keys = keys.clone();
+        let session_id = backend_session_id.to_owned();
+        Self::run_blocking_task(backend_session_id, "range journal", move || {
+            Self::verify_compressed_journal(&proof, &request, &keys)
+                .map_err(|e| Self::verification_error(&session_id, e))
+        })
+        .await
+    }
+
+    /// Validates the stage, encoding, PLONK verifier selector hash, and journal digest of a PLONK
+    /// (SNARK) proof against `request` and `expected_digest`.
+    pub fn verify_plonk_structure(
+        proof: &SP1ProofWithPublicValues,
+        request: &SnarkPlonkProofRequest,
+        expected_digest: B256,
+    ) -> Result<B256, ProofVerificationError> {
+        request.proof.validate_range().map_err(ProofVerificationError::InvalidRequestRange)?;
+
+        if proof.tee_proof.is_some() {
+            return Err(ProofVerificationError::TeeProofNotSupported);
+        }
+        let SP1Proof::Plonk(plonk) = &proof.proof else {
+            return Err(ProofVerificationError::WrongProofStage {
+                expected: "Plonk",
+                actual: Self::proof_stage_name(&proof.proof),
+            });
+        };
+        if plonk.encoded_proof.is_empty() {
+            return Err(ProofVerificationError::InvalidPlonkProof(
+                "PLONK proof carries no proof bytes".to_owned(),
+            ));
+        }
+        if plonk.encoded_proof.starts_with("0x") || plonk.encoded_proof.starts_with("0X") {
+            return Err(ProofVerificationError::InvalidPlonkProof(
+                "PLONK proof hex must not include a 0x prefix".to_owned(),
+            ));
+        }
+        hex::decode(&plonk.encoded_proof).map_err(|e| {
+            ProofVerificationError::InvalidPlonkProof(format!("invalid PLONK proof hex: {e}"))
+        })?;
+
+        let expected_vkey_hash = Self::expected_plonk_vkey_hash();
+        let actual_vkey_hash = B256::from(plonk.plonk_vkey_hash);
+        if actual_vkey_hash != expected_vkey_hash {
+            return Err(ProofVerificationError::InvalidPlonkProof(format!(
+                "PLONK vkey hash {actual_vkey_hash} does not match expected {expected_vkey_hash}"
+            )));
+        }
+
+        let raw_pv = proof.public_values.as_slice();
+        if raw_pv.len() != Self::SNARK_JOURNAL_DIGEST_LEN {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "invalid SNARK journal length: expected {} bytes, got {}",
+                Self::SNARK_JOURNAL_DIGEST_LEN,
+                raw_pv.len()
+            )));
+        }
+
+        let digest = B256::from_slice(raw_pv);
+        if digest == B256::ZERO {
+            return Err(ProofVerificationError::InvalidJournal(
+                "committed journal field `journalDigest` must not be zero".to_owned(),
+            ));
+        }
+        if digest != expected_digest {
+            return Err(ProofVerificationError::InvalidJournal(format!(
+                "committed SNARK journal digest {digest} does not match expected {expected_digest}"
+            )));
+        }
+
+        Ok(digest)
+    }
+
+    /// Validates a PLONK (SNARK) proof structurally and runs local SP1 PLONK verification against
+    /// `keys.aggregation_vk`.
+    pub fn verify_plonk(
+        proof: &SP1ProofWithPublicValues,
+        request: &SnarkPlonkProofRequest,
+        keys: &SuccinctVerificationKeys,
+        expected_digest: B256,
+    ) -> Result<B256, ProofVerificationError> {
+        let digest = Self::verify_plonk_structure(proof, request, expected_digest)?;
+
+        Self::light_verifier()
+            .verify(proof, &keys.aggregation_vk, None)
+            .map_err(|e| ProofVerificationError::Sp1Verification(e.to_string()))?;
+
+        Ok(digest)
+    }
+
+    /// Verifies and encodes a downloaded SP1 proof according to `request`.
+    ///
+    /// For `SnarkPlonk` requests:
+    /// - When `expected_journal_digest` is `Some`, verifies the PLONK proof directly against that
+    ///   digest without re-fetching the range artifact. Note: the persisted digest is trusted as
+    ///   computed by the worker that verified the range proof and submitted the SNARK session; if a
+    ///   rolling deploy changes `RANGE_ELF` or `rollup_config` while a SNARK is in flight, this
+    ///   fast path drains the submitting worker's digest unless active SNARK sessions are cancelled
+    ///   or cleared before cutover.
+    /// - When `expected_journal_digest` is `None`, calls `fetch_range_proof`, validates its
+    ///   journal against `request` and `keys` (skipping redundant STARK verification because the
+    ///   verified PLONK aggregation proof itself proves a valid STARK under `keys.range_vk`), and
+    ///   derives the expected digest before verifying the PLONK proof.
+    pub async fn verify_and_encode_download<F, Fut>(
+        request: &ZkDownloadRequest,
+        proof: SP1ProofWithPublicValues,
+        keys: &SuccinctVerificationKeys,
+        fetch_range_proof: F,
+    ) -> Result<ProofResult, ZkProverError>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<SP1ProofWithPublicValues, ZkProverError>>,
+    {
+        let keys = keys.clone();
+        match request {
+            ZkDownloadRequest::Compressed { request: zk_request, backend_session_id } => {
+                let zk_request = zk_request.clone();
+                let session_id = backend_session_id.clone();
+                Self::run_blocking_task(backend_session_id, "compressed", move || {
+                    Self::verify_compressed(&proof, &zk_request, &keys)
+                        .map_err(|e| Self::verification_error(&session_id, e))?;
+                    Ok(ProofResult::Compressed(Self::encode_proof(&proof)?))
+                })
+                .await
+            }
+            ZkDownloadRequest::SnarkPlonk {
+                request: snark_request,
+                backend_session_id,
+                range_backend_session_id,
+                expected_journal_digest,
+            } => {
+                let snark_request = snark_request.clone();
+                let snark_session_id = backend_session_id.clone();
+                if let Some(expected_digest) = *expected_journal_digest {
+                    Self::run_blocking_task(backend_session_id, "PLONK", move || {
+                        Self::verify_plonk(&proof, &snark_request, &keys, expected_digest)
+                            .map_err(|e| Self::verification_error(&snark_session_id, e))?;
+                        Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult {
+                            proof: Self::encode_proof(&proof)?,
+                        }))
+                    })
+                    .await
+                } else {
+                    let range_proof = fetch_range_proof(range_backend_session_id.clone()).await?;
+                    let range_session_id = range_backend_session_id.clone();
+                    Self::run_blocking_task(backend_session_id, "PLONK", move || {
+                        let boot_info = Self::verify_compressed_journal(
+                            &range_proof,
+                            &snark_request.proof,
+                            &keys,
+                        )
+                        .map_err(|e| Self::verification_error(&range_session_id, e))?;
+                        let expected_digest = Self::expected_aggregation_digest(
+                            &boot_info,
+                            &keys.range_vk,
+                            snark_request.prover_address,
+                        );
+                        Self::verify_plonk(&proof, &snark_request, &keys, expected_digest)
+                            .map_err(|e| Self::verification_error(&snark_session_id, e))?;
+                        Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult {
+                            proof: Self::encode_proof(&proof)?,
+                        }))
+                    })
+                    .await
+                }
+            }
+        }
+    }
+
+    /// Serializes a verified SP1 receipt into a [`ZkProofResult`].
+    pub fn encode_proof(proof: &SP1ProofWithPublicValues) -> Result<ZkProofResult, ZkProverError> {
+        let encoded =
+            bincode::serde::encode_to_vec(proof, bincode::config::standard()).map_err(|e| {
+                ZkProverError::Backend(
+                    std::io::Error::other(format!("failed to serialize proof: {e}")).into(),
+                )
+            })?;
+        Ok(ZkProofResult { zk_vm: ZkVm::Sp1, proof: encoded.into(), execution_stats: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use alloy_primitives::{Address, B256, Bytes, U256, hex, keccak256};
+    use base_common_chains::ChainConfig;
+    use base_common_genesis::RollupConfig;
+    use base_proof::{BootInfo, OracleProviderError, ScheduleId};
+    use base_proof_zk_host::{ZkDownloadRequest, ZkProverError};
+    use base_proof_zk_utils::boot::{BootInfoStruct, hash_rollup_config};
+    use base_prover_service_protocol::{SnarkPlonkProofRequest, ZkBackend, ZkProofRequest, ZkVm};
+    use sp1_sdk::{
+        HashableKey, SP1_CIRCUIT_VERSION, SP1Proof, SP1ProofMode, SP1ProofWithPublicValues,
+        SP1PublicValues, SP1VerifyingKey,
+    };
+
+    use super::{ProofVerificationError, SuccinctProofVerifier, SuccinctVerificationKeys};
+
+    fn sample_rollup_config() -> RollupConfig {
+        ChainConfig::MAINNET.rollup_config()
+    }
+
+    fn dummy_vk() -> SP1VerifyingKey {
+        let (vk, _): (SP1VerifyingKey, _) =
+            bincode::serde::decode_from_slice(&[0u8; 512], bincode::config::standard())
+                .expect("zeroed verifying key should decode");
+        vk
+    }
+
+    fn sample_keys_with_config(rollup_config: RollupConfig) -> SuccinctVerificationKeys {
+        SuccinctVerificationKeys::new(dummy_vk(), dummy_vk(), rollup_config)
+    }
+
+    fn sample_keys() -> SuccinctVerificationKeys {
+        sample_keys_with_config(sample_rollup_config())
+    }
+
+    fn sample_request() -> ZkProofRequest {
+        ZkProofRequest {
+            start_block_number: 100,
+            number_of_blocks_to_prove: 20,
+            sequence_window: None,
+            l1_head: Some(B256::repeat_byte(0x11)),
+            schedule_l2_block_number: None,
+            intermediate_block_interval: NonZeroU64::new(10).unwrap(),
+            zk_vm: ZkVm::Sp1,
+            zk_backend: ZkBackend::Cluster,
+        }
+    }
+
+    fn sample_snark_request() -> SnarkPlonkProofRequest {
+        SnarkPlonkProofRequest {
+            proof: sample_request(),
+            prover_address: Address::repeat_byte(0xaa),
+        }
+    }
+
+    fn expected_schedule_id_for(request: &ZkProofRequest) -> B256 {
+        let end_block = request.validate_range().unwrap();
+        BootInfo::expected_schedule_id(
+            &sample_rollup_config(),
+            end_block,
+            request.schedule_l2_block_number,
+        )
+        .unwrap()
+    }
+
+    fn sample_boot_info() -> BootInfoStruct {
+        let mid_root = B256::repeat_byte(0x31);
+        let post_root = B256::repeat_byte(0x33);
+        let mut intermediate_roots = Vec::with_capacity(64);
+        intermediate_roots.extend_from_slice(mid_root.as_slice());
+        intermediate_roots.extend_from_slice(post_root.as_slice());
+
+        BootInfoStruct {
+            l1Head: B256::repeat_byte(0x11),
+            l2PreRoot: B256::repeat_byte(0x22),
+            l2PostRoot: post_root,
+            l2PreBlockNumber: 100,
+            l2BlockNumber: 120,
+            rollupConfigHash: hash_rollup_config(&sample_rollup_config()),
+            scheduleId: expected_schedule_id_for(&sample_request()),
+            intermediateBlockInterval: 10,
+            intermediateRoots: Bytes::from(intermediate_roots),
+        }
+    }
+
+    fn compressed_proof_with_public_values(
+        public_values: SP1PublicValues,
+    ) -> SP1ProofWithPublicValues {
+        SP1ProofWithPublicValues::create_mock_proof(
+            &dummy_vk(),
+            public_values,
+            SP1ProofMode::Compressed,
+            SP1_CIRCUIT_VERSION,
+        )
+    }
+
+    fn compressed_proof_with_boot_info(boot_info: &BootInfoStruct) -> SP1ProofWithPublicValues {
+        let mut public_values = SP1PublicValues::new();
+        public_values.write(boot_info);
+        compressed_proof_with_public_values(public_values)
+    }
+
+    fn plonk_proof(encoded_proof: &str, public_values: &[u8]) -> SP1ProofWithPublicValues {
+        let mut proof = SP1ProofWithPublicValues {
+            proof: SP1Proof::Plonk(Default::default()),
+            public_values: SP1PublicValues::from(public_values),
+            sp1_version: SP1_CIRCUIT_VERSION.to_owned(),
+            tee_proof: None,
+        };
+        if let SP1Proof::Plonk(plonk) = &mut proof.proof {
+            plonk.encoded_proof = encoded_proof.to_owned();
+            plonk.plonk_vkey_hash = SuccinctProofVerifier::expected_plonk_vkey_hash().0;
+        }
+        proof
+    }
+
+    /// Builds a PLONK receipt whose version, selector hash, `public_inputs`, and 96-byte metadata
+    /// header satisfy SP1's pre-pairing checks so local verification reaches gnark PLONK decoding.
+    fn forged_plonk_with_consistent_inputs(
+        aggregation_vk: &SP1VerifyingKey,
+        digest: B256,
+    ) -> SP1ProofWithPublicValues {
+        let public_values = SP1PublicValues::from(digest.as_slice());
+        let vkey_hash_dec = U256::from_be_bytes(aggregation_vk.bytes32_raw()).to_string();
+        let pv_hash_dec = public_values.hash_bn254().to_string();
+        let vk_root_bytes = *sp1_verifier::VK_ROOT_BYTES;
+        let vk_root_dec = U256::from_be_bytes(vk_root_bytes).to_string();
+
+        // Metadata prefix inside `encoded_proof`: exit_code(32) || vk_root(32) || proof_nonce(32).
+        let mut encoded_bytes = Vec::with_capacity(96 + 128);
+        encoded_bytes.extend_from_slice(&[0u8; 32]);
+        encoded_bytes.extend_from_slice(&vk_root_bytes);
+        encoded_bytes.extend_from_slice(&[0u8; 32]);
+        encoded_bytes.extend_from_slice(&[0xab; 128]);
+
+        let mut proof = plonk_proof(&hex::encode(encoded_bytes), digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut proof.proof {
+            plonk.public_inputs =
+                [vkey_hash_dec, pv_hash_dec, "0".to_owned(), vk_root_dec, "0".to_owned()];
+        }
+        proof
+    }
+
+    #[test]
+    fn verify_compressed_journal_accepts_matching_boot_info() {
+        let request = sample_request();
+        let keys = sample_keys();
+        let proof = compressed_proof_with_boot_info(&sample_boot_info());
+
+        let decoded = SuccinctProofVerifier::verify_compressed_journal(&proof, &request, &keys)
+            .expect("matching compressed journal must pass");
+        assert_eq!(decoded.l2PreBlockNumber, 100);
+        assert_eq!(decoded.l2BlockNumber, 120);
+        assert_eq!(decoded.l1Head, B256::repeat_byte(0x11));
+        assert_eq!(decoded.rollupConfigHash, keys.committed_rollup_config_hash);
+        assert_eq!(decoded.scheduleId, expected_schedule_id_for(&request));
+    }
+
+    #[test]
+    fn verify_compressed_rejects_mock_proof_via_sp1_verifier() {
+        let request = sample_request();
+        let keys = sample_keys();
+        let mock = compressed_proof_with_boot_info(&sample_boot_info());
+
+        let err = SuccinctProofVerifier::verify_compressed(&mock, &request, &keys)
+            .expect_err("mock compressed proof must fail SP1 verification");
+        assert!(
+            matches!(err, ProofVerificationError::Sp1Verification(ref msg) if msg.contains("Invalid public values") && !msg.contains("Version mismatch")),
+            "expected SP1 invalid public values error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn verify_compressed_journal_rejects_wrong_stage_tee_and_bad_encoding() {
+        let request = sample_request();
+        let keys = sample_keys();
+
+        let plonk = plonk_proof("abcd", &[0x11; 32]);
+        assert!(matches!(
+            SuccinctProofVerifier::verify_compressed_journal(&plonk, &request, &keys),
+            Err(ProofVerificationError::WrongProofStage {
+                expected: "Compressed",
+                actual: "Plonk",
+            })
+        ));
+
+        let mut tee = compressed_proof_with_boot_info(&sample_boot_info());
+        tee.tee_proof = Some(vec![0xee; 8]);
+        assert!(matches!(
+            SuccinctProofVerifier::verify_compressed_journal(&tee, &request, &keys),
+            Err(ProofVerificationError::TeeProofNotSupported)
+        ));
+
+        for bad_pv in [SP1PublicValues::new(), SP1PublicValues::from(&[0xff; 8][..])] {
+            let proof = compressed_proof_with_public_values(bad_pv);
+            assert!(matches!(
+                SuccinctProofVerifier::verify_compressed_journal(&proof, &request, &keys),
+                Err(ProofVerificationError::DecodePublicValues(_))
+            ));
+        }
+
+        let mut trailing_pv = SP1PublicValues::new();
+        trailing_pv.write(&sample_boot_info());
+        trailing_pv.write_slice(&[0xaa, 0xbb]);
+        let err = SuccinctProofVerifier::verify_compressed_journal(
+            &compressed_proof_with_public_values(trailing_pv),
+            &request,
+            &keys,
+        )
+        .expect_err("trailing bytes must fail");
+        assert!(
+            matches!(err, ProofVerificationError::InvalidJournal(ref m) if m.contains("trailing bytes"))
+        );
+
+        // Oversized `intermediateRoots` length prefix must fail decode without OOM abort.
+        let mut crafted =
+            bincode::serde::encode_to_vec(sample_boot_info(), bincode::config::legacy()).unwrap();
+        let roots_len_offset = crafted.len() - 64 - 8;
+        crafted[roots_len_offset..roots_len_offset + 8]
+            .copy_from_slice(&(1u64 << 62).to_le_bytes());
+        crafted.truncate(roots_len_offset + 8);
+        let crafted_proof =
+            compressed_proof_with_public_values(SP1PublicValues::from(crafted.as_slice()));
+        assert!(matches!(
+            SuccinctProofVerifier::verify_compressed_journal(&crafted_proof, &request, &keys),
+            Err(ProofVerificationError::DecodePublicValues(_))
+        ));
+    }
+
+    #[test]
+    fn verify_compressed_journal_rejects_mismatched_zero_and_bad_root_fields() {
+        let keys = sample_keys();
+        let request = sample_request();
+
+        type BootMutator = fn(&mut BootInfoStruct);
+        let cases: [(&str, ZkProofRequest, BootMutator); 13] = [
+            ("l2PreBlockNumber 99", request.clone(), |b| b.l2PreBlockNumber = 99),
+            ("l2BlockNumber 121", request.clone(), |b| b.l2BlockNumber = 121),
+            ("intermediateBlockInterval 5", request.clone(), |b| b.intermediateBlockInterval = 5),
+            ("l1Head", request.clone(), |b| b.l1Head = B256::repeat_byte(0x99)),
+            ("rollupConfigHash", request.clone(), |b| b.rollupConfigHash = B256::repeat_byte(0x77)),
+            ("scheduleId", request.clone(), |b| b.scheduleId = B256::repeat_byte(0xee)),
+            (
+                "`l1Head` must not be zero",
+                ZkProofRequest { l1_head: Some(B256::ZERO), ..request.clone() },
+                |b| b.l1Head = B256::ZERO,
+            ),
+            (
+                "`l1Head` must not be zero",
+                ZkProofRequest { l1_head: None, ..request.clone() },
+                |b| b.l1Head = B256::ZERO,
+            ),
+            ("`l2PreRoot` must not be zero", request.clone(), |b| b.l2PreRoot = B256::ZERO),
+            ("`l2PostRoot` must not be zero", request.clone(), |b| b.l2PostRoot = B256::ZERO),
+            ("`rollupConfigHash` must not be zero", request.clone(), |b| {
+                b.rollupConfigHash = B256::ZERO;
+            }),
+            ("intermediateRoots length 32 does not match expected 64", request.clone(), |b| {
+                b.intermediateRoots = Bytes::from(vec![0x33; 32]);
+            }),
+            ("final intermediate root", request.clone(), |b| {
+                b.intermediateRoots = Bytes::from(vec![0x99; 64]);
+            }),
+        ];
+
+        for (expected_msg, req, mutate) in cases {
+            let mut boot = sample_boot_info();
+            mutate(&mut boot);
+            let err = SuccinctProofVerifier::verify_compressed_journal(
+                &compressed_proof_with_boot_info(&boot),
+                &req,
+                &keys,
+            )
+            .expect_err("mutated boot info must fail");
+            assert!(
+                matches!(err, ProofVerificationError::InvalidJournal(ref m) if m.contains(expected_msg)),
+                "expected InvalidJournal containing {expected_msg:?}, got: {err:?}"
+            );
+        }
+
+        // Unpinned request with non-zero l1Head passes.
+        let unpinned = ZkProofRequest { l1_head: None, ..request };
+        SuccinctProofVerifier::verify_compressed_journal(
+            &compressed_proof_with_boot_info(&sample_boot_info()),
+            &unpinned,
+            &keys,
+        )
+        .expect("unpinned request with non-zero l1Head should pass");
+
+        // Intermediate roots byte length overflow is rejected cleanly.
+        let huge_request = ZkProofRequest {
+            start_block_number: 0,
+            number_of_blocks_to_prove: u64::MAX,
+            intermediate_block_interval: NonZeroU64::MIN,
+            ..sample_request()
+        };
+        let mut huge_boot = sample_boot_info();
+        huge_boot.l2PreBlockNumber = 0;
+        huge_boot.l2BlockNumber = u64::MAX;
+        huge_boot.intermediateBlockInterval = 1;
+        huge_boot.scheduleId = expected_schedule_id_for(&huge_request);
+        let err = SuccinctProofVerifier::verify_compressed_journal(
+            &compressed_proof_with_boot_info(&huge_boot),
+            &huge_request,
+            &keys,
+        )
+        .expect_err("overflowing intermediateRoots length must fail");
+        assert!(
+            matches!(err, ProofVerificationError::InvalidJournal(ref m) if m.contains("overflows usize"))
+        );
+    }
+
+    #[test]
+    fn verify_compressed_journal_checks_schedule_l2_block_number_horizon() {
+        let mut rollup_config = sample_rollup_config();
+        let end_ts = rollup_config.l2_block_timestamp(120);
+        rollup_config.upgrades.base.beryl = Some(end_ts + 10);
+        let keys = sample_keys_with_config(rollup_config.clone());
+
+        let pinned_request =
+            ZkProofRequest { schedule_l2_block_number: Some(200), ..sample_request() };
+        let pinned_schedule_id =
+            ScheduleId::pin(&mut rollup_config.clone(), rollup_config.l2_block_timestamp(200));
+        let end_schedule_id = ScheduleId::pin(&mut rollup_config, end_ts);
+        assert_ne!(pinned_schedule_id, end_schedule_id);
+
+        let mut boot_with_end_schedule = sample_boot_info();
+        boot_with_end_schedule.rollupConfigHash = keys.committed_rollup_config_hash;
+        boot_with_end_schedule.scheduleId = end_schedule_id;
+        let proof = compressed_proof_with_boot_info(&boot_with_end_schedule);
+
+        let err = SuccinctProofVerifier::verify_compressed_journal(&proof, &pinned_request, &keys)
+            .expect_err("schedule horizon mismatch must fail");
+        assert!(matches!(
+            err,
+            ProofVerificationError::InvalidJournal(ref m) if m.contains(&pinned_schedule_id.to_string())
+        ));
+
+        let zero_schedule_request =
+            ZkProofRequest { schedule_l2_block_number: Some(0), ..sample_request() };
+        SuccinctProofVerifier::verify_compressed_journal(&proof, &zero_schedule_request, &keys)
+            .expect("schedule_l2_block_number = 0 must default to end block");
+
+        let earlier_schedule_request =
+            ZkProofRequest { schedule_l2_block_number: Some(119), ..sample_request() };
+        assert!(matches!(
+            SuccinctProofVerifier::verify_compressed_journal(
+                &proof,
+                &earlier_schedule_request,
+                &keys,
+            ),
+            Err(ProofVerificationError::InvalidSchedule(
+                OracleProviderError::ScheduleBlockBeforeClaim {
+                    schedule_block: 119,
+                    claim_block: 120,
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn expected_aggregation_digest_matches_guest_packed_layout() {
+        let boot_info = sample_boot_info();
+        let mut vk_bytes = [0u8; 512];
+        vk_bytes[0] = 7;
+        vk_bytes[4] = 11;
+        let (vk, _): (SP1VerifyingKey, _) =
+            bincode::serde::decode_from_slice(&vk_bytes, bincode::config::standard()).unwrap();
+        assert_ne!(
+            vk.hash_bytes(),
+            vk.bytes32_raw(),
+            "test VK must distinguish hash_bytes() from bytes32_raw()"
+        );
+        let prover_address = Address::repeat_byte(0xaa);
+
+        // Independently pack the 10 `AggregationOutputs` fields in the exact Solidity order from
+        // `crates/proof/zk/programs/succinct/aggregation/src/main.rs`.
+        let mut expected_packed = Vec::new();
+        expected_packed.extend_from_slice(prover_address.as_slice());
+        expected_packed.extend_from_slice(boot_info.l1Head.as_slice());
+        expected_packed.extend_from_slice(boot_info.l2PreRoot.as_slice());
+        expected_packed.extend_from_slice(&boot_info.l2PreBlockNumber.to_be_bytes());
+        expected_packed.extend_from_slice(boot_info.l2PostRoot.as_slice());
+        expected_packed.extend_from_slice(&boot_info.l2BlockNumber.to_be_bytes());
+        expected_packed.extend_from_slice(boot_info.intermediateRoots.as_ref());
+        expected_packed.extend_from_slice(boot_info.rollupConfigHash.as_slice());
+        for word in vk.hash_u32() {
+            expected_packed.extend_from_slice(&word.to_be_bytes());
+        }
+        expected_packed.extend_from_slice(boot_info.scheduleId.as_slice());
+
+        let got =
+            SuccinctProofVerifier::expected_aggregation_digest(&boot_info, &vk, prover_address);
+        assert_eq!(got, keccak256(&expected_packed));
+        assert_ne!(
+            got,
+            SuccinctProofVerifier::expected_aggregation_digest(
+                &boot_info,
+                &vk,
+                Address::repeat_byte(0xbb),
+            )
+        );
+    }
+
+    #[test]
+    fn verify_plonk_structure_rejects_invalid_receipts() {
+        let request = sample_snark_request();
+        let expected_digest = B256::repeat_byte(0x11);
+
+        let wrong_stage = compressed_proof_with_boot_info(&sample_boot_info());
+        assert!(matches!(
+            SuccinctProofVerifier::verify_plonk_structure(&wrong_stage, &request, expected_digest),
+            Err(ProofVerificationError::WrongProofStage {
+                expected: "Plonk",
+                actual: "Compressed",
+            })
+        ));
+
+        let mut tee = plonk_proof("abcd", expected_digest.as_slice());
+        tee.tee_proof = Some(vec![0x01; 4]);
+        assert!(matches!(
+            SuccinctProofVerifier::verify_plonk_structure(&tee, &request, expected_digest),
+            Err(ProofVerificationError::TeeProofNotSupported)
+        ));
+
+        let mut bad_vkey_hash = plonk_proof("abcd", expected_digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut bad_vkey_hash.proof {
+            plonk.plonk_vkey_hash = [0u8; 32];
+        }
+        for (proof, expected_msg) in [
+            (plonk_proof("", expected_digest.as_slice()), "no proof bytes"),
+            (plonk_proof("zzzz", expected_digest.as_slice()), "invalid PLONK proof hex"),
+            (plonk_proof("0xabcd", expected_digest.as_slice()), "0x prefix"),
+            (bad_vkey_hash, "PLONK vkey hash"),
+        ] {
+            let err =
+                SuccinctProofVerifier::verify_plonk_structure(&proof, &request, expected_digest)
+                    .expect_err("invalid PLONK proof must fail");
+            assert!(
+                matches!(err, ProofVerificationError::InvalidPlonkProof(ref m) if m.contains(expected_msg)),
+                "expected InvalidPlonkProof containing {expected_msg:?}, got: {err:?}"
+            );
+        }
+
+        for (proof, expected_msg) in [
+            (plonk_proof("abcd", &[]), "expected 32 bytes, got 0"),
+            (plonk_proof("abcd", &[0u8; 32]), "`journalDigest` must not be zero"),
+            (plonk_proof("abcd", &[0x22; 32]), "does not match expected"),
+        ] {
+            let err =
+                SuccinctProofVerifier::verify_plonk_structure(&proof, &request, expected_digest)
+                    .expect_err("invalid SNARK journal must fail");
+            assert!(
+                matches!(err, ProofVerificationError::InvalidJournal(ref m) if m.contains(expected_msg)),
+                "expected InvalidJournal containing {expected_msg:?}, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_plonk_reaches_gnark_verifier_and_checks_version_and_vkey() {
+        let keys = sample_keys();
+        let request = sample_snark_request();
+        let expected_digest = SuccinctProofVerifier::expected_aggregation_digest(
+            &sample_boot_info(),
+            &keys.range_vk,
+            request.prover_address,
+        );
+
+        let forged = forged_plonk_with_consistent_inputs(&keys.aggregation_vk, expected_digest);
+        let ProofVerificationError::Sp1Verification(msg) =
+            SuccinctProofVerifier::verify_plonk(&forged, &request, &keys, expected_digest)
+                .expect_err("forged PLONK proof must fail gnark verification")
+        else {
+            panic!("expected Sp1Verification error");
+        };
+        assert!(
+            !msg.contains("VersionMismatch")
+                && !msg.contains("Version mismatch")
+                && !msg.contains("vk_root mismatch")
+                && !msg.contains("verifying key does not match")
+                && !msg.contains("metadata does not match"),
+            "test must reach gnark PLONK verification rather than failing an earlier pre-check: {msg}"
+        );
+
+        let mut wrong_version =
+            forged_plonk_with_consistent_inputs(&keys.aggregation_vk, expected_digest);
+        wrong_version.sp1_version = "v0.0.0-wrong".to_owned();
+        let err =
+            SuccinctProofVerifier::verify_plonk(&wrong_version, &request, &keys, expected_digest)
+                .expect_err("wrong SP1 version must fail");
+        assert!(
+            matches!(err, ProofVerificationError::Sp1Verification(ref m) if m.contains("v0.0.0-wrong"))
+        );
+
+        let mut wrong_vkey =
+            forged_plonk_with_consistent_inputs(&keys.aggregation_vk, expected_digest);
+        if let SP1Proof::Plonk(plonk) = &mut wrong_vkey.proof {
+            plonk.public_inputs[0] = "1".to_owned();
+        }
+        let err =
+            SuccinctProofVerifier::verify_plonk(&wrong_vkey, &request, &keys, expected_digest)
+                .expect_err("mismatched aggregation vkey hash must fail");
+        assert!(matches!(
+            err,
+            ProofVerificationError::Sp1Verification(ref m) if m.contains("verifying key does not match")
+        ));
+    }
+
+    #[tokio::test]
+    async fn verify_and_encode_download_fallback_checks_range_journal_without_redundant_stark_verify()
+     {
+        let keys = sample_keys();
+        let snark_request = sample_snark_request();
+        let expected_digest = SuccinctProofVerifier::expected_aggregation_digest(
+            &sample_boot_info(),
+            &keys.range_vk,
+            snark_request.prover_address,
+        );
+        let forged_plonk =
+            forged_plonk_with_consistent_inputs(&keys.aggregation_vk, expected_digest);
+        let download_request = ZkDownloadRequest::SnarkPlonk {
+            request: snark_request,
+            backend_session_id: "snark-session-1".to_owned(),
+            range_backend_session_id: "range-session-1".to_owned(),
+            expected_journal_digest: None,
+        };
+
+        // A bad range journal fails immediately with the range session id.
+        let mut bad_boot = sample_boot_info();
+        bad_boot.l2BlockNumber = 999;
+        let bad_range = compressed_proof_with_boot_info(&bad_boot);
+        let err = SuccinctProofVerifier::verify_and_encode_download(
+            &download_request,
+            forged_plonk.clone(),
+            &keys,
+            |_| async move { Ok(bad_range) },
+        )
+        .await
+        .expect_err("bad range journal must fail before PLONK verification");
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "range-session-1"
+        ));
+
+        // A matching range journal skips redundant STARK verification and fails under the SNARK id.
+        let valid_journal_range = compressed_proof_with_boot_info(&sample_boot_info());
+        let err = SuccinctProofVerifier::verify_and_encode_download(
+            &download_request,
+            forged_plonk,
+            &keys,
+            |_| async move { Ok(valid_journal_range) },
+        )
+        .await
+        .expect_err("forged PLONK proof must fail PLONK verification");
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "snark-session-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn run_blocking_task_classifies_panic_as_verification_and_cancel_as_backend() {
+        let err = SuccinctProofVerifier::run_blocking_task::<(), _>(
+            "session-panic",
+            "compressed",
+            || panic!("simulated verifier panic"),
+        )
+        .await
+        .expect_err("panicking blocking task must fail");
+        assert!(
+            matches!(
+                err,
+                ZkProverError::Verification { ref backend_session_id, .. }
+                    if backend_session_id == "session-panic"
+            ),
+            "verifier panic must classify as Verification so the bad session is resubmitted: {err:?}"
+        );
+
+        let handle = tokio::spawn(async { std::future::pending::<()>().await });
+        handle.abort();
+        let cancel_err = handle.await.expect_err("aborted task must return JoinError");
+        let classified =
+            SuccinctProofVerifier::classify_join_error("session-cancel", "compressed", cancel_err);
+        assert!(
+            matches!(classified, ZkProverError::Backend(_)),
+            "cancelled task must stay transient Backend error: {classified:?}"
+        );
+    }
+}

@@ -1,5 +1,6 @@
 //! Backend-session tracking over the prover-service worker API.
 
+use alloy_primitives::B256;
 use base_prover_service_client::{ProverServiceClientError, ProverWorkerProvider};
 use base_prover_service_protocol::{
     BackendSession, BackendSessionState, GetProofSessionRequest, RecordProofSessionRequest,
@@ -53,6 +54,7 @@ where
         session_type: SessionType,
         backend_session_id: String,
         state: BackendSessionState,
+        expected_journal_digest: Option<B256>,
     ) -> Result<BackendSession, ProverServiceClientError> {
         let response = self
             .client
@@ -63,7 +65,7 @@ where
                 session_type,
                 backend_session_id,
                 state,
-                expected_journal_digest: None,
+                expected_journal_digest,
             })
             .await?;
 

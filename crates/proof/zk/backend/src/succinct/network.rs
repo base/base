@@ -9,11 +9,12 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
-use base_proof_zk_host::{ProofJobAttempt, ZkProver, ZkProverError, ZkSessionState};
-use base_prover_service_protocol::{
-    ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
-    ZkProofResult, ZkVm,
+use base_common_genesis::RollupConfig;
+use base_proof_zk_host::{
+    ProofJobAttempt, SubmittedBackendSession, ZkDownloadRequest, ZkProver, ZkProverError,
+    ZkSessionState,
 };
+use base_prover_service_protocol::{ProofResult, SnarkPlonkProofRequest, ZkProofRequest};
 use sp1_sdk::{
     HashableKey, NetworkProver, ProveRequest, Prover, ProverClient, ProvingKey,
     SP1ProofWithPublicValues, SP1ProvingKey,
@@ -30,8 +31,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::succinct::{
-    OpSuccinctWitnessProvider, SuccinctRpcConfig, SuccinctZkProverBuildError,
-    SuccinctZkProverBuilder,
+    OpSuccinctWitnessProvider, SuccinctProofVerifier, SuccinctRpcConfig, SuccinctVerificationKeys,
+    SuccinctZkProverBuildError, SuccinctZkProverBuilder,
 };
 
 macro_rules! backend_error {
@@ -85,6 +86,8 @@ pub struct NetworkZkProverConfig {
     pub range_pk: Arc<SP1ProvingKey>,
     /// Aggregation program proving key.
     pub aggregation_pk: Arc<SP1ProvingKey>,
+    /// Effective rollup config mirroring `BootInfo::load`, used to verify downloaded proofs.
+    pub effective_rollup_config: RollupConfig,
     /// Proof timeout.
     pub timeout: Duration,
     /// Cycle limit for range proof requests.
@@ -105,6 +108,7 @@ impl fmt::Debug for NetworkZkProverConfig {
         f.debug_struct("NetworkZkProverConfig")
             .field("range_pk", &range_pk)
             .field("aggregation_pk", &aggregation_pk)
+            .field("chain_id", &self.effective_rollup_config.l2_chain_id.id())
             .field("timeout", &self.timeout)
             .field("range_cycle_limit", &self.range_cycle_limit)
             .field("range_gas_limit", &self.range_gas_limit)
@@ -119,6 +123,7 @@ impl fmt::Debug for NetworkZkProverConfig {
 pub struct NetworkZkProver {
     provider: OpSuccinctWitnessProvider,
     config: NetworkZkProverConfig,
+    verification_keys: SuccinctVerificationKeys,
 }
 
 impl std::fmt::Debug for NetworkZkProver {
@@ -129,8 +134,17 @@ impl std::fmt::Debug for NetworkZkProver {
 
 impl NetworkZkProver {
     /// Create a network prover with a witness provider and network config.
-    pub const fn new(provider: OpSuccinctWitnessProvider, config: NetworkZkProverConfig) -> Self {
-        Self { provider, config }
+    ///
+    /// Derives [`SuccinctVerificationKeys`] directly from `config.range_pk`,
+    /// `config.aggregation_pk`, and `config.effective_rollup_config` so proving and verifying keys
+    /// cannot diverge.
+    pub fn new(provider: OpSuccinctWitnessProvider, config: NetworkZkProverConfig) -> Self {
+        let verification_keys = SuccinctVerificationKeys::new(
+            config.range_pk.verifying_key().clone(),
+            config.aggregation_pk.verifying_key().clone(),
+            config.effective_rollup_config.clone(),
+        );
+        Self { provider, config, verification_keys }
     }
 
     /// Builds an SP1 Network backend.
@@ -182,6 +196,12 @@ impl NetworkZkProver {
                 provider
             }
         };
+        let effective_rollup_config = provider.effective_rollup_config().map_err(|error| {
+            SuccinctZkProverBuildError::operation(
+                "failed to resolve effective rollup config",
+                error,
+            )
+        })?;
 
         // This worker always submits public SP1 Network auction requests; reserved and hosted
         // capacity are intentionally not exposed as deployment knobs.
@@ -219,6 +239,7 @@ impl NetworkZkProver {
             network_prover,
             range_pk: range_pk.into(),
             aggregation_pk: aggregation_pk.into(),
+            effective_rollup_config,
             timeout,
             range_cycle_limit,
             range_gas_limit,
@@ -362,7 +383,7 @@ impl NetworkZkProver {
         request: &SnarkPlonkProofRequest,
         request_session_id: &str,
         range_backend_session_id: &str,
-    ) -> Result<String, ZkProverError> {
+    ) -> Result<SubmittedBackendSession, ZkProverError> {
         info!(
             request_session_id = %request_session_id,
             range_backend_session_id = %range_backend_session_id,
@@ -370,23 +391,27 @@ impl NetworkZkProver {
              recorded will orphan this request and re-submit on resume"
         );
 
-        let (state, range_proof) = self.get_network_proof_status(range_backend_session_id).await?;
-        if state != ZkSessionState::Completed {
-            return Err(backend_error!(
-                "network range proof {range_backend_session_id} is not completed"
-            ));
-        }
-        let range_proof = range_proof.ok_or_else(|| {
-            backend_error!(
-                "network range proof {range_backend_session_id} completed without a proof"
-            )
-        })?;
+        let range_proof = self.download_completed_proof(range_backend_session_id).await?;
+
+        let (range_proof, boot_info) = SuccinctProofVerifier::verify_compressed_async(
+            range_proof,
+            &self.verification_keys,
+            request.proof.clone(),
+            range_backend_session_id,
+        )
+        .await?;
+        let expected_journal_digest = SuccinctProofVerifier::expected_aggregation_digest(
+            &boot_info,
+            &self.verification_keys.range_vk,
+            request.prover_address,
+        );
 
         let stdin = self
             .provider
             .generate_aggregation_witness(
-                range_proof,
-                self.config.range_pk.verifying_key(),
+                range_proof.proof,
+                boot_info,
+                self.verification_keys.range_vk.as_ref(),
                 request.prover_address,
             )
             .await
@@ -422,7 +447,48 @@ impl NetworkZkProver {
             "aggregation proof request submitted to SP1 Network"
         );
 
-        Ok(proof_id.to_string())
+        Ok(SubmittedBackendSession {
+            backend_session_id: proof_id.to_string(),
+            expected_journal_digest: Some(expected_journal_digest),
+        })
+    }
+
+    /// Maps a network proof status lookup into the downloaded proof payload or a classified error.
+    pub fn classify_download_status(
+        backend_session_id: &str,
+        state: ZkSessionState,
+        proof: Option<SP1ProofWithPublicValues>,
+    ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        match state {
+            ZkSessionState::Completed => {
+                proof.ok_or_else(|| ZkProverError::BackendDownloadFailed {
+                    backend_session_id: backend_session_id.to_owned(),
+                    source: format!(
+                        "network proof {backend_session_id} is fulfilled but no proof was returned"
+                    )
+                    .into(),
+                })
+            }
+            ZkSessionState::Running => {
+                Err(backend_error!("network proof {backend_session_id} is not fulfilled yet"))
+            }
+            ZkSessionState::Failed(reason) => Err(ZkProverError::BackendSessionFailed {
+                backend_session_id: backend_session_id.to_owned(),
+                reason,
+            }),
+            ZkSessionState::NotFound => Err(ZkProverError::BackendSessionNotFound {
+                backend_session_id: backend_session_id.to_owned(),
+            }),
+        }
+    }
+
+    /// Downloads the proof payload for a completed SP1 Network proof session.
+    pub async fn download_completed_proof(
+        &self,
+        backend_session_id: &str,
+    ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        let (state, proof) = self.get_network_proof_status(backend_session_id).await?;
+        Self::classify_download_status(backend_session_id, state, proof)
     }
 }
 
@@ -433,6 +499,7 @@ impl ZkProver for NetworkZkProver {
         request: &ZkProofRequest,
         request_session_id: &str,
         _job_attempt: &ProofJobAttempt,
+        _resubmit_after: Option<String>,
     ) -> Result<String, ZkProverError> {
         self.submit_range_proof(request, request_session_id).await
     }
@@ -443,7 +510,8 @@ impl ZkProver for NetworkZkProver {
         request_session_id: &str,
         _job_attempt: &ProofJobAttempt,
         completed_backend_session_id: &str,
-    ) -> Result<String, ZkProverError> {
+        _resubmit_after: Option<String>,
+    ) -> Result<SubmittedBackendSession, ZkProverError> {
         self.submit_aggregation_proof(request, request_session_id, completed_backend_session_id)
             .await
     }
@@ -463,36 +531,16 @@ impl ZkProver for NetworkZkProver {
             .map_err(|e| backend_error!("failed to cancel network proof request: {e}"))
     }
 
-    async fn download(
-        &self,
-        session_type: SessionType,
-        backend_session_id: &str,
-    ) -> Result<ProofResult, ZkProverError> {
-        let (state, proof) = self.get_network_proof_status(backend_session_id).await?;
-        let proof = match state {
-            ZkSessionState::Completed => proof.ok_or_else(|| {
-                backend_error!(
-                    "network proof {backend_session_id} is fulfilled but no proof was returned"
-                )
-            })?,
-            ZkSessionState::Running => {
-                return Err(backend_error!(
-                    "network proof {backend_session_id} is not fulfilled yet"
-                ));
-            }
-            ZkSessionState::Failed(reason) => return Err(backend_error!("{reason}")),
-            ZkSessionState::NotFound => {
-                return Err(backend_error!("network proof {backend_session_id} was not found"));
-            }
-        };
-        let proof = bincode::serde::encode_to_vec(&proof, bincode::config::standard())
-            .map_err(|e| backend_error!("failed to serialize proof: {e}"))?;
-
-        let proof = ZkProofResult { zk_vm: ZkVm::Sp1, proof: proof.into(), execution_stats: None };
-        match session_type {
-            SessionType::Snark => Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult { proof })),
-            SessionType::Stark => Ok(ProofResult::Compressed(proof)),
-        }
+    async fn download(&self, request: &ZkDownloadRequest) -> Result<ProofResult, ZkProverError> {
+        let backend_session_id = request.backend_session_id();
+        let proof = self.download_completed_proof(backend_session_id).await?;
+        SuccinctProofVerifier::verify_and_encode_download(
+            request,
+            proof,
+            &self.verification_keys,
+            |range_id| async move { self.download_completed_proof(&range_id).await },
+        )
+        .await
     }
 }
 
@@ -524,5 +572,59 @@ mod tests {
         let state = NetworkZkProver::session_state(&status);
 
         assert_eq!(std::mem::discriminant(&state), std::mem::discriminant(&expected), "{state:?}");
+    }
+
+    #[test]
+    fn parse_proof_id_accepts_b256_hex_and_rejects_malformed() {
+        let expected = B256::repeat_byte(0xab);
+        assert_eq!(NetworkZkProver::parse_proof_id(&expected.to_string()).unwrap(), expected);
+        assert!(matches!(
+            NetworkZkProver::parse_proof_id("not-a-b256"),
+            Err(ZkProverError::Backend(_))
+        ));
+    }
+
+    #[test]
+    fn classify_download_status_maps_all_session_states() {
+        use sp1_sdk::{SP1Proof, SP1PublicValues};
+
+        let sample_proof = SP1ProofWithPublicValues {
+            proof: SP1Proof::Plonk(Default::default()),
+            public_values: SP1PublicValues::new(),
+            sp1_version: "test".to_owned(),
+            tee_proof: None,
+        };
+
+        assert!(
+            NetworkZkProver::classify_download_status(
+                "net-1",
+                ZkSessionState::Completed,
+                Some(sample_proof),
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            NetworkZkProver::classify_download_status("net-1", ZkSessionState::Completed, None),
+            Err(ZkProverError::BackendDownloadFailed { ref backend_session_id, .. })
+                if backend_session_id == "net-1"
+        ));
+        assert!(matches!(
+            NetworkZkProver::classify_download_status("net-1", ZkSessionState::Running, None),
+            Err(ZkProverError::Backend(_))
+        ));
+        assert!(matches!(
+            NetworkZkProver::classify_download_status(
+                "net-1",
+                ZkSessionState::Failed("expired".to_owned()),
+                None,
+            ),
+            Err(ZkProverError::BackendSessionFailed { ref backend_session_id, ref reason })
+                if backend_session_id == "net-1" && reason == "expired"
+        ));
+        assert!(matches!(
+            NetworkZkProver::classify_download_status("net-1", ZkSessionState::NotFound, None),
+            Err(ZkProverError::BackendSessionNotFound { ref backend_session_id })
+                if backend_session_id == "net-1"
+        ));
     }
 }

@@ -3,12 +3,14 @@
 use std::{error::Error as StdError, fmt, num::NonZeroU64, sync::Arc};
 
 use alloy_primitives::{Address, B256, keccak256};
+use base_common_genesis::RollupConfig;
 use base_l1_head::{L1HeadCalculator, L1HeadError};
+use base_proof::{BootInfo, OracleProviderError};
 use base_proof_host::Metrics;
 use base_proof_zk_utils::boot::BootInfoStruct;
 use base_proof_zk_witness::{fetcher::OPSuccinctDataFetcher, host::SuccinctHost};
 use base_prover_service_protocol::{ZkProofRequest, ZkRangeError};
-use sp1_sdk::{SP1ProofWithPublicValues, SP1Stdin, SP1VerifyingKey};
+use sp1_sdk::{SP1Proof, SP1Stdin, SP1VerifyingKey};
 use thiserror::Error;
 use tracing::{Instrument, debug, error, info, info_span};
 
@@ -56,6 +58,21 @@ pub enum RollupConfigHashError {
     /// The rollup config could not be serialized.
     #[error("failed to serialize rollup config")]
     Serialize(#[from] serde_json::Error),
+}
+
+/// Errors raised while resolving the effective rollup config used for proof verification.
+#[derive(Debug, Error)]
+pub enum EffectiveRollupConfigError {
+    /// The witness fetcher has no rollup config.
+    #[error("rollup config is not loaded")]
+    Missing,
+    /// The rollup config failed `BootInfo` chain or timing resolution.
+    #[error("invalid boot rollup config: {0}")]
+    InvalidBootConfig(#[from] OracleProviderError),
+    /// The rollup config has no genesis system config, so its committed `PerChainConfig` hash
+    /// cannot be derived.
+    #[error("rollup config is missing genesis system_config")]
+    MissingSystemConfig,
 }
 
 /// Errors raised while generating Succinct witness stdin.
@@ -185,6 +202,21 @@ impl OpSuccinctWitnessProvider {
         Ok(keccak256(serde_json::to_vec(config)?))
     }
 
+    /// Effective [`RollupConfig`] executed by the range program, mirroring `BootInfo::load`.
+    ///
+    /// Fixed built-in chains keep their compiled static derivation parameters and take only
+    /// contract-backed upgrade activation timestamps from the node-served JSON. Only the mutable
+    /// local devnet uses the full node-served config.
+    pub fn effective_rollup_config(&self) -> Result<RollupConfig, EffectiveRollupConfigError> {
+        let config =
+            self.host.fetcher.rollup_config.as_ref().ok_or(EffectiveRollupConfigError::Missing)?;
+        let effective = BootInfo::effective_rollup_config(config.l2_chain_id.id(), config.clone())?;
+        if effective.genesis.system_config.is_none() {
+            return Err(EffectiveRollupConfigError::MissingSystemConfig);
+        }
+        Ok(effective)
+    }
+
     /// Generate a range witness, using a pinned L1 head or calculating it from the sequence window.
     ///
     /// Log the backend selected by the request.
@@ -254,16 +286,16 @@ impl OpSuccinctWitnessProvider {
         .await
     }
 
-    /// Generate aggregation stdin from a completed compressed range proof.
+    /// Generate aggregation stdin from a verified compressed range proof and its decoded boot info.
     pub async fn generate_aggregation_witness(
         &self,
-        mut range_proof: SP1ProofWithPublicValues,
+        range_proof: SP1Proof,
+        boot_info: BootInfoStruct,
         range_vk: &SP1VerifyingKey,
         prover_address: Address,
     ) -> Result<SP1Stdin, WitnessError> {
-        let boot_info: BootInfoStruct = range_proof.public_values.read();
         let boot_infos = vec![boot_info];
-        let proofs = vec![range_proof.proof];
+        let proofs = vec![range_proof];
 
         let header =
             self.host.fetcher.get_latest_l1_head_in_batch(&boot_infos).await.map_err(|source| {
@@ -359,6 +391,8 @@ mod tests {
     use std::{io, sync::Mutex};
 
     use alloy_provider::ProviderBuilder;
+    use base_common_chains::ChainConfig;
+    use base_proof_zk_utils::boot::hash_rollup_config;
     use base_proof_zk_witness::fetcher::RPCConfig;
     use base_prover_service_protocol::{ZkBackend, ZkVm};
     use serde_json::{Value, json};
@@ -403,7 +437,9 @@ mod tests {
         }
     }
 
-    fn provider() -> OpSuccinctWitnessProvider {
+    fn provider_with_rollup_config(
+        rollup_config: Option<RollupConfig>,
+    ) -> OpSuccinctWitnessProvider {
         let url: url::Url = "http://127.0.0.1:1".parse().unwrap();
         let fetcher = OPSuccinctDataFetcher {
             rpc_config: RPCConfig {
@@ -416,16 +452,59 @@ mod tests {
             },
             l1_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
             l2_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
-            rollup_config: None,
+            rollup_config,
             rollup_config_path: None,
             l1_config_path: None,
         };
         OpSuccinctWitnessProvider::new(Arc::new(fetcher), 50, url.to_string(), url.to_string())
     }
 
+    fn provider() -> OpSuccinctWitnessProvider {
+        provider_with_rollup_config(None)
+    }
+
     #[test]
     fn rollup_config_hash_fails_without_a_rollup_config() {
         assert!(matches!(provider().rollup_config_hash(), Err(RollupConfigHashError::Missing)));
+    }
+
+    #[test]
+    fn effective_rollup_config_fails_when_config_chain_or_system_config_is_invalid() {
+        assert!(matches!(
+            provider().effective_rollup_config(),
+            Err(EffectiveRollupConfigError::Missing)
+        ));
+
+        let mut devnet_without_sys_cfg = ChainConfig::DEVNET.rollup_config();
+        devnet_without_sys_cfg.genesis.system_config = None;
+        assert!(matches!(
+            provider_with_rollup_config(Some(devnet_without_sys_cfg)).effective_rollup_config(),
+            Err(EffectiveRollupConfigError::MissingSystemConfig)
+        ));
+
+        assert!(matches!(
+            provider_with_rollup_config(Some(Default::default())).effective_rollup_config(),
+            Err(EffectiveRollupConfigError::InvalidBootConfig(
+                OracleProviderError::UnknownChainId(_)
+            ))
+        ));
+    }
+
+    #[test]
+    fn effective_rollup_config_uses_compiled_config_for_builtin_chains() {
+        let mut diverged_mainnet = ChainConfig::MAINNET.rollup_config();
+        diverged_mainnet.genesis.l2_time = diverged_mainnet.genesis.l2_time.wrapping_add(1);
+        diverged_mainnet.genesis.system_config = None;
+        diverged_mainnet.upgrades.base.beryl = Some(1_900_000_000);
+
+        let effective =
+            provider_with_rollup_config(Some(diverged_mainnet)).effective_rollup_config().unwrap();
+        assert_eq!(
+            hash_rollup_config(&effective),
+            hash_rollup_config(&ChainConfig::MAINNET.rollup_config()),
+        );
+        assert_eq!(effective.genesis.l2_time, ChainConfig::MAINNET.rollup_config().genesis.l2_time);
+        assert_eq!(effective.upgrades.base.beryl, Some(1_900_000_000));
     }
 
     #[tokio::test]

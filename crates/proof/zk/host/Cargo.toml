@@ -25,9 +25,9 @@ tokio = { workspace = true, features = ["rt", "time"] }
 chrono.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+alloy-primitives.workspace = true
 
 [dev-dependencies]
 mockall.workspace = true
-alloy-primitives.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 base-proof-primitives = { workspace = true, features = ["std", "serde"] }

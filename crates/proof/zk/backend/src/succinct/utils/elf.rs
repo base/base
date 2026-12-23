@@ -4,8 +4,10 @@ use anyhow::{Context, Result};
 use base_proof_succinct_elfs::{AGGREGATION_ELF, RANGE_ELF_EMBEDDED};
 use sp1_sdk::{
     Elf, ProvingKey, SP1ProvingKey, SP1VerifyingKey,
-    blocking::{CpuProver, LightProver, Prover as BlockingProver},
+    blocking::{CpuProver, Prover as BlockingProver},
 };
+
+use crate::succinct::SuccinctProofVerifier;
 
 /// Get the range ELF.
 pub const fn get_range_elf_embedded() -> &'static [u8] {
@@ -46,13 +48,13 @@ pub async fn cluster_setup_range_key() -> Result<SP1ProvingKey> {
 
 /// Compute only the verifying keys for the range and aggregation ELFs.
 ///
-/// Uses [`LightProver`] which skips the expensive proving-key generation,
+/// Uses [`sp1_sdk::blocking::LightProver`] which skips the expensive proving-key generation,
 /// making this orders of magnitude faster than [`cluster_setup_keys`].
 /// Use this when you only need VKs (e.g. the ZK prover service startup,
 /// vkey hash generation).
 pub async fn cluster_setup_vkeys() -> Result<(SP1VerifyingKey, SP1VerifyingKey)> {
     tokio::task::spawn_blocking(|| {
-        let prover = LightProver::new();
+        let prover = SuccinctProofVerifier::light_verifier();
         let range_pk = prover
             .setup(Elf::Static(get_range_elf_embedded()))
             .context("range ELF setup failed")?;
