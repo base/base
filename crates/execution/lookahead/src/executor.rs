@@ -1,4 +1,4 @@
-//! Dedicated OS thread pool for lookahead scout workers with bounded stuck-worker tolerance.
+//! Dedicated OS thread pool for lookahead scout workers with a stuck-worker dispatch threshold.
 
 use std::{
     any::Any,
@@ -164,7 +164,8 @@ impl LookaheadExecutor {
     ///
     /// Because `max_stuck_workers` is enforced at dispatch time only, jobs that were already
     /// dispatched concurrently before the cap was reached can all later be marked stuck (up to
-    /// `total_workers() == 1 + max_stuck_workers`).
+    /// `total_workers() == 1 + max_stuck_workers`). They stay stuck until they return, however long
+    /// that takes.
     pub fn try_spawn<R, F>(&self, job: F) -> Result<LookaheadWorkerHandle<R>, F>
     where
         R: Send + 'static,
@@ -227,8 +228,10 @@ impl LookaheadExecutor {
 
     /// Returns the number of workers currently marked stuck and still executing.
     ///
-    /// Can briefly exceed `max_stuck_workers` (up to `total_workers()`) if multiple already-active
-    /// concurrent jobs are marked stuck before exiting.
+    /// `max_stuck_workers` is a dispatch threshold, not a limit on this count. Jobs that were already
+    /// running when the threshold was reached can also be marked stuck, so the count can reach
+    /// `total_workers()`, which is `max_stuck_workers + 1`. Jobs are never preempted, so there is no
+    /// time limit on how long the count stays there.
     pub fn stuck_workers(&self) -> usize {
         self.inner.stuck_workers.load(Ordering::Acquire)
     }
