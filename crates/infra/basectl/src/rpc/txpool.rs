@@ -582,8 +582,8 @@ mod tests {
         assert_eq!(report.senders[0].total, 0);
     }
 
-    /// Txpool errors name only the endpoint origin, so credentials, path, and query in the
-    /// operator's URL never reach stderr.
+    /// Txpool error messages name only the endpoint origin, without the credentials, path, or
+    /// query of the operator's URL.
     #[tokio::test]
     async fn errors_redact_rpc_credentials() {
         let server = Server::builder().build("127.0.0.1:0").await.unwrap();

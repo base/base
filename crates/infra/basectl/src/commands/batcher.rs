@@ -8,7 +8,9 @@ use serde::Serialize;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::{BatcherClient, BatcherStatus, Confirm, JsonOutput, KeyValueTable, MonitoringConfig};
+use crate::{
+    BatcherClient, BatcherStatus, Confirm, JsonOutput, KeyValueTable, MonitoringConfig, RpcEndpoint,
+};
 
 /// Inspect and control the batcher through its admin RPC.
 #[derive(Debug, Args)]
@@ -70,7 +72,7 @@ impl BatcherCommand {
 
 async fn run_status(config: MonitoringConfig, args: BatcherStatusArgs) -> Result<()> {
     let rpc = config.resolve_batcher_rpc(args.batcher_rpc.as_ref())?;
-    let display_rpc = BatcherClient::display_url(&rpc);
+    let display_rpc = RpcEndpoint::origin(&rpc);
     info!(
         network = %config.name,
         rpc = %display_rpc,
@@ -97,7 +99,7 @@ async fn run_action(
     args: BatcherActionArgs,
 ) -> Result<()> {
     let rpc = config.resolve_batcher_rpc(args.batcher_rpc.as_ref())?;
-    let display_rpc = BatcherClient::display_url(&rpc);
+    let display_rpc = RpcEndpoint::origin(&rpc);
     info!(
         network = %config.name,
         rpc = %display_rpc,
@@ -206,7 +208,7 @@ impl BatcherStatusJson {
     pub fn new(network: &str, rpc: &Url, status: BatcherStatus) -> Self {
         Self {
             network: network.to_string(),
-            rpc: BatcherClient::display_url(rpc),
+            rpc: RpcEndpoint::origin(rpc),
             stopped: status.stopped,
             in_flight: status.in_flight,
             da_backlog_bytes: status.da_backlog_bytes,
@@ -233,7 +235,7 @@ impl BatcherActionJson {
     pub fn new(network: &str, rpc: &Url, action: BatcherAction) -> Self {
         Self {
             network: network.to_string(),
-            rpc: BatcherClient::display_url(rpc),
+            rpc: RpcEndpoint::origin(rpc),
             action,
             message: action.message().to_string(),
         }
