@@ -31,6 +31,7 @@ tracing.workspace = true
 [dev-dependencies]
 rstest.workspace = true
 chrono.workspace = true
+alloy-primitives.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
 jsonrpsee = { workspace = true, features = ["http-client"] }
 metrics-util = { workspace = true, features = ["debugging"] }

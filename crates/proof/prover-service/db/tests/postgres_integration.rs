@@ -2728,7 +2728,11 @@ async fn test_record_worker_proof_session_updates_expected_journal_digest_withou
         })
         .await
         .unwrap();
-    assert!(matches!(non_obj_clear, RecordSessionOutcome::Recorded(_)));
+    let RecordSessionOutcome::Recorded(non_obj_clear) = non_obj_clear else {
+        panic!("clear over non-object metadata should succeed");
+    };
+    assert_eq!(non_obj_clear.expected_journal_digest().unwrap(), None);
+    assert_eq!(non_obj_clear.metadata, Some(serde_json::Value::Null));
 
     let non_obj_set = repo
         .record_worker_proof_session(WorkerSessionUpsert {
