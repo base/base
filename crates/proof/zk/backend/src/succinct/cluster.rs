@@ -1583,14 +1583,12 @@ mod tests {
                 l1_beacon_rpc: None,
                 l2_rpc: url.clone(),
                 l2_node_rpc: url.clone(),
-                l1_config_dir: None,
-                l2_config_dir: None,
             },
+            http_client: OPSuccinctDataFetcher::build_http_client().unwrap(),
             l1_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
             l2_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
             rollup_config: None,
-            rollup_config_path: None,
-            l1_config_path: None,
+            l1_config: None,
         };
         let provider =
             OpSuccinctWitnessProvider::new(Arc::new(fetcher), 50, url.to_string(), url.to_string());

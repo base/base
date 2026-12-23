@@ -183,8 +183,6 @@ impl WorkerArgs {
             range_gas_limit: self.range_gas_limit,
             aggregation_cycle_limit: self.aggregation_cycle_limit,
             aggregation_gas_limit: self.aggregation_gas_limit,
-            l1_config_dir: None,
-            l2_config_dir: None,
         }
     }
 }
