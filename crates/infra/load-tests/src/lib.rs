@@ -17,7 +17,7 @@ pub use executor::{
 };
 
 mod utils;
-pub use utils::{BaselineError, Result};
+pub use utils::{BaselineError, Result, SetupProgress};
 
 mod rpc;
 pub use rpc::{
