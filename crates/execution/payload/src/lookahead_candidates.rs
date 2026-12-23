@@ -107,12 +107,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    //! Unit tests for [`LookaheadCandidates`].
-    //!
-    //! Uses the hand-rolled [`TestSource`] fake because `PayloadTransactions` and
-    //! `ParkablePayloadTransactions` are external traits sharing a live `VecDeque` mutated by
-    //! `next` and inspected across calls, which `mockall::automock` cannot express directly.
-    use std::{collections::VecDeque, time::Instant};
+    use std::time::Instant;
 
     use alloy_consensus::{SignableTransaction, TxEip1559, transaction::SignerRecoverable};
     use alloy_eips::Encodable2718;
@@ -122,84 +117,7 @@ mod tests {
     use reth_transaction_pool::{TransactionOrigin, identifier::TransactionId};
 
     use super::*;
-
-    /// Hand-rolled fake because `PayloadTransactions` and `ParkablePayloadTransactions` are
-    /// external traits that share a live `VecDeque` mutated by `next` and inspected across calls,
-    /// which `mockall::automock` cannot express directly.
-    pub struct TestSource {
-        queued: VecDeque<Arc<ValidPoolTransaction<BasePooledTransaction>>>,
-        parked: usize,
-        committed: usize,
-        skipped: usize,
-        invalid: Vec<(Address, u64)>,
-        promoted: Vec<TxHash>,
-        discarded: Vec<TxHash>,
-        woken: bool,
-        validity_clock_set: bool,
-    }
-
-    impl TestSource {
-        fn new(txs: Vec<Arc<ValidPoolTransaction<BasePooledTransaction>>>) -> Self {
-            Self {
-                queued: txs.into(),
-                parked: 0,
-                committed: 0,
-                skipped: 0,
-                invalid: Vec::new(),
-                promoted: Vec::new(),
-                discarded: Vec::new(),
-                woken: false,
-                validity_clock_set: false,
-            }
-        }
-    }
-
-    impl PayloadTransactions for TestSource {
-        type Transaction = Arc<ValidPoolTransaction<BasePooledTransaction>>;
-
-        fn next(&mut self, _ctx: ()) -> Option<Self::Transaction> {
-            self.queued.pop_front()
-        }
-
-        fn mark_invalid(&mut self, sender: Address, nonce: u64) {
-            self.invalid.push((sender, nonce));
-        }
-    }
-
-    impl ParkablePayloadTransactions for TestSource {
-        type Pooled = BasePooledTransaction;
-
-        fn park_current(&mut self) {
-            self.parked += 1;
-        }
-
-        fn mark_current_committed(&mut self) {
-            self.committed += 1;
-        }
-
-        fn mark_current_skipped(&mut self) {
-            self.skipped += 1;
-        }
-
-        fn promote(&mut self, transaction_hash: TxHash) -> bool {
-            self.promoted.push(transaction_hash);
-            true
-        }
-
-        fn discard_parked(&mut self, transaction_hash: TxHash) -> bool {
-            self.discarded.push(transaction_hash);
-            true
-        }
-
-        fn wake_by_state(&mut self, _state: &EvmState) -> bool {
-            self.woken = true;
-            true
-        }
-
-        fn set_validity_clock(&mut self, _clock: ValidityClock) {
-            self.validity_clock_set = true;
-        }
-    }
+    use crate::test_utils::RecordingCandidateSource;
 
     fn candidate(nonce: u64) -> Arc<ValidPoolTransaction<BasePooledTransaction>> {
         let envelope = BaseTxEnvelope::Eip1559(
@@ -240,7 +158,8 @@ mod tests {
         let second_nonce = second.nonce();
         let third_hash = *third.hash();
 
-        let mut adapter = LookaheadCandidates::new(TestSource::new(vec![first, second, third]));
+        let mut adapter =
+            LookaheadCandidates::new(RecordingCandidateSource::new(vec![first, second, third]));
         assert!(adapter.current().is_none());
 
         let tx0 = adapter.next(()).expect("first candidate");
@@ -277,7 +196,7 @@ mod tests {
     #[test]
     fn forwards_mark_current_skipped_and_set_validity_clock() {
         let tx = candidate(0);
-        let mut adapter = LookaheadCandidates::new(TestSource::new(vec![tx]));
+        let mut adapter = LookaheadCandidates::new(RecordingCandidateSource::new(vec![tx]));
         adapter.set_validity_clock(ValidityClock::new(std::time::Duration::from_millis(5)));
         let _next = adapter.next(()).expect("candidate");
         adapter.mark_current_skipped();

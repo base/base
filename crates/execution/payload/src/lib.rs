@@ -67,3 +67,6 @@ pub use types::BasePayloadTypes;
 
 pub mod validator;
 pub use validator::BaseExecutionPayloadValidator;
+
+#[cfg(test)]
+pub mod test_utils;
