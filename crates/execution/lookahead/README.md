@@ -53,6 +53,7 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 ## Metrics (`base_builder_lookahead_*`)
 
 - Counters: `deadline_would_drop_total`, `deadline_drops_total{reason}`, `builds_total{path}`, `truncated_builds_total{cause}`, `stalls_total`, `divergences_total{cause}`, `worker_failures_total{kind}`, `dormancy_discards_total`, `dormancy_held_builds_total`, `unconfirmed_drops_total`.
+- `truncated_builds_total{cause="drop_cap"}` counts builds whose scout ended selection at the drop cap. This includes a cap reached on the last available candidate, because the scout does not look for another one. It excludes scouts that the build had already stopped.
 - Histograms: `tx_duration_seconds{disposition}`, `tx_gas_per_second`, `deadline_overshoot_seconds`, `fill_ratio`, `scout_duration_seconds`, `follower_wait_seconds`, `lag_seconds`.
 - Gauges: `stuck_workers`, `breaker_open`.
 
