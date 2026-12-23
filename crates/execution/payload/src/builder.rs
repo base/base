@@ -73,12 +73,12 @@ use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
     InclusionTracker, LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot,
     LookaheadFollower, LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput,
-    MeteringProvider, ParkableBestPayloadTransactions, ParkablePayloadTransactions,
-    ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker, PredicateReadRecorder,
-    RejectionCacheMetrics, ResourceMeteringConfig, ScoutBlockBuilder, SlotRecordingTransactions,
-    StateChangeEffects, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
-    ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
-    payload::BaseBuiltPayload,
+    LookaheadScoutResult, MeteringProvider, ParkableBestPayloadTransactions,
+    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
+    PredicateReadRecorder, RejectionCacheMetrics, ResourceMeteringConfig, ScoutBlockBuilder,
+    ScoutPublisher, SlotRecordingTransactions, StateChangeEffects, ValidityEvaluationCounters,
+    ValidityEvaluationOutcome, ValidityMetrics, ValidityPredicateEvaluation,
+    config::BaseBuilderConfig, error::BasePayloadBuilderError, payload::BaseBuiltPayload,
 };
 
 macro_rules! emit_native_validity_event {
@@ -539,14 +539,16 @@ where
         let scout_exec_cache = args.execution_cache.as_ref().map(|cache| cache.cache().clone());
         let scout_state_provider_metrics = self.config.state_provider_metrics;
         let scout_progress = Arc::clone(&progress);
-        let scout_progress_for_finish = Arc::clone(&progress);
+        let publisher_progress = Arc::clone(&progress);
+        let scout_runtime = Arc::clone(&runtime);
         let scout_slot = Arc::clone(&slot);
         let stop_token_for_check = stop_token.clone();
         let scout_config = lookahead_config;
 
-        let worker =
-            match runtime.try_spawn(move || -> Result<LookaheadScoutOutput, LookaheadScoutError> {
-                let scout_start = Instant::now();
+        let worker = match runtime.try_spawn(move || -> LookaheadScoutResult {
+            let scout_start = Instant::now();
+            let mut publisher = ScoutPublisher::new(publish_tx, feed.clone(), publisher_progress);
+            let run_scout = || -> LookaheadScoutResult {
                 let state_provider = crate::BuilderStateProvider::new_prewarm(
                     scout_client
                         .state_by_block_hash(scout_ctx.parent().hash())
@@ -601,12 +603,14 @@ where
                     return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
                 }
                 let mut dormancy = if scout_ctx.is_one_shot_building_active() {
-                    scout_pool.begin_dormancy_build(
-                        scout_ctx.parent().hash(),
-                        scout_ctx.parent().number().saturating_add(1),
-                        scout_builder.evm_mut().db_mut().transition_state.as_ref(),
-                        scout_ctx.builder_config.predicate_eval_hard_cutoff,
-                    )
+                    scout_runtime.begin_dormancy(|| {
+                        scout_pool.begin_dormancy_build(
+                            scout_ctx.parent().hash(),
+                            scout_ctx.parent().number().saturating_add(1),
+                            scout_builder.evm_mut().db_mut().transition_state.as_ref(),
+                            scout_ctx.builder_config.predicate_eval_hard_cutoff,
+                        )
+                    })
                 } else {
                     None
                 };
@@ -639,8 +643,8 @@ where
                 };
                 let summary = scout_builder.take_summary();
                 let scout_duration = scout_start.elapsed();
-                // Publish before the feed closes, so a follower that saw it close finds the result.
-                let _ = publish_tx.send(Ok(LookaheadScoutOutput {
+                // Published before the scout's state is dropped, so the follower need not wait.
+                publisher.publish(Ok(LookaheadScoutOutput {
                     drops: summary.drops,
                     would_drops: summary.would_drops,
                     accepted_count: summary.accepted_count,
@@ -654,23 +658,25 @@ where
                     cancelled,
                     scout_duration,
                 }));
-                if !cancelled {
-                    scout_progress_for_finish.mark_finished();
-                }
                 drop(scout_builder);
-                // The published result takes precedence; this only marks a normal return.
                 Ok(LookaheadScoutOutput::cancelled(scout_duration))
-            }) {
-                Ok(worker) => {
-                    runtime.record_build_path(LookaheadBuildPath::Lookahead);
-                    worker
-                }
-                Err(_) => {
-                    runtime.cancel_probe(breaker_epoch);
-                    runtime.record_build_path(LookaheadBuildPath::NoWorker);
-                    return self.build_no_pool_payload(args);
-                }
             };
+            let result = run_scout();
+            // Publishes errors and early stops. A completed scout has already published.
+            publisher.publish(result);
+            // The published result takes precedence; this only marks a normal return.
+            Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()))
+        }) {
+            Ok(worker) => {
+                runtime.record_build_path(LookaheadBuildPath::Lookahead);
+                worker
+            }
+            Err(_) => {
+                runtime.cancel_probe(breaker_epoch);
+                runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                return self.build_no_pool_payload(args);
+            }
+        };
 
         let stuck_timeout = lookahead_config.stuck_timeout();
         let mut handle = LookaheadBuildHandle::new(
@@ -807,7 +813,10 @@ where
                 )
             },
             |parent, block_number, pre_selection, cutoff| {
-                self.pool.begin_dormancy_build(parent, block_number, pre_selection, cutoff)
+                let begin =
+                    || self.pool.begin_dormancy_build(parent, block_number, pre_selection, cutoff);
+                let Some(runtime) = &self.config.lookahead else { return begin() };
+                runtime.begin_dormancy(begin)
             },
         )
     }
@@ -5293,12 +5302,16 @@ mod tests {
         )
     }
 
-    /// Drains retained scout runs until every worker has exited.
+    /// Drains retained scout runs until every worker has exited and released the dormancy index.
     fn drain_until_settled(runtime: &LookaheadRuntime) {
         let give_up = Instant::now() + Duration::from_secs(10);
         while runtime.pending_outcomes() > 0 {
             assert!(Instant::now() < give_up, "scout worker must exit");
             runtime.drain_pending();
+            std::thread::yield_now();
+        }
+        while runtime.scout_holds_dormancy() {
+            assert!(Instant::now() < give_up, "dormancy index must be released");
             std::thread::yield_now();
         }
     }
@@ -5425,8 +5438,14 @@ mod tests {
             assert_eq!(runtime.pending_outcomes(), 1, "sealed while the scout was blocked");
             assert!(pool.dormancy_sealed().is_none());
 
-            // The blocked scout still owns the index when the next build is admitted.
-            runtime.settle_pending();
+            // The blocked scout still owns the index, so the next build runs without it.
+            let next = built_payload(
+                builder
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("build while the index is held"),
+            );
+            assert_eq!(block_hashes(&next).len(), txs.len());
+            assert_eq!(runtime.dormancy_held_builds(), 1);
             assert!(!pool.dormancy_dropped());
 
             blocked.release();
@@ -5447,10 +5466,6 @@ mod tests {
         let rendered = metrics_handle.render();
         assert_eq!(
             rendered_counter(&rendered, "base_builder_lookahead_dormancy_discards_total "),
-            1
-        );
-        assert_eq!(
-            rendered_counter(&rendered, "base_builder_lookahead_dormancy_held_builds_total "),
             1
         );
     }

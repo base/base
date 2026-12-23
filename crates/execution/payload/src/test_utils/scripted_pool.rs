@@ -107,8 +107,8 @@ pub struct ScriptedPoolState {
     pub drop_gate: Option<(ThreadId, PoolGate)>,
     /// Whether the pool has a dormancy index.
     pub dormancy_enabled: bool,
-    /// Number of builds that took the dormancy index.
-    pub dormancy_begun: usize,
+    /// Whether a build holds the dormancy index. The pool lends it to one build at a time.
+    pub dormancy_held: bool,
     /// Block hash the dormancy index was last sealed with.
     pub dormancy_sealed: Option<B256>,
     /// Whether a dormancy build was dropped without sealing.
@@ -635,14 +635,15 @@ impl ParkableTransactionPool for ScriptedLookaheadPool {
         cutoff: Duration,
     ) -> Option<DormancyBuild> {
         let mut guard = self.lock();
-        if !guard.dormancy_enabled {
+        if !guard.dormancy_enabled || guard.dormancy_held {
             return None;
         }
-        guard.dormancy_begun += 1;
+        guard.dormancy_held = true;
         drop(guard);
         let state = Arc::clone(&self.state);
         Some(DormancyBuild::new(1, ValidityClock::new(cutoff), move |result| {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dormancy_held = false;
             match result {
                 Some((hash, _bundle, _parks)) => guard.dormancy_sealed = Some(hash),
                 None => guard.dormancy_dropped = true,
