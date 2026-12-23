@@ -9,11 +9,6 @@ use url::Url;
 /// EL to be considered "at tip".
 pub const DEFAULT_TIP_THRESHOLD_SECS: u64 = 10;
 
-/// Default number of archive streams compressed and uploaded concurrently.
-///
-/// This preserves parallel packaging of the state, RocksDB-index, and proofs databases while leaving capacity for another archive.
-pub const DEFAULT_MAX_STREAMING_ARCHIVES: usize = 4;
-
 /// Default global number of streamed S3 multipart parts allowed to upload concurrently.
 pub const DEFAULT_MAX_STREAMING_PART_UPLOADS: usize = 64;
 

@@ -1,12 +1,13 @@
-//! S3-compatible upload for snapshot artifacts with diff-based optimization.
+//! S3-compatible streaming upload for snapshot artifacts.
 //!
-//! Artifacts are split into two areas within the bucket:
+//! Archives are streamed straight into S3 multipart uploads and split into two areas within the
+//! bucket:
 //!
-//! - `{prefix}/static_files/` — static file chunks for finalized block ranges. The uploader
-//!   compares the per-file BLAKE3 hashes recorded in the previous run's `manifest.json`
-//!   against the freshly generated manifest, and skips chunks whose hashes match.
+//! - `{prefix}/static_files/` — static file chunks for finalized block ranges. The snapshot
+//!   generator skips chunks whose per-file BLAKE3 hashes match the previous run's
+//!   `manifest.json` and whose shared object size matches, so they are never re-uploaded.
 //!
-//! - `{prefix}/{date}/` — per-run directory for mdbx state, rocksdb indices, proofs, the
+//! - `{prefix}/{timestamp}/` — per-run directory for mdbx state, rocksdb indices, proofs, the
 //!   manifest, and the latest static-file chunk for every component. Keeping the mutable chunk
 //!   beside the manifest prevents it from being overwritten while a downloader uses that manifest.
 
@@ -14,7 +15,6 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
-    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -27,10 +27,10 @@ use aws_sdk_s3::{
 };
 use base_snapshot_manifest::{
     ChunkFilename, ComponentManifest, ProgressDisplay, SnapshotArchiveSink, SnapshotArchiveWriter,
-    SnapshotManifest, SnapshotManifestExt,
+    SnapshotManifest,
 };
 use bytes::Bytes;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::{
     runtime::Handle,
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -39,30 +39,15 @@ use tokio::{
 };
 use tracing::{debug, error, info, warn};
 
-use crate::{
-    config::DEFAULT_MAX_STREAMING_PART_UPLOADS,
-    progress::{PROGRESS_LOG_INTERVAL, UploadProgress, UploadStage},
-};
+use crate::config::DEFAULT_MAX_STREAMING_PART_UPLOADS;
 
-/// Maximum number of concurrent file uploads.
-const MAX_CONCURRENT_FILE_UPLOADS: usize = 10;
-
-/// Maximum number of multipart upload parts in flight across all uploads.
-const MAX_CONCURRENT_MULTIPART_PARTS: usize = 100;
-
-/// Files larger than this threshold use multipart upload.
-/// S3 `put_object` has a 5 `GiB` limit; we switch well below that.
-const MULTIPART_THRESHOLD: u64 = 100 * 1024 * 1024;
-
-/// Part size for multipart uploads (100 `MiB`).
-const MULTIPART_PART_SIZE: u64 = 100 * 1024 * 1024;
+/// Interval between periodic progress logs during streamed archive uploads.
+const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Part size used for unknown-length streamed archives.
 ///
 /// A `128 MiB` part keeps enough parts in flight to saturate R2 without excessive memory use.
-/// It supports streamed archives up to roughly `1.22 TiB` before S3's 10,000-part limit. This is
-/// deliberately separate from the smaller file-backed upload part size: a file's total size is
-/// known before upload, while a zstd stream's final compressed size is not.
+/// It supports streamed archives up to roughly `1.22 TiB` before S3's 10,000-part limit.
 const STREAMING_MULTIPART_PART_SIZE: usize = 128 * 1024 * 1024;
 
 /// Per-archive queue capacity for completed streamed parts.
@@ -96,60 +81,6 @@ pub struct SnapshotRun {
     pub manifest_key: String,
 }
 
-/// Inputs for [`SnapshotUploader::upload`].
-#[derive(Debug, Clone, Copy)]
-pub struct SnapshotUploadParams<'a> {
-    /// Directory containing the generated archives and `manifest.json`.
-    pub output_dir: &'a Path,
-    /// Generated artifact paths to upload.
-    pub files: &'a [PathBuf],
-    /// Unix timestamp used as the run directory name.
-    pub timestamp: u64,
-    /// Number of completed run directories to retain after upload.
-    pub retain_runs: usize,
-    /// Freshly generated local manifest.
-    pub local_manifest: &'a SnapshotManifest,
-    /// Previous run's published manifest, if any.
-    pub remote_manifest: Option<&'a SnapshotManifest>,
-    /// Shared `static_files/` listing from [`SnapshotUploader::list_remote_static_files`].
-    pub remote_static_files: &'a HashMap<String, u64>,
-}
-
-/// Determines whether a snapshot component is re-uploaded every run
-/// or can be skipped when the remote copy already matches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UploadStrategy {
-    /// Always upload to the per-run date directory (mdbx, rocksdb, proofs, manifest).
-    AlwaysUpload,
-    /// Upload to `static_files/`, skipping if the per-file BLAKE3 hashes
-    /// recorded in the previous run's manifest match the freshly generated ones.
-    DiffByHash,
-    /// Upload the latest static-file chunk to the timestamped run directory.
-    LatestChunk,
-}
-
-impl UploadStrategy {
-    /// Classifies a snapshot filename into its upload strategy.
-    ///
-    /// Static file chunks follow the pattern `{component}-{start}-{end}.tar.zst`
-    /// (e.g. `headers-0-499999.tar.zst`). Finalized chunks are deduplicated in
-    /// `static_files/`; the latest chunk is kept beside the timestamped manifest.
-    ///
-    /// Everything else (state, rocksdb, proofs, manifest) is always uploaded.
-    pub fn classify(filename: &str) -> Self {
-        if ChunkFilename::parse(filename).is_some() { Self::DiffByHash } else { Self::AlwaysUpload }
-    }
-
-    /// Classifies a snapshot filename using its manifest to identify the latest chunk.
-    pub fn classify_with_manifest(filename: &str, manifest: &SnapshotManifest) -> Self {
-        if manifest.is_latest_chunk_file(filename) {
-            Self::LatestChunk
-        } else {
-            Self::classify(filename)
-        }
-    }
-}
-
 /// Uploads snapshot artifacts to an S3-compatible store (R2, `MinIO`, etc.).
 #[derive(Debug, Clone)]
 pub struct SnapshotUploader {
@@ -157,7 +88,6 @@ pub struct SnapshotUploader {
     bucket: String,
     prefix: String,
     public_base_url: Option<String>,
-    multipart_part_permits: Arc<Semaphore>,
     streaming_part_permits: Arc<Semaphore>,
 }
 
@@ -459,7 +389,6 @@ impl SnapshotUploader {
             bucket,
             prefix,
             public_base_url,
-            multipart_part_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_MULTIPART_PARTS)),
             streaming_part_permits: Arc::new(Semaphore::new(DEFAULT_MAX_STREAMING_PART_UPLOADS)),
         }
     }
@@ -553,7 +482,7 @@ impl SnapshotUploader {
     ) -> Result<u64> {
         let result = async {
             let mut completed_parts = Vec::new();
-            let mut uploads = futures::stream::FuturesUnordered::new();
+            let mut uploads = FuturesUnordered::new();
             let started = std::time::Instant::now();
             let mut progress = interval(PROGRESS_LOG_INTERVAL);
             progress.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -961,159 +890,10 @@ impl SnapshotUploader {
         timestamps.into_iter().skip(retain_runs).collect()
     }
 
-    /// Uploads snapshot artifacts with diff-based optimization.
-    ///
-    /// Finalized static file chunks go to `{prefix}/static_files/` and are skipped
-    /// only when their per-file BLAKE3 hashes (recorded in `local_manifest`) match
-    /// `remote_manifest` and the archive exists in shared storage. The latest chunk
-    /// of each component, state, rocksdb, proofs, and manifest go to
-    /// `{prefix}/{timestamp}/`. `manifest.json` is uploaded last as the "snapshot complete"
-    /// signal.
-    ///
-    /// `remote_static_files` is the shared-storage listing from
-    /// [`Self::list_remote_static_files`]; callers that already listed for generation
-    /// should reuse that map instead of listing again.
-    pub async fn upload(&self, params: SnapshotUploadParams<'_>) -> Result<String> {
-        let static_prefix = self.static_files_prefix();
-        let run_prefix = self.run_prefix(params.timestamp);
-
-        info!(
-            run_prefix = %run_prefix,
-            static_prefix = %static_prefix,
-            file_count = params.files.len(),
-            bucket = %self.bucket,
-            "uploading snapshot artifacts"
-        );
-
-        let manifest_path = params.output_dir.join("manifest.json");
-        let mut static_uploads = Vec::new();
-        let mut run_uploads = Vec::new();
-        let mut skipped = 0u64;
-
-        for file in params.files {
-            if file == &manifest_path {
-                continue;
-            }
-
-            let file_name = file
-                .file_name()
-                .ok_or_else(|| anyhow::anyhow!("invalid file path: {}", file.display()))?
-                .to_string_lossy()
-                .to_string();
-
-            let strategy =
-                UploadStrategy::classify_with_manifest(&file_name, params.local_manifest);
-
-            match strategy {
-                UploadStrategy::DiffByHash => {
-                    let local_hashes = params.local_manifest.chunk_hashes_for_file(&file_name);
-                    let remote_hashes =
-                        params.remote_manifest.and_then(|m| m.chunk_hashes_for_file(&file_name));
-                    let remote_size_matches = params
-                        .remote_manifest
-                        .and_then(|manifest| manifest.chunk_size_for_file(&file_name))
-                        .zip(params.remote_static_files.get(&file_name).copied())
-                        .is_some_and(|(manifest_size, object_size)| manifest_size == object_size);
-                    match (&local_hashes, &remote_hashes) {
-                        (Some(local), Some(remote)) if local == remote && remote_size_matches => {
-                            debug!(file = %file_name, "skipping finalized static file (blake3 matches shared object)");
-                            skipped += 1;
-                            continue;
-                        }
-                        (Some(local), Some(remote)) if local == remote => {
-                            debug!(file = %file_name, "uploading finalized static file missing from shared storage");
-                        }
-                        (Some(_), Some(_)) => {
-                            debug!(file = %file_name, "re-uploading static file (blake3 mismatch)");
-                        }
-                        _ => {
-                            debug!(file = %file_name, "re-uploading static file (no prior hash available)");
-                        }
-                    }
-                    static_uploads.push(file.clone());
-                }
-                UploadStrategy::LatestChunk | UploadStrategy::AlwaysUpload => {
-                    run_uploads.push(file.clone());
-                }
-            }
-        }
-
-        info!(
-            static_uploads = static_uploads.len(),
-            run_uploads = run_uploads.len(),
-            skipped,
-            "diff analysis complete"
-        );
-
-        let static_upload_count = static_uploads.len();
-        let run_upload_count = run_uploads.len();
-
-        let progress = UploadProgress::new(&static_uploads, &run_uploads, &manifest_path).await?;
-        let progress_logger = progress.spawn_logger();
-
-        let manifest_key = format!("{run_prefix}/manifest.json");
-        let upload_result = async {
-            let static_prefix_ref = &static_prefix;
-            let progress_ref = &progress;
-            stream::iter(static_uploads)
-                .map(|file| async move {
-                    self.upload_file(&file, static_prefix_ref, progress_ref).await
-                })
-                .buffer_unordered(MAX_CONCURRENT_FILE_UPLOADS)
-                .try_collect::<Vec<()>>()
-                .await?;
-
-            let run_prefix_ref = &run_prefix;
-            stream::iter(run_uploads)
-                .map(|file| async move {
-                    self.upload_file(&file, run_prefix_ref, progress_ref).await
-                })
-                .buffer_unordered(MAX_CONCURRENT_FILE_UPLOADS)
-                .try_collect::<Vec<()>>()
-                .await?;
-
-            let published_manifest = build_published_manifest(
-                params.local_manifest,
-                self.public_snapshot_base_url().as_deref(),
-                params.timestamp,
-            )?;
-            self.upload_manifest(&manifest_key, published_manifest, progress_ref).await?;
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-
-        drop(progress_logger);
-        if let Err(error) = upload_result {
-            error!(
-                error = %error,
-                run_prefix = %run_prefix,
-                manifest_key = %manifest_key,
-                static_uploads = static_upload_count,
-                run_uploads = run_upload_count,
-                skipped,
-                "snapshot artifact upload failed"
-            );
-            return Err(error);
-        }
-
-        if let Err(e) = self.prune_old_runs(params.retain_runs).await {
-            warn!(error = %e, retain_runs = params.retain_runs, "failed to prune old snapshot runs");
-        }
-
-        info!(
-            run_prefix = %run_prefix,
-            manifest_key = %manifest_key,
-            skipped,
-            "upload complete"
-        );
-        Ok(run_prefix)
-    }
-
     /// Publishes a manifest after every archive has already been streamed to its final S3 key.
     ///
     /// The manifest is deliberately the last object written for a run: downloaders use its
-    /// presence as the snapshot-complete signal. This is the streaming counterpart to
-    /// [`Self::upload`], which uploads file-backed artifacts before publishing a manifest.
+    /// presence as the snapshot-complete signal.
     pub async fn publish_streamed_manifest(
         &self,
         local_manifest: &SnapshotManifest,
@@ -1292,346 +1072,6 @@ impl SnapshotUploader {
 
         Ok(keys.len())
     }
-
-    /// Uploads a single file, using multipart upload for files above the threshold.
-    /// On success, adds the uploaded byte count to `progress` for progress tracking.
-    async fn upload_file(
-        &self,
-        file_path: &Path,
-        dest_prefix: &str,
-        progress: &UploadProgress,
-    ) -> Result<()> {
-        let file_name = file_path
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("invalid file path: {}", file_path.display()))?
-            .to_string_lossy();
-
-        let key = format!("{dest_prefix}/{file_name}");
-        let file_size = tokio::fs::metadata(file_path).await?.len();
-
-        if file_size > MULTIPART_THRESHOLD {
-            debug!(
-                key = %key,
-                size = file_size,
-                part_size = MULTIPART_PART_SIZE,
-                parts = file_size.div_ceil(MULTIPART_PART_SIZE),
-                "starting multipart upload"
-            );
-            progress.start_file(key.clone(), file_size, UploadStage::CreatingMultipart);
-            self.upload_multipart(file_path, &key, file_size, progress)
-                .await
-                .inspect_err(|_| progress.fail_file(&key))?;
-        } else {
-            debug!(key = %key, size = file_size, "uploading file");
-            progress.start_file(key.clone(), file_size, UploadStage::Uploading);
-            self.upload_single(file_path, &key).await.inspect_err(|_| progress.fail_file(&key))?;
-            progress.add_for_file(&key, file_size);
-        }
-        progress.finish_file(&key);
-
-        Ok(())
-    }
-
-    async fn upload_single(&self, file_path: &Path, key: &str) -> Result<()> {
-        retry_upload(
-            || async {
-                let body = ByteStream::from_path(file_path)
-                    .await
-                    .with_context(|| format!("failed to read {}", file_path.display()))
-                    .map_err(UploadAttemptError::Fatal)?;
-
-                self.client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .body(body)
-                    .send()
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| UploadAttemptError::Retry(error.into()))
-            },
-            |attempt, error| {
-                warn!(
-                    key = %key,
-                    attempt,
-                    error = %error,
-                    error_debug = ?error,
-                    next_retry_delay_secs = retry_delay_secs(attempt),
-                    "single-part upload failed, retrying"
-                );
-            },
-            |attempt| {
-                info!(key = %key, attempt, "single-part upload succeeded after retrying");
-            },
-        )
-        .await
-    }
-
-    async fn upload_multipart(
-        &self,
-        file_path: &Path,
-        key: &str,
-        file_size: u64,
-        progress: &UploadProgress,
-    ) -> Result<()> {
-        let create_resp = self.create_multipart_upload_with_retry(key, progress).await?;
-
-        let upload_id = create_resp
-            .upload_id()
-            .ok_or_else(|| anyhow::anyhow!("no upload_id returned for {key}"))?
-            .to_string();
-        progress.set_stage(key, UploadStage::Uploading);
-        debug!(
-            key = %key,
-            upload_id,
-            size = file_size,
-            parts = file_size.div_ceil(MULTIPART_PART_SIZE),
-            "multipart upload created"
-        );
-
-        let result = self.upload_parts(file_path, key, &upload_id, file_size, progress).await;
-
-        match result {
-            Ok(parts) => {
-                self.complete_multipart_upload_with_retry(
-                    key, &upload_id, file_size, parts, progress,
-                )
-                .await
-            }
-            Err(e) => {
-                self.abort_multipart_upload(key, &upload_id).await;
-                Err(e)
-            }
-        }
-    }
-
-    async fn create_multipart_upload_with_retry(
-        &self,
-        key: &str,
-        progress: &UploadProgress,
-    ) -> Result<aws_sdk_s3::operation::create_multipart_upload::CreateMultipartUploadOutput> {
-        retry_upload(
-            || async {
-                progress.set_stage(key, UploadStage::CreatingMultipart);
-                self.client
-                    .create_multipart_upload()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .send()
-                    .await
-                    .map_err(|error| UploadAttemptError::Retry(error.into()))
-            },
-            |attempt, error| {
-                warn!(
-                    key = %key,
-                    attempt,
-                    error = %error,
-                    error_debug = ?error,
-                    next_retry_delay_secs = retry_delay_secs(attempt),
-                    "multipart upload creation failed, retrying"
-                );
-            },
-            |attempt| {
-                info!(key = %key, attempt, "multipart upload creation succeeded after retrying");
-            },
-        )
-        .await
-    }
-
-    async fn complete_multipart_upload_with_retry(
-        &self,
-        key: &str,
-        upload_id: &str,
-        file_size: u64,
-        parts: Vec<CompletedPart>,
-        progress: &UploadProgress,
-    ) -> Result<()> {
-        retry_upload(
-            || async {
-                progress.set_stage(key, UploadStage::CompletingMultipart);
-                self.complete_or_confirm(key, upload_id, file_size, &parts).await
-            },
-            |attempt, error| {
-                warn!(
-                    key = %key,
-                    upload_id,
-                    attempt,
-                    error = %error,
-                    error_debug = ?error,
-                    next_retry_delay_secs = retry_delay_secs(attempt),
-                    "multipart upload completion failed, retrying"
-                );
-            },
-            |attempt| {
-                info!(
-                    key = %key,
-                    upload_id,
-                    attempt,
-                    "multipart upload completion succeeded after retrying"
-                );
-            },
-        )
-        .await?;
-        debug!(key = %key, upload_id, size = file_size, "multipart upload completed");
-        Ok(())
-    }
-
-    async fn upload_parts(
-        &self,
-        file_path: &Path,
-        key: &str,
-        upload_id: &str,
-        file_size: u64,
-        progress: &UploadProgress,
-    ) -> Result<Vec<CompletedPart>> {
-        let planned: Vec<(u64, i32)> = std::iter::successors(Some(0u64), |&offset| {
-            let next = offset + MULTIPART_PART_SIZE;
-            (next < file_size).then_some(next)
-        })
-        .zip(1i32..)
-        .collect();
-
-        if planned.is_empty() {
-            bail!("no parts to upload for {key}");
-        }
-
-        let mut completed: Vec<CompletedPart> = stream::iter(planned)
-            .map(|(offset, part_number)| {
-                let length = std::cmp::min(MULTIPART_PART_SIZE, file_size - offset);
-                async move {
-                    let part = self
-                        .upload_single_part(file_path, key, upload_id, part_number, offset, length)
-                        .await?;
-                    progress.add_for_file(key, length);
-                    Ok::<CompletedPart, anyhow::Error>(part)
-                }
-            })
-            .buffer_unordered(MAX_CONCURRENT_MULTIPART_PARTS)
-            .try_collect()
-            .await?;
-
-        completed.sort_unstable_by_key(|p| p.part_number);
-        Ok(completed)
-    }
-
-    async fn upload_single_part(
-        &self,
-        file_path: &Path,
-        key: &str,
-        upload_id: &str,
-        part_number: i32,
-        offset: u64,
-        length: u64,
-    ) -> Result<CompletedPart> {
-        retry_upload(
-            || async {
-                let _permit = self
-                    .multipart_part_permits
-                    .acquire()
-                    .await
-                    .map_err(|error| UploadAttemptError::Fatal(error.into()))?;
-                let body = ByteStream::read_from()
-                    .path(file_path)
-                    .offset(offset)
-                    .length(aws_sdk_s3::primitives::Length::Exact(length))
-                    .build()
-                    .await
-                    .with_context(|| {
-                        format!("failed to read part {part_number} of {}", file_path.display())
-                    })
-                    .map_err(UploadAttemptError::Fatal)?;
-
-                let upload_resp = self
-                    .client
-                    .upload_part()
-                    .bucket(&self.bucket)
-                    .key(key)
-                    .upload_id(upload_id)
-                    .part_number(part_number)
-                    .body(body)
-                    .send()
-                    .await
-                    .map_err(|error| UploadAttemptError::Retry(error.into()))?;
-
-                let e_tag = upload_resp
-                    .e_tag()
-                    .ok_or_else(|| anyhow::anyhow!("no ETag for part {part_number} of {key}"))
-                    .map_err(UploadAttemptError::Fatal)?
-                    .to_string();
-
-                Ok(CompletedPart::builder().part_number(part_number).e_tag(e_tag).build())
-            },
-            |attempt, error| {
-                warn!(
-                    key = %key,
-                    upload_id,
-                    part_number,
-                    attempt,
-                    offset,
-                    length,
-                    error = %error,
-                    error_debug = ?error,
-                    next_retry_delay_secs = retry_delay_secs(attempt),
-                    "multipart upload part failed, retrying"
-                );
-            },
-            |attempt| {
-                info!(
-                    key = %key,
-                    upload_id,
-                    part_number,
-                    attempt,
-                    offset,
-                    length,
-                    "multipart upload part succeeded after retrying"
-                );
-            },
-        )
-        .await
-    }
-
-    async fn upload_manifest(
-        &self,
-        manifest_key: &str,
-        published_manifest: Vec<u8>,
-        progress: &UploadProgress,
-    ) -> Result<()> {
-        let manifest_len = published_manifest.len() as u64;
-        progress.start_file(manifest_key.to_string(), manifest_len, UploadStage::Uploading);
-        retry_upload(
-            || async {
-                self.client
-                    .put_object()
-                    .bucket(&self.bucket)
-                    .key(manifest_key)
-                    .body(ByteStream::from(published_manifest.clone()))
-                    .send()
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| UploadAttemptError::Retry(error.into()))
-            },
-            |attempt, error| {
-                warn!(
-                    key = manifest_key,
-                    attempt,
-                    error = %error,
-                    error_debug = ?error,
-                    next_retry_delay_secs = retry_delay_secs(attempt),
-                    "manifest upload failed, retrying"
-                );
-            },
-            |attempt| {
-                info!(key = manifest_key, attempt, "manifest upload succeeded after retrying");
-            },
-        )
-        .await
-        .inspect_err(|_| {
-            progress.fail_file(manifest_key);
-        })?;
-        progress.add_for_file(manifest_key, manifest_len);
-        progress.finish_file(manifest_key);
-        Ok(())
-    }
 }
 
 enum UploadAttemptError {
@@ -1790,46 +1230,6 @@ mod tests {
     }
 
     #[test]
-    fn static_file_chunks_are_diff_eligible() {
-        assert_eq!(
-            UploadStrategy::classify("headers-0-499999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-        assert_eq!(
-            UploadStrategy::classify("transactions-500000-999999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-        assert_eq!(
-            UploadStrategy::classify("receipts-9500000-9999999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-        assert_eq!(
-            UploadStrategy::classify("account_changesets-0-499999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-        assert_eq!(
-            UploadStrategy::classify("storage_changesets-1000000-1499999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-        assert_eq!(
-            UploadStrategy::classify("transaction_senders-0-499999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-    }
-
-    #[test]
-    fn non_chunk_files_always_upload() {
-        assert_eq!(UploadStrategy::classify("state.tar.zst"), UploadStrategy::AlwaysUpload);
-        assert_eq!(
-            UploadStrategy::classify("rocksdb_indices.tar.zst"),
-            UploadStrategy::AlwaysUpload
-        );
-        assert_eq!(UploadStrategy::classify("proofs.tar.zst"), UploadStrategy::AlwaysUpload);
-        assert_eq!(UploadStrategy::classify("manifest.json"), UploadStrategy::AlwaysUpload);
-        assert_eq!(UploadStrategy::classify("random-file.txt"), UploadStrategy::AlwaysUpload);
-    }
-
-    #[test]
     fn build_published_manifest_sets_chunk_files_and_leaves_proofs_as_sibling() {
         use std::collections::BTreeMap;
 
@@ -1903,29 +1303,6 @@ mod tests {
                 "1700000000/headers-500000-999999.tar.zst",
             ]),
             "headers chunk_files should split finalized and tip paths under root base_url"
-        );
-    }
-
-    #[test]
-    fn classify_chunk_filename_edge_cases() {
-        assert_eq!(UploadStrategy::classify("state.tar.zst"), UploadStrategy::AlwaysUpload);
-        assert_eq!(UploadStrategy::classify("headers.tar.zst"), UploadStrategy::AlwaysUpload);
-        assert_eq!(
-            UploadStrategy::classify("headers-abc-def.tar.zst"),
-            UploadStrategy::AlwaysUpload
-        );
-        assert_eq!(
-            UploadStrategy::classify("headers-0-499999.tar.gz"),
-            UploadStrategy::AlwaysUpload
-        );
-        assert_eq!(UploadStrategy::classify("headers-0-499999"), UploadStrategy::AlwaysUpload);
-        assert_eq!(
-            UploadStrategy::classify("headers-0-499999.tar.zst"),
-            UploadStrategy::DiffByHash
-        );
-        assert_eq!(
-            UploadStrategy::classify("custom_component-100-200.tar.zst"),
-            UploadStrategy::DiffByHash
         );
     }
 

@@ -1,29 +1,29 @@
-//! E2E tests for the snapshotter upload flow using `MinIO`.
+//! E2E tests for the snapshotter streaming upload flow using `MinIO`.
 
 use std::{
     collections::{BTreeMap, HashMap},
     io::{Read, Write},
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base_snapshotter::{
-    ChunkedArchive, ComponentManifest, ContainerManager, DockerContainerManager,
-    ManifestGenerationParams, OutputFileChecksum, SnapshotGenerator, SnapshotManifest,
-    SnapshotUploadParams, SnapshotUploader, StreamingS3ArchiveSink, TipChecker, TipStatus,
+    ChunkFilename, ComponentManifest, ContainerManager, DockerContainerManager,
+    ManifestGenerationParams, SnapshotGenerator, SnapshotManifest, SnapshotUploader, Snapshotter,
+    SnapshotterConfig, StreamingS3ArchiveSink, TipChecker, TipStatus,
 };
 use bollard::{
     Docker,
     models::ContainerCreateBody,
     query_parameters::{
-        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RemoveContainerOptions,
-        StartContainerOptions, StopContainerOptionsBuilder as StopBuilder,
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
+        RemoveContainerOptions, StartContainerOptions, StopContainerOptionsBuilder as StopBuilder,
     },
 };
 use futures::StreamExt;
@@ -32,26 +32,6 @@ use tokio::time::{Duration, sleep, timeout};
 
 mod common;
 use common::TestHarness;
-
-/// Builds [`SnapshotUploadParams`] for e2e uploads that retain 100 runs.
-const fn upload_params<'a>(
-    output_dir: &'a Path,
-    files: &'a [PathBuf],
-    timestamp: u64,
-    local_manifest: &'a SnapshotManifest,
-    remote_manifest: Option<&'a SnapshotManifest>,
-    remote_static_files: &'a HashMap<String, u64>,
-) -> SnapshotUploadParams<'a> {
-    SnapshotUploadParams {
-        output_dir,
-        files,
-        timestamp,
-        retain_runs: 100,
-        local_manifest,
-        remote_manifest,
-        remote_static_files,
-    }
-}
 
 struct MockContainerManager {
     running: AtomicBool,
@@ -152,8 +132,8 @@ impl TipChecker for MockTipChecker {
 
 /// Builds a `SnapshotterConfig` for orchestrator tests. `source_datadir` is set
 /// to a nonexistent path so `generate_and_upload` fails deterministically.
-fn test_config(bucket: &str, tmp: &Path) -> base_snapshotter::SnapshotterConfig {
-    base_snapshotter::SnapshotterConfig {
+fn test_config(bucket: &str, tmp: &Path) -> SnapshotterConfig {
+    SnapshotterConfig {
         container_name: "fake-el".to_string(),
         consensus_container_name: Some("fake-cl".to_string()),
         el_rpc_url: "http://127.0.0.1:8545".parse().expect("valid test URL"),
@@ -165,11 +145,10 @@ fn test_config(bucket: &str, tmp: &Path) -> base_snapshotter::SnapshotterConfig 
         block: None,
         blocks_per_file: Some(500_000),
         snapshot_threads: None,
-        max_streaming_archives: std::num::NonZeroUsize::new(
-            base_snapshotter::DEFAULT_MAX_STREAMING_ARCHIVES,
-        )
-        .expect("default streaming archive count should be non-zero"),
-        max_streaming_part_uploads: std::num::NonZeroUsize::new(
+        // Matches the CLI default.
+        max_streaming_archives: NonZeroUsize::new(4)
+            .expect("default streaming archive count should be non-zero"),
+        max_streaming_part_uploads: NonZeroUsize::new(
             base_snapshotter::DEFAULT_MAX_STREAMING_PART_UPLOADS,
         )
         .expect("default streaming part upload count should be non-zero"),
@@ -185,127 +164,13 @@ fn test_config(bucket: &str, tmp: &Path) -> base_snapshotter::SnapshotterConfig 
     }
 }
 
-/// Builds a realistic fake snapshot matching reth's `SnapshotManifest` format.
-///
-/// Modeled after the real manifests served at `snapshots-r2.reth.rs`.
-fn create_fake_snapshot(dir: &Path, block: u64) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(dir)?;
-
-    let blocks_per_file = 500_000u64;
-    let num_chunks = block.div_ceil(blocks_per_file);
-
-    let chunk_sizes: Vec<u64> = (0..num_chunks).map(|i| 1_000_000 + i * 500_000).collect();
-    let chunk_decompressed: Vec<u64> = chunk_sizes.iter().map(|s| s * 2).collect();
-    let chunk_output_files: Vec<serde_json::Value> = (0..num_chunks)
-        .map(|i| {
-            let start = i * blocks_per_file;
-            let end = (i + 1) * blocks_per_file - 1;
-            serde_json::json!([
-                {
-                    "path": format!("static_files/static_file_headers_{start}_{end}"),
-                    "size": chunk_decompressed[i as usize] / 2,
-                    "blake3": format!("fake-blake3-headers-{i}")
-                },
-                {
-                    "path": format!("static_files/static_file_headers_{start}_{end}.off"),
-                    "size": chunk_decompressed[i as usize] / 2,
-                    "blake3": format!("fake-blake3-headers-off-{i}")
-                }
-            ])
-        })
-        .collect();
-
-    let chunked_component = |total_blocks| {
-        serde_json::json!({
-            "blocks_per_file": blocks_per_file,
-            "total_blocks": total_blocks,
-            "chunk_sizes": chunk_sizes,
-            "chunk_decompressed_sizes": chunk_decompressed,
-            "chunk_output_files": chunk_output_files
-        })
-    };
-
-    let manifest = serde_json::json!({
-        "block": block,
-        "chain_id": 8453,
-        "storage_version": 2,
-        "timestamp": 1700000000u64,
-        "reth_version": "2.1.0 (d58c6e3)",
-        "components": {
-            "state": {
-                "file": "state.tar.zst",
-                "size": 152_129_557_628u64,
-                "decompressed_size": 304_259_115_256u64,
-                "output_files": [{"path": "db/mdbx.dat", "size": 304_259_115_256u64, "blake3": "fake-blake3-mdbx"}]
-            },
-            "headers": chunked_component(block),
-            "transactions": chunked_component(block),
-            "transaction_senders": chunked_component(block),
-            "receipts": chunked_component(block),
-            "account_changesets": chunked_component(block),
-            "storage_changesets": chunked_component(block),
-            "rocksdb_indices": {
-                "file": "rocksdb_indices.tar.zst",
-                "size": 226_377_256_076u64,
-                "decompressed_size": 452_754_512_152u64,
-                "output_files": [{"path": "rocksdb/CURRENT", "size": 16, "blake3": "fake-blake3-rocksdb-current"}]
-            },
-            "proofs": {
-                "file": "proofs.tar.zst",
-                "size": 3_870_192_000u64,
-                "decompressed_size": 3_870_192_000u64,
-                "output_files": [
-                    {"path": "proofs/CURRENT", "size": 16, "blake3": "fake-blake3-proofs-current"},
-                    {"path": "proofs/000060.sst", "size": 9_695_151u64, "blake3": "fake-blake3-proofs-sst"}
-                ]
-            }
-        }
-    });
-
-    let manifest_path = dir.join("manifest.json");
-    std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
-
-    let mut files = vec![manifest_path];
-
-    std::fs::write(dir.join("state.tar.zst"), b"fake-state-archive")?;
-    files.push(dir.join("state.tar.zst"));
-
-    std::fs::write(dir.join("rocksdb_indices.tar.zst"), b"fake-rocksdb-archive")?;
-    files.push(dir.join("rocksdb_indices.tar.zst"));
-
-    std::fs::write(dir.join("proofs.tar.zst"), b"fake-proofs-archive")?;
-    files.push(dir.join("proofs.tar.zst"));
-
-    for component in [
-        "headers",
-        "transactions",
-        "transaction_senders",
-        "receipts",
-        "account_changesets",
-        "storage_changesets",
-    ] {
-        for i in 0..num_chunks {
-            let start = i * blocks_per_file;
-            let end = (i + 1) * blocks_per_file - 1;
-            let filename = format!("{component}-{start}-{end}.tar.zst");
-            std::fs::write(dir.join(&filename), format!("fake-{component}-chunk-{i}").as_bytes())?;
-            files.push(dir.join(&filename));
-        }
-    }
-
-    files.sort_unstable();
-    Ok(files)
-}
-
-/// Parses a `manifest.json` written into `output_dir` by `create_fake_snapshot`
-/// or `SnapshotGenerator::generate_manifest`.
+/// Parses a `manifest.json` written into `output_dir` by `SnapshotGenerator::generate_manifest`.
 fn parse_local_manifest(output_dir: &Path) -> Result<SnapshotManifest> {
     let bytes = std::fs::read(output_dir.join("manifest.json"))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// Minimal `SnapshotManifest` with no components — for tests that don't
-/// upload any `DiffByHash` chunks and therefore don't need real hashes.
+/// Minimal `SnapshotManifest` with no components, published by seeded earlier runs.
 const fn empty_manifest(block: u64) -> SnapshotManifest {
     SnapshotManifest {
         block,
@@ -319,104 +184,275 @@ const fn empty_manifest(block: u64) -> SnapshotManifest {
     }
 }
 
-/// Builds a `SnapshotManifest` whose chunked components carry per-chunk
-/// `OutputFileChecksum` entries derived from `hash_seed`. Two manifests built
-/// with the same seed will produce identical BLAKE3s for every chunk (→ skip).
-/// Different seeds → mismatch (→ re-upload).
-fn manifest_with_seeded_hashes(
-    block: u64,
-    blocks_per_file: u64,
-    components: &[&str],
-    hash_seed: &str,
-) -> SnapshotManifest {
-    let num_chunks = block.div_ceil(blocks_per_file);
-    let mut comps = BTreeMap::new();
-    for &component in components {
-        let chunk_output_files: Vec<Vec<OutputFileChecksum>> = (0..num_chunks)
-            .map(|i| {
-                let start = i * blocks_per_file;
-                let end = start + blocks_per_file - 1;
-                vec![
-                    OutputFileChecksum {
-                        path: format!("static_files/static_file_{component}_{start}_{end}"),
-                        size: 100,
-                        blake3: format!("{hash_seed}-{component}-{i}-main"),
-                    },
-                    OutputFileChecksum {
-                        path: format!("static_files/static_file_{component}_{start}_{end}.off"),
-                        size: 100,
-                        blake3: format!("{hash_seed}-{component}-{i}-off"),
-                    },
-                ]
-            })
-            .collect();
-        comps.insert(
-            component.to_string(),
-            ComponentManifest::Chunked(ChunkedArchive {
-                blocks_per_file,
-                total_blocks: block,
-                chunk_sizes: vec![100u64; num_chunks as usize],
-                chunk_decompressed_sizes: vec![200u64; num_chunks as usize],
-                chunk_output_files,
-                chunk_files: vec![],
-            }),
-        );
+/// Static-file segment names as reth writes them on disk.
+const STATIC_FILE_SEGMENTS: &[&str] = &[
+    "headers",
+    "transactions",
+    "transaction-senders",
+    "receipts",
+    "account-change-sets",
+    "storage-change-sets",
+];
+
+/// Manifest names of the chunked components, in the same order as [`STATIC_FILE_SEGMENTS`].
+const CHUNK_COMPONENTS: &[&str] = &[
+    "headers",
+    "transactions",
+    "transaction_senders",
+    "receipts",
+    "account_changesets",
+    "storage_changesets",
+];
+
+/// Number of proofs DB files [`create_datadir`] writes.
+const PROOFS_FILE_COUNT: usize = 7;
+
+/// Fill byte for seeded shared objects; a generated zstd archive never consists solely of it.
+const PLACEHOLDER_BYTE: u8 = b'o';
+
+/// Writes a reth-like datadir with an mdbx state DB, a `RocksDB` index, a proofs DB, and
+/// `num_chunks` 500,000-block static-file ranges for every chunked segment.
+///
+/// Each static file contains [`static_file_contents`], so rewriting a range is idempotent.
+fn create_datadir(dir: &Path, num_chunks: u64) -> Result<()> {
+    std::fs::create_dir_all(dir.join("db"))?;
+    std::fs::write(dir.join("db/mdbx.dat"), b"state-data")?;
+
+    std::fs::create_dir_all(dir.join("rocksdb"))?;
+    std::fs::write(dir.join("rocksdb/CURRENT"), b"rocksdb-current")?;
+
+    let proofs_dir = dir.join("proofs");
+    std::fs::create_dir_all(&proofs_dir)?;
+    std::fs::write(proofs_dir.join("CURRENT"), b"MANIFEST-000014\n")?;
+    std::fs::write(proofs_dir.join("IDENTITY"), b"identity-bytes")?;
+    std::fs::write(proofs_dir.join("LOCK"), b"")?;
+    std::fs::write(proofs_dir.join("MANIFEST-000014"), b"manifest-data")?;
+    std::fs::write(proofs_dir.join("OPTIONS-000007"), b"options-data")?;
+    std::fs::write(proofs_dir.join("000060.sst"), b"sst-data")?;
+    std::fs::write(proofs_dir.join("000801.log"), b"wal-data")?;
+
+    let static_dir = dir.join("static_files");
+    std::fs::create_dir_all(&static_dir)?;
+    for segment in STATIC_FILE_SEGMENTS {
+        for chunk in 0..num_chunks {
+            std::fs::write(
+                static_dir.join(static_file_name(segment, chunk)),
+                static_file_contents(segment, chunk),
+            )?;
+        }
     }
-    SnapshotManifest {
-        block,
-        chain_id: 8453,
-        storage_version: 2,
-        timestamp: 0,
-        base_url: None,
-        reth_version: None,
-        components: comps,
-        extensions: BTreeMap::new(),
-    }
+    Ok(())
 }
 
-#[tokio::test]
-#[serial]
-async fn upload_artifacts_to_minio() -> Result<()> {
-    let harness = TestHarness::new().await?;
+/// Returns reth's static-file name for a segment's 500,000-block range.
+fn static_file_name(segment: &str, chunk: u64) -> String {
+    let start = chunk * 500_000;
+    format!("static_file_{segment}_{start}_{}", start + 499_999)
+}
+
+/// Returns the contents [`create_datadir`] writes for a segment's range.
+fn static_file_contents(segment: &str, chunk: u64) -> Vec<u8> {
+    format!("{segment}-chunk-{chunk}").into_bytes()
+}
+
+/// Builds an uploader and orchestrator config that snapshot `source_datadir` at `block` into
+/// `prefix`, packaging proofs and retaining three completed runs.
+fn snapshot_parts(
+    harness: &TestHarness,
+    prefix: &str,
+    public_base_url: Option<&str>,
+    source_datadir: &Path,
+    block: u64,
+) -> (SnapshotUploader, SnapshotterConfig) {
     let uploader = SnapshotUploader::new(
         harness.storage_client.clone(),
         harness.bucket_name.clone(),
-        "mainnet".to_string(),
-        Some("https://snapshots.example.com".to_string()),
+        prefix.to_string(),
+        public_base_url.map(str::to_owned),
     );
+    let mut config = test_config(&harness.bucket_name, source_datadir);
+    config.source_datadir = source_datadir.to_path_buf();
+    config.prefix = prefix.to_string();
+    config.public_base_url = public_base_url.map(str::to_owned);
+    config.block = Some(block);
+    config.upload_proofs = true;
+    (uploader, config)
+}
 
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    let files = create_fake_snapshot(&output_dir, 1_000_000)?;
-    let local_manifest = parse_local_manifest(&output_dir)?;
+/// Runs the live snapshot pipeline against `MinIO` and returns the published run's timestamp.
+///
+/// `Snapshotter::run` lists shared static files, fetches the previous manifest, streams every
+/// generated archive through `StreamingS3ArchiveSink`, and then calls `publish_streamed_manifest`.
+async fn run_snapshot(
+    harness: &TestHarness,
+    prefix: &str,
+    public_base_url: Option<&str>,
+    source_datadir: &Path,
+    block: u64,
+) -> Result<u64> {
+    let (uploader, config) =
+        snapshot_parts(harness, prefix, public_base_url, source_datadir, block);
+    Snapshotter::new(
+        MockContainerManager::new(),
+        MockTipChecker::new(true),
+        uploader.clone(),
+        config,
+    )
+    .run()
+    .await?;
+    latest_run_timestamp(&uploader).await
+}
 
-    let upload_prefix = uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            None,
-            &HashMap::new(),
-        ))
-        .await?;
-    assert_eq!(upload_prefix, "mainnet/1700000000", "run prefix should be date-based");
+/// Returns the timestamp of the newest run with a published manifest.
+async fn latest_run_timestamp(uploader: &SnapshotUploader) -> Result<u64> {
+    uploader
+        .list_completed_runs()
+        .await?
+        .first()
+        .map(|run| run.timestamp)
+        .context("no completed snapshot run was published")
+}
 
+/// Generates archives for `source_datadir` locally and returns the manifest describing them,
+/// standing in for the manifest an earlier run published.
+fn generate_baseline_manifest(source_datadir: &Path, block: u64) -> Result<SnapshotManifest> {
+    let output = tempfile::tempdir()?;
+    SnapshotGenerator::generate_manifest(&ManifestGenerationParams {
+        source_datadir,
+        output_dir: Some(output.path()),
+        chain_id: 8453,
+        base_url: None,
+        block: Some(block),
+        blocks_per_file: Some(500_000),
+        remote_static_files: &HashMap::new(),
+        previous_manifest: None,
+        upload_proofs: true,
+        reth_version: None,
+    })?;
+    parse_local_manifest(output.path())
+}
+
+/// Publishes `previous` as the manifest of run `1699000000` and uploads, for every finalized
+/// chunk it lists, a placeholder object of `PLACEHOLDER_BYTE`s sized to match the manifest.
+async fn seed_previous_run(
+    harness: &TestHarness,
+    prefix: &str,
+    previous: &SnapshotManifest,
+) -> Result<()> {
     let s3 = &harness.storage_client;
     let bucket = &harness.bucket_name;
+    s3.put_object()
+        .bucket(bucket)
+        .key(format!("{prefix}/1699000000/manifest.json"))
+        .body(serde_json::to_vec(previous)?.into())
+        .send()
+        .await?;
 
-    // Verify always-upload files go to {prefix}/{date}/
-    let state_body = get_object_bytes(s3, bucket, "mainnet/1700000000/state.tar.zst").await?;
-    assert_eq!(state_body, b"fake-state-archive", "state should be in date dir");
+    for (component, archive) in &previous.components {
+        let ComponentManifest::Chunked(chunked) = archive else { continue };
+        let finalized_chunks = chunked.chunk_sizes.len().saturating_sub(1);
+        for (chunk, size) in chunked.chunk_sizes.iter().take(finalized_chunks).enumerate() {
+            let start = chunk as u64 * chunked.blocks_per_file;
+            let end = start + chunked.blocks_per_file - 1;
+            s3.put_object()
+                .bucket(bucket)
+                .key(format!(
+                    "{prefix}/static_files/{}",
+                    ChunkFilename::format(component, start, end)
+                ))
+                .body(vec![PLACEHOLDER_BYTE; usize::try_from(*size)?].into())
+                .send()
+                .await?;
+        }
+    }
+    Ok(())
+}
 
-    let rocksdb_body =
-        get_object_bytes(s3, bucket, "mainnet/1700000000/rocksdb_indices.tar.zst").await?;
-    assert_eq!(rocksdb_body, b"fake-rocksdb-archive", "rocksdb should be in date dir");
+/// Decodes a `.tar.zst` archive into its entry paths and contents.
+fn archive_entries(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    for entry in tar::Archive::new(zstd::Decoder::new(archive)?).entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents)?;
+        entries.push((path, contents));
+    }
+    Ok(entries)
+}
 
-    let proofs_body = get_object_bytes(s3, bucket, "mainnet/1700000000/proofs.tar.zst").await?;
-    assert_eq!(proofs_body, b"fake-proofs-archive", "proofs should be in date dir");
+/// Asserts that `key` holds a streamed archive of exactly one static file for `segment`'s range.
+async fn assert_static_chunk_archive(
+    harness: &TestHarness,
+    key: &str,
+    segment: &str,
+    chunk: u64,
+) -> Result<()> {
+    let archive = get_object_bytes(&harness.storage_client, &harness.bucket_name, key).await?;
+    assert_eq!(
+        archive_entries(&archive)?,
+        [(
+            format!("static_files/{}", static_file_name(segment, chunk)),
+            static_file_contents(segment, chunk)
+        )],
+        "{key} should hold the streamed archive of {segment} range {chunk}"
+    );
+    Ok(())
+}
 
-    let manifest_body = get_object_bytes(s3, bucket, "mainnet/1700000000/manifest.json").await?;
+/// Returns whether `key` exists in the test bucket.
+async fn object_exists(harness: &TestHarness, key: &str) -> bool {
+    harness.storage_client.head_object().bucket(&harness.bucket_name).key(key).send().await.is_ok()
+}
+
+/// Streams a full snapshot and checks object placement and the published manifest: finalized
+/// chunks go to shared `static_files/`, while the latest chunk of every component, state,
+/// `RocksDB` indices, proofs, and the manifest go to the timestamped run directory.
+#[tokio::test]
+#[serial]
+async fn streams_snapshot_artifacts_to_minio() -> Result<()> {
+    let harness = TestHarness::new().await?;
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 2)?;
+
+    let timestamp = run_snapshot(
+        &harness,
+        "mainnet",
+        Some("https://snapshots.example.com"),
+        source.path(),
+        1_000_000,
+    )
+    .await?;
+    let s3 = &harness.storage_client;
+    let bucket = &harness.bucket_name;
+    let run_prefix = format!("mainnet/{timestamp}");
+
+    let state = get_object_bytes(s3, bucket, &format!("{run_prefix}/state.tar.zst")).await?;
+    assert_eq!(
+        archive_entries(&state)?,
+        [("db/mdbx.dat".to_string(), b"state-data".to_vec())],
+        "state should be streamed to the run dir"
+    );
+    let rocksdb =
+        get_object_bytes(s3, bucket, &format!("{run_prefix}/rocksdb_indices.tar.zst")).await?;
+    assert_eq!(
+        archive_entries(&rocksdb)?,
+        [("rocksdb/CURRENT".to_string(), b"rocksdb-current".to_vec())],
+        "rocksdb indices should be streamed to the run dir"
+    );
+    let proofs = get_object_bytes(s3, bucket, &format!("{run_prefix}/proofs.tar.zst")).await?;
+    let proofs_entries = archive_entries(&proofs)?;
+    assert_eq!(proofs_entries.len(), PROOFS_FILE_COUNT, "proofs archive should hold every file");
+    assert!(
+        proofs_entries
+            .iter()
+            .any(|(path, contents)| path == "proofs/000060.sst"
+                && contents.as_slice() == b"sst-data"),
+        "proofs archive should hold the proofs DB files"
+    );
+
+    let manifest_body =
+        get_object_bytes(s3, bucket, &format!("{run_prefix}/manifest.json")).await?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)?;
     assert_eq!(manifest["block"], 1_000_000, "manifest block mismatch");
     assert_eq!(manifest["chain_id"], 8453, "manifest chain_id mismatch");
@@ -425,48 +461,57 @@ async fn upload_artifacts_to_minio() -> Result<()> {
         "manifest base_url should point at snapshot root"
     );
     assert_eq!(
-        manifest["components"]["state"]["file"], "1700000000/state.tar.zst",
+        manifest["components"]["state"]["file"],
+        format!("{timestamp}/state.tar.zst"),
         "manifest should point state at the timestamped run dir"
+    );
+    assert_eq!(
+        manifest["components"]["rocksdb_indices"]["file"],
+        format!("{timestamp}/rocksdb_indices.tar.zst"),
+        "manifest should point rocksdb indices at the timestamped run dir"
     );
     assert_eq!(
         manifest["components"]["proofs"]["file"], "proofs.tar.zst",
         "proofs must remain a sibling of manifest.json for ProofsDownloader"
     );
-
+    let proofs_output_files = manifest["components"]["proofs"]["output_files"]
+        .as_array()
+        .expect("proofs output_files should be an array");
+    assert_eq!(
+        proofs_output_files.len(),
+        PROOFS_FILE_COUNT,
+        "every proofs DB file should be recorded in the published manifest"
+    );
+    assert!(
+        proofs_output_files
+            .iter()
+            .all(|file| file["path"].as_str().is_some_and(|path| path.starts_with("proofs/"))),
+        "proofs output_files paths should all be under proofs/"
+    );
     let components = manifest["components"].as_object().expect("components should be an object");
     assert_eq!(components.len(), 9, "should have all 9 component types");
-
     assert_eq!(
         manifest["components"]["headers"]["chunk_files"],
         serde_json::json!([
             "static_files/headers-0-499999.tar.zst",
-            "1700000000/headers-500000-999999.tar.zst",
+            format!("{timestamp}/headers-500000-999999.tar.zst"),
         ]),
         "headers chunk_files should split finalized and tip paths"
     );
 
-    // Verify finalized chunks are shared while the latest chunk stays beside the manifest.
-    for component in ["headers", "transactions", "receipts"] {
+    for (segment, component) in STATIC_FILE_SEGMENTS.iter().zip(CHUNK_COMPONENTS) {
         let finalized_key = format!("mainnet/static_files/{component}-0-499999.tar.zst");
-        let finalized_body = get_object_bytes(s3, bucket, &finalized_key).await?;
-        assert_eq!(
-            finalized_body,
-            format!("fake-{component}-chunk-0").as_bytes(),
-            "{component} finalized chunk should be in static_files/"
-        );
+        assert_static_chunk_archive(&harness, &finalized_key, segment, 0).await?;
 
-        let latest_key = format!("mainnet/1700000000/{component}-500000-999999.tar.zst");
-        let latest_body = get_object_bytes(s3, bucket, &latest_key).await?;
-        assert_eq!(
-            latest_body,
-            format!("fake-{component}-chunk-1").as_bytes(),
-            "{component} latest chunk should be in the timestamped directory"
-        );
+        let latest_key = format!("{run_prefix}/{component}-500000-999999.tar.zst");
+        assert_static_chunk_archive(&harness, &latest_key, segment, 1).await?;
 
-        let latest_shared_key = format!("mainnet/static_files/{component}-500000-999999.tar.zst");
-        let latest_shared = s3.head_object().bucket(bucket).key(&latest_shared_key).send().await;
         assert!(
-            latest_shared.is_err(),
+            !object_exists(
+                &harness,
+                &format!("mainnet/static_files/{component}-500000-999999.tar.zst")
+            )
+            .await,
             "{component} latest chunk must not be written to static_files/"
         );
     }
@@ -474,124 +519,257 @@ async fn upload_artifacts_to_minio() -> Result<()> {
     Ok(())
 }
 
+/// With an empty prefix, the run directory is the bare timestamp. On a fresh bucket, a
+/// single-range component's only chunk is the latest one, so nothing goes to shared storage.
 #[tokio::test]
 #[serial]
-async fn upload_with_empty_prefix() -> Result<()> {
+async fn streams_snapshot_with_empty_prefix_on_first_run() -> Result<()> {
     let harness = TestHarness::new().await?;
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        String::new(),
-        Some("https://snapshots.example.com".to_string()),
-    );
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 1)?;
 
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    let files = create_fake_snapshot(&output_dir, 100)?;
-    let local_manifest = parse_local_manifest(&output_dir)?;
-
-    let upload_prefix = uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            None,
-            &HashMap::new(),
-        ))
-        .await?;
-    assert_eq!(upload_prefix, "1700000000", "empty prefix should produce bare date");
-
+    let timestamp =
+        run_snapshot(&harness, "", Some("https://snapshots.example.com"), source.path(), 100)
+            .await?;
     let s3 = &harness.storage_client;
     let bucket = &harness.bucket_name;
 
-    let state_body = get_object_bytes(s3, bucket, "1700000000/state.tar.zst").await?;
-    assert_eq!(state_body, b"fake-state-archive", "state should be in date dir");
+    for archive in ["state.tar.zst", "rocksdb_indices.tar.zst", "proofs.tar.zst"] {
+        assert!(
+            object_exists(&harness, &format!("{timestamp}/{archive}")).await,
+            "{archive} should be in the bare timestamp dir"
+        );
+    }
 
-    let rocksdb_body = get_object_bytes(s3, bucket, "1700000000/rocksdb_indices.tar.zst").await?;
-    assert_eq!(rocksdb_body, b"fake-rocksdb-archive", "rocksdb should be in date dir");
-
-    let proofs_body = get_object_bytes(s3, bucket, "1700000000/proofs.tar.zst").await?;
-    assert_eq!(proofs_body, b"fake-proofs-archive", "proofs should be in date dir");
-
-    let manifest_body = get_object_bytes(s3, bucket, "1700000000/manifest.json").await?;
+    let manifest_body = get_object_bytes(s3, bucket, &format!("{timestamp}/manifest.json")).await?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)?;
-    assert_eq!(manifest["block"], 100, "manifest should be in date dir");
+    assert_eq!(manifest["block"], 100, "manifest should be in the bare timestamp dir");
     assert_eq!(
         manifest["base_url"], "https://snapshots.example.com",
         "manifest base_url should point at snapshot root"
     );
     assert_eq!(
-        manifest["components"]["state"]["file"], "1700000000/state.tar.zst",
+        manifest["components"]["state"]["file"],
+        format!("{timestamp}/state.tar.zst"),
         "manifest should point state at the timestamped run dir"
     );
     assert_eq!(
         manifest["components"]["proofs"]["file"], "proofs.tar.zst",
         "proofs must remain a sibling of manifest.json for ProofsDownloader"
     );
-
     assert_eq!(
         manifest["components"]["headers"]["chunk_files"],
-        serde_json::json!(["1700000000/headers-0-499999.tar.zst"]),
+        serde_json::json!([format!("{timestamp}/headers-0-499999.tar.zst")]),
         "single-chunk headers should live under the timestamp directory"
     );
 
-    let headers_body = get_object_bytes(s3, bucket, "1700000000/headers-0-499999.tar.zst").await?;
-    assert_eq!(headers_body, b"fake-headers-chunk-0", "latest headers chunk should be in date dir");
-
-    let shared_headers =
-        s3.head_object().bucket(bucket).key("static_files/headers-0-499999.tar.zst").send().await;
-    assert!(shared_headers.is_err(), "latest headers chunk must not be in static_files/");
+    assert_static_chunk_archive(
+        &harness,
+        &format!("{timestamp}/headers-0-499999.tar.zst"),
+        "headers",
+        0,
+    )
+    .await?;
+    assert!(
+        !object_exists(&harness, "static_files/headers-0-499999.tar.zst").await,
+        "latest headers chunk must not be in static_files/"
+    );
 
     Ok(())
 }
 
-/// Helper: writes a `manifest.json` and a complete set of fake artifacts to
-/// `output_dir`. The chunked-component sections of the manifest carry BLAKE3
-/// hashes derived from `hash_seed`, so two runs sharing a seed will produce
-/// matching hashes and trigger the `DiffByHash` skip path.
-fn seeded_snapshot(
-    output_dir: &Path,
-    block: u64,
-    blocks_per_file: u64,
-    components: &[&str],
-    hash_seed: &str,
-    chunk_content: &[u8],
-) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(output_dir)?;
-    let manifest = manifest_with_seeded_hashes(block, blocks_per_file, components, hash_seed);
-    std::fs::write(output_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
-    std::fs::write(output_dir.join("state.tar.zst"), b"state-data")?;
-    std::fs::write(output_dir.join("rocksdb_indices.tar.zst"), b"rocksdb-data")?;
+/// Finalized chunks whose BLAKE3 hashes and shared object size match the previous manifest are
+/// neither regenerated nor re-uploaded, and the published manifest keeps their metadata.
+#[tokio::test]
+#[serial]
+async fn streaming_skips_finalized_chunks_when_blake3_matches() -> Result<()> {
+    let harness = TestHarness::new().await?;
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 2)?;
+    let previous = generate_baseline_manifest(source.path(), 1_000_000)?;
+    seed_previous_run(&harness, "diff-match", &previous).await?;
 
-    let num_chunks = block.div_ceil(blocks_per_file);
-    for &component in components {
-        for i in 0..num_chunks {
-            let start = i * blocks_per_file;
-            let end = start + blocks_per_file - 1;
-            std::fs::write(
-                output_dir.join(format!("{component}-{start}-{end}.tar.zst")),
-                chunk_content,
-            )?;
-        }
+    let timestamp = run_snapshot(&harness, "diff-match", None, source.path(), 1_000_000).await?;
+    let s3 = &harness.storage_client;
+    let bucket = &harness.bucket_name;
+
+    for (segment, component) in STATIC_FILE_SEGMENTS.iter().zip(CHUNK_COMPONENTS) {
+        let ComponentManifest::Chunked(previous_chunks) = &previous.components[*component] else {
+            unreachable!("static-file components are chunked")
+        };
+        let finalized_key = format!("diff-match/static_files/{component}-0-499999.tar.zst");
+        let finalized = get_object_bytes(s3, bucket, &finalized_key).await?;
+        assert!(
+            finalized.len() as u64 == previous_chunks.chunk_sizes[0]
+                && finalized.iter().all(|byte| *byte == PLACEHOLDER_BYTE),
+            "{component} finalized chunk should be skipped when blake3 matches"
+        );
+
+        let latest_key = format!("diff-match/{timestamp}/{component}-500000-999999.tar.zst");
+        assert_static_chunk_archive(&harness, &latest_key, segment, 1).await?;
     }
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir(output_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort_unstable();
-    Ok(files)
+    let manifest_body =
+        get_object_bytes(s3, bucket, &format!("diff-match/{timestamp}/manifest.json")).await?;
+    let manifest: SnapshotManifest = serde_json::from_slice(&manifest_body)?;
+    let (ComponentManifest::Chunked(published), ComponentManifest::Chunked(previous)) =
+        (&manifest.components["headers"], &previous.components["headers"])
+    else {
+        unreachable!("headers is chunked")
+    };
+    assert_eq!(
+        published.chunk_output_files[0], previous.chunk_output_files[0],
+        "download manifest should preserve output-file metadata for skipped chunks"
+    );
+    assert_eq!(
+        published.chunk_sizes[0], previous.chunk_sizes[0],
+        "download manifest should keep the shared object size for skipped chunks"
+    );
+
+    Ok(())
 }
 
-const DIFF_TEST_COMPONENTS: &[&str] = &[
-    "headers",
-    "transactions",
-    "receipts",
-    "account_changesets",
-    "storage_changesets",
-    "transaction_senders",
-];
+/// A finalized chunk whose shared object size still matches the previous manifest is regenerated
+/// and re-uploaded when its source BLAKE3 hashes differ.
+#[tokio::test]
+#[serial]
+async fn streaming_reuploads_on_blake3_mismatch_even_when_size_matches() -> Result<()> {
+    let harness = TestHarness::new().await?;
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 2)?;
+    let mut previous = generate_baseline_manifest(source.path(), 1_000_000)?;
+    for archive in previous.components.values_mut() {
+        if let ComponentManifest::Chunked(chunked) = archive {
+            for file in &mut chunked.chunk_output_files[0] {
+                file.blake3 = format!("stale-{}", file.blake3);
+            }
+        }
+    }
+    seed_previous_run(&harness, "diff-mismatch", &previous).await?;
+
+    let timestamp = run_snapshot(&harness, "diff-mismatch", None, source.path(), 1_000_000).await?;
+
+    for (segment, component) in STATIC_FILE_SEGMENTS.iter().zip(CHUNK_COMPONENTS) {
+        let finalized_key = format!("diff-mismatch/static_files/{component}-0-499999.tar.zst");
+        assert_static_chunk_archive(&harness, &finalized_key, segment, 0).await?;
+
+        let latest_key = format!("diff-mismatch/{timestamp}/{component}-500000-999999.tar.zst");
+        assert_static_chunk_archive(&harness, &latest_key, segment, 1).await?;
+    }
+
+    Ok(())
+}
+
+/// Verifies a former tip is uploaded to shared storage after the next range opens.
+#[tokio::test]
+#[serial]
+async fn finalizing_previous_latest_chunk_uploads_it_to_shared_storage() -> Result<()> {
+    let harness = TestHarness::new().await?;
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 1)?;
+
+    let first = run_snapshot(&harness, "finalize-tip", None, source.path(), 500_000).await?;
+    assert_static_chunk_archive(
+        &harness,
+        &format!("finalize-tip/{first}/headers-0-499999.tar.zst"),
+        "headers",
+        0,
+    )
+    .await?;
+    assert!(
+        !object_exists(&harness, "finalize-tip/static_files/headers-0-499999.tar.zst").await,
+        "first run should keep its latest chunk out of shared storage"
+    );
+
+    // Run directories are named by whole-second timestamps.
+    sleep(Duration::from_secs(1)).await;
+    create_datadir(source.path(), 2)?;
+    let second = run_snapshot(&harness, "finalize-tip", None, source.path(), 1_000_000).await?;
+    assert!(second > first, "second run should publish a newer run directory");
+
+    assert_static_chunk_archive(
+        &harness,
+        "finalize-tip/static_files/headers-0-499999.tar.zst",
+        "headers",
+        0,
+    )
+    .await?;
+    assert_static_chunk_archive(
+        &harness,
+        &format!("finalize-tip/{second}/headers-500000-999999.tar.zst"),
+        "headers",
+        1,
+    )
+    .await?;
+
+    Ok(())
+}
+
+/// Publishing a run writes a fresh run directory, leaves retained runs untouched, prunes completed
+/// runs beyond the retention window, and never prunes shared `static_files/`.
+#[tokio::test]
+#[serial]
+async fn publishing_prunes_expired_runs_and_keeps_shared_static_files() -> Result<()> {
+    let harness = TestHarness::new().await?;
+    let s3 = &harness.storage_client;
+    let bucket = &harness.bucket_name;
+
+    let previous_manifest = serde_json::to_vec(&empty_manifest(1_500_000))?;
+    for timestamp in 1_699_000_000u64..=1_699_000_002 {
+        for (name, body) in [
+            ("state.tar.zst", format!("old-state-{timestamp}").into_bytes()),
+            ("manifest.json", previous_manifest.clone()),
+        ] {
+            s3.put_object()
+                .bucket(bucket)
+                .key(format!("prune/{timestamp}/{name}"))
+                .body(body.into())
+                .send()
+                .await?;
+        }
+    }
+    s3.put_object()
+        .bucket(bucket)
+        .key("prune/static_files/headers-0-499999.tar.zst")
+        .body(b"shared-chunk".to_vec().into())
+        .send()
+        .await?;
+
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 1)?;
+    // `test_config` retains three completed runs.
+    let timestamp = run_snapshot(&harness, "prune", None, source.path(), 100).await?;
+
+    let state = get_object_bytes(s3, bucket, &format!("prune/{timestamp}/state.tar.zst")).await?;
+    assert_eq!(
+        archive_entries(&state)?,
+        [("db/mdbx.dat".to_string(), b"state-data".to_vec())],
+        "fresh state should be in the new run dir"
+    );
+
+    for timestamp in [1_699_000_001u64, 1_699_000_002] {
+        let old_state =
+            get_object_bytes(s3, bucket, &format!("prune/{timestamp}/state.tar.zst")).await?;
+        assert_eq!(
+            old_state,
+            format!("old-state-{timestamp}").into_bytes(),
+            "retained run {timestamp} should be untouched"
+        );
+    }
+    for name in ["state.tar.zst", "manifest.json"] {
+        assert!(
+            !object_exists(&harness, &format!("prune/1699000000/{name}")).await,
+            "expired run object {name} should be pruned"
+        );
+    }
+    assert_eq!(
+        get_object_bytes(s3, bucket, "prune/static_files/headers-0-499999.tar.zst").await?,
+        b"shared-chunk",
+        "shared static_files/ must never be pruned"
+    );
+
+    Ok(())
+}
 
 /// Verifies the synchronous tar/zstd producer can send an archive straight to a multipart S3
 /// object. The test intentionally has no local archive path: the only copy of the compressed
@@ -769,328 +947,6 @@ async fn snapshot_generator_streams_archives_to_minio() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-#[serial]
-async fn diff_upload_skips_chunks_when_blake3_matches() -> Result<()> {
-    let harness = TestHarness::new().await?;
-    let s3 = &harness.storage_client;
-    let bucket = &harness.bucket_name;
-
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "diff-match".to_string(),
-        None,
-    );
-
-    // Pre-seed shared finalized chunks and a previous manifest at
-    // {prefix}/1699000000/manifest.json. Both use the same hash seed.
-    let prev_manifest = manifest_with_seeded_hashes(1_000_000, 500_000, DIFF_TEST_COMPONENTS, "v1");
-    s3.put_object()
-        .bucket(bucket)
-        .key("diff-match/1699000000/manifest.json")
-        .body(serde_json::to_vec(&prev_manifest)?.into())
-        .send()
-        .await?;
-
-    let old_bytes = vec![b'o'; 100];
-    for &component in DIFF_TEST_COMPONENTS {
-        let key = format!("diff-match/static_files/{component}-0-499999.tar.zst");
-        s3.put_object()
-            .bucket(bucket)
-            .key(&key)
-            .body(aws_sdk_s3::primitives::ByteStream::from(old_bytes.clone()))
-            .send()
-            .await?;
-    }
-
-    // Generate a new run that produces the SAME hashes (same seed) but with
-    // different on-disk byte content — proves the comparison is hash-based,
-    // not byte-based.
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    let files =
-        seeded_snapshot(&output_dir, 1_000_000, 500_000, DIFF_TEST_COMPONENTS, "v1", b"new-bytes")?;
-    let local_manifest = parse_local_manifest(&output_dir)?;
-    let remote_manifest = uploader.fetch_previous_manifest().await?;
-    assert!(remote_manifest.is_some(), "should find the pre-seeded previous manifest");
-
-    let remote_static_files = uploader.list_remote_static_files().await?;
-    uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            remote_manifest.as_ref(),
-            &remote_static_files,
-        ))
-        .await?;
-
-    // Verify: matching finalized chunks were not overwritten, while the latest chunks
-    // were written to the timestamped run directory.
-    for &component in DIFF_TEST_COMPONENTS {
-        let finalized_key = format!("diff-match/static_files/{component}-0-499999.tar.zst");
-        let finalized_body = get_object_bytes(s3, bucket, &finalized_key).await?;
-        assert_eq!(
-            finalized_body.as_slice(),
-            old_bytes.as_slice(),
-            "{component} finalized chunk should be skipped when blake3 matches"
-        );
-
-        let latest_key = format!("diff-match/1700000000/{component}-500000-999999.tar.zst");
-        let latest_body = get_object_bytes(s3, bucket, &latest_key).await?;
-        assert_eq!(
-            latest_body.as_slice(),
-            b"new-bytes",
-            "{component} latest chunk should be uploaded beside the manifest"
-        );
-    }
-
-    let manifest_body = get_object_bytes(s3, bucket, "diff-match/1700000000/manifest.json").await?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)?;
-    let chunk_output_files = manifest["components"]["headers"]["chunk_output_files"]
-        .as_array()
-        .expect("headers chunk_output_files should be an array");
-    assert!(
-        chunk_output_files
-            .iter()
-            .all(|entry| entry.as_array().is_some_and(|files| !files.is_empty())),
-        "download manifest should preserve output-file metadata for skipped chunks"
-    );
-
-    Ok(())
-}
-
-/// Verifies a former tip is uploaded to shared storage after the next range opens.
-#[tokio::test]
-#[serial]
-async fn finalizing_previous_latest_chunk_uploads_it_to_shared_storage() -> Result<()> {
-    let harness = TestHarness::new().await?;
-    let s3 = &harness.storage_client;
-    let bucket = &harness.bucket_name;
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "finalize-tip".to_string(),
-        None,
-    );
-
-    let first_tmp = tempfile::tempdir()?;
-    let first_output_dir = first_tmp.path().join("output");
-    let first_files = seeded_snapshot(
-        &first_output_dir,
-        500_000,
-        500_000,
-        &["headers"],
-        "v1",
-        b"first-tip-bytes",
-    )?;
-    let first_manifest = parse_local_manifest(&first_output_dir)?;
-    uploader
-        .upload(upload_params(
-            &first_output_dir,
-            &first_files,
-            1_700_000_000,
-            &first_manifest,
-            None,
-            &HashMap::new(),
-        ))
-        .await?;
-
-    let first_tip =
-        get_object_bytes(s3, bucket, "finalize-tip/1700000000/headers-0-499999.tar.zst").await?;
-    assert_eq!(
-        first_tip.as_slice(),
-        b"first-tip-bytes",
-        "first run should store its latest chunk beside the manifest"
-    );
-
-    let second_tmp = tempfile::tempdir()?;
-    let second_output_dir = second_tmp.path().join("output");
-    let second_files = seeded_snapshot(
-        &second_output_dir,
-        1_000_000,
-        500_000,
-        &["headers"],
-        "v1",
-        b"second-run-bytes",
-    )?;
-    let second_manifest = parse_local_manifest(&second_output_dir)?;
-    let remote_manifest = uploader.fetch_previous_manifest().await?;
-    uploader
-        .upload(upload_params(
-            &second_output_dir,
-            &second_files,
-            1_700_000_001,
-            &second_manifest,
-            remote_manifest.as_ref(),
-            &HashMap::new(),
-        ))
-        .await?;
-
-    let finalized =
-        get_object_bytes(s3, bucket, "finalize-tip/static_files/headers-0-499999.tar.zst").await?;
-    assert_eq!(
-        finalized.as_slice(),
-        b"second-run-bytes",
-        "the former latest chunk must be promoted to shared storage once finalized"
-    );
-
-    let second_tip =
-        get_object_bytes(s3, bucket, "finalize-tip/1700000001/headers-500000-999999.tar.zst")
-            .await?;
-    assert_eq!(
-        second_tip.as_slice(),
-        b"second-run-bytes",
-        "second run should keep its latest chunk beside its manifest"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-#[serial]
-async fn diff_upload_reuploads_on_blake3_mismatch_even_when_size_matches() -> Result<()> {
-    // This is the core correctness case the PR exists to fix: a chunk whose
-    // contents changed in a way that preserves its archive size. Size-based
-    // diff would skip; hash-based diff must re-upload.
-    let harness = TestHarness::new().await?;
-    let s3 = &harness.storage_client;
-    let bucket = &harness.bucket_name;
-
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "diff-mismatch".to_string(),
-        None,
-    );
-
-    // Previous run published hashes with seed "v1".
-    let prev_manifest = manifest_with_seeded_hashes(1_000_000, 500_000, DIFF_TEST_COMPONENTS, "v1");
-    s3.put_object()
-        .bucket(bucket)
-        .key("diff-mismatch/1699000000/manifest.json")
-        .body(serde_json::to_vec(&prev_manifest)?.into())
-        .send()
-        .await?;
-
-    for &component in DIFF_TEST_COMPONENTS {
-        let key = format!("diff-mismatch/static_files/{component}-0-499999.tar.zst");
-        s3.put_object()
-            .bucket(bucket)
-            .key(&key)
-            .body(aws_sdk_s3::primitives::ByteStream::from(b"corrupted-bytes-x".to_vec()))
-            .send()
-            .await?;
-    }
-
-    // New run reports DIFFERENT hashes (seed "v2") for the same chunk filenames.
-    // Local chunk bytes are the same length as remote, so size comparison would
-    // have skipped — but blake3 comparison should force a re-upload.
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    let files = seeded_snapshot(
-        &output_dir,
-        1_000_000,
-        500_000,
-        DIFF_TEST_COMPONENTS,
-        "v2",
-        b"healthy-bytes-yyy",
-    )?;
-    assert_eq!(
-        b"healthy-bytes-yyy".len(),
-        b"corrupted-bytes-x".len(),
-        "test fixture must hold size constant"
-    );
-    let local_manifest = parse_local_manifest(&output_dir)?;
-    let remote_manifest = uploader.fetch_previous_manifest().await?;
-
-    uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            remote_manifest.as_ref(),
-            &HashMap::new(),
-        ))
-        .await?;
-
-    // Verify finalized chunks are re-uploaded on a BLAKE3 mismatch, while latest chunks
-    // are isolated in the timestamped run directory.
-    for &component in DIFF_TEST_COMPONENTS {
-        let finalized_key = format!("diff-mismatch/static_files/{component}-0-499999.tar.zst");
-        let finalized_body = get_object_bytes(s3, bucket, &finalized_key).await?;
-        assert_eq!(
-            finalized_body.as_slice(),
-            b"healthy-bytes-yyy",
-            "{component} finalized chunk should be re-uploaded despite matching size"
-        );
-
-        let latest_key = format!("diff-mismatch/1700000000/{component}-500000-999999.tar.zst");
-        let latest_body = get_object_bytes(s3, bucket, &latest_key).await?;
-        assert_eq!(
-            latest_body.as_slice(),
-            b"healthy-bytes-yyy",
-            "{component} latest chunk should be uploaded beside the manifest"
-        );
-    }
-
-    Ok(())
-}
-
-#[tokio::test]
-#[serial]
-async fn diff_upload_uploads_everything_on_first_run() -> Result<()> {
-    let harness = TestHarness::new().await?;
-    let s3 = &harness.storage_client;
-    let bucket = &harness.bucket_name;
-
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "first-run".to_string(),
-        None,
-    );
-
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    let files = seeded_snapshot(&output_dir, 500_000, 500_000, &["headers"], "v1", b"fresh-chunk")?;
-    let local_manifest = parse_local_manifest(&output_dir)?;
-    let remote_manifest = uploader.fetch_previous_manifest().await?;
-    assert!(remote_manifest.is_none(), "fresh bucket should have no previous manifest");
-
-    uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            remote_manifest.as_ref(),
-            &HashMap::new(),
-        ))
-        .await?;
-
-    let body =
-        get_object_bytes(s3, bucket, "first-run/1700000000/headers-0-499999.tar.zst").await?;
-    assert_eq!(
-        body.as_slice(),
-        b"fresh-chunk",
-        "latest static file should be uploaded beside manifest"
-    );
-
-    let shared_chunk = s3
-        .head_object()
-        .bucket(bucket)
-        .key("first-run/static_files/headers-0-499999.tar.zst")
-        .send()
-        .await;
-    assert!(shared_chunk.is_err(), "latest static file must not be uploaded to shared storage");
-
-    Ok(())
-}
-
 /// E2E test: creates a real datadir with mdbx + static files, skips compression
 /// for a finalized chunk range, and verifies only the tip chunk is compressed.
 #[tokio::test]
@@ -1209,192 +1065,6 @@ async fn selective_compression_skips_finalized_chunks() -> Result<()> {
 
 #[tokio::test]
 #[serial]
-async fn generate_and_upload_proofs_to_minio() -> Result<()> {
-    let harness = TestHarness::new().await?;
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "proofs-gen".to_string(),
-        Some("https://snapshots.example.com".to_string()),
-    );
-
-    let source = tempfile::tempdir()?;
-    let db_dir = source.path().join("db");
-    std::fs::create_dir_all(&db_dir)?;
-    std::fs::write(db_dir.join("mdbx.dat"), b"state-data")?;
-
-    let proofs_dir = source.path().join("proofs");
-    std::fs::create_dir_all(&proofs_dir)?;
-    std::fs::write(proofs_dir.join("CURRENT"), b"MANIFEST-000014\n")?;
-    std::fs::write(proofs_dir.join("IDENTITY"), b"identity-bytes")?;
-    std::fs::write(proofs_dir.join("LOCK"), b"")?;
-    std::fs::write(proofs_dir.join("MANIFEST-000014"), b"manifest-data")?;
-    std::fs::write(proofs_dir.join("OPTIONS-000007"), b"options-data")?;
-    std::fs::write(proofs_dir.join("000060.sst"), b"sst-data")?;
-    std::fs::write(proofs_dir.join("000801.log"), b"wal-data")?;
-
-    let output = tempfile::tempdir()?;
-    let empty_remote = HashMap::new();
-    let files = SnapshotGenerator::generate_manifest(&ManifestGenerationParams {
-        source_datadir: source.path(),
-        output_dir: Some(output.path()),
-        chain_id: 8453,
-        base_url: None,
-        block: Some(0),
-        blocks_per_file: Some(500_000),
-        remote_static_files: &empty_remote,
-        previous_manifest: None,
-        upload_proofs: true,
-        reth_version: None,
-    })?;
-
-    assert!(
-        files.iter().any(|f| f.file_name().is_some_and(|n| n == "proofs.tar.zst")),
-        "generator should produce proofs.tar.zst"
-    );
-
-    let local_manifest = parse_local_manifest(output.path())?;
-    let upload_prefix = uploader
-        .upload(upload_params(
-            output.path(),
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            None,
-            &HashMap::new(),
-        ))
-        .await?;
-    assert_eq!(upload_prefix, "proofs-gen/1700000000");
-
-    let s3 = &harness.storage_client;
-    let bucket = &harness.bucket_name;
-
-    let proofs_body = get_object_bytes(s3, bucket, "proofs-gen/1700000000/proofs.tar.zst").await?;
-    assert!(!proofs_body.is_empty(), "uploaded proofs archive should not be empty");
-
-    let manifest_body = get_object_bytes(s3, bucket, "proofs-gen/1700000000/manifest.json").await?;
-    let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)?;
-    assert_eq!(
-        manifest["components"]["proofs"]["file"], "proofs.tar.zst",
-        "published proofs file must be a sibling of manifest.json"
-    );
-    assert_eq!(
-        manifest["components"]["state"]["file"], "1700000000/state.tar.zst",
-        "state should use the timestamped run-dir path"
-    );
-    assert!(
-        manifest["components"]["proofs"]["output_files"].as_array().is_some_and(|files| files
-            .iter()
-            .all(|f| { f["path"].as_str().is_some_and(|p| p.starts_with("proofs/")) })),
-        "proofs output_files paths should all be under proofs/"
-    );
-    assert_eq!(
-        manifest["components"]["proofs"]["output_files"].as_array().map(|a| a.len()),
-        Some(7),
-        "exactly 7 proofs DB files should be recorded in the published manifest"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-#[serial]
-async fn always_upload_overwrites_existing_state_rocksdb_and_proofs() -> Result<()> {
-    let harness = TestHarness::new().await?;
-    let s3 = &harness.storage_client;
-    let bucket = &harness.bucket_name;
-
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "overwrite-test".to_string(),
-        None,
-    );
-
-    // Simulate a previous run's date dir with old state + rocksdb + proofs
-    let prev_files: &[(&str, &[u8])] = &[
-        ("state.tar.zst", b"old-mdbx-from-yesterday"),
-        ("rocksdb_indices.tar.zst", b"old-rocksdb-from-yesterday"),
-        ("proofs.tar.zst", b"old-proofs-from-yesterday"),
-        ("manifest.json", b"{\"block\":1500000}"),
-    ];
-    for (name, data) in prev_files {
-        let key = format!("overwrite-test/1699000000/{name}");
-        s3.put_object()
-            .bucket(bucket)
-            .key(&key)
-            .body(aws_sdk_s3::primitives::ByteStream::from(data.to_vec()))
-            .send()
-            .await?;
-    }
-
-    // New snapshot
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    std::fs::create_dir_all(&output_dir)?;
-
-    let manifest = serde_json::json!({"block": 2_000_000, "chain_id": 8453, "storage_version": 2});
-    std::fs::write(output_dir.join("manifest.json"), serde_json::to_string(&manifest)?)?;
-    std::fs::write(output_dir.join("state.tar.zst"), b"fresh-mdbx-state")?;
-    std::fs::write(output_dir.join("rocksdb_indices.tar.zst"), b"fresh-rocksdb")?;
-    std::fs::write(output_dir.join("proofs.tar.zst"), b"fresh-proofs")?;
-
-    let files = vec![
-        output_dir.join("manifest.json"),
-        output_dir.join("proofs.tar.zst"),
-        output_dir.join("rocksdb_indices.tar.zst"),
-        output_dir.join("state.tar.zst"),
-    ];
-    let empty_manifest = empty_manifest(2_000_000);
-
-    let upload_prefix = uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &empty_manifest,
-            None,
-            &HashMap::new(),
-        ))
-        .await?;
-    assert_eq!(upload_prefix, "overwrite-test/1700000000");
-
-    // Verify new state in new date dir
-    let state_body =
-        get_object_bytes(s3, bucket, "overwrite-test/1700000000/state.tar.zst").await?;
-    assert_eq!(state_body, b"fresh-mdbx-state", "state should be in new date dir");
-
-    // Verify new rocksdb in new date dir
-    let rocksdb_body =
-        get_object_bytes(s3, bucket, "overwrite-test/1700000000/rocksdb_indices.tar.zst").await?;
-    assert_eq!(rocksdb_body, b"fresh-rocksdb", "rocksdb should be in new date dir");
-
-    // Verify new proofs in new date dir
-    let proofs_body =
-        get_object_bytes(s3, bucket, "overwrite-test/1700000000/proofs.tar.zst").await?;
-    assert_eq!(proofs_body, b"fresh-proofs", "proofs should be in new date dir");
-
-    // Verify previous run's files are untouched
-    let old_state = get_object_bytes(s3, bucket, "overwrite-test/1699000000/state.tar.zst").await?;
-    assert_eq!(
-        old_state.as_slice(),
-        b"old-mdbx-from-yesterday",
-        "previous run should be untouched"
-    );
-
-    let old_proofs =
-        get_object_bytes(s3, bucket, "overwrite-test/1699000000/proofs.tar.zst").await?;
-    assert_eq!(
-        old_proofs.as_slice(),
-        b"old-proofs-from-yesterday",
-        "previous proofs should be untouched"
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-#[serial]
 async fn mock_container_manager_tracks_calls() -> Result<()> {
     let manager = MockContainerManager::new();
 
@@ -1425,7 +1095,7 @@ async fn orchestrator_always_restarts_on_failure() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = test_config(&harness.bucket_name, tmp.path());
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(true),
         uploader,
@@ -1461,7 +1131,7 @@ async fn orchestrator_skips_when_not_at_tip() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = test_config(&harness.bucket_name, tmp.path());
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(false),
         uploader,
@@ -1493,7 +1163,7 @@ async fn orchestrator_proceeds_when_at_tip() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = test_config(&harness.bucket_name, tmp.path());
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(true),
         uploader,
@@ -1529,7 +1199,7 @@ async fn orchestrator_skips_cl_when_consensus_container_name_is_none() -> Result
     let mut config = test_config(&harness.bucket_name, tmp.path());
     config.consensus_container_name = None;
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(true),
         uploader,
@@ -1552,15 +1222,21 @@ async fn orchestrator_skips_cl_when_consensus_container_name_is_none() -> Result
     Ok(())
 }
 
-/// E2E test: spins up a real Docker container, stops it via bollard,
-/// creates fake snapshot artifacts, uploads to `MinIO`, then restarts the container.
-/// Verifies the container is running again after the full lifecycle.
+/// E2E test: spins up a real Docker container and runs the snapshotter against it with the
+/// Docker container manager. The run stops the container, streams the snapshot to `MinIO`,
+/// and restarts the container, which must be running again with a new start time.
 #[tokio::test]
 #[serial]
 async fn e2e_stop_upload_restart_real_container() -> Result<()> {
     let harness = TestHarness::new().await?;
 
-    let docker = Docker::connect_with_socket_defaults()
+    // The test client and the snapshotter's container manager must share one daemon. Resolve the
+    // socket like bollard's default: a `unix://` `DOCKER_HOST` when set, else the platform socket.
+    let socket = std::env::var("DOCKER_HOST")
+        .ok()
+        .and_then(|host| host.strip_prefix("unix://").map(str::to_owned))
+        .unwrap_or_else(|| "/var/run/docker.sock".to_string());
+    let docker = Docker::connect_with_socket(&socket, 120, bollard::API_DEFAULT_VERSION)
         .expect("failed to connect to Docker — is Docker running?");
 
     let pull_opts = CreateImageOptionsBuilder::new().from_image("alpine").tag("latest").build();
@@ -1578,55 +1254,51 @@ async fn e2e_stop_upload_restart_real_container() -> Result<()> {
 
     docker.start_container(&container_name, None::<StartContainerOptions>).await?;
 
-    let container_manager = DockerContainerManager::connect_with_defaults()?;
-
+    let container_manager = DockerContainerManager::new(&socket)?;
     assert!(
         container_manager.is_running(&container_name).await?,
         "container should be running before snapshotter"
     );
+    let first_started_at = docker
+        .inspect_container(&container_name, None::<InspectContainerOptions>)
+        .await?
+        .state
+        .and_then(|state| state.started_at);
 
-    container_manager.stop(&container_name).await?;
-    assert!(!container_manager.is_running(&container_name).await?, "should be stopped");
+    let source = tempfile::tempdir()?;
+    create_datadir(source.path(), 1)?;
+    let (uploader, mut config) = snapshot_parts(&harness, "e2e-test", None, source.path(), 100);
+    config.container_name = container_name.clone();
+    config.consensus_container_name = None;
+    let result =
+        Snapshotter::new(container_manager, MockTipChecker::new(true), uploader.clone(), config)
+            .run()
+            .await;
 
-    let tmp = tempfile::tempdir()?;
-    let output_dir = tmp.path().join("output");
-    let files = create_fake_snapshot(&output_dir, 1_000_000)?;
-    let local_manifest = parse_local_manifest(&output_dir)?;
+    let state_after = docker
+        .inspect_container(&container_name, None::<InspectContainerOptions>)
+        .await
+        .map(|info| info.state.unwrap_or_default());
+    docker.stop_container(&container_name, Some(StopBuilder::new().t(5).build())).await.ok();
+    docker.remove_container(&container_name, None::<RemoveContainerOptions>).await.ok();
 
-    let uploader = SnapshotUploader::new(
-        harness.storage_client.clone(),
-        harness.bucket_name.clone(),
-        "e2e-test".to_string(),
-        None,
+    result?;
+    let state_after = state_after?;
+    assert_eq!(state_after.running, Some(true), "container should be running after restart");
+    assert_ne!(
+        state_after.started_at, first_started_at,
+        "snapshot run should have restarted the container"
     );
-    let upload_prefix = uploader
-        .upload(upload_params(
-            &output_dir,
-            &files,
-            1_700_000_000,
-            &local_manifest,
-            None,
-            &HashMap::new(),
-        ))
-        .await?;
 
+    let timestamp = latest_run_timestamp(&uploader).await?;
     let manifest_body = get_object_bytes(
         &harness.storage_client,
         &harness.bucket_name,
-        &format!("{upload_prefix}/manifest.json"),
+        &format!("e2e-test/{timestamp}/manifest.json"),
     )
     .await?;
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_body)?;
-    assert_eq!(manifest["block"], 1_000_000, "uploaded manifest should have correct block");
-
-    container_manager.start(&container_name).await?;
-    assert!(
-        container_manager.is_running(&container_name).await?,
-        "container should be running after restart"
-    );
-
-    docker.stop_container(&container_name, Some(StopBuilder::new().t(5).build())).await.ok();
-    docker.remove_container(&container_name, None::<RemoveContainerOptions>).await.ok();
+    assert_eq!(manifest["block"], 100, "uploaded manifest should have correct block");
 
     Ok(())
 }
