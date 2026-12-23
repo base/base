@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::BlockNumberOrTag;
@@ -2281,12 +2281,19 @@ async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_pro
     assert_zk_requests(&h.zk, 2);
 
     // Second corrupt payload backs off instead of permanently ignoring the game.
+    let before_first_backoff = Instant::now();
     h.driver.step().await.unwrap();
     assert!(!h.driver.proof_manager.is_ignored(addr(0)));
     assert_eq!(h.driver.proof_manager.ignored_games_len(), 0);
     assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
     assert_eq!(h.driver.proof_manager.backed_off_games_len(), 1);
-    assert_eq!(h.driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 1);
+    let first_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(first_backoff.backoff_count, 1);
+    assert!(
+        first_backoff.retry_at
+            >= before_first_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+    );
     assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
     assert_zk_requests(&h.zk, 2);
     assert!(h.tx.recorded_calls().is_empty());
@@ -2304,9 +2311,17 @@ async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_pro
     h.driver.step().await.unwrap();
     assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 2);
     assert_zk_requests(&h.zk, 4);
+    let before_second_backoff = Instant::now();
     h.driver.step().await.unwrap();
     assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
-    assert_eq!(h.driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 2);
+    let second_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(second_backoff.backoff_count, 2);
+    assert!(
+        second_backoff.retry_at
+            >= before_second_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+                    * 2
+    );
     assert!(!h.driver.proof_manager.is_ignored(addr(0)));
 
     // Prover is fixed: next backoff expiry deletes the stale corrupt row, reproves, and submits.

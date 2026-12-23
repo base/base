@@ -233,13 +233,6 @@ pub enum DropReason {
     },
 }
 
-impl DropReason {
-    /// Returns whether dropping with this reason should place the game into retry backoff.
-    pub const fn enters_retry_backoff(&self) -> bool {
-        matches!(self, Self::RetriesExhausted { .. } | Self::ZkCorruptProof { .. })
-    }
-}
-
 /// Why the game must be ignored until restart.
 #[derive(Debug)]
 pub enum IgnoreReason {
@@ -1465,14 +1458,11 @@ mod tests {
             ));
             assert!(matches!(attempt.need(next), Need::CheckChain { timeout: None }));
             match attempt.apply(chain(), next) {
-                Action::Drop(
-                    ref reason @ DropReason::ZkCorruptProof {
-                        ref session_id,
-                        invalid_index,
-                        ref decode_error,
-                    },
-                ) => {
-                    assert!(reason.enters_retry_backoff());
+                Action::Drop(DropReason::ZkCorruptProof {
+                    ref session_id,
+                    invalid_index,
+                    ref decode_error,
+                }) => {
                     assert_eq!(session_id, "second");
                     assert_eq!(invalid_index, target().invalid_index);
                     assert_eq!(decode_error.is_none(), missing_result);
@@ -1515,7 +1505,6 @@ mod tests {
             let Action::Drop(reason) = attempt.apply(resolved_event, next) else {
                 panic!("resolved game must drop cleanly")
             };
-            assert!(!reason.enters_retry_backoff());
             assert!(matches!(
                 reason,
                 DropReason::GameNotInProgress(_) | DropReason::AlreadyResolved { .. }

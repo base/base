@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use crate::{
     Action, AttemptLimits, AttemptReporter, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
     ChallengerProofAdapter, CorruptSessionDelete, DisputeAttempt, DisputeIntent, DisputeTarget,
-    Event, Need, OutputValidator, SessionReset, ZkFallback,
+    DropReason, Event, Need, OutputValidator, SessionReset, ZkFallback,
 };
 
 /// Per-game retry cooldown after exhausting proof retries.
@@ -86,6 +86,12 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
 
     /// Maximum cooldown between retry probes after repeated exhaustion.
     pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+    /// Initial cooldown after a ZK session still returns a corrupt `Succeeded` payload after reset.
+    pub const INITIAL_CORRUPT_ZK_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+    /// Maximum cooldown between corrupt-ZK probes after repeated corrupt `Succeeded` responses.
+    pub const MAX_CORRUPT_ZK_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 
     /// Maximum number of per-game retry backoff entries retained in memory.
     pub const MAX_BACKED_OFF_GAMES: usize = 10_000;
@@ -338,7 +344,11 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                 Ok(response) => response,
                 Err(error) => {
                     if self.backed_off_games.contains_key(&game_address) {
-                        self.record_retry_backoff(game_address);
+                        self.record_retry_backoff(
+                            game_address,
+                            Self::INITIAL_RETRY_BACKOFF,
+                            Self::MAX_RETRY_BACKOFF,
+                        );
                     }
                     return Err(error.into());
                 }
@@ -566,16 +576,12 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         }
     }
 
-    fn record_retry_backoff(&mut self, game_address: Address) {
+    fn record_retry_backoff(&mut self, game_address: Address, initial: Duration, max: Duration) {
         let backoff_count = self
             .backed_off_games
             .get(&game_address)
             .map_or(1, |entry| entry.backoff_count.saturating_add(1));
-        let backoff = RetryBackoff::next_duration(
-            backoff_count,
-            Self::INITIAL_RETRY_BACKOFF,
-            Self::MAX_RETRY_BACKOFF,
-        );
+        let backoff = RetryBackoff::next_duration(backoff_count, initial, max);
         let retry_at = Instant::now() + backoff;
         if !self.backed_off_games.contains_key(&game_address)
             && self.backed_off_games.len() >= Self::MAX_BACKED_OFF_GAMES
@@ -671,10 +677,20 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                     }
                     Action::Drop(reason) => {
                         self.attempts.remove(&game_address);
-                        if reason.enters_retry_backoff() {
-                            self.record_retry_backoff(game_address);
-                        } else {
-                            self.backed_off_games.remove(&game_address);
+                        match reason {
+                            DropReason::RetriesExhausted { .. } => self.record_retry_backoff(
+                                game_address,
+                                Self::INITIAL_RETRY_BACKOFF,
+                                Self::MAX_RETRY_BACKOFF,
+                            ),
+                            DropReason::ZkCorruptProof { .. } => self.record_retry_backoff(
+                                game_address,
+                                Self::INITIAL_CORRUPT_ZK_BACKOFF,
+                                Self::MAX_CORRUPT_ZK_BACKOFF,
+                            ),
+                            _ => {
+                                self.backed_off_games.remove(&game_address);
+                            }
                         }
                         return Ok(());
                     }
@@ -736,15 +752,37 @@ mod tests {
 
     #[test]
     fn retry_backoff_doubles_caps_and_saturates() {
-        let initial = Duration::from_secs(30);
-        let max = Duration::from_secs(900);
         for (count, expected_secs) in
             [(1, 30), (2, 60), (3, 120), (4, 240), (5, 480), (6, 900), (7, 900), (u32::MAX, 900)]
         {
             assert_eq!(
-                RetryBackoff::next_duration(count, initial, max),
+                RetryBackoff::next_duration(
+                    count,
+                    TestManager::INITIAL_RETRY_BACKOFF,
+                    TestManager::MAX_RETRY_BACKOFF,
+                ),
                 Duration::from_secs(expected_secs),
-                "count {count}"
+                "retry count {count}"
+            );
+        }
+        for (count, expected_secs) in [
+            (1, 15 * 60),
+            (2, 30 * 60),
+            (3, 60 * 60),
+            (4, 2 * 60 * 60),
+            (5, 4 * 60 * 60),
+            (6, 6 * 60 * 60),
+            (7, 6 * 60 * 60),
+            (u32::MAX, 6 * 60 * 60),
+        ] {
+            assert_eq!(
+                RetryBackoff::next_duration(
+                    count,
+                    TestManager::INITIAL_CORRUPT_ZK_BACKOFF,
+                    TestManager::MAX_CORRUPT_ZK_BACKOFF,
+                ),
+                Duration::from_secs(expected_secs),
+                "corrupt zk count {count}"
             );
         }
     }
@@ -761,7 +799,11 @@ mod tests {
         );
 
         for i in 0..=TestManager::MAX_BACKED_OFF_GAMES {
-            manager.record_retry_backoff(addr(i as u64));
+            manager.record_retry_backoff(
+                addr(i as u64),
+                TestManager::INITIAL_RETRY_BACKOFF,
+                TestManager::MAX_RETRY_BACKOFF,
+            );
         }
 
         assert_eq!(manager.backed_off_games_len(), TestManager::MAX_BACKED_OFF_GAMES);
@@ -779,7 +821,11 @@ mod tests {
             3,
         );
         let game = addr(1);
-        manager.record_retry_backoff(game);
+        manager.record_retry_backoff(
+            game,
+            TestManager::INITIAL_RETRY_BACKOFF,
+            TestManager::MAX_RETRY_BACKOFF,
+        );
         let empty = HashSet::new();
         let present = HashSet::from([game]);
 

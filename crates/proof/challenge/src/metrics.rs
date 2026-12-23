@@ -90,6 +90,13 @@ base_metrics::define_metrics! {
     )]
     zk_invalid_proof_total: counter,
 
+    #[describe(
+        "Total number of dispute attempts dropped into corrupt-proof backoff after a \
+         Succeeded ZK session still failed local decoding or omitted its result after a \
+         session reset; any increase needs an operator"
+    )]
+    zk_corrupt_proof_total: counter,
+
     #[describe("Number of games ignored after terminal proof-submission reverts")]
     ignored_games: gauge,
 

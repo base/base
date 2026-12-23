@@ -174,6 +174,7 @@ impl AttemptReporter {
                             "ZK proof still missing result after session reset; backing off for retry"
                         ),
                     }
+                    ChallengerMetrics::zk_corrupt_proof_total().increment(1);
                     ChallengerMetrics::proof_retries_exhausted_total().increment(1);
                 }
             },
@@ -376,5 +377,6 @@ mod tests {
         );
         assert_eq!(counter_for("base_challenger.proof_retries_total", None), None);
         assert_eq!(counter_for("base_challenger.proof_retries_exhausted_total", None), Some(2));
+        assert_eq!(counter_for("base_challenger.zk_corrupt_proof_total", None), Some(2));
     }
 }
