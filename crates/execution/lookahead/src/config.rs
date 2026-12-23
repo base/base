@@ -14,7 +14,7 @@ pub const DEFAULT_DEADLINE_MIN_GAS_LIMIT: u64 = 0;
 /// Default grace period past the deadline before the follower treats the scout as stuck.
 pub const DEFAULT_STUCK_GRACE_MS: u64 = 10;
 
-/// Default cap on concurrently abandoned scout workers before builds omit pool transactions.
+/// Default number of stuck scout workers at which builds omit pool transactions.
 pub const DEFAULT_MAX_STUCK_WORKERS: usize = 2;
 
 /// Default maximum deadline drops per build before the scout stops selecting.
@@ -140,7 +140,11 @@ pub struct LookaheadConfig {
     pub deadline_min_gas_limit: u64,
     /// Grace period past the deadline before the follower treats the scout as stuck.
     pub stuck_grace: Duration,
-    /// Cap on concurrently abandoned workers before builds omit pool transactions.
+    /// Number of stuck workers at which no further scout is dispatched and builds omit pool
+    /// transactions.
+    ///
+    /// This is a dispatch threshold. Scouts already running when it is reached can also get stuck, so
+    /// up to `max_stuck_workers + 1` workers can be stuck at once, with no time limit on how long.
     pub max_stuck_workers: usize,
     /// Maximum deadline drops per build before the scout stops selecting.
     pub max_drops_per_build: usize,
