@@ -206,12 +206,44 @@ impl LookaheadDropEviction {
         Self { rejection_cache, remove: Arc::new(remove) }
     }
 
-    /// Returns the dropped transactions that ran for at least `deadline`.
+    /// Evicts the drops that exceeded the deadline on state the follower confirmed, and counts the
+    /// other over-deadline drops.
+    ///
+    /// `confirmed` is the number of the scout's accepted transactions that the follower committed
+    /// with matching results, or `None` if the follower diverged or never reported. A drop made after
+    /// that point ran on state the block does not have, so its timing is no evidence against it.
     ///
     /// Stopping a scout interrupts its current transaction the same way an expired deadline does.
-    /// Such a transaction did nothing wrong and stays in the pool.
-    pub fn overran(drops: &[LookaheadDrop], deadline: Duration) -> Vec<TxHash> {
-        drops.iter().filter(|drop| drop.evm_duration >= deadline).map(|drop| drop.tx_hash).collect()
+    /// Such a transaction did not run for the whole deadline and is neither evicted nor counted.
+    ///
+    /// `handled` lists hashes already evicted or counted for this run, so reporting a drop again has
+    /// no effect.
+    pub fn evict_confirmed(
+        &self,
+        runtime: &LookaheadRuntime,
+        drops: &[LookaheadDrop],
+        confirmed: Option<u64>,
+        handled: &mut Vec<TxHash>,
+    ) {
+        let mut evicted = Vec::new();
+        let mut unconfirmed = 0;
+        for dropped in drops {
+            if dropped.evm_duration < runtime.config().deadline
+                || handled.contains(&dropped.tx_hash)
+            {
+                continue;
+            }
+            handled.push(dropped.tx_hash);
+            if confirmed.is_some_and(|confirmed| dropped.accepted_before <= confirmed) {
+                evicted.push(dropped.tx_hash);
+            } else {
+                unconfirmed += 1;
+            }
+        }
+        if unconfirmed > 0 {
+            runtime.record_unconfirmed_drops(unconfirmed);
+        }
+        self.evict(runtime, evicted);
     }
 
     /// Marks `hashes` as rejected at once and queues their pool removal without blocking.
@@ -258,10 +290,13 @@ pub struct PendingScoutOutcome {
     /// Whether a failure was already attributed to this run.
     pub failed: bool,
     /// Evicts drops reported after the build finished. `None` unless the build enforced the
-    /// deadline and followed the scout without diverging.
+    /// deadline.
     pub drop_eviction: Option<LookaheadDropEviction>,
-    /// Hashes the build already evicted.
-    pub evicted: Vec<TxHash>,
+    /// Number of the scout's accepted transactions the follower confirmed. `None` if it diverged or
+    /// never reported.
+    pub confirmed: Option<u64>,
+    /// Hashes of drops the build already evicted or counted.
+    pub handled_drops: Vec<TxHash>,
 }
 
 impl PendingScoutOutcome {
@@ -276,12 +311,12 @@ impl PendingScoutOutcome {
                 Ok(output) => {
                     output.record_metrics(self.committed, runtime.config());
                     if let Some(eviction) = &self.drop_eviction {
-                        let mut late = LookaheadDropEviction::overran(
+                        eviction.evict_confirmed(
+                            runtime,
                             &output.drops,
-                            runtime.config().deadline,
+                            self.confirmed,
+                            &mut self.handled_drops,
                         );
-                        late.retain(|hash| !self.evicted.contains(hash));
-                        eviction.evict(runtime, late);
                     }
                     // The block sealed without this result, so its evictions and dormancy state
                     // describe transactions that block may not contain. The build did not follow

@@ -247,11 +247,11 @@ where
             return true;
         }
         if let Some(timeout) = self.stuck_timeout
-            && let Some(tx_hash) = self.progress.stuck_tx(timeout)
+            && let Some(stuck) = self.progress.stuck_tx(timeout)
         {
             warn!(
                 target: "payload_builder",
-                tx_hash = %tx_hash,
+                tx_hash = %stuck.tx_hash,
                 timeout_ms = timeout.as_millis() as u64,
                 "lookahead scout exceeded stuck timeout"
             );
@@ -588,7 +588,7 @@ mod tests {
         let (_feed_stuck, rx_stuck) =
             LookaheadChannel::bounded::<Arc<ValidPoolTransaction<BasePooledTransaction>>>(2);
         let live_cancel = CancelOnDrop::default();
-        progress.begin(TxHash::repeat_byte(0xaa));
+        progress.begin(TxHash::repeat_byte(0xaa), 0);
         std::thread::sleep(Duration::from_millis(5));
 
         let mut stuck_follower = LookaheadFollower::new(
