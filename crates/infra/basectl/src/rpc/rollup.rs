@@ -111,6 +111,87 @@ pub async fn run_safe_head_poller(
     }
 }
 
+/// CL + EL chain metrics shared by validator and conductor node snapshots.
+///
+/// Every field is `None` when its RPC failed or timed out; EL fields are also
+/// `None` when the node has no `el_rpc` configured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NodeChainStatus {
+    // ── CL (consensus layer) ─────────────────────────────────────────────
+    /// Unsafe L2 block number from `optimism_syncStatus`.
+    pub unsafe_l2_block: Option<u64>,
+    /// Unsafe L2 block hash from `optimism_syncStatus`.
+    pub unsafe_l2_hash: Option<B256>,
+    /// Safe L2 block number from `optimism_syncStatus`.
+    pub safe_l2_block: Option<u64>,
+    /// Safe L2 block hash from `optimism_syncStatus`.
+    pub safe_l2_hash: Option<B256>,
+    /// Finalized L2 block number from `optimism_syncStatus`.
+    pub finalized_l2_block: Option<u64>,
+    /// L1 derivation cursor block number (`current_l1`).
+    pub current_l1_block: Option<u64>,
+    /// L1 chain head block number (`head_l1`). Compared with `current_l1_block` to show lag.
+    pub head_l1_block: Option<u64>,
+    /// Number of connected CL libp2p peers from `opp2p_peerStats`.
+    pub cl_peer_count: Option<u32>,
+
+    // ── EL (execution layer) ─────────────────────────────────────────────
+    /// Latest block number from `eth_blockNumber`.
+    pub el_block: Option<u64>,
+    /// Whether the EL is snap-syncing (`eth_syncing` returns non-false).
+    pub el_syncing: Option<bool>,
+    /// Number of connected EL devp2p peers from `net_peerCount`.
+    pub el_peer_count: Option<u32>,
+}
+
+impl NodeChainStatus {
+    /// Fetches `optimism_syncStatus` and `opp2p_peerStats` from the CL and
+    /// `eth_blockNumber`, `eth_syncing` and `net_peerCount` from the EL, all
+    /// concurrently so one slow RPC does not stall the others.
+    pub async fn fetch(
+        cl_client: &ConsensusClient,
+        el_client: Option<&jsonrpsee::http_client::HttpClient>,
+    ) -> Self {
+        let (sync, cl_peer_stats, el_block, el_syncing, el_peer_count) = tokio::join!(
+            cl_client.sync_status(),
+            cl_client.peer_stats(),
+            async {
+                let el = el_client?;
+                let block: alloy_primitives::U64 =
+                    ClientT::request(el, "eth_blockNumber", rpc_params![]).await.ok()?;
+                Some(block.to::<u64>())
+            },
+            async {
+                let el = el_client?;
+                let syncing: serde_json::Value =
+                    ClientT::request(el, "eth_syncing", rpc_params![]).await.ok()?;
+                Some(!matches!(syncing, serde_json::Value::Bool(false)))
+            },
+            async {
+                let el = el_client?;
+                let peers: alloy_primitives::U64 =
+                    ClientT::request(el, "net_peerCount", rpc_params![]).await.ok()?;
+                Some(peers.to::<u32>())
+            },
+        );
+
+        let sync = sync.ok();
+        Self {
+            unsafe_l2_block: sync.as_ref().map(|s| s.unsafe_l2.block_info.number),
+            unsafe_l2_hash: sync.as_ref().map(|s| s.unsafe_l2.block_info.hash),
+            safe_l2_block: sync.as_ref().map(|s| s.safe_l2.block_info.number),
+            safe_l2_hash: sync.as_ref().map(|s| s.safe_l2.block_info.hash),
+            finalized_l2_block: sync.as_ref().map(|s| s.finalized_l2.block_info.number),
+            current_l1_block: sync.as_ref().map(|s| s.current_l1.number),
+            head_l1_block: sync.as_ref().map(|s| s.head_l1.number),
+            cl_peer_count: cl_peer_stats.ok().map(|s| s.connected),
+            el_block,
+            el_syncing,
+            el_peer_count,
+        }
+    }
+}
+
 /// Live status snapshot for a single validator (non-sequencing) node.
 #[derive(Debug, Clone)]
 pub struct ValidatorNodeStatus {
@@ -118,32 +199,8 @@ pub struct ValidatorNodeStatus {
     pub name: String,
     /// Human-readable binary/process description shown in the TUI.
     pub binary: Option<String>,
-
-    // ── CL (consensus layer) ─────────────────────────────────────────────
-    /// Unsafe L2 block number from `optimism_syncStatus`.
-    pub unsafe_l2_block: Option<u64>,
-    /// Unsafe L2 block hash from `optimism_syncStatus`.
-    pub unsafe_l2_hash: Option<alloy_primitives::B256>,
-    /// Safe L2 block number from `optimism_syncStatus`.
-    pub safe_l2_block: Option<u64>,
-    /// Safe L2 block hash from `optimism_syncStatus`.
-    pub safe_l2_hash: Option<alloy_primitives::B256>,
-    /// Finalized L2 block number from `optimism_syncStatus`.
-    pub finalized_l2_block: Option<u64>,
-    /// L1 derivation cursor block number (`current_l1`).
-    pub current_l1_block: Option<u64>,
-    /// L1 chain head block number (`head_l1`).
-    pub head_l1_block: Option<u64>,
-    /// Number of connected CL libp2p peers from `opp2p_peerStats`.
-    pub cl_peer_count: Option<u32>,
-
-    // ── EL (execution layer) ─────────────────────────────────────────────
-    /// Latest block number from `eth_blockNumber`. `None` if `el_rpc` not configured.
-    pub el_block: Option<u64>,
-    /// Whether the EL is snap-syncing. `None` if not configured.
-    pub el_syncing: Option<bool>,
-    /// Number of connected EL devp2p peers from `net_peerCount`. `None` if not configured.
-    pub el_peer_count: Option<u32>,
+    /// CL + EL chain metrics.
+    pub chain: NodeChainStatus,
 }
 
 /// Polls all validator nodes every 200 ms and forwards status snapshots.
@@ -184,53 +241,10 @@ pub async fn run_validator_poller(
 
         let statuses = futures::future::join_all(clients.iter().map(
             |(name, binary, cl_client, el_client)| async move {
-                let (sync, cl_peer_stats, el_block_r, el_syncing_r, el_peers_r) = tokio::join!(
-                    cl_client.sync_status(),
-                    cl_client.peer_stats(),
-                    async {
-                        if let Some(el) = el_client {
-                            let r: Result<alloy_primitives::U64, _> =
-                                ClientT::request(el, "eth_blockNumber", rpc_params![]).await;
-                            r.ok().map(|v| v.to::<u64>())
-                        } else {
-                            None
-                        }
-                    },
-                    async {
-                        if let Some(el) = el_client {
-                            let r: Result<serde_json::Value, _> =
-                                ClientT::request(el, "eth_syncing", rpc_params![]).await;
-                            r.ok().map(|v| !matches!(v, serde_json::Value::Bool(false)))
-                        } else {
-                            None
-                        }
-                    },
-                    async {
-                        if let Some(el) = el_client {
-                            let r: Result<alloy_primitives::U64, _> =
-                                ClientT::request(el, "net_peerCount", rpc_params![]).await;
-                            r.ok().map(|v| v.to::<u32>())
-                        } else {
-                            None
-                        }
-                    },
-                );
-
-                let sync = sync.ok();
                 ValidatorNodeStatus {
                     name: name.clone(),
                     binary: binary.clone(),
-                    unsafe_l2_block: sync.as_ref().map(|s| s.unsafe_l2.block_info.number),
-                    unsafe_l2_hash: sync.as_ref().map(|s| s.unsafe_l2.block_info.hash),
-                    safe_l2_block: sync.as_ref().map(|s| s.safe_l2.block_info.number),
-                    safe_l2_hash: sync.as_ref().map(|s| s.safe_l2.block_info.hash),
-                    finalized_l2_block: sync.as_ref().map(|s| s.finalized_l2.block_info.number),
-                    current_l1_block: sync.as_ref().map(|s| s.current_l1.number),
-                    head_l1_block: sync.as_ref().map(|s| s.head_l1.number),
-                    cl_peer_count: cl_peer_stats.ok().map(|s| s.connected),
-                    el_block: el_block_r,
-                    el_syncing: el_syncing_r,
-                    el_peer_count: el_peers_r,
+                    chain: NodeChainStatus::fetch(cl_client, el_client.as_ref()).await,
                 }
             },
         ))
