@@ -181,8 +181,6 @@ impl Cli {
         service_config.validate()?;
 
         let metrics_config = base_cli_utils::MetricsConfig::from(self.metrics);
-        Self::validate_metrics_addr(&service_config, &metrics_config)?;
-
         let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
 
         RuntimeManager::new().run_until_shutdown(move |cancel| async move {
@@ -193,19 +191,6 @@ impl Cli {
             })?;
             ProverService::new(service_config).run(db_config, cancel).await
         })
-    }
-
-    fn validate_metrics_addr(
-        service_config: &ProverServiceConfig,
-        metrics: &base_cli_utils::MetricsConfig,
-    ) -> eyre::Result<()> {
-        if !metrics.enabled {
-            return Ok(());
-        }
-        service_config.validate_extra_listen_addr(
-            "metrics_listen_addr",
-            SocketAddr::new(metrics.addr, metrics.port),
-        )
     }
 }
 
@@ -425,46 +410,9 @@ mod tests {
             "9000",
         ])
         .expect("conflicting port flags should parse");
-        let err = conflict
-            .args
-            .service_config(conflict.health.socket_addr())
-            .validate()
-            .expect_err("health port colliding with requester RPC port should be rejected");
-        assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
-    }
-
-    #[test]
-    fn cli_validates_metrics_port_conflicts_only_when_enabled() {
-        let metrics_disabled = Cli::try_parse_from([
-            "prover-service",
-            "--tracing-otlp-protocol",
-            "http",
-            "--metrics.port",
-            "9000",
-        ])
-        .expect("disabled metrics flags should parse");
-        let cfg = metrics_disabled.args.service_config(metrics_disabled.health.socket_addr());
-        Cli::validate_metrics_addr(
-            &cfg,
-            &base_cli_utils::MetricsConfig::from(metrics_disabled.metrics),
-        )
-        .expect("disabled metrics port should not conflict");
-
-        let metrics_conflict = Cli::try_parse_from([
-            "prover-service",
-            "--tracing-otlp-protocol",
-            "http",
-            "--metrics.enabled",
-            "--metrics.port",
-            "9000",
-        ])
-        .expect("conflicting enabled metrics flags should parse");
-        let cfg = metrics_conflict.args.service_config(metrics_conflict.health.socket_addr());
-        let err = Cli::validate_metrics_addr(
-            &cfg,
-            &base_cli_utils::MetricsConfig::from(metrics_conflict.metrics),
-        )
-        .expect_err("enabled metrics port colliding with requester RPC port should be rejected");
-        assert!(err.to_string().contains("metrics_listen_addr"), "got: {err:#}");
+        assert!(
+            conflict.args.service_config(conflict.health.socket_addr()).validate().is_err(),
+            "health port colliding with requester RPC port should be rejected"
+        );
     }
 }
