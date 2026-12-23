@@ -3,6 +3,7 @@
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,7 +12,7 @@ use std::{
 };
 
 use base_health::{BoundHealthServer, HealthServer};
-use base_prover_service_db::{DatabaseConfig, ProofRequestRepo};
+use base_prover_service_db::{DatabaseConfig, ProofRequestRepo, ProverServiceMigrator};
 use base_prover_service_protocol::{ProverRequesterApiServer, ProverWorkerApiServer};
 use eyre::{WrapErr as _, bail, eyre};
 use jsonrpsee::server::{
@@ -175,6 +176,92 @@ impl ProverService {
         };
 
         self.run_with_repo_init(health_server, init_repo, cancel).await
+    }
+
+    /// Connects to `PostgreSQL` with a single-connection pool and applies or baselines embedded
+    /// migrations, cancelling cleanly with an error if `cancel` fires.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `baseline` is unknown, `cancel` fires before or during migration,
+    /// connecting or migrating fails, or closing the database pool exceeds
+    /// [`Self::SHUTDOWN_FINALIZE_TIMEOUT`].
+    pub async fn run_migrations(
+        mut db_config: DatabaseConfig,
+        baseline: Option<i64>,
+        cancel: CancellationToken,
+    ) -> eyre::Result<()> {
+        if let Some(version) = baseline {
+            ProverServiceMigrator::validate_baseline_version(version)?;
+        }
+        db_config.max_connections = NonZeroU32::MIN;
+
+        Self::run_migrations_with(
+            cancel,
+            Self::SHUTDOWN_FINALIZE_TIMEOUT,
+            async move {
+                db_config
+                    .init_pool()
+                    .await
+                    .map_err(|err| eyre!("failed to initialize database pool: {err:#}"))
+            },
+            |pool| async move {
+                match baseline {
+                    Some(version) => ProverServiceMigrator::baseline(&pool, version)
+                        .await
+                        .wrap_err("failed to baseline and apply prover-service migrations"),
+                    None => ProverServiceMigrator::run(&pool)
+                        .await
+                        .wrap_err("failed to apply prover-service migrations"),
+                }
+            },
+            |pool| async move { pool.close().await },
+        )
+        .await
+    }
+
+    async fn run_migrations_with<P, InitFut, MigrateFn, MigrateFut, CloseFn, CloseFut>(
+        cancel: CancellationToken,
+        close_timeout: Duration,
+        init_pool: InitFut,
+        run_migrate: MigrateFn,
+        close_pool: CloseFn,
+    ) -> eyre::Result<()>
+    where
+        P: Clone,
+        InitFut: Future<Output = eyre::Result<P>>,
+        MigrateFn: FnOnce(P) -> MigrateFut,
+        MigrateFut: Future<Output = eyre::Result<()>>,
+        CloseFn: FnOnce(P) -> CloseFut,
+        CloseFut: Future<Output = ()>,
+    {
+        if cancel.is_cancelled() {
+            return Err(eyre!("database migration cancelled before connecting"));
+        }
+
+        let pool = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(eyre!("database migration cancelled before connecting"));
+            }
+            res = init_pool => res?,
+        };
+
+        let migrate_fut = run_migrate(pool.clone());
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(eyre!("database migration cancelled by shutdown signal")),
+            res = migrate_fut => res,
+        };
+
+        if tokio::time::timeout(close_timeout, close_pool(pool)).await.is_err() {
+            warn!(timeout = ?close_timeout, "timed out closing database pool after migration");
+            return outcome.and(Err(eyre!(
+                "timed out after {close_timeout:?} closing database pool after migration"
+            )));
+        }
+
+        outcome
     }
 
     async fn run_with_repo_init<InitFut>(
@@ -527,7 +614,6 @@ impl ProverService {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
 
     use jsonrpsee::{
         RpcModule,
@@ -1220,5 +1306,98 @@ mod tests {
         assert!(result.is_err());
         assert!(health_dropped.load(Ordering::SeqCst));
         assert!(pool.is_closed());
+    }
+
+    #[tokio::test]
+    async fn run_migrations_validates_baseline_and_pre_cancel_before_connecting() {
+        let err = ProverService::run_migrations(
+            unreachable_db_config(),
+            Some(0),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("unknown baseline version should fail before connecting");
+        assert!(err.to_string().contains("unknown migration baseline version 0"));
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = ProverService::run_migrations(unreachable_db_config(), None, cancel)
+            .await
+            .expect_err("pre-cancelled migration should return an error");
+        assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn run_migrations_cancels_during_connect() {
+        let cancel = CancellationToken::new();
+        let (started_tx, started_rx) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            ProverService::run_migrations_with(
+                task_cancel,
+                TEST_TIMEOUT,
+                async move {
+                    let _flag = flag;
+                    let _ = started_tx.send(());
+                    std::future::pending::<eyre::Result<()>>().await
+                },
+                |()| async { Ok(()) },
+                |()| async {},
+            )
+            .await
+        });
+
+        started_rx.await.expect("connect future should start");
+        cancel.cancel();
+        let err = handle.await.unwrap().expect_err("cancelled connect must return an error");
+        assert!(err.to_string().contains("cancelled"));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_migrations_cancels_during_migrate_and_bounds_pool_close() {
+        let cancel = CancellationToken::new();
+        let (started_tx, started_rx) = oneshot::channel();
+        let migrate_dropped = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let migrate_flag = DropFlag(Arc::clone(&migrate_dropped));
+        let closed_ref = Arc::clone(&closed);
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            ProverService::run_migrations_with(
+                task_cancel,
+                TEST_TIMEOUT,
+                async { Ok(()) },
+                move |()| async move {
+                    let _flag = migrate_flag;
+                    let _ = started_tx.send(());
+                    std::future::pending::<eyre::Result<()>>().await
+                },
+                move |()| async move {
+                    closed_ref.store(true, Ordering::SeqCst);
+                },
+            )
+            .await
+        });
+
+        started_rx.await.expect("migrate future should start");
+        cancel.cancel();
+        let err = handle.await.unwrap().expect_err("cancelled migration must return an error");
+        assert!(err.to_string().contains("cancelled"));
+        assert!(migrate_dropped.load(Ordering::SeqCst));
+        assert!(closed.load(Ordering::SeqCst));
+
+        let timeout_err = ProverService::run_migrations_with(
+            CancellationToken::new(),
+            TEST_TIMEOUT,
+            async { Ok(()) },
+            |()| async { Ok(()) },
+            |()| std::future::pending::<()>(),
+        )
+        .await
+        .expect_err("hung pool close must time out");
+        assert!(timeout_err.to_string().contains("timed out"));
     }
 }

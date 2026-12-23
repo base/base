@@ -1,14 +1,14 @@
 //! CLI definition for the prover-service JSON-RPC binary.
 
-use std::net::SocketAddr;
+use std::{ffi::OsString, net::SocketAddr};
 
 use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
     ProverService, ProverServiceConfig, ServerConfig, WorkerApiConfig, WorkerQueueConfig,
 };
-use base_prover_service_db::{ClaimProofJob, DatabaseConfig};
+use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProverServiceMigrator};
 use base_prover_service_protocol::RpcBodyLimits;
-use clap::Parser;
+use clap::{Args, Parser};
 use eyre::eyre;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
@@ -17,7 +17,11 @@ base_cli_utils::define_health_args!("BASE_PROVER_SERVICE", 8080);
 
 /// Prover service binary.
 #[derive(Parser)]
-#[command(author, version)]
+#[command(
+    author,
+    version,
+    after_help = "Subcommands:\n  migrate  Apply embedded PostgreSQL migrations and exit (run `base-prover-service migrate --help`)"
+)]
 pub(crate) struct Cli {
     #[command(flatten)]
     args: ServiceArgs,
@@ -37,6 +41,77 @@ pub(crate) struct Cli {
     /// `OpenTelemetry` tracing export configuration.
     #[command(flatten)]
     traces: TraceArgs,
+}
+
+/// Arguments for `base-prover-service migrate`.
+#[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
+struct MigrateArgs {
+    /// Record embedded migrations up through this version in `_sqlx_migrations` for an
+    /// already-provisioned database, then apply any newer migrations.
+    #[arg(long, value_name = "VERSION")]
+    baseline: Option<i64>,
+}
+
+/// Isolated parser for `base-prover-service migrate`.
+#[derive(Parser, Debug)]
+#[command(
+    name = "base-prover-service migrate",
+    bin_name = "base-prover-service migrate",
+    about = "Apply embedded PostgreSQL migrations and exit",
+    author,
+    version
+)]
+pub(crate) struct MigrateCli {
+    #[command(flatten)]
+    migrate: MigrateArgs,
+
+    /// Logging arguments.
+    #[command(flatten)]
+    logging: LogArgs,
+}
+
+/// Parsed top-level command dispatch.
+pub(crate) enum ParsedCli {
+    Serve(Box<Cli>),
+    Migrate(Box<MigrateCli>),
+}
+
+impl ParsedCli {
+    /// Parses CLI arguments and runs the requested command.
+    pub(crate) fn run_from_args<I, T>(args: I) -> eyre::Result<()>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let parsed = match Self::try_parse_dispatch(args) {
+            Ok(parsed) => parsed,
+            Err(err) => err.exit(),
+        };
+        match parsed {
+            Self::Serve(cli) => cli.run(),
+            Self::Migrate(cli) => cli.run(),
+        }
+    }
+
+    fn try_parse_dispatch<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+        match raw.get(1).and_then(|arg| arg.to_str()) {
+            Some("migrate") => {
+                let migrate_args = std::iter::once(raw[0].clone()).chain(raw.into_iter().skip(2));
+                return Ok(Self::Migrate(Box::new(MigrateCli::try_parse_from(migrate_args)?)));
+            }
+            Some("help") if raw.len() == 3 && raw[2].to_str() == Some("migrate") => {
+                let help_args = [raw[0].clone(), OsString::from("--help")];
+                return Ok(Self::Migrate(Box::new(MigrateCli::try_parse_from(help_args)?)));
+            }
+            _ => {}
+        }
+        Ok(Self::Serve(Box::new(Cli::try_parse_from(raw)?)))
+    }
 }
 
 /// Prover service for proving Base blocks over JSON-RPC.
@@ -190,6 +265,20 @@ impl Cli {
                 base_prover_service::ProverMetrics::init();
             })?;
             ProverService::new(service_config).run(db_config, cancel).await
+        })
+    }
+}
+
+impl MigrateCli {
+    /// Applies embedded database migrations and exits.
+    fn run(self) -> eyre::Result<()> {
+        if let Some(version) = self.migrate.baseline {
+            ProverServiceMigrator::validate_baseline_version(version)?;
+        }
+        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
+        RuntimeManager::new().run_until_shutdown(move |cancel| async move {
+            LogConfig::from(self.logging).init_tracing_subscriber()?;
+            ProverService::run_migrations(db_config, self.migrate.baseline, cancel).await
         })
     }
 }
@@ -413,6 +502,87 @@ mod tests {
         assert!(
             conflict.args.service_config(conflict.health.socket_addr()).validate().is_err(),
             "health port colliding with requester RPC port should be rejected"
+        );
+    }
+
+    #[test]
+    fn migrate_cli_parses_without_service_args_and_supports_baseline() {
+        MigrateCli::command().debug_assert();
+
+        let plain = MigrateCli::try_parse_from(["base-prover-service"])
+            .expect("bare migrate invocation should parse");
+        assert_eq!(plain.migrate.baseline, None);
+
+        let with_baseline = MigrateCli::try_parse_from(["base-prover-service", "--baseline", "19"])
+            .expect("migrate --baseline should parse");
+        assert_eq!(with_baseline.migrate.baseline, Some(19));
+
+        assert!(
+            MigrateCli::try_parse_from([
+                "base-prover-service",
+                "--rpc-listen-addr",
+                "127.0.0.1:9000",
+            ])
+            .is_err(),
+            "migrate parser must reject service flags"
+        );
+    }
+
+    #[test]
+    fn migrate_cli_does_not_bind_unrelated_env_vars() {
+        let cmd = MigrateCli::command();
+        let env_vars: Vec<String> = cmd
+            .get_arguments()
+            .filter_map(|arg| arg.get_env().and_then(|v| v.to_str()).map(ToString::to_string))
+            .collect();
+        assert!(!env_vars.is_empty(), "migrate CLI should still bind logging env vars");
+        for var in &env_vars {
+            assert!(
+                var.starts_with("BASE_PROVER_SERVICE_LOG_"),
+                "migrate CLI must not bind unrelated env var {var}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_routes_migrate_and_help_to_isolated_parser() {
+        let parsed =
+            ParsedCli::try_parse_dispatch(["base-prover-service", "migrate", "--baseline", "19"])
+                .expect("migrate dispatch should parse cleanly");
+        match parsed {
+            ParsedCli::Migrate(cli) => assert_eq!(cli.migrate.baseline, Some(19)),
+            ParsedCli::Serve(_) => panic!("expected Migrate dispatch"),
+        }
+
+        let help_err = ParsedCli::try_parse_dispatch(["base-prover-service", "help", "migrate"])
+            .err()
+            .expect("help migrate should exit with DisplayHelp");
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let migrate_help_err =
+            ParsedCli::try_parse_dispatch(["base-prover-service", "migrate", "--help"])
+                .err()
+                .expect("migrate --help should exit with DisplayHelp");
+        let help_text = migrate_help_err.to_string();
+        assert_eq!(help_err.to_string(), help_text);
+        assert!(
+            help_text.contains("Usage: base-prover-service migrate"),
+            "unexpected migrate help usage: {help_text}"
+        );
+        assert!(
+            help_text.contains("Apply embedded PostgreSQL migrations and exit"),
+            "unexpected migrate help description: {help_text}"
+        );
+
+        assert!(
+            ParsedCli::try_parse_dispatch([
+                "base-prover-service",
+                "--tracing-otlp-protocol",
+                "http",
+                "-v",
+                "migrate",
+            ])
+            .is_err(),
+            "flags before migrate must not silently fall back to non-isolated Cli parsing"
         );
     }
 }

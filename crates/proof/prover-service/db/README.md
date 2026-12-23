@@ -29,3 +29,10 @@ percent-decoding.
 | `POSTGRES_SSLMODE`                 | No       | `require` | `PostgreSQL` TLS mode (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`; honors `PGSSLROOTCERT`). |
 | `POSTGRES_MAX_CONNECTIONS`         | No       | `10`      | Maximum pool connections (`>= 1`).                                                                                |
 | `POSTGRES_CONNECTION_TIMEOUT_SECS` | No       | `30`      | Connection acquire timeout in seconds (`>= 1`).                                                                   |
+
+## Migrations
+
+`ProverServiceMigrator` embeds the SQL files under `migrations/` using `sqlx::migrate!`:
+
+- `ProverServiceMigrator::run(&pool)` applies pending migrations under `sqlx`'s advisory lock. It fails fast with `MigrationError::BaselineRequired` if `proof_requests` exists on the active `search_path` without recorded `_sqlx_migrations` rows. Run one migrator at a time because non-transactional `CREATE INDEX CONCURRENTLY` migrations (such as `022`) can deadlock against a concurrent migrator waiting on the advisory lock.
+- `ProverServiceMigrator::baseline(&pool, through_version)` atomically creates `_sqlx_migrations` (if absent) and records embedded versions `<= through_version` inside one transaction for databases provisioned outside `sqlx`, then applies any newer migrations.

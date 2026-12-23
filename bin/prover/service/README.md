@@ -56,3 +56,21 @@ propagate to load balancers before `SIGTERM` closes the RPC listeners, and set
 runs before `SIGTERM` (while `/readyz` still returns `200`), deployments whose load
 balancers deregister solely by polling `/readyz` need a proxy or termination hook in
 front of the service.
+
+## Database Migrations
+
+Apply embedded `PostgreSQL` migrations before starting the service:
+
+```sh
+base-prover-service migrate
+```
+
+The `migrate` subcommand ignores service, metrics, health, and `OpenTelemetry` tracing flags and environment variables. It connects with a single-connection pool configured from `POSTGRES_*` (plus standard `sqlx`/`libpq` variables such as `PGSSLROOTCERT`) and logs using `BASE_PROVER_SERVICE_LOG_*` (or `RUST_LOG`).
+
+Run one migrator at a time (for example, a single Kubernetes Job or init container). Non-transactional migrations such as `022_add_job_claim_priority_index.sql` (`CREATE INDEX CONCURRENTLY`) can deadlock if a second migrator blocks on `sqlx`'s advisory lock. On `SIGINT` or `SIGTERM`, `migrate` stops waiting, closes the pool with a 5-second bound, and exits non-zero; it does not send `pg_cancel_backend`, so an interrupted `CREATE INDEX CONCURRENTLY` may leave an `INVALID` index that requires `DROP INDEX CONCURRENTLY idx_proof_requests_job_claim_priority;` before retrying.
+
+Databases initialized outside `sqlx` (for example through `docker-entrypoint-initdb.d`) lack `_sqlx_migrations` entries; `migrate` fails fast on those rather than replaying DDL from `001`. Adopt an existing database once by passing the highest migration version already applied:
+
+```sh
+base-prover-service migrate --baseline <VERSION>
+```

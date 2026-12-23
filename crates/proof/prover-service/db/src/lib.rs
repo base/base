@@ -6,6 +6,9 @@ pub use config::DatabaseConfig;
 mod conversions;
 pub use conversions::ConversionError;
 
+mod migrations;
+pub use migrations::{MigrationError, ProverServiceMigrator};
+
 mod models;
 pub use models::{
     AbandonProofJob, AbandonProofOutcome, ApiProofType, CancelProofRequestOutcome, ClaimAuth,
