@@ -17,8 +17,8 @@ use std::{
 
 use alloy_primitives::B256;
 use base_execution_lookahead::{
-    LookaheadExecutor, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadProgress,
-    LookaheadTruncationCause,
+    LookaheadAdmission, LookaheadExecutor, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics,
+    LookaheadProgress, LookaheadTruncationCause,
 };
 use base_execution_txpool::DormancyBuild;
 use crossbeam_channel::Sender;
@@ -121,13 +121,19 @@ impl DormancyDisposer {
         Self { sender, held: Arc::default(), discards: Arc::default() }
     }
 
-    /// Wraps `index` so that dropping it unsealed discards it on the disposal thread.
-    pub fn guard(&self, index: DormancyBuild) -> ScoutDormancy {
-        ScoutDormancy {
-            index: Some((index, DormancyHold::new(Arc::clone(&self.held)))),
+    /// Takes an index with `begin` and wraps it so that dropping it unsealed discards it on the
+    /// disposal thread.
+    ///
+    /// The hold is counted before `begin` runs, so the pool never lends an index that
+    /// [`Self::held`] does not show yet.
+    pub fn guard(&self, begin: impl FnOnce() -> Option<DormancyBuild>) -> Option<ScoutDormancy> {
+        let hold = DormancyHold::new(Arc::clone(&self.held));
+        let index = begin()?;
+        Some(ScoutDormancy {
+            index: Some((index, hold)),
             sender: self.sender.clone(),
             discards: Arc::clone(&self.discards),
-        }
+        })
     }
 
     /// Returns the number of guarded indexes not yet returned to their pool.
@@ -187,9 +193,9 @@ impl Drop for ScoutDormancy {
     fn drop(&mut self) {
         if let Some(index) = self.index.take() {
             self.discards.fetch_add(1, Ordering::AcqRel);
-            LookaheadMetrics.record_dormancy_discard();
             // The disposal thread runs for as long as this sender exists.
             let _ = self.sender.send(index);
+            LookaheadMetrics.record_dormancy_discard();
         }
     }
 }
@@ -236,17 +242,19 @@ pub struct ScoutRunState {
 /// for the build to take. After that, the worker accounts for it directly, before it releases its
 /// slot. The lock decides which side it is, so each item is accounted for exactly once.
 ///
-/// The lock is a leaf: nothing is accounted for or freed while it is held.
+/// The lock is a leaf: nothing is accounted for or freed while it is held. Metrics and logs come
+/// after the state they describe has been settled, so a panic in one cannot leave a run unsettled.
 #[derive(Debug)]
 pub struct ScoutRun {
     runtime: Arc<LookaheadRuntime>,
+    admission: LookaheadAdmission,
     state: Mutex<ScoutRunState>,
 }
 
 impl ScoutRun {
-    /// Creates a run that reports to `runtime`.
-    pub fn new(runtime: Arc<LookaheadRuntime>) -> Self {
-        Self { runtime, state: Mutex::default() }
+    /// Creates a run that reports to `runtime`, for the build admitted as `admission`.
+    pub fn new(runtime: Arc<LookaheadRuntime>, admission: LookaheadAdmission) -> Self {
+        Self { runtime, admission, state: Mutex::default() }
     }
 
     /// Returns the runtime this run reports to.
@@ -282,13 +290,13 @@ impl ScoutRun {
             // end either, so the result is no evidence of success.
             Ok(output) => output.record_metrics(committed),
             Err(error) => {
+                self.fail(error.failure_kind());
                 warn!(
                     target: "payload_builder",
                     error = ?error,
                     "lookahead scout returned an error after its build finished"
                 );
                 LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
-                self.fail(error.failure_kind());
             }
         }
     }
@@ -302,22 +310,21 @@ impl ScoutRun {
         }
         let outcome_received = state.outcome_received;
         drop(state);
-        let kind = match exit {
+        match exit {
             Err(message) => {
+                self.fail(LookaheadFailureKind::Panic);
                 warn!(
                     target: "payload_builder",
                     panic = %message,
                     "lookahead scout panicked after its build finished"
                 );
-                LookaheadFailureKind::Panic
             }
             Ok(()) if outcome_received => return,
-            Ok(()) => LookaheadFailureKind::Disconnected,
-        };
+            Ok(()) => self.fail(LookaheadFailureKind::Disconnected),
+        }
         if !outcome_received {
             LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
         }
-        self.fail(kind);
     }
 
     /// Ends the build's part in this run without waiting, and returns what the scout has reported.
@@ -334,22 +341,29 @@ impl ScoutRun {
     }
 
     /// Ends the build's part in this run when the build failed before following the scout.
-    pub fn abandon(&self, breaker_epoch: u64) {
+    pub fn abandon(&self) {
         let snapshot = self.seal(0, false);
+        let failure = snapshot.failure();
+        self.record_verdict(
+            failure.map_or(LookaheadVerdict::Inconclusive, LookaheadVerdict::Failure),
+        );
+        if failure.is_some() {
+            LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
+        }
         if let Some(Ok(output)) = &snapshot.outcome {
             output.record_metrics(0);
         }
-        let verdict = snapshot.failure().map_or(LookaheadVerdict::Inconclusive, |kind| {
-            LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
-            LookaheadVerdict::Failure(kind)
-        });
-        self.runtime.record_verdict(verdict, breaker_epoch);
+    }
+
+    /// Records the verdict of the build that sealed this run on the circuit breaker.
+    pub fn record_verdict(&self, verdict: LookaheadVerdict) {
+        self.runtime.record_verdict(verdict, self.admission);
     }
 
     /// Attributes a failure to this run and records it, unless the run already has one.
     pub fn fail(&self, kind: LookaheadFailureKind) {
         if !std::mem::replace(&mut self.lock().failed, true) {
-            self.runtime.record_failure(kind);
+            self.runtime.record_failure(self.admission, kind);
         }
     }
 }
@@ -366,7 +380,7 @@ mod tests {
     fn scout_run() -> Arc<ScoutRun> {
         let runtime =
             LookaheadRuntime::new(LookaheadConfig::default()).expect("valid lookahead config");
-        Arc::new(ScoutRun::new(Arc::new(runtime)))
+        Arc::new(ScoutRun::new(Arc::new(runtime), LookaheadAdmission::default()))
     }
 
     #[test]
@@ -420,13 +434,14 @@ mod tests {
     fn dormancy_guard_outlives_the_disposer() {
         let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
         let disposer = DormancyDisposer::new();
-        let guard = disposer.guard(DormancyBuild::new(
+        let index = DormancyBuild::new(
             1,
             base_execution_txpool::ValidityClock::new(Duration::ZERO),
             move |sealed| {
                 let _ = dropped_tx.send((sealed.is_some(), thread::current().id()));
             },
-        ));
+        );
+        let guard = disposer.guard(|| Some(index)).expect("index taken");
         drop(disposer);
         drop(guard);
         let (sealed, dropped_on) =

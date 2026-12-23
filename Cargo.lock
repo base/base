@@ -4505,6 +4505,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "metrics",
+ "metrics-exporter-prometheus",
  "mockall",
  "reth-ethereum-primitives",
  "reth-evm",

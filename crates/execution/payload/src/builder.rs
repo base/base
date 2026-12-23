@@ -21,8 +21,8 @@ use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_lookahead::{
-    DeadlineInspector, DeadlinePolicy, LookaheadBuildPath, LookaheadChannel, LookaheadMetrics,
-    LookaheadProgress, LookaheadStopHandle,
+    DeadlineInspector, DeadlinePolicy, LookaheadAdmission, LookaheadBuildPath, LookaheadChannel,
+    LookaheadMetrics, LookaheadProgress, LookaheadStopHandle,
 };
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
@@ -505,7 +505,7 @@ where
         &self,
         args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
         runtime: Arc<LookaheadRuntime>,
-        breaker_epoch: u64,
+        admission: LookaheadAdmission,
     ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
         let build_start = Instant::now();
         let lookahead_config = *runtime.config();
@@ -517,7 +517,7 @@ where
         let slot: LookaheadCurrentSlot<Pool::Transaction> = Arc::new(Mutex::new(None));
         let considerations = LookaheadConsiderations::default();
         let scout_considerations = considerations.clone();
-        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime)));
+        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), admission));
         let worker_run = Arc::clone(&run);
         let mut publisher =
             ScoutPublisher::new(Arc::clone(&run), feed.clone(), Arc::clone(&progress));
@@ -601,14 +601,14 @@ where
                 }
                 let mut dormancy = if scout_ctx.is_one_shot_building_active() {
                     scout_runtime.begin_dormancy(|| {
-                        scout_pool
-                            .begin_dormancy_build(
+                        scout_runtime.guard_dormancy(|| {
+                            scout_pool.begin_dormancy_build(
                                 scout_ctx.parent().hash(),
                                 scout_ctx.parent().number().saturating_add(1),
                                 scout_builder.evm_mut().db_mut().transition_state.as_ref(),
                                 scout_ctx.builder_config.predicate_eval_hard_cutoff,
                             )
-                            .map(|index| scout_runtime.guard_dormancy(index))
+                        })
                     })
                 } else {
                     None
@@ -668,7 +668,7 @@ where
                 worker
             }
             Err(_) => {
-                runtime.cancel_probe(breaker_epoch);
+                runtime.cancel_probe(admission);
                 runtime.record_build_path(LookaheadBuildPath::NoWorker);
                 return self.build_no_pool_payload(args);
             }
@@ -683,8 +683,7 @@ where
             Arc::clone(&progress),
             stuck_timeout,
             build_start,
-        )
-        .with_breaker_epoch(breaker_epoch);
+        );
 
         let BuildArguments {
             mut cached_reads,
@@ -874,7 +873,7 @@ where
                     self.build_no_pool_payload(args)?
                 }
                 LookaheadBuildPath::Lookahead => {
-                    self.try_build_lookahead(args, runtime, decision.epoch)?
+                    self.try_build_lookahead(args, runtime, decision.admission)?
                 }
             }
         } else {
@@ -5584,7 +5583,7 @@ mod tests {
 
             // Stitching the published drops must not count them again.
             let runtime = observe_runtime();
-            let run = Arc::new(ScoutRun::new(Arc::clone(&runtime)));
+            let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), LookaheadAdmission::default()));
             let worker = runtime.try_spawn(|| ()).ok().expect("spawn scout");
             run.publish(Ok(LookaheadScoutOutput {
                 drops: summary.drops,

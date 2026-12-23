@@ -27,6 +27,7 @@ reth-trie-common.workspace = true
 alloy-consensus.workspace = true
 reth-primitives-traits.workspace = true
 reth-ethereum-primitives.workspace = true
+metrics-exporter-prometheus.workspace = true
 revm = { workspace = true, features = ["std"] }
 
 [[bench]]
