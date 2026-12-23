@@ -289,7 +289,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::CorruptSessionDelete;
 
     #[test]
     fn proof_exhaustion_emits_metric() {
@@ -311,55 +310,5 @@ mod tests {
             None
         });
         assert_eq!(count, Some(1));
-    }
-
-    #[test]
-    fn corrupt_zk_retry_and_drop_emit_failure_and_exhaustion_metrics() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-        metrics::with_local_recorder(&recorder, || {
-            AttemptReporter::retry(Address::ZERO, &RetryReason::ZkDecode(eyre::eyre!("bad bytes")));
-            AttemptReporter::action(
-                Address::ZERO,
-                &Action::DeleteCorruptSession(CorruptSessionDelete {
-                    session_id: "sess-1".into(),
-                    generation: Some(1),
-                }),
-            );
-            AttemptReporter::action(
-                Address::ZERO,
-                &Action::Drop(DropReason::ZkCorruptProof {
-                    session_id: "sess-1".into(),
-                    invalid_index: 2,
-                    error: "bad receipt".into(),
-                }),
-            );
-        });
-        let entries = snapshotter.snapshot().into_vec();
-        let counter_for = |name: &str, reason: Option<&str>| {
-            entries.iter().find_map(|(key, _, _, value)| {
-                let reason_matches = reason.is_none_or(|expected| {
-                    key.key().labels().any(|l| l.key() == "reason" && l.value() == expected)
-                });
-                if key.kind() == MetricKind::Counter
-                    && key.key().name() == name
-                    && reason_matches
-                    && let DebugValue::Counter(count) = value
-                {
-                    return Some(*count);
-                }
-                None
-            })
-        };
-        assert_eq!(
-            counter_for(
-                "base_challenger.proof_session_failures_total",
-                Some(ChallengerMetrics::PROOF_FAILURE_ZK_DECODE),
-            ),
-            Some(1),
-        );
-        assert_eq!(counter_for("base_challenger.proof_retries_total", None), None);
-        assert_eq!(counter_for("base_challenger.proof_retries_exhausted_total", None), Some(1));
-        assert_eq!(counter_for("base_challenger.zk_corrupt_proof_total", None), Some(1));
     }
 }

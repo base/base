@@ -370,25 +370,8 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    if let Some(entry) = self.backed_off_games.get(&game_address).copied() {
-                        match entry.kind {
-                            RetryBackoffKind::RetryExhausted => {
-                                self.record_retry_backoff(
-                                    game_address,
-                                    RetryBackoffKind::RetryExhausted,
-                                );
-                            }
-                            // A failed prove_block_range paid for no SNARK proof, so re-arm at the
-                            // initial corrupt-ZK interval without advancing backoff_count.
-                            RetryBackoffKind::CorruptZk => {
-                                self.store_retry_backoff(
-                                    game_address,
-                                    RetryBackoffKind::CorruptZk,
-                                    entry.backoff_count,
-                                    Self::INITIAL_CORRUPT_ZK_BACKOFF,
-                                );
-                            }
-                        }
+                    if self.backed_off_games.contains_key(&game_address) {
+                        self.record_retry_backoff(game_address, RetryBackoffKind::RetryExhausted);
                     }
                     return Err(error.into());
                 }
@@ -617,25 +600,23 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     }
 
     fn record_retry_backoff(&mut self, game_address: Address, kind: RetryBackoffKind) {
-        let (kind, backoff_count) = match self.backed_off_games.get(&game_address) {
-            Some(entry) if entry.kind == kind => (kind, entry.backoff_count.saturating_add(1)),
-            // Transient probe failures while in corrupt-ZK backoff keep the longer schedule
-            // without escalating its count; only another corrupt payload advances the exponent.
-            Some(entry) if entry.kind == RetryBackoffKind::CorruptZk => {
-                (RetryBackoffKind::CorruptZk, entry.backoff_count)
-            }
-            _ => (kind, 1),
-        };
-        self.store_retry_backoff(game_address, kind, backoff_count, kind.duration(backoff_count));
-    }
-
-    fn store_retry_backoff(
-        &mut self,
-        game_address: Address,
-        kind: RetryBackoffKind,
-        backoff_count: u32,
-        backoff: Duration,
-    ) {
+        let (kind, backoff_count, backoff, transient_probe_failure) =
+            match self.backed_off_games.get(&game_address) {
+                Some(entry) if entry.kind == kind => {
+                    let count = entry.backoff_count.saturating_add(1);
+                    (kind, count, kind.duration(count), false)
+                }
+                // Transient probe failures while in corrupt-ZK backoff keep the corrupt-ZK
+                // schedule and exponent without escalating, re-arming at the initial 15m interval
+                // so a deploy blip or transient prover error does not add a 2-6h delay.
+                Some(entry) if entry.kind == RetryBackoffKind::CorruptZk => (
+                    RetryBackoffKind::CorruptZk,
+                    entry.backoff_count,
+                    Self::INITIAL_CORRUPT_ZK_BACKOFF,
+                    true,
+                ),
+                _ => (kind, 1, kind.duration(1), false),
+            };
         let retry_at = Instant::now() + backoff;
         if !self.backed_off_games.contains_key(&game_address)
             && self.backed_off_games.len() >= Self::MAX_BACKED_OFF_GAMES
@@ -651,6 +632,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             kind = ?kind,
             backoff_count,
             backoff_secs = backoff.as_secs(),
+            transient_probe_failure,
             "dispute attempt entering retry backoff"
         );
     }
@@ -915,7 +897,7 @@ mod tests {
         assert_eq!(manager.retry_backoff(game).unwrap().backoff_count, 2);
 
         // A transient probe failure (RetryExhausted) while in CorruptZk backoff keeps the
-        // CorruptZk schedule and current interval (30m) without escalating backoff_count.
+        // CorruptZk schedule and count without escalating, re-arming at the initial 15m interval.
         let before_probe_failure = Instant::now();
         manager.record_retry_backoff(game, RetryBackoffKind::RetryExhausted);
         let after_probe_failure = manager.retry_backoff(game).unwrap();
@@ -923,11 +905,22 @@ mod tests {
         assert_eq!(after_probe_failure.backoff_count, 2);
         assert!(
             after_probe_failure.retry_at
-                >= before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 2
+                >= before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF
         );
         assert!(
             after_probe_failure.retry_at
-                < before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 4
+                < before_probe_failure + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 2
+        );
+
+        // A subsequent corrupt-ZK drop resumes escalating from count 2 to count 3 (1h).
+        let before_third_corrupt = Instant::now();
+        manager.record_retry_backoff(game, RetryBackoffKind::CorruptZk);
+        let third_corrupt = manager.retry_backoff(game).unwrap();
+        assert_eq!(third_corrupt.kind, RetryBackoffKind::CorruptZk);
+        assert_eq!(third_corrupt.backoff_count, 3);
+        assert!(
+            third_corrupt.retry_at
+                >= before_third_corrupt + TestManager::INITIAL_CORRUPT_ZK_BACKOFF * 4
         );
     }
 

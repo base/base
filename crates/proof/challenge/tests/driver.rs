@@ -2331,12 +2331,40 @@ async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_pro
                     * 2
     );
 
+    // A transient delete error during a zero-retry probe (DropReason::RetriesExhausted) uses the
+    // same 15m CorruptZk re-arm without escalating backoff_count.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.zk.state
+        .lock()
+        .unwrap()
+        .delete_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    let before_delete_error_backoff = Instant::now();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    let delete_error_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(delete_error_backoff.kind, RetryBackoffKind::CorruptZk);
+    assert_eq!(delete_error_backoff.backoff_count, 2);
+    assert!(
+        delete_error_backoff.retry_at
+            >= before_delete_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+    );
+    assert!(
+        delete_error_backoff.retry_at
+            < before_delete_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+                    * 2
+    );
+
     // Prover is fixed: next backoff expiry deletes the stale corrupt row, reproves, and submits.
     h.driver.proof_manager.expire_backoff(addr(0));
     h.zk.state.lock().unwrap().proof_after_delete = Some(valid_plonk_receipt());
     h.driver.step().await.unwrap();
     h.driver.step().await.unwrap();
-    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 3);
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 4);
 
     h.factory.games.lock().unwrap().clear();
     h.driver.step().await.unwrap();
