@@ -824,6 +824,8 @@ pub struct MockZkProofState {
     pub proof_status: ProofStatus,
     /// Proof bytes returned when status is [`ProofStatus::Succeeded`].
     pub proof: Vec<u8>,
+    /// Replacement proof bytes switched in after a successful `delete_proof_request`.
+    pub proof_after_delete: Option<Vec<u8>>,
     /// Optional full prover-service result returned when status is [`ProofStatus::Succeeded`].
     pub result: Option<ApiProofResult>,
     /// When `true`, [`get_proof`](ProofRequesterProvider::get_proof) returns `None` for
@@ -910,6 +912,7 @@ impl Default for MockZkProofState {
         Self {
             proof_status: ProofStatus::Queued,
             proof: Vec::new(),
+            proof_after_delete: None,
             result: None,
             omit_result_on_success: false,
             error_message: None,
@@ -989,6 +992,10 @@ impl ProofRequesterProvider for MockZkProofProvider {
         state.delete_requests.push(request);
         if let Some(code) = state.delete_error_codes.pop_front() {
             return Err(MockZkProofState::rpc_error(code));
+        }
+        if let Some(proof) = state.proof_after_delete.take() {
+            state.proof = proof;
+            state.omit_result_on_success = false;
         }
         Ok(())
     }
