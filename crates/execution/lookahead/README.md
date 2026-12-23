@@ -21,7 +21,7 @@ Core types, policies, deadline enforcement, block builder adapter, session track
 
 - `off` (default): direct single-threaded payload building; no worker threads or lookahead objects are created.
 - `observe`: runs candidate selection and policy evaluation on a scout thread while the build thread follows accepted transactions in order. Over-deadline candidates are recorded as would-drops and are never dropped or evicted.
-- `enforce`: interrupts and drops pool candidate transactions that exceed the configured per-transaction deadline, stops selection at `max_drops_per_build`, evicts and rejection-caches dropped or stuck transactions when the follower did not diverge, and builds no-pool payloads (sequencer transactions and deposits only) when all scout slots are stuck. Sequencer transactions and deposits are not bounded by lookahead deadlines.
+- `enforce`: interrupts and drops pool candidate transactions that exceed the configured per-transaction deadline, stops selection at `max_drops_per_build`, evicts and rejection-caches dropped or stuck transactions that ran on state the follower confirmed, and builds no-pool payloads (sequencer transactions and deposits only) when all scout slots are stuck. Sequencer transactions and deposits are not bounded by lookahead deadlines.
 
 ## CLI Flags
 
@@ -44,11 +44,14 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 
 - Only worker `panic`, `setup`, `execution`, `disconnected`, and follower `divergence` failures count toward the circuit breaker (tracked in a rolling window of `DEFAULT_BREAKER_WINDOW_BUILDS`, default 100). When open, builds fall back to direct mode until the cooloff window expires.
 - Sealing never waits for the scout. A run that is still returning when its build finishes is accounted for later, so a late failure still reaches the circuit breaker and a late deadline drop is still evicted.
+- A build counts as a success for the circuit breaker only if the follower consumed everything the scout accepted. A build sealed earlier is inconclusive.
+- A deadline drop is evicted only if the follower committed everything the scout had accepted before it. Other over-deadline drops stay in the pool and are counted in `unconfirmed_drops_total`.
+- Stopping a scout is cooperative, so an earlier scout can still hold the pool's dormancy index when the next build needs it. That build runs without the index and is counted in `dormancy_held_builds_total`.
 - Stalls, stuck workers, and deadline drops do **not** open the circuit breaker and do **not** fall back to direct mode. When no worker slot is free, builds record `no_worker` / `stuck_cap` and build a no-pool payload (sequencer transactions and deposits only; neither is bounded by lookahead deadlines).
 
 ## Metrics (`base_builder_lookahead_*`)
 
-- Counters: `deadline_would_drop_total`, `deadline_drops_total{reason}`, `builds_total{path}`, `truncated_builds_total{cause}`, `stalls_total`, `divergences_total{cause}`, `worker_failures_total{kind}`, `dormancy_discards_total`, `dormancy_held_builds_total`.
+- Counters: `deadline_would_drop_total`, `deadline_drops_total{reason}`, `builds_total{path}`, `truncated_builds_total{cause}`, `stalls_total`, `divergences_total{cause}`, `worker_failures_total{kind}`, `dormancy_discards_total`, `dormancy_held_builds_total`, `unconfirmed_drops_total`.
 - Histograms: `tx_duration_seconds{disposition}`, `tx_gas_per_second`, `deadline_overshoot_seconds`, `fill_ratio`, `scout_duration_seconds`, `follower_wait_seconds`, `lag_seconds`.
 - Gauges: `stuck_workers`, `breaker_open`.
 
