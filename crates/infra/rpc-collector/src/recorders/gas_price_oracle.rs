@@ -33,11 +33,12 @@ impl Recorder<Base> for GasPriceOracleRecorder {
         metrics: &Metrics,
     ) -> anyhow::Result<()> {
         let number = block.header.number().into();
-        let base_fee = self.oracle.l1BaseFee().block(number).call().await;
+        let base_fee = self.oracle.l1BaseFee().block(number);
+        let blob_base_fee = self.oracle.blobBaseFee().block(number);
+        let (base_fee, blob_base_fee) = tokio::join!(base_fee.call(), blob_base_fee.call());
         if let Ok(fee) = &base_fee {
             metrics.gauge(MetricNames::L1_BASE_FEE, fee.into(), &[]);
         }
-        let blob_base_fee = self.oracle.blobBaseFee().block(number).call().await;
         if let Ok(fee) = &blob_base_fee {
             metrics.gauge(MetricNames::L1_BLOB_BASE_FEE, fee.into(), &[]);
         }
