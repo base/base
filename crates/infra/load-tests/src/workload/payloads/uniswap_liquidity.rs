@@ -20,7 +20,7 @@ use crate::{
     rpc::{BaseFeeExt, RpcResultExt, create_wallet_provider},
     workload::{
         SeededRng,
-        chain_prep::{ChainPrepContext, prep_submission_max_fee},
+        chain_prep::{ChainPrepContext, prep_submission_max_fee, send_and_confirm},
     },
 };
 
@@ -360,19 +360,15 @@ impl Payload for UniswapV3LiquidityPayload {
                     .pending()
                     .await
                     .rpc("get pending transaction count")?;
-                let receipt = provider
-                    .send_transaction(tx.with_nonce(nonce))
-                    .await
-                    .rpc("send setup mint")?
-                    .get_receipt()
-                    .await
-                    .rpc("confirm setup mint")?;
-                if !receipt.status() {
-                    return Err(BaselineError::Transaction(format!(
-                        "setup mint reverted for sender {sender}"
-                    )));
-                }
-                Ok((sender, Self::minted_position(manager, receipt.logs())?))
+                let receipt = send_and_confirm(
+                    &provider,
+                    tx.with_nonce(nonce),
+                    sender,
+                    "setup mint",
+                    "setup mint",
+                )
+                .await?;
+                Ok::<_, BaselineError>((sender, Self::minted_position(manager, receipt.logs())?))
             }
         });
         state.positions =
