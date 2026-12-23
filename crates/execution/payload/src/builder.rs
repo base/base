@@ -2572,8 +2572,8 @@ mod tests {
     use super::{BasePayloadBuilderCtx, BuildRole, Builder, ExecutionInfo};
     use crate::{
         BasePayloadBuilderAttributes, LookaheadBuildHandle, LookaheadConsiderations,
-        LookaheadFollower, LookaheadFollowerDivergence, LookaheadFollowerStop, LookaheadRuntime,
-        LookaheadScoutOutput, MeteringProvider, NoopMeteringProvider,
+        LookaheadDropCap, LookaheadFollower, LookaheadFollowerDivergence, LookaheadFollowerStop,
+        LookaheadRuntime, LookaheadScoutOutput, MeteringProvider, NoopMeteringProvider,
         ParkableBestPayloadTransactions, ParkablePayloadTransactions, ResourceMeteringConfig,
         ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
         ScoutBlockBuilder, ScoutRun, SharedMeteringProvider, SlotRecordingTransactions,

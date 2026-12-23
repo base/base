@@ -285,7 +285,7 @@ pub struct ScoutRunSnapshot {
 
 impl ScoutRunSnapshot {
     /// Returns the breaker-eligible failure this snapshot shows, if any.
-    pub fn failure(&self) -> Option<LookaheadFailureKind> {
+    pub const fn failure(&self) -> Option<LookaheadFailureKind> {
         match (&self.exit, &self.outcome) {
             (Some(Err(_)), _) => Some(LookaheadFailureKind::Panic),
             (_, Some(Err(error))) => Some(error.failure_kind()),
