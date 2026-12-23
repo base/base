@@ -8,8 +8,9 @@
 
 use std::hint::black_box;
 
-use alloy_consensus::{TxEip1559, transaction::Recovered};
-use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
+use alloy_consensus::{SignableTransaction, TxEip1559, transaction::Recovered};
+use alloy_eips::Encodable2718;
+use alloy_primitives::{Address, B256, Bytes, Signature, TxKind, U256};
 use alloy_sol_types::{SolCall, SolValue};
 use base_common_evm::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
 use base_common_genesis::BaseUpgrade;
@@ -83,7 +84,7 @@ impl B20CallBench {
     }
 
     fn tx(nonce: u64, to: Address, data: Vec<u8>) -> Recovered<BaseTxEnvelope> {
-        let tx = TxEnvelope::Eip1559(TxEip1559 {
+        let tx = TxEip1559 {
             chain_id: 1,
             nonce,
             gas_limit: TX_GAS_LIMIT,
@@ -93,8 +94,12 @@ impl B20CallBench {
             value: U256::ZERO,
             input: data.into(),
             access_list: Default::default(),
-        });
-        Recovered::new_unchecked(BaseTxEnvelope::standard(tx, Bytes::new()), Self::sender())
+        };
+        let enveloped = tx.clone().into_signed(Signature::test_signature()).encoded_2718().into();
+        Recovered::new_unchecked(
+            BaseTxEnvelope::standard(TxEnvelope::Eip1559(tx), enveloped),
+            Self::sender(),
+        )
     }
 
     fn loop_calldata(target: Address, forwarded_gas: u64, payload: &[u8]) -> Vec<u8> {
