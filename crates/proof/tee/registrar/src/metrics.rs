@@ -32,8 +32,16 @@ base_metrics::define_metrics! {
     crl_revocations_detected: counter,
 
     #[describe("Per-check CRL errors by bounded failure reason")]
-    #[label(name = "reason", default = ["certificate", "host_not_allowed", "fetch", "http_status", "response_too_large", "parse", "signature", "issuer_mismatch", "validity", "extension", "internal"])]
+    #[label(name = "reason", default = ["certificate", "host_not_allowed", "fetch", "http_status", "response_too_large", "parse", "signature", "issuer_mismatch", "validity", "extension", "rollback", "internal"])]
     crl_errors_total: counter,
+
+    #[describe("In-memory CRL cache lookups by outcome")]
+    #[label(name = "outcome", default = ["hit", "miss"])]
+    crl_cache_lookups_total: counter,
+
+    #[describe("Earliest nextUpdate Unix timestamp in seconds across cached verified CRLs")]
+    #[no_zero]
+    crl_min_next_update_timestamp_secs: gauge,
 
     #[describe("Total number of onchain durable revocation pre-checks performed")]
     onchain_revocation_checks_total: counter,
@@ -213,6 +221,16 @@ impl RegistrarMetrics {
     pub fn record_crl_error(reason: &'static str) {
         Self::crl_errors_total(reason).increment(1);
     }
+
+    /// Records an in-memory CRL cache lookup.
+    pub fn record_crl_cache_lookup(hit: bool) {
+        Self::crl_cache_lookups_total(if hit {
+            Self::CACHE_LOOKUP_HIT
+        } else {
+            Self::CACHE_LOOKUP_MISS
+        })
+        .increment(1);
+    }
 }
 
 #[cfg(all(test, feature = "metrics"))]
@@ -245,6 +263,31 @@ mod tests {
                         && *value == DebugValue::Gauge(0.0.into())
                 }),
                 "an observed zero balance must be published"
+            );
+        });
+    }
+
+    #[test]
+    fn crl_min_next_update_timestamp_is_absent_until_observed() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            RegistrarMetrics::init();
+            assert!(
+                !snapshotter.snapshot().into_vec().iter().any(|(key, _, _, _)| {
+                    key.key().name() == "base_registrar.crl_min_next_update_timestamp_secs"
+                }),
+                "crl_min_next_update_timestamp_secs must be absent before the first verified CRL"
+            );
+
+            RegistrarMetrics::crl_min_next_update_timestamp_secs().set(1_750_003_600.0);
+            assert!(
+                snapshotter.snapshot().into_vec().iter().any(|(key, _, _, value)| {
+                    key.kind() == MetricKind::Gauge
+                        && key.key().name() == "base_registrar.crl_min_next_update_timestamp_secs"
+                        && *value == DebugValue::Gauge(1_750_003_600.0.into())
+                }),
+                "an observed nextUpdate timestamp must be published"
             );
         });
     }

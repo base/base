@@ -3,15 +3,24 @@
 //!
 //! Enabled checks authenticate each fetched CRL over HTTPS per RFC 5280 (P-384 ECDSA with
 //! SHA-256, SHA-384, or SHA-512 against the issuing Root CA public key, issuer match,
-//! `thisUpdate`/`nextUpdate` validity, and extension scoping), bound streaming HTTP reads,
-//! and fail closed on fetch, parse, signature, issuer, or expiry errors while retaining
-//! confirmed revocations from other certificates in a checked slice.
+//! `thisUpdate`/`nextUpdate` validity, extension scoping, and in-memory monotonic
+//! `thisUpdate`/`cRLNumber` rollback tracking), cache verified CRLs per `(url, issuer, key)` with
+//! cancel-safe singleflight coalescing across successes and failures, bound streaming HTTP reads
+//! and blocking verification concurrency, and fail closed on fetch, parse, signature, issuer,
+//! rollback, or expiry errors while retaining confirmed revocations from other certificates in a
+//! checked slice.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use futures::future::join_all;
 use tracing::{debug, warn};
 use url::Url;
+
+mod cache;
+pub use cache::{CRL_CACHE_TTL, CrlCache, CrlCacheEntry, CrlCacheKey};
 
 mod cert_info;
 pub use cert_info::CertCrlInfo;
@@ -20,7 +29,7 @@ mod fetch;
 pub use fetch::{CrlClient, MAX_CRL_RESPONSE_BYTES};
 
 mod verify;
-pub use verify::{MAX_CRL_CLOCK_SKEW_SECS, VerifiedCrl};
+pub use verify::{CrlWatermark, MAX_CRL_CLOCK_SKEW_SECS, VerifiedCrl};
 
 /// CRL evidence from a chain, including failures alongside confirmed revocations.
 #[derive(Debug, Default)]
@@ -46,26 +55,36 @@ impl CrlClient {
     /// cryptographic verification so cancellation never releases a slot before in-flight blocking
     /// work exits.
     pub async fn check_chain<'a>(&self, cert_infos: &'a [CertCrlInfo]) -> CrlCheckResult<'a> {
-        self.check_chain_with(cert_infos, Self::now_secs, Self::verify_info).await
+        self.check_chain_with(cert_infos, Self::now_secs, VerifiedCrl::from_der).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn check_chain_at<'a>(
+        &self,
+        cert_infos: &'a [CertCrlInfo],
+        now_secs: i64,
+    ) -> CrlCheckResult<'a> {
+        self.check_chain_with(cert_infos, move || now_secs, VerifiedCrl::from_der).await
     }
 
     async fn check_chain_with<'a, V>(
         &self,
         cert_infos: &'a [CertCrlInfo],
-        now: impl Fn() -> i64,
+        now: impl Fn() -> i64 + Send + Sync + 'static,
         verify: V,
     ) -> CrlCheckResult<'a>
     where
-        V: Fn(&Url, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError>
+        V: Fn(&Url, &[u8], &[u8], &[u8], i64) -> Result<VerifiedCrl, CrlError>
             + Send
             + Sync
             + Clone
             + 'static,
     {
+        let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(now);
         let outcomes = join_all(cert_infos.iter().map(|info| {
-            let now = &now;
+            let now = Arc::clone(&now);
             let verify = verify.clone();
-            async move { (info, self.fetch_and_verify_crl(info, now, verify).await) }
+            async move { (info, self.check_cert_with(info, now, verify).await) }
         }))
         .await;
 
@@ -96,31 +115,62 @@ impl CrlClient {
             }
         }
 
+        if !cert_infos.is_empty() {
+            self.cache.prune_and_record_min_next_update(now());
+        }
+
         result
+    }
+
+    async fn check_cert_with<V>(
+        &self,
+        info: &CertCrlInfo,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+        verify: V,
+    ) -> Result<bool, CrlError>
+    where
+        V: Fn(&Url, &[u8], &[u8], &[u8], i64) -> Result<VerifiedCrl, CrlError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let crl_url = Self::select_crl_url(&info.crl_urls)?.clone();
+        let key = CrlCacheKey::from_info(&crl_url, info);
+        let client = self.clone();
+        let issuer_der = info.issuer_der.clone();
+        let issuer_public_key = info.issuer_public_key.clone();
+        let verified = self
+            .cache
+            .get_or_fetch(key, info.index, now, move |now| async move {
+                client
+                    .fetch_and_verify_crl(&crl_url, issuer_der, issuer_public_key, &now, verify)
+                    .await
+            })
+            .await?;
+        Ok(verified.is_revoked(&info.serial_number))
     }
 
     async fn fetch_and_verify_crl<V>(
         &self,
-        info: &CertCrlInfo,
-        now: &impl Fn() -> i64,
+        crl_url: &Url,
+        issuer_der: Vec<u8>,
+        issuer_public_key: Vec<u8>,
+        now: &Arc<dyn Fn() -> i64 + Send + Sync>,
         verify: V,
-    ) -> Result<bool, CrlError>
+    ) -> Result<(VerifiedCrl, i64), CrlError>
     where
-        V: Fn(&Url, &[u8], &CertCrlInfo, i64) -> Result<bool, CrlError> + Send + 'static,
+        V: Fn(&Url, &[u8], &[u8], &[u8], i64) -> Result<VerifiedCrl, CrlError> + Send + 'static,
     {
-        let crl_url = Self::select_crl_url(&info.crl_urls)?;
-        debug!(cert_index = info.index, url = %crl_url, "fetching CRL");
         let permit = self.acquire_permit().await?;
         let crl_bytes = self.fetch_bytes(crl_url).await?;
         // Sample time after network I/O completes so slow fetches do not validate against stale time.
         let verify_now = now();
-        let owned_info = info.clone();
         let owned_url = crl_url.clone();
-        // Move the permit into `spawn_blocking` so cancelling this future keeps the slot occupied
-        // until blocking verification exits.
-        tokio::task::spawn_blocking(move || {
+        // Move `permit` into `spawn_blocking` so cancelling all waiters keeps the concurrency slot
+        // occupied until blocking verification exits.
+        let verified = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            verify(&owned_url, &crl_bytes, &owned_info, verify_now)
+            verify(&owned_url, &crl_bytes, &issuer_der, &issuer_public_key, verify_now)
         })
         .await
         .map_err(|e| {
@@ -128,27 +178,13 @@ impl CrlClient {
                 CrlErrorKind::Internal,
                 format!("CRL verify error: {crl_url}: verification task failed: {e}"),
             )
-        })?
+        })??;
+        Ok((verified, verify_now))
     }
+
     fn now_secs() -> i64 {
         let duration = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-    }
-
-    fn verify_info(
-        crl_url: &Url,
-        crl_bytes: &[u8],
-        info: &CertCrlInfo,
-        now_secs: i64,
-    ) -> Result<bool, CrlError> {
-        let verified = VerifiedCrl::from_der(
-            crl_url,
-            crl_bytes,
-            &info.issuer_der,
-            &info.issuer_public_key,
-            now_secs,
-        )?;
-        Ok(verified.is_revoked(&info.serial_number))
     }
 }
 
@@ -176,7 +212,9 @@ pub enum CrlErrorKind {
     Validity,
     /// CRL version, duplicate/critical extension, or `issuingDistributionPoint` scope was rejected.
     Extension,
-    /// Internal CRL verification task panicked or terminated unexpectedly.
+    /// CRL `thisUpdate` or `cRLNumber` regressed behind a previously verified CRL.
+    Rollback,
+    /// Internal CRL verification or singleflight worker task panicked or terminated unexpectedly.
     Internal,
 }
 
@@ -194,6 +232,7 @@ impl CrlErrorKind {
             Self::IssuerMismatch => "issuer_mismatch",
             Self::Validity => "validity",
             Self::Extension => "extension",
+            Self::Rollback => "rollback",
             Self::Internal => "internal",
         }
     }
@@ -265,7 +304,7 @@ mod tests {
         server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
 
         let result =
-            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, VerifiedCrl::from_der).await;
         assert!(result.is_clean(), "{result:?}");
         assert_eq!(server.request_count(), 2);
     }
@@ -281,7 +320,7 @@ mod tests {
         );
 
         let result =
-            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, VerifiedCrl::from_der).await;
         assert!(!result.is_clean(), "partial CRL failure must not become a clean result");
         assert!(result.revoked.is_empty());
         assert_eq!(result.errors.len(), 1, "{result:?}");
@@ -309,7 +348,7 @@ mod tests {
 
             let result = server
                 .crl_client()
-                .check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info)
+                .check_chain_with(&infos, || TEST_NOW, VerifiedCrl::from_der)
                 .await;
             assert!(!result.is_clean());
             assert_eq!(result.errors.len(), 1, "{result:?}");
@@ -330,7 +369,7 @@ mod tests {
         server.set_response(1, CrlTestResponse::Raw(CrlTestServer::ok(&pki.sign_zonal_crl(&opts))));
 
         let result =
-            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, VerifiedCrl::from_der).await;
         assert!(!result.is_clean());
         assert_eq!(result.errors.len(), 1, "{result:?}");
         assert_eq!(result.errors[0].kind(), CrlErrorKind::ResponseTooLarge);
@@ -377,7 +416,7 @@ mod tests {
 
         let result = server
             .crl_client()
-            .check_chain_with(&infos, || clock.load(Ordering::SeqCst), CrlClient::verify_info)
+            .check_chain_with(&infos, move || clock.load(Ordering::SeqCst), VerifiedCrl::from_der)
             .await;
         assert!(!result.is_clean());
         assert_eq!(result.errors.len(), 1, "{result:?}");
@@ -403,7 +442,7 @@ mod tests {
         );
 
         let result =
-            server.crl_client().check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await;
+            server.crl_client().check_chain_with(&infos, || TEST_NOW, VerifiedCrl::from_der).await;
         assert!(!result.is_clean());
         assert_eq!(result.errors.len(), 1, "{result:?}");
         assert_eq!(result.errors[0].kind(), CrlErrorKind::HttpStatus);
@@ -437,10 +476,10 @@ mod tests {
                 .run_until_cancelled(task_client.check_chain_with(
                     &first_infos,
                     || TEST_NOW,
-                    move |url, bytes, info, now| {
+                    move |url, bytes, issuer_der, issuer_pk, now| {
                         task_entered.notify_one();
                         let _ = task_release.lock().unwrap().recv();
-                        CrlClient::verify_info(url, bytes, info, now)
+                        VerifiedCrl::from_der(url, bytes, issuer_der, issuer_pk, now)
                     },
                 ))
                 .await
@@ -461,7 +500,7 @@ mod tests {
         let second_infos = vec![infos[1].clone()];
         let second_handle = tokio::spawn(async move {
             second_client
-                .check_chain_with(&second_infos, || TEST_NOW, CrlClient::verify_info)
+                .check_chain_with(&second_infos, || TEST_NOW, VerifiedCrl::from_der)
                 .await
                 .is_clean()
         });
@@ -504,12 +543,12 @@ mod tests {
             .check_chain_with(
                 &infos,
                 || TEST_NOW,
-                move |url, bytes, info, now| {
-                    if info.index == 1 {
+                move |url, bytes, issuer_der, issuer_pk, now| {
+                    if url.path() == "/0" {
                         verify_calls.fetch_add(1, Ordering::SeqCst);
                         panic!("simulated verifier panic");
                     }
-                    CrlClient::verify_info(url, bytes, info, now)
+                    VerifiedCrl::from_der(url, bytes, issuer_der, issuer_pk, now)
                 },
             )
             .await;
@@ -570,7 +609,7 @@ mod tests {
 
         let client = server.crl_client_with_concurrency(1);
         let check = tokio::spawn(async move {
-            client.check_chain_with(&infos, || TEST_NOW, CrlClient::verify_info).await.is_clean()
+            client.check_chain_with(&infos, || TEST_NOW, VerifiedCrl::from_der).await.is_clean()
         });
 
         tokio::time::timeout(Duration::from_secs(5), first_entered.notified())

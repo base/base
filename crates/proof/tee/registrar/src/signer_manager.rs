@@ -1856,8 +1856,8 @@ mod tests {
         assert!(chain.sent().is_empty());
         assert_eq!(
             server.request_count(),
-            2,
-            "only the Root CA CRL (INTER1) should be fetched once per check; INTER2 must be skipped"
+            1,
+            "Root CA CRL (INTER1) should be fetched once and served from in-memory cache on the second check; INTER2 must be skipped"
         );
     }
 

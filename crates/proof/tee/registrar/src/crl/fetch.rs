@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
-use super::{CrlError, CrlErrorKind};
+use super::{CrlCache, CrlError, CrlErrorKind};
 
 /// Maximum allowed CRL HTTP response body size (10 mebibytes).
 pub const MAX_CRL_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
@@ -16,13 +16,14 @@ const ROOT_CRL_HOST: &str = "aws-nitro-enclaves-crl.s3.amazonaws.com";
 const ROOT_CRL_REGIONAL_PREFIX: &str = "aws-nitro-enclaves-crl.s3.";
 const AMAZONAWS_SUFFIX: &str = ".amazonaws.com";
 
-/// HTTP client for fetching AWS Nitro CRLs with redirects disabled, streaming size limits, and
-/// bounded check concurrency.
+/// HTTP client for fetching AWS Nitro CRLs with redirects disabled, streaming size limits,
+/// bounded check concurrency, in-memory verified caching, and cancel-safe singleflight coalescing.
 #[derive(Debug, Clone)]
 pub struct CrlClient {
     http_client: reqwest::Client,
     semaphore: Arc<Semaphore>,
     enforce_https: bool,
+    pub(super) cache: CrlCache,
 }
 
 impl CrlClient {
@@ -35,11 +36,20 @@ impl CrlClient {
         let http_client = Self::client_builder(timeout).https_only(true).build().map_err(|e| {
             CrlError::new(CrlErrorKind::Fetch, format!("failed to build CRL HTTP client: {e}"))
         })?;
-        Ok(Self {
+        Ok(Self::from_parts(http_client, max_concurrency, true))
+    }
+
+    fn from_parts(
+        http_client: reqwest::Client,
+        max_concurrency: usize,
+        enforce_https: bool,
+    ) -> Self {
+        Self {
             http_client,
             semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
-            enforce_https: true,
-        })
+            enforce_https,
+            cache: CrlCache::new(),
+        }
     }
 
     fn client_builder(timeout: Duration) -> reqwest::ClientBuilder {
@@ -64,11 +74,7 @@ impl CrlClient {
         let http_client = builder.build().map_err(|e| {
             CrlError::new(CrlErrorKind::Fetch, format!("failed to build CRL HTTP client: {e}"))
         })?;
-        Ok(Self {
-            http_client,
-            semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
-            enforce_https: false,
-        })
+        Ok(Self::from_parts(http_client, max_concurrency, false))
     }
 
     /// Parses `raw` as a strict ASCII HTTP(S) URL without control characters, whitespace, or
@@ -372,8 +378,7 @@ mod tests {
             .resolve(ROOT_CRL_HOST, addr)
             .build()
             .unwrap();
-        let client =
-            CrlClient { http_client, semaphore: Arc::new(Semaphore::new(1)), enforce_https: true };
+        let client = CrlClient::from_parts(http_client, 1, true);
         let http_cdp = Url::parse(crate::test_utils::INTER1_EXPECTED_CRL_URL).unwrap();
         assert_eq!(http_cdp.scheme(), "http");
 

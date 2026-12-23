@@ -1,6 +1,6 @@
-//! RFC 5280 / RFC 5758 cryptographic CRL verification.
+//! RFC 5280 / RFC 5758 cryptographic CRL verification and monotonic rollback watermarks.
 
-use std::collections::HashSet;
+use std::{cmp::Ordering, collections::HashSet};
 
 use p384::ecdsa::{
     Signature, VerifyingKey as P384VerifyingKey,
@@ -34,11 +34,19 @@ const OID_DELTA_CRL_INDICATOR_BYTES: &[u8] = &[0x55, 0x1d, 0x1b];
 /// ```compile_fail,E0451
 /// use std::collections::HashSet;
 /// use base_proof_tee_registrar::VerifiedCrl;
-/// let _ = VerifiedCrl { revoked_serials: HashSet::new() };
+/// let _ = VerifiedCrl {
+///     revoked_serials: HashSet::new(),
+///     this_update_secs: 0,
+///     crl_number: None,
+///     next_update_secs: 1,
+/// };
 /// ```
 #[derive(Debug, Clone)]
 pub struct VerifiedCrl {
     revoked_serials: HashSet<Vec<u8>>,
+    this_update_secs: i64,
+    crl_number: Option<Vec<u8>>,
+    next_update_secs: i64,
 }
 
 impl VerifiedCrl {
@@ -65,6 +73,21 @@ impl VerifiedCrl {
     /// Returns whether `serial_number` (big-endian unsigned) is listed as revoked in this CRL.
     pub fn is_revoked(&self, serial_number: &[u8]) -> bool {
         self.revoked_serials.contains(Self::normalize_serial_bytes(serial_number))
+    }
+
+    /// Returns the verified CRL's `thisUpdate` Unix timestamp in seconds.
+    pub const fn this_update_secs(&self) -> i64 {
+        self.this_update_secs
+    }
+
+    /// Returns the verified CRL's `cRLNumber` extension bytes (big-endian unsigned), if present.
+    pub fn crl_number(&self) -> Option<&[u8]> {
+        self.crl_number.as_deref()
+    }
+
+    /// Returns the verified CRL's `nextUpdate` Unix timestamp in seconds.
+    pub const fn next_update_secs(&self) -> i64 {
+        self.next_update_secs
     }
 
     fn parse_err(crl_url: &Url, detail: impl std::fmt::Display) -> CrlError {
@@ -201,7 +224,7 @@ impl VerifiedCrl {
         if is_v1 && !tbs.extensions().is_empty() {
             return Err(Self::ext_err(crl_url, "v1 CRL must not contain extensions"));
         }
-        Self::validate_crl_extensions(tbs.extensions(), crl_url)?;
+        let crl_number = Self::validate_crl_extensions(tbs.extensions(), crl_url)?;
 
         let mut revoked_serials = HashSet::with_capacity(tbs.revoked_certificates.len());
         let mut entry_oids = HashSet::new();
@@ -226,7 +249,7 @@ impl VerifiedCrl {
             revoked_serials.insert(Self::normalize_serial_bytes(entry.raw_serial()).to_vec());
         }
 
-        Ok(Self { revoked_serials })
+        Ok(Self { revoked_serials, this_update_secs, crl_number, next_update_secs })
     }
 
     fn validate_validity_window(
@@ -261,8 +284,9 @@ impl VerifiedCrl {
     fn validate_crl_extensions(
         extensions: &[X509Extension<'_>],
         crl_url: &Url,
-    ) -> Result<(), CrlError> {
+    ) -> Result<Option<Vec<u8>>, CrlError> {
         let mut seen_oids = HashSet::with_capacity(extensions.len());
+        let mut crl_number = None;
 
         for ext in extensions {
             if !seen_oids.insert(ext.oid.as_bytes()) {
@@ -282,7 +306,7 @@ impl VerifiedCrl {
                         format!("unsupported critical CRL extension {}", ext.oid),
                     ));
                 }
-                Self::validate_crl_number(ext.value, crl_url)?;
+                crl_number = Some(Self::validate_crl_number(ext.value, crl_url)?);
                 continue;
             }
             if ext.critical {
@@ -293,12 +317,12 @@ impl VerifiedCrl {
             }
         }
 
-        Ok(())
+        Ok(crl_number)
     }
 
     /// Validates `cRLNumber` (RFC 5280 Section 5.2.3) directly over DER: a non-negative minimal
     /// DER INTEGER of at most 20 octets with no trailing bytes inside the extension value.
-    fn validate_crl_number(raw_value: &[u8], crl_url: &Url) -> Result<(), CrlError> {
+    fn validate_crl_number(raw_value: &[u8], crl_url: &Url) -> Result<Vec<u8>, CrlError> {
         let malformed = || Self::ext_err(crl_url, "malformed cRLNumber extension");
         let (rest, int) = Any::from_der(raw_value).map_err(|_| malformed())?;
         if !rest.is_empty()
@@ -315,7 +339,7 @@ impl VerifiedCrl {
         if data.len() > 1 && data[0] == 0x00 && (data[1] & 0x80) == 0 {
             return Err(malformed());
         }
-        Ok(())
+        Ok(Self::normalize_serial_bytes(data).to_vec())
     }
 
     /// Validates `issuingDistributionPoint` (RFC 5280 Section 5.2.5) directly over DER because
@@ -414,6 +438,83 @@ impl VerifiedCrl {
         raw.iter()
             .position(|&b| b != 0)
             .map_or_else(|| &raw[raw.len().saturating_sub(1)..], |i| &raw[i..])
+    }
+}
+
+/// In-memory monotonic version watermark recorded for one verified CRL stream to reject rollback
+/// replays.
+///
+/// Watermarks are held in memory until their `max_next_update_secs` passes (after which any
+/// replayed older CRL is already rejected as expired) and reset on process restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrlWatermark {
+    this_update_secs: i64,
+    crl_number: Option<Vec<u8>>,
+    max_next_update_secs: i64,
+}
+
+impl CrlWatermark {
+    /// Creates an initial watermark from a verified CRL.
+    pub fn from_crl(crl: &VerifiedCrl) -> Self {
+        Self {
+            this_update_secs: crl.this_update_secs,
+            crl_number: crl.crl_number.clone(),
+            max_next_update_secs: crl.next_update_secs,
+        }
+    }
+
+    /// Returns the latest `nextUpdate` Unix timestamp observed for this CRL stream.
+    pub const fn max_next_update_secs(&self) -> i64 {
+        self.max_next_update_secs
+    }
+
+    /// Rejects any `thisUpdate` or `cRLNumber` regression (or dropped `cRLNumber` once observed)
+    /// and advances the watermark in place.
+    pub fn check_and_advance(&mut self, crl_url: &Url, crl: &VerifiedCrl) -> Result<(), CrlError> {
+        if crl.this_update_secs < self.this_update_secs {
+            return Err(CrlError::new(
+                CrlErrorKind::Rollback,
+                format!(
+                    "CRL rollback error: {crl_url}: thisUpdate ({}) regressed behind previously observed ({})",
+                    crl.this_update_secs, self.this_update_secs,
+                ),
+            ));
+        }
+        match (crl.crl_number.as_deref(), self.crl_number.as_deref()) {
+            (Some(new_num), Some(prev_num)) if Self::cmp_big_uint_be(new_num, prev_num).is_lt() => {
+                return Err(CrlError::new(
+                    CrlErrorKind::Rollback,
+                    format!(
+                        "CRL rollback error: {crl_url}: cRLNumber (0x{}) regressed behind previously observed (0x{})",
+                        hex::encode(new_num),
+                        hex::encode(prev_num),
+                    ),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(CrlError::new(
+                    CrlErrorKind::Rollback,
+                    format!(
+                        "CRL rollback error: {crl_url}: cRLNumber omitted after previously observed value"
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        self.this_update_secs = self.this_update_secs.max(crl.this_update_secs);
+        self.max_next_update_secs = self.max_next_update_secs.max(crl.next_update_secs);
+        if let Some(new_num) = crl.crl_number.as_deref()
+            && self.crl_number.as_deref() != Some(new_num)
+        {
+            self.crl_number = Some(new_num.to_vec());
+        }
+        Ok(())
+    }
+
+    fn cmp_big_uint_be(a: &[u8], b: &[u8]) -> Ordering {
+        let a = VerifiedCrl::normalize_serial_bytes(a);
+        let b = VerifiedCrl::normalize_serial_bytes(b);
+        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
     }
 }
 
@@ -909,6 +1010,9 @@ mod tests {
         let verified = verify_for(&real_crl_der, &infos[0], this_update - MAX_CRL_CLOCK_SKEW_SECS)
             .expect("real AWS Nitro Root CRL (ecdsa-with-SHA256) must verify within skew window");
         assert!(!verified.is_revoked(&infos[0].serial_number));
+        assert_eq!(verified.this_update_secs(), this_update);
+        assert_eq!(verified.next_update_secs(), next_update);
+        assert_eq!(verified.crl_number(), Some(1_797_722_239_789u64.to_be_bytes()[2..].as_ref()));
         verify_for(&real_crl_der, &infos[0], next_update - 1)
             .expect("real AWS Nitro Root CRL must verify up to nextUpdate - 1");
 
@@ -961,5 +1065,54 @@ mod tests {
         let mut padded_serial = vec![0x00, 0x00];
         padded_serial.extend_from_slice(&infos[0].serial_number);
         assert!(verified.is_revoked(&padded_serial));
+    }
+
+    #[test]
+    fn watermark_rejects_omitted_crl_number_after_observed_number() {
+        let pki = TestNitroPki::new(Some(TEST_CRL_URL_0), None);
+        let infos = CertCrlInfo::from_cert_plans(&pki.root_cert, &pki.cert_plans()).unwrap();
+
+        let mut with_num = TestCrlOptions::valid_at(TEST_NOW);
+        with_num.extensions_der.push(TestNitroPki::crl_number_extension_der(42));
+        let first = verify_for(&pki.sign_regional_crl(&with_num), &infos[0], TEST_NOW).unwrap();
+        let mut watermark = CrlWatermark::from_crl(&first);
+
+        let without_num = TestCrlOptions::valid_at(TEST_NOW);
+        let second = verify_for(&pki.sign_regional_crl(&without_num), &infos[0], TEST_NOW).unwrap();
+
+        let err = watermark.check_and_advance(&infos[0].crl_urls[0], &second).unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Rollback);
+        assert!(err.to_string().contains("cRLNumber omitted"), "got: {err}");
+    }
+
+    #[test]
+    fn watermark_compares_multibyte_crl_numbers_and_tracks_max_next_update() {
+        let pki = TestNitroPki::new(Some(TEST_CRL_URL_0), None);
+        let infos = CertCrlInfo::from_cert_plans(&pki.root_cert, &pki.cert_plans()).unwrap();
+        let url = &infos[0].crl_urls[0];
+
+        // 0x80 encodes in DER with a leading 0x00 sign byte; verify it normalizes to [0x80].
+        let mut v128 = TestCrlOptions::valid_at(TEST_NOW);
+        v128.next_update = Some(TEST_NOW + 5_000);
+        v128.extensions_der.push(TestNitroPki::crl_number_extension_der(128));
+        let first = verify_for(&pki.sign_regional_crl(&v128), &infos[0], TEST_NOW).unwrap();
+        assert_eq!(first.crl_number(), Some(&[0x80][..]));
+        let mut watermark = CrlWatermark::from_crl(&first);
+        assert_eq!(watermark.max_next_update_secs(), TEST_NOW + 5_000);
+
+        // Newer emergency CRL with multi-byte cRLNumber 256 and a shorter nextUpdate keeps
+        // max_next_update_secs pinned to the longer validity horizon.
+        let mut v256 = TestCrlOptions::valid_at(TEST_NOW);
+        v256.next_update = Some(TEST_NOW + 600);
+        v256.extensions_der.push(TestNitroPki::crl_number_extension_der(256));
+        let second = verify_for(&pki.sign_regional_crl(&v256), &infos[0], TEST_NOW).unwrap();
+        watermark.check_and_advance(url, &second).unwrap();
+        assert_eq!(watermark.max_next_update_secs(), TEST_NOW + 5_000);
+
+        // Regressing from 0x0100 back to 0x80 must fail and include both values in the error.
+        let err = watermark.check_and_advance(url, &first).unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Rollback);
+        let msg = err.to_string();
+        assert!(msg.contains("0x80") && msg.contains("0x0100"), "got: {msg}");
     }
 }
