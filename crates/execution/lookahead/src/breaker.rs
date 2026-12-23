@@ -290,7 +290,6 @@ mod tests {
     #[test]
     fn failed_probe_reopens_for_full_cooloff() {
         let mut breaker = LookaheadBreaker::new(1, 3);
-        let permit = breaker.acquire();
         assert!(breaker.record_failure(LookaheadFailureKind::Panic));
 
         for _ in 0..3 {
