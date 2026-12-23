@@ -230,6 +230,87 @@ impl BootInfo {
         }
     }
 
+    /// Resolves the effective [`RollupConfig`] executed by the proof program for `chain_id`.
+    ///
+    /// Fixed built-in chains keep their compiled static derivation parameters and apply only
+    /// contract-backed upgrade activation timestamps from `oracle_rollup_config`, because
+    /// [`ScheduleId`] commits them separately. Only the mutable local devnet uses the full
+    /// node-served config. Chain IDs outside the built-in Base set are rejected.
+    pub fn effective_rollup_config(
+        chain_id: u64,
+        oracle_rollup_config: RollupConfig,
+    ) -> Result<RollupConfig, OracleProviderError> {
+        let chain_config = base_common_chains::ChainConfig::by_chain_id(chain_id)
+            .ok_or(OracleProviderError::UnknownChainId(chain_id))?;
+        let rollup_config_chain_id = oracle_rollup_config.l2_chain_id.id();
+        if chain_id != rollup_config_chain_id {
+            return Err(OracleProviderError::RollupConfigChainIdMismatch {
+                boot_chain_id: chain_id,
+                rollup_config_chain_id,
+            });
+        }
+        if chain_config.chain_id == base_common_chains::ChainConfig::DEVNET.chain_id {
+            return Ok(oracle_rollup_config);
+        }
+        let mut trusted_rollup_config = chain_config.rollup_config();
+        for upgrade in BaseUpgrade::CONTRACT_VARIANTS {
+            trusted_rollup_config.apply_upgrade_activation(
+                upgrade,
+                oracle_rollup_config.upgrades.activation(upgrade),
+            );
+        }
+        Ok(trusted_rollup_config)
+    }
+
+    /// Validates rollup timing and block bounds and returns `(l2_claim_timestamp, l2_schedule_timestamp)`.
+    ///
+    /// Missing or zero `schedule_l2_block_number` defaults to `claimed_l2_block_number`.
+    pub fn validate_schedule_timing(
+        rollup_config: &RollupConfig,
+        claimed_l2_block_number: u64,
+        schedule_l2_block_number: Option<u64>,
+    ) -> Result<(u64, u64), OracleProviderError> {
+        if rollup_config.block_time == 0 {
+            return Err(OracleProviderError::InvalidL2BlockTime);
+        }
+        if rollup_config.genesis.l2_time == 0 {
+            return Err(OracleProviderError::InvalidL2GenesisTimestamp);
+        }
+        if claimed_l2_block_number < rollup_config.genesis.l2.number {
+            return Err(OracleProviderError::L2ClaimBeforeGenesis {
+                claim_block: claimed_l2_block_number,
+                genesis_block: rollup_config.genesis.l2.number,
+            });
+        }
+        let schedule_block =
+            schedule_l2_block_number.filter(|&block| block != 0).unwrap_or(claimed_l2_block_number);
+        if schedule_block < claimed_l2_block_number {
+            return Err(OracleProviderError::ScheduleBlockBeforeClaim {
+                schedule_block,
+                claim_block: claimed_l2_block_number,
+            });
+        }
+        let l2_claim_timestamp = rollup_config.l2_block_timestamp(claimed_l2_block_number);
+        let l2_schedule_timestamp = rollup_config.l2_block_timestamp(schedule_block);
+        Ok((l2_claim_timestamp, l2_schedule_timestamp))
+    }
+
+    /// Computes the [`ScheduleId`] that [`BootInfo::load`] pins for `rollup_config` and the given
+    /// claim and schedule block numbers.
+    pub fn expected_schedule_id(
+        rollup_config: &RollupConfig,
+        claimed_l2_block_number: u64,
+        schedule_l2_block_number: Option<u64>,
+    ) -> Result<B256, OracleProviderError> {
+        let (_, l2_schedule_timestamp) = Self::validate_schedule_timing(
+            rollup_config,
+            claimed_l2_block_number,
+            schedule_l2_block_number,
+        )?;
+        let mut pinned = rollup_config.clone();
+        Ok(ScheduleId::pin(&mut pinned, l2_schedule_timestamp))
+    }
+
     /// Load the boot information from the preimage oracle.
     ///
     /// This method retrieves all the necessary boot parameters from the preimage oracle
@@ -306,31 +387,8 @@ impl BootInfo {
         let oracle_rollup_config: RollupConfig =
             serde_json::from_slice(&ser_cfg).map_err(OracleProviderError::Serde)?;
 
-        // Bind the node-served schedule to the committed boot chain ID before using any of it.
-        let rollup_config_chain_id = oracle_rollup_config.l2_chain_id.id();
-        if chain_id != rollup_config_chain_id {
-            return Err(OracleProviderError::RollupConfigChainIdMismatch {
-                boot_chain_id: chain_id,
-                rollup_config_chain_id,
-            });
-        }
-
-        // Fixed built-in chains must execute with their compiled static derivation parameters. Only
-        // contract-backed activation timestamps may come from the node, because ScheduleId commits
-        // them separately. The local devnet is mutable, so its live node-served config is required.
         let is_devnet = chain_config.chain_id == base_common_chains::ChainConfig::DEVNET.chain_id;
-        let mut rollup_config = if is_devnet {
-            oracle_rollup_config
-        } else {
-            let mut trusted_rollup_config = chain_config.rollup_config();
-            for upgrade in BaseUpgrade::CONTRACT_VARIANTS {
-                trusted_rollup_config.apply_upgrade_activation(
-                    upgrade,
-                    oracle_rollup_config.upgrades.activation(upgrade),
-                );
-            }
-            trusted_rollup_config
-        };
+        let mut rollup_config = Self::effective_rollup_config(chain_id, oracle_rollup_config)?;
 
         // Every supported chain except the devnet pins its L1 chain ID in the compiled config, and
         // each of those L1 chains has a built-in config. Only the devnet, whose L1 is deployed
@@ -406,53 +464,34 @@ impl BootInfo {
             }
         };
 
-        // Missing or zero values default to the claimed block.
+        // Missing or zero values default to the claimed block inside `validate_schedule_timing`.
         let schedule_l2_block_number = match Self::get_optional_local(
             oracle,
             L2_SCHEDULE_BLOCK_NUMBER_KEY,
         )
         .await?
         {
-            Some(bytes) => {
-                let value = u64::from_be_bytes(
-                    bytes.as_slice().try_into().map_err(OracleProviderError::SliceConversion)?,
-                );
-                if value == 0 { l2_claim_block } else { value }
-            }
+            Some(bytes) => Some(u64::from_be_bytes(
+                bytes.as_slice().try_into().map_err(OracleProviderError::SliceConversion)?,
+            )),
             None => {
                 debug!(
                     target: "boot_loader",
                     "Schedule L2 block number preimage not found, defaulting to claimed L2 block number"
                 );
-                l2_claim_block
+                None
             }
         };
-
-        if rollup_config.block_time == 0 {
-            return Err(OracleProviderError::InvalidL2BlockTime);
-        }
-        if rollup_config.genesis.l2_time == 0 {
-            return Err(OracleProviderError::InvalidL2GenesisTimestamp);
-        }
-        if l2_claim_block < rollup_config.genesis.l2.number {
-            return Err(OracleProviderError::L2ClaimBeforeGenesis {
-                claim_block: l2_claim_block,
-                genesis_block: rollup_config.genesis.l2.number,
-            });
-        }
-        if schedule_l2_block_number < l2_claim_block {
-            return Err(OracleProviderError::ScheduleBlockBeforeClaim {
-                schedule_block: schedule_l2_block_number,
-                claim_block: l2_claim_block,
-            });
-        }
 
         // The proven range ends at the claimed block, so execution-fork activation must be evaluated
         // against the claim timestamp, not the (possibly later) schedule pin horizon. A game-wide
         // schedule block only fixes a shared schedule ID across subranges; it must never make an
         // upgrade look active for a subrange whose execution never reaches it.
-        let l2_schedule_timestamp = rollup_config.l2_block_timestamp(schedule_l2_block_number);
-        let l2_claim_timestamp = rollup_config.l2_block_timestamp(l2_claim_block);
+        let (l2_claim_timestamp, l2_schedule_timestamp) = Self::validate_schedule_timing(
+            &rollup_config,
+            l2_claim_block,
+            schedule_l2_block_number,
+        )?;
 
         // Zenith is not contract-backed, so reject it when active within the proven range and remove
         // it when it only activates after the claimed block.
@@ -1305,5 +1344,62 @@ mod tests {
             .await
             .expect("zk store map miss should be treated as absent");
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn effective_rollup_config_uses_compiled_params_for_builtin_and_oracle_for_devnet() {
+        let mut diverged_mainnet = BaseChainConfig::MAINNET.rollup_config();
+        diverged_mainnet.genesis.l2_time = diverged_mainnet.genesis.l2_time.wrapping_add(1);
+        diverged_mainnet.genesis.system_config = None;
+        diverged_mainnet.upgrades.base.beryl = Some(1_900_000_000);
+
+        let effective =
+            BootInfo::effective_rollup_config(BaseChainConfig::MAINNET.chain_id, diverged_mainnet)
+                .expect("mainnet effective rollup config should resolve");
+        assert_eq!(
+            effective.genesis.l2_time,
+            BaseChainConfig::MAINNET.rollup_config().genesis.l2_time
+        );
+        assert!(effective.genesis.system_config.is_some());
+        assert_eq!(effective.upgrades.base.beryl, Some(1_900_000_000));
+
+        let mut custom_devnet = BaseChainConfig::DEVNET.rollup_config();
+        custom_devnet.genesis.l2_time = custom_devnet.genesis.l2_time.wrapping_add(42);
+        let effective_devnet =
+            BootInfo::effective_rollup_config(DEVNET_CHAIN_ID, custom_devnet.clone())
+                .expect("devnet effective rollup config should preserve oracle config");
+        assert_eq!(effective_devnet.genesis.l2_time, custom_devnet.genesis.l2_time);
+
+        let err = BootInfo::effective_rollup_config(UNSUPPORTED_CHAIN_ID, custom_devnet.clone())
+            .expect_err("unknown chain id must be rejected");
+        assert!(matches!(err, OracleProviderError::UnknownChainId(UNSUPPORTED_CHAIN_ID)));
+
+        let err =
+            BootInfo::effective_rollup_config(BaseChainConfig::MAINNET.chain_id, custom_devnet)
+                .expect_err("mismatched rollup config chain id must be rejected");
+        assert!(matches!(err, OracleProviderError::RollupConfigChainIdMismatch { .. }));
+    }
+
+    #[test]
+    fn expected_schedule_id_defaults_zero_and_rejects_invalid_schedule_block() {
+        let mut rollup_config = BaseChainConfig::MAINNET.rollup_config();
+        let end_ts = rollup_config.l2_block_timestamp(120);
+        rollup_config.upgrades.base.beryl = Some(end_ts + 10);
+
+        let default_id = BootInfo::expected_schedule_id(&rollup_config, 120, None)
+            .expect("missing schedule block should default to claim block");
+        let zero_id = BootInfo::expected_schedule_id(&rollup_config, 120, Some(0))
+            .expect("zero schedule block should default to claim block");
+        let horizon_id = BootInfo::expected_schedule_id(&rollup_config, 120, Some(200))
+            .expect("later schedule block should pin future upgrade");
+        assert_eq!(default_id, zero_id);
+        assert_ne!(default_id, horizon_id);
+
+        let err = BootInfo::expected_schedule_id(&rollup_config, 120, Some(119))
+            .expect_err("schedule block before claim block must be rejected");
+        assert!(matches!(
+            err,
+            OracleProviderError::ScheduleBlockBeforeClaim { schedule_block: 119, claim_block: 120 }
+        ));
     }
 }
