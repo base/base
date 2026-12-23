@@ -33,12 +33,15 @@ pub struct NativePayloadServiceBuilder {
     pub builder_config: BuilderConfig,
     /// Optional notifications for frozen sequencer payloads.
     pub payload_ready: Option<broadcast::Sender<PayloadReady>>,
+    /// Admitted shared service supplied by the disposable runner, never inferred from headers.
+    pub deferred_state_root:
+        Option<std::sync::Arc<base_execution_payload_builder::PostStateRootService>>,
 }
 
 impl NativePayloadServiceBuilder {
     /// Creates a payload service builder from the given builder configuration.
     pub const fn new(builder_config: BuilderConfig) -> Self {
-        Self { builder_config, payload_ready: None }
+        Self { builder_config, payload_ready: None, deferred_state_root: None }
     }
 }
 
@@ -60,12 +63,14 @@ where
         let mut builder_config = self.builder_config;
         builder_config.state_provider_metrics = ctx.config().engine.state_provider_metrics;
 
+        let mut payload_builder_config = builder_config.payload_builder_config();
+        payload_builder_config.deferred_state_root = self.deferred_state_root;
         let payload_builder =
             base_execution_payload_builder::BasePayloadBuilder::with_builder_config(
                 pool,
                 ctx.provider().clone(),
                 evm_config,
-                builder_config.payload_builder_config(),
+                payload_builder_config,
             )
             .with_payload_ready(self.payload_ready);
 
@@ -107,6 +112,7 @@ impl BasePayloadServiceBuilder for NativePayloadServiceBuilder {
 
     fn build_components(mut self, base_node: &BaseNode) -> Self::ComponentsBuilder {
         self.payload_ready = base_node.payload_ready.clone();
+        self.deferred_state_root = base_node.deferred_state_root.clone();
         base_node.components::<BaseNodeTypes>().payload(self)
     }
 }

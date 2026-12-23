@@ -11,6 +11,15 @@ use evm2::{
     Evm, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
     evm::InMemoryDB,
 };
+
+/// Execution forks whose spec includes every earlier fork. The deferred state root commitment
+/// keeps its chain's existing EVM fork, so its isolated commitment-only spec is excluded.
+fn fork_ladder() -> impl Iterator<Item = BaseUpgrade> {
+    BaseUpgrade::EXECUTION_VARIANTS
+        .into_iter()
+        .filter(|upgrade| *upgrade != BaseUpgrade::DeferredStateRoot)
+}
+
 const SENDER: Address = Address::repeat_byte(0x11);
 const SOURCE_HASH: B256 = B256::repeat_byte(0xab);
 
@@ -174,7 +183,7 @@ fn assert_deposit(
     gas_used: u64,
     expected_storage: &[(Address, U256, U256)],
 ) {
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         assert_deposit_for(&fixture, upgrade, success, gas_used, expected_storage);
     }
 }
@@ -294,7 +303,7 @@ fn balance_check_disabled_lifts_depositor_to_value() {
         ("halt", deposit(false, 100_000, vec![0xfe])),
     ];
     for (name, fixture) in &fixtures {
-        for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+        for upgrade in fork_ladder() {
             let evm2 = run_evm2_with(fixture, upgrade, false);
             // Pre-Regolith (Bedrock) executes system transactions normally; Regolith+ rejects them.
             let success = *name == "success"
@@ -327,7 +336,7 @@ fn create_deposit() {
         is_system: false,
         compare: vec![(SENDER, vec![]), (SENDER.create(0), vec![])],
     };
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         let expected_gas = if matches!(upgrade, BaseUpgrade::Bedrock | BaseUpgrade::Regolith) {
             53_062
         } else {
@@ -350,7 +359,7 @@ fn reverted_deposit() {
         is_system: false,
         compare: vec![(SENDER, vec![])],
     };
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         let expected_gas = if matches!(upgrade, BaseUpgrade::Bedrock | BaseUpgrade::Regolith) {
             53_062
         } else {
@@ -392,7 +401,7 @@ fn system_transaction_rejected() {
         is_system: true,
         compare: vec![(SENDER, vec![])],
     };
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         // Pre-Regolith (Bedrock) executes system deposits normally; Regolith+ rejects them with
         // the full gas limit charged.
         if upgrade == BaseUpgrade::Bedrock {
@@ -515,7 +524,7 @@ fn l1_info_system_deposit_executes_only_before_regolith() {
         compare: vec![(SENDER, vec![]), (l1_block, vec![U256::ZERO])],
     };
 
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         let outcome = run_evm2(&fixture, upgrade);
         if upgrade == BaseUpgrade::Bedrock {
             assert!(outcome.success, "Bedrock executes system deposits");
@@ -552,7 +561,7 @@ fn calldata_heavy_deposit_pays_the_calldata_floor() {
         is_system: false,
         compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
     };
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         let expected_gas = if upgrade >= BaseUpgrade::Isthmus { 61_000 } else { 37_000 };
         assert_deposit_for(&fixture, upgrade, true, expected_gas, &[]);
     }
@@ -570,7 +579,7 @@ fn deposit_below_the_calldata_floor_fails() {
         is_system: false,
         compare: vec![(SENDER, vec![]), (Address::repeat_byte(0x22), vec![])],
     };
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         if upgrade >= BaseUpgrade::Isthmus {
             assert_deposit_for(&fixture, upgrade, false, 50_000, &[]);
         } else {

@@ -12,6 +12,7 @@ use base_common_genesis::{BaseFeature, BaseUpgrade, RollupConfig, SystemConfig};
 use base_common_network::Base;
 use base_consensus_node::StandalonePrefund;
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_payload_builder::PostStateRootCohort;
 use base_execution_txpool::ValiditySignatureMode;
 use eyre::{Result, WrapErr, ensure};
 use reth_ethereum_forks::ForkCondition;
@@ -24,7 +25,7 @@ use super::{
     InProcessNodeRuntime, InProcessStandaloneSequencer, InProcessStandaloneSequencerConfig,
     L2ContainerConfig, SnapshotBoundary,
 };
-use crate::{DevnetBlockInterval, DevnetSnapshotConfig, SystemTestProviderExt};
+use crate::{DevnetBlockInterval, DevnetSnapshotConfig, RootManifestArgs, SystemTestProviderExt};
 
 const SNAPSHOT_STARTUP_LEAD: Duration = Duration::from_secs(30);
 const SNAPSHOT_EL_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,20 +72,59 @@ impl SnapshotL2Stack {
             .prefund
             .map(|value| StandalonePrefund { address: value.address, amount: value.amount });
         let block_interval = config.snapshot.block_interval;
-        let chain = config.snapshot.chain.resolve()?;
-        let canonical_rollup_config = Arc::clone(&chain.rollup_config);
+        let mut chain = config.snapshot.chain.resolve()?;
         let first_block_timestamp = Self::schedule_anchor(SystemTime::now())?;
+        if let Some(experiment) = &config.snapshot.root_experiment {
+            experiment.apply(&mut chain, first_block_timestamp);
+        }
+        let canonical_rollup_config = Arc::clone(&chain.rollup_config);
         let chain_spec = Arc::new(Self::chain_spec(
             (*chain.chain_spec).clone(),
             first_block_timestamp,
             block_interval,
         ));
         let jwt_secret = JwtSecret::random();
+        // Experiment cohorts re-execute their own blocks instead of trusting the built output, so
+        // the builder validates every timestamp and needs the anchored execution schedule. The
+        // head comes from the restored datadir because the builder must start before RPC can
+        // report the boundary.
+        let experiment_head = config
+            .snapshot
+            .root_experiment
+            .as_ref()
+            .map(|_| {
+                RootManifestArgs::static_tip(
+                    &config.snapshot.builder_datadir,
+                    chain.chain_spec.genesis().number.unwrap_or_default(),
+                )
+            })
+            .transpose()?
+            .map(|(number, _)| number);
+        let builder_chain_spec = match experiment_head {
+            Some(head) => Arc::new(Self::anchored_chain_spec(
+                (*chain.chain_spec).clone(),
+                head,
+                first_block_timestamp,
+                block_interval,
+            )?),
+            None => Arc::clone(&chain_spec),
+        };
+
+        let deferred_lag = config
+            .snapshot
+            .root_experiment
+            .as_ref()
+            .filter(|experiment| experiment.cohort == PostStateRootCohort::Deferred)
+            .map(|experiment| experiment.lag);
+        let builder_persistence_threshold = deferred_lag.unwrap_or(0);
+        let builder_persistence_backpressure_threshold = block_interval
+            .snapshot_persistence_backpressure_threshold()
+            .max(builder_persistence_threshold.saturating_add(1));
 
         let builder = InProcessBuilder::start(InProcessBuilderConfig {
             runtime: InProcessNodeRuntime::Host,
             engine_sharing: config.snapshot.builder_engine,
-            chain_spec: Arc::clone(&chain_spec),
+            chain_spec: builder_chain_spec,
             datadir: Some(config.snapshot.builder_datadir),
             jwt_secret,
             http_port: container.and_then(|value| value.builder_http_port),
@@ -94,13 +134,12 @@ impl SnapshotL2Stack {
             metrics_port: None,
             extra_extensions: Vec::new(),
             validity_signature_mode: ValiditySignatureMode::Off,
-            persistence_threshold: Some(0),
-            persistence_backpressure_threshold: Some(
-                block_interval.snapshot_persistence_backpressure_threshold(),
-            ),
+            persistence_threshold: Some(builder_persistence_threshold),
+            persistence_backpressure_threshold: Some(builder_persistence_backpressure_threshold),
             txpool_max_transactions: Some(150_000),
             txpool_max_size_mb: Some(1_024),
             txpool_max_account_slots: Some(1_024),
+            root_experiment: config.snapshot.root_experiment.clone(),
         })
         .await
         .wrap_err("failed to start snapshot builder")?;
@@ -115,6 +154,10 @@ impl SnapshotL2Stack {
         ensure!(
             first_block_timestamp > boundary.head.timestamp,
             "snapshot boundary timestamp must be earlier than the local schedule anchor"
+        );
+        ensure!(
+            experiment_head.is_none_or(|head| head == boundary.head.number),
+            "builder execution schedule was anchored at a different head than the snapshot boundary"
         );
         let system_config = Self::with_snapshot_overrides(
             boundary.system_config,
@@ -508,10 +551,11 @@ mod tests {
     use base_common_chains::{ChainConfig, Upgrades};
     use base_common_genesis::{BaseUpgrade, SystemConfig};
     use base_execution_chainspec::BaseChainSpec;
+    use base_execution_payload_builder::PostStateRootCohort;
     use reth_ethereum_forks::ForkCondition;
 
     use super::{SNAPSHOT_STARTUP_LEAD, SnapshotL2Stack};
-    use crate::DevnetBlockInterval;
+    use crate::{DevnetBlockInterval, SnapshotChainConfig, SnapshotRootExperiment};
 
     #[test]
     fn persistence_backpressure_window_scales_with_cadence() {
@@ -638,6 +682,47 @@ mod tests {
             );
         }
         assert_eq!(schedule.block_timestamp_parts(boundary + 1), (anchor, 0));
+    }
+
+    /// Mainnet block 64,032,128 anchored at 1,796,084,286: the deferred root builder validates its
+    /// own blocks, and without an anchored spec it expected 1,797,961,218 for the first one.
+    #[test]
+    fn deferred_experiment_builder_spec_accepts_first_local_block() {
+        let (boundary, anchor) = (64_032_128, 1_796_084_286);
+        let mut chain = SnapshotChainConfig::default().resolve().unwrap();
+        let genesis_hash = chain.chain_spec.genesis_hash();
+        SnapshotRootExperiment {
+            cohort: PostStateRootCohort::Deferred,
+            lag: 1,
+            snapshot_manifest: None,
+        }
+        .apply(&mut chain, anchor);
+        let unanchored = SnapshotL2Stack::chain_spec(
+            (*chain.chain_spec).clone(),
+            anchor,
+            DevnetBlockInterval::TwoHundredMilliseconds,
+        );
+        assert_eq!(
+            unanchored
+                .denim_timestamp_schedule()
+                .unwrap()
+                .unwrap()
+                .block_timestamp_parts(boundary + 1)
+                .0,
+            1_797_961_218
+        );
+        let chain_spec = SnapshotL2Stack::anchored_chain_spec(
+            (*chain.chain_spec).clone(),
+            boundary,
+            anchor,
+            DevnetBlockInterval::TwoHundredMilliseconds,
+        )
+        .unwrap();
+        let schedule = chain_spec.denim_timestamp_schedule().unwrap().unwrap();
+
+        assert_eq!(schedule.block_timestamp_parts(boundary + 1), (anchor, 0));
+        assert_eq!(chain_spec.validate_deferred_state_root_schedule().unwrap(), Some(anchor));
+        assert_eq!(chain_spec.genesis_hash(), genesis_hash);
     }
 
     #[test]

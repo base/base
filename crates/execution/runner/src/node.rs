@@ -1,18 +1,20 @@
 //! Base Node types config.
 
+use std::sync::Arc;
+
 use base_common_consensus::BasePrimitives;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_payload_builder::{
-    RejectionCache,
+    PostStateRootService, RejectionCache,
     config::{BaseDAConfig, GasLimitConfig, ResourceMeteringConfig},
 };
 use base_execution_rpc::eth::BaseEthApiBuilder;
 use base_execution_txpool::GuardLimits;
 use base_node_core::{
-    BaseAddOns, BaseAddOnsBuilder, BaseConsensusBuilder, BaseEngineApiBuilder, BaseEngineTypes,
-    BaseExecutorBuilder, BaseNetworkBuilder, BaseNodeComponentBuilder, BaseNodeTypes,
-    BasePayloadValidatorBuilder, BaseStorage,
+    BaseAddOns, BaseAddOnsBuilder, BaseConsensusBuilder, BaseDeferredEngineValidatorBuilder,
+    BaseEngineApiBuilder, BaseEngineTypes, BaseExecutorBuilder, BaseNetworkBuilder,
+    BaseNodeComponentBuilder, BaseNodeTypes, BasePayloadValidatorBuilder, BaseStorage,
     args::RollupArgs,
     node::{BasePayloadBuilder, BasePayloadServiceBuilder, BasePoolBuilder},
 };
@@ -20,7 +22,6 @@ use reth_node_builder::{
     Node, NodeAdapter, NodeComponentsBuilder,
     components::ComponentsBuilder,
     node::{FullNodeTypes, NodeTypes},
-    rpc::BasicEngineValidatorBuilder,
 };
 use reth_provider::providers::ProviderFactoryBuilder;
 use reth_rpc_api::eth::RpcTypes;
@@ -51,6 +52,8 @@ pub struct BaseNode {
     pub rejection_cache: RejectionCache,
     /// Optional notifications for frozen sequencer payloads.
     pub payload_ready: Option<tokio::sync::broadcast::Sender<PayloadReady>>,
+    /// Shared builder/validator service admitted by the disposable-state preflight.
+    pub deferred_state_root: Option<Arc<PostStateRootService>>,
 }
 
 impl Default for BaseNode {
@@ -70,6 +73,7 @@ impl BaseNode {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             payload_ready: None,
+            deferred_state_root: None,
         }
     }
 
@@ -135,15 +139,21 @@ impl BaseNode {
                     .with_manifest_precheck_enabled(self.manifest_precheck_enabled)
                     .with_resource_metering(self.resource_metering.clone())
                     .with_rejection_cache(self.rejection_cache.clone())
-                    .with_payload_ready(self.payload_ready.clone()),
+                    .with_payload_ready(self.payload_ready.clone())
+                    .with_deferred_state_root(self.deferred_state_root.clone()),
             ))
             .network(BaseNetworkBuilder::new(!discovery_v4))
-            .consensus(BaseConsensusBuilder::default())
+            .consensus(
+                BaseConsensusBuilder::default()
+                    .with_deferred_state_root(self.deferred_state_root.clone()),
+            )
     }
 
     /// Returns [`BaseAddOnsBuilder`] with configured arguments.
     pub fn add_ons_builder<NetworkT: RpcTypes>(&self) -> BaseAddOnsBuilder<NetworkT> {
         BaseAddOnsBuilder::default()
+            .with_proofs_disabled(self.deferred_state_root.is_some())
+            .with_deferred_state_root_lag(self.deferred_state_root.as_ref().map_or(1, |s| s.lag))
             .with_sequencer(self.args.sequencer.clone())
             .with_sequencer_headers(self.args.sequencer_headers.clone())
             .with_da_config(self.da_config.clone())
@@ -220,7 +230,7 @@ where
         BaseEthApiBuilder,
         BasePayloadValidatorBuilder,
         BaseEngineApiBuilder<BasePayloadValidatorBuilder>,
-        BasicEngineValidatorBuilder<BasePayloadValidatorBuilder>,
+        BaseDeferredEngineValidatorBuilder<BasePayloadValidatorBuilder>,
     >;
 
     fn components_builder(&self) -> Self::ComponentsBuilder {
@@ -228,7 +238,12 @@ where
     }
 
     fn add_ons(&self) -> Self::AddOns {
-        self.add_ons_builder().build()
+        self.add_ons_builder()
+            .build::<_, _, _, BaseDeferredEngineValidatorBuilder<BasePayloadValidatorBuilder>>()
+            .with_engine_validator(BaseDeferredEngineValidatorBuilder {
+                payload_validator_builder: BasePayloadValidatorBuilder::default(),
+                service: self.deferred_state_root.clone(),
+            })
     }
 }
 

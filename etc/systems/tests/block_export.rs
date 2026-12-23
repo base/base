@@ -68,6 +68,7 @@ async fn datadir_export_matches_builder_export_and_replays() -> Result<()> {
         txpool_max_transactions: None,
         txpool_max_size_mb: None,
         txpool_max_account_slots: None,
+        root_experiment: None,
     })
     .await?;
     let rpc_url = builder.rpc_url()?;

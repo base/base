@@ -74,7 +74,8 @@ impl BaseForkActivations for RollupConfig {
                 | BaseUpgrade::Cobalt
                 | BaseUpgrade::Denim
                 | BaseUpgrade::Everest
-                | BaseUpgrade::Zenith => config.upgrade_activation_timestamp(upgrade),
+                | BaseUpgrade::Zenith
+                | BaseUpgrade::DeferredStateRoot => config.upgrade_activation_timestamp(upgrade),
                 BaseUpgrade::Bedrock | BaseUpgrade::Delta | BaseUpgrade::PectraBlobSchedule => None,
                 _ => unreachable!("unhandled BaseUpgrade variant: {upgrade:?}"),
             }
@@ -248,6 +249,7 @@ mod tests {
                     denim: Some(120),
                     everest: Some(130),
                     zenith: Some(140),
+                    deferred_state_root: None,
                 },
             },
         ];

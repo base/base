@@ -1091,6 +1091,7 @@ mod tests {
                     denim: Some(42),
                     everest: Some(42),
                     zenith: Some(42),
+                    deferred_state_root: None,
                 },
                 ..Default::default()
             },

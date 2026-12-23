@@ -21,8 +21,10 @@ use std::{
     sync::Arc,
 };
 
+use alloy_eips::BlockId;
 use alloy_primitives::U256;
 use alloy_rpc_types_eth::{BlockNumberOrTag, FeeHistory};
+use base_common_chains::BaseUpgrade;
 use base_common_rpc_types::BaseRpcTypes;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::BaseNextBlockEnvAttributes;
@@ -34,15 +36,17 @@ use reth_node_api::{FullNodeComponents, FullNodeTypes, NodeTypes};
 use reth_node_builder::rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor};
 use reth_rpc::eth::core::EthApiInner;
 use reth_rpc_eth_api::{
-    EthApiTypes, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter, RpcNodeCore,
-    RpcNodeCoreExt, RpcTypes,
+    EthApiTypes, FromEthApiError, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter,
+    RpcNodeCore, RpcNodeCoreExt, RpcTypes,
     helpers::{
         EthApiSpec, EthFees, EthState, GetBlockAccessList, LoadFee, LoadPendingBlock, LoadState,
         SpawnBlocking, Trace,
     },
 };
-use reth_rpc_eth_types::{EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle};
-use reth_storage_api::ProviderHeader;
+use reth_rpc_eth_types::{
+    EthApiError, EthApiSettings, EthStateCache, FeeHistoryCache, GasPriceOracle,
+};
+use reth_storage_api::{BlockIdReader, ProviderHeader};
 use reth_tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -90,8 +94,32 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> BaseEthApi<N, Rpc> {
             sequencer_client,
             min_suggested_priority_fee,
             base_time,
+            proofs_disabled: false,
+            deferred_state_root_lag: DEFAULT_DEFERRED_STATE_ROOT_LAG,
         });
         Self { inner }
+    }
+
+    /// Disables proof RPC before the newly built API is shared with any server.
+    pub fn with_proofs_disabled(mut self, disabled: bool) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("newly built API must not be shared")
+            .proofs_disabled = disabled;
+        self
+    }
+
+    /// Configures the `DeferredStateRoot` commitment lag `k` used to resolve `postStateRoot`
+    /// and `postWithdrawalsRoot` from block `n + k`.
+    pub fn with_deferred_state_root_lag(mut self, lag: u64) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("newly built API must not be shared")
+            .deferred_state_root_lag = lag;
+        self
+    }
+
+    /// Returns the configured `DeferredStateRoot` commitment lag `k`.
+    pub fn deferred_state_root_lag(&self) -> u64 {
+        self.inner.deferred_state_root_lag
     }
 
     /// Build a [`BaseEthApi`] using [`BaseEthApiBuilder`].
@@ -252,6 +280,32 @@ where
     Rpc: RpcConvert<Primitives = N::Primitives, Error = BaseEthApiError>,
     Self: LoadPendingBlock,
 {
+    /// Refuses proofs under the experimental schedule before any same-height header assumption.
+    fn ensure_within_proof_window(&self, block_id: BlockId) -> Result<(), Self::Error>
+    where
+        Self: EthApiSpec,
+    {
+        if self.inner.proofs_disabled
+            || self.provider().chain_spec().fork(BaseUpgrade::DeferredStateRoot)
+                != reth_chainspec::ForkCondition::Never
+        {
+            return Err(EthApiError::InvalidParams(
+                "proof RPC is unsupported with DeferredStateRoot".into(),
+            )
+            .into());
+        }
+        let chain_info = self.chain_info().map_err(Self::Error::from_eth_err)?;
+        let block_number = self
+            .provider()
+            .block_number_for_id(block_id)
+            .map_err(Self::Error::from_eth_err)?
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
+        if chain_info.best_number.saturating_sub(block_number) > self.max_proof_window() {
+            return Err(EthApiError::ExceedsMaxProofWindow.into());
+        }
+        Ok(())
+    }
+
     #[inline]
     fn max_proof_window(&self) -> u64 {
         self.inner.eth_api.eth_proof_window()
@@ -324,6 +378,10 @@ pub struct BaseEthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
     min_suggested_priority_fee: U256,
     /// Shared cache of validated `BaseTime` timestamps.
     base_time: BaseTimeCache,
+    /// Matched experimental cohorts disable proof publication, including the R control.
+    pub proofs_disabled: bool,
+    /// Configured `DeferredStateRoot` commitment lag `k` (defaults to 1).
+    pub deferred_state_root_lag: u64,
 }
 
 impl<N: RpcNodeCore, Rpc: RpcConvert> fmt::Debug for BaseEthApiInner<N, Rpc> {
@@ -344,12 +402,19 @@ pub type BaseRpcConvert<N, NetworkT> = RpcConverter<
 /// Default minimum suggested priority fee (tip), in wei.
 const DEFAULT_MIN_SUGGESTED_PRIORITY_FEE: u64 = 1_000_000;
 
+/// Default `DeferredStateRoot` commitment lag `k` when none is explicitly configured.
+const DEFAULT_DEFERRED_STATE_ROOT_LAG: u64 = 1;
+
 /// Builds [`BaseEthApi`] for Base.
 #[derive(Debug)]
 pub struct BaseEthApiBuilder<NetworkT = BaseRpcTypes> {
     /// Sequencer client, configured to forward submitted transactions to sequencer of the given
     /// Base network.
     sequencer_url: Option<String>,
+    /// Explicit isolation shared by S/R/D root experiments.
+    pub proofs_disabled: bool,
+    /// Configured `DeferredStateRoot` commitment lag `k`.
+    pub deferred_state_root_lag: u64,
     /// Headers to use for the sequencer client requests.
     sequencer_headers: Vec<String>,
     /// Minimum suggested priority fee (tip)
@@ -369,10 +434,24 @@ impl<NetworkT> BaseEthApiBuilder<NetworkT> {
     pub const fn new() -> Self {
         Self {
             sequencer_url: None,
+            proofs_disabled: false,
+            deferred_state_root_lag: DEFAULT_DEFERRED_STATE_ROOT_LAG,
             sequencer_headers: Vec::new(),
             min_suggested_priority_fee: DEFAULT_MIN_SUGGESTED_PRIORITY_FEE,
             _nt: PhantomData,
         }
+    }
+
+    /// Disables proof RPC for matched isolated root cohorts.
+    pub const fn with_proofs_disabled(mut self, disabled: bool) -> Self {
+        self.proofs_disabled = disabled;
+        self
+    }
+
+    /// Sets the `DeferredStateRoot` commitment lag `k`.
+    pub const fn with_deferred_state_root_lag(mut self, lag: u64) -> Self {
+        self.deferred_state_root_lag = lag;
+        self
     }
 
     /// With a [`SequencerClient`].
@@ -432,6 +511,8 @@ where
             sequencer_client,
             U256::from(self.min_suggested_priority_fee),
             base_time,
-        ))
+        )
+        .with_proofs_disabled(self.proofs_disabled)
+        .with_deferred_state_root_lag(self.deferred_state_root_lag))
     }
 }

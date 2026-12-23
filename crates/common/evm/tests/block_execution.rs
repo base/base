@@ -21,6 +21,14 @@ use evm2::{
     Evm, Precompiles, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError,
 };
 
+/// Execution forks whose spec includes every earlier fork. The deferred state root commitment
+/// keeps its chain's existing EVM fork, so its isolated commitment-only spec is excluded.
+fn fork_ladder() -> impl Iterator<Item = BaseUpgrade> {
+    BaseUpgrade::EXECUTION_VARIANTS
+        .into_iter()
+        .filter(|upgrade| *upgrade != BaseUpgrade::DeferredStateRoot)
+}
+
 const SENDER: Address = Address::repeat_byte(0x11);
 const TARGET: Address = Address::repeat_byte(0x22);
 const COINBASE: Address = Address::repeat_byte(0x33);
@@ -52,7 +60,7 @@ fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
 
 #[test]
 fn executes_block_of_deposit_then_standard_tx() {
-    for upgrade in BaseUpgrade::EXECUTION_VARIANTS {
+    for upgrade in fork_ladder() {
         let spec = BaseSpecId::new(upgrade);
         let mut db = InMemoryDB::default();
         db.insert_account_info(

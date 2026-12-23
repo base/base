@@ -113,4 +113,17 @@ mod tests {
             assert_eq!(SpecId::from(BaseSpecId::new(base_upgrade)), eth_spec);
         }
     }
+
+    /// The isolated commitment marker is not an execution fork or an OP feature bundle.
+    #[test]
+    fn deferred_commitment_spec_enables_only_its_own_feature() {
+        let spec = BaseSpecId::new(BaseUpgrade::DeferredStateRoot);
+        for &feature in BaseFeature::ALL {
+            assert_eq!(
+                spec.is_feature_enabled(feature),
+                feature == BaseFeature::ParentPostStateCommitment,
+                "isolated commitment feature at {feature:?}"
+            );
+        }
+    }
 }

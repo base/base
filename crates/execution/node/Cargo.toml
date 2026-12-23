@@ -14,6 +14,7 @@ workspace = true
 alloy-rlp.workspace = true
 reth-discv5.workspace = true
 reth-evm.workspace = true
+reth-tasks.workspace = true
 reth-network.workspace = true
 reth-tracing.workspace = true
 reth-rpc-api.workspace = true
@@ -29,6 +30,10 @@ reth-node-builder.workspace = true
 reth-network-peers.workspace = true
 reth-rpc-engine-api.workspace = true
 reth-payload-builder.workspace = true
+reth-trie-parallel.workspace = true
+reth-engine-tree.workspace = true
+reth-network-p2p.workspace = true
+reth-storage-overlay.workspace = true
 reth-transaction-pool.workspace = true
 reth-rpc-server-types.workspace = true
 reth-payload-primitives.workspace = true
@@ -67,6 +72,7 @@ clap.workspace = true
 eyre.workspace = true
 serde.workspace = true
 humantime.workspace = true
+tracing.workspace = true
 
 # test-utils dependencies
 serde_json = { workspace = true, optional = true }
@@ -74,10 +80,11 @@ alloy-genesis = { workspace = true, optional = true }
 reth-e2e-test-utils = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-payload-util.workspace = true
+reth-basic-payload-builder.workspace = true
 rstest.workspace = true
 futures.workspace = true
 reth-rpc.workspace = true
-reth-tasks.workspace = true
 reth-db-api.workspace = true
 reth-db-common.workspace = true
 reth-codecs = { workspace = true, features = ["test-utils"] }

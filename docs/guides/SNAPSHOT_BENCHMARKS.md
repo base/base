@@ -96,6 +96,55 @@ Each `--output-dir` is a self-contained `base/benchmark` input directory:
 `metadata.json` is the completion signal when publishing results. Write or upload
 the metrics and artifacts before it.
 
+## Deferred State Root Experiments
+
+`--root-experiment-cohort` runs the builder under one cohort of the deferred state root (EIP-7862)
+experiment: `serial-reexecution` (R) or `deferred` (D). D inserts the builder's executed block
+directly, as the ordinary path does, so its engine does not re-execute; R re-executes every block.
+Compare D against the ordinary path. These runs are builder-only, so omit
+`--client-datadir`. The continuation switches to chain ID 900, because experiment admission refuses
+production chain IDs. D activates the fork at the first local descendant.
+
+D commits header N to the state root of block N-1 by default. `--root-experiment-lag <k>` (or
+`BASE_BENCH_ROOT_EXPERIMENT_LAG`) commits it to block N-k instead, so each root has k blocks to
+finish before a header needs it. The first k blocks after activation all commit to the last
+pre-fork root. The builder's root queue grows by k-1 to hold the extra roots in flight.
+
+Admission refuses existing stores unless they match a manifest recorded from the immutable source
+snapshot. It also requires an unpruned snapshot whose stage checkpoints and static files all end at
+one tip. Record the manifest once per source snapshot, while it is offline:
+
+```sh
+target/release/base-bench root-manifest \
+  --chain mainnet \
+  --datadir /path/to/immutable/source \
+  --provenance "<source and revision>" \
+  --output /path/to/source-manifest.json
+```
+
+Then restore a new builder datadir for every run and pass the manifest:
+
+```sh
+target/release/base-bench snapshot \
+  --builder-datadir "$BUILDER_DATADIR" \
+  --root-experiment-cohort deferred \
+  --root-experiment-snapshot-manifest /path/to/source-manifest.json \
+  --load-test-config /path/to/load-test.yaml \
+  --benchmark-run deferred-root \
+  --scenario d-2s-run-1 \
+  --output-dir results/d-2s-run-1
+```
+
+Every run hashes all builder store files before launch, so startup time grows with snapshot
+size. Each run also writes a `.<datadir-name>.deferred-state-root-run` marker next to the
+datadir. A datadir with a marker can never be reused. Restore a fresh copy instead.
+
+Hosts that restore the datadir from a fixed baseline before every run, such as the bare-metal
+schelk hosts, can omit `--root-experiment-snapshot-manifest`. Admission then trusts the restore
+for store bytes. It skips hashing, admits pruned snapshots, and only requires that the restored
+state root matches the tip header. Nothing checks that the restore actually happened, so use this
+mode only on hosts that guarantee it.
+
 ## Aggregate selected runs into one report
 
 Raw result directories are immutable inputs. Build a compact report index without
