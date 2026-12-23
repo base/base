@@ -1797,17 +1797,16 @@ mod tests {
         assert_eq!(discarded_on.as_deref(), Some("lookahead-disposer"));
     }
 
+    /// Dropped transactions, each with whether it was evicted.
+    type DropReports = crossbeam_channel::Receiver<(TxHash, bool)>;
+
     /// An enforced run whose worker runs `scout` with the run, and the eviction's rejection cache,
     /// removed hashes, and reported drops.
     fn enforced_run(
         runtime: &Arc<LookaheadRuntime>,
         scout: impl FnOnce(&ScoutRun) + Send + 'static,
-    ) -> (
-        LookaheadBuildHandle,
-        RejectionCache,
-        crossbeam_channel::Receiver<Vec<TxHash>>,
-        crossbeam_channel::Receiver<(TxHash, bool)>,
-    ) {
+    ) -> (LookaheadBuildHandle, RejectionCache, crossbeam_channel::Receiver<Vec<TxHash>>, DropReports)
+    {
         let rejection_cache = RejectionCache::default();
         let (removed_tx, removed_rx) = crossbeam_channel::unbounded();
         let (reported_tx, reported_rx) = crossbeam_channel::unbounded();
