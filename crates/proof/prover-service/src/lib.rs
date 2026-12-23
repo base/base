@@ -17,6 +17,10 @@ pub use metadata::{OP_SUCCINCT_DRY_RUN_METADATA_KEY, OP_SUCCINCT_EXECUTION_STATS
 mod server;
 #[cfg(feature = "rpc-server")]
 pub use server::{ProverServiceServer, ServerConfig, WorkerApiConfig};
+#[cfg(feature = "rpc-server")]
+mod service;
+#[cfg(feature = "rpc-server")]
+pub use service::{ProverService, ProverServiceConfig};
 
 mod worker;
 pub use worker::{StatusPoller, WorkerQueueConfig};

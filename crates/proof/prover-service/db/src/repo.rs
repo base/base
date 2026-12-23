@@ -35,6 +35,11 @@ impl ProofRequestRepo {
         Self { pool }
     }
 
+    /// Closes the underlying database connection pool.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Atomically create or replay a proof request, requeueing a failed row
     /// only when `retry_failed` explicitly allows it.
     pub async fn create_for_worker_queue(
