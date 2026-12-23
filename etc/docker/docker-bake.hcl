@@ -14,6 +14,18 @@ variable "ZK_HOST_PROFILE" {
   default = "release"
 }
 
+variable "VERGEN_GIT_SHA" {
+  default = "0000000000000000000000000000000000000000"
+}
+
+variable "VERGEN_GIT_DESCRIBE" {
+  default = "unknown-g0000000"
+}
+
+variable "VERGEN_GIT_DIRTY" {
+  default = "false"
+}
+
 # The devnet batcher runs the batcher subcommand of the base image.
 variable "DEVNET_TARGETS" {
   default = ["base"]
@@ -65,6 +77,9 @@ target "_rust-service-common" {
     PROFILE = "${PROFILE}"
     RUST_VERSION = "${RUST_VERSION}"
     RUSTFLAGS = PROFILE == "profiling" ? "-C link-arg=-fuse-ld=lld -Cforce-frame-pointers=yes" : "-C link-arg=-fuse-ld=lld"
+    VERGEN_GIT_SHA = "${VERGEN_GIT_SHA}"
+    VERGEN_GIT_DESCRIBE = "${VERGEN_GIT_DESCRIBE}"
+    VERGEN_GIT_DIRTY = "${VERGEN_GIT_DIRTY}"
   }
 }
 

@@ -286,6 +286,9 @@ jobs:
           IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}
           TARGET: ${{ matrix.image.target }}
           PROFILE: maxperf
+          VERGEN_GIT_SHA: ${{ steps.image-labels.outputs.revision }}
+          VERGEN_GIT_DESCRIBE: ${{ steps.image-labels.outputs.version }}
+          VERGEN_GIT_DIRTY: "false"
         run: |
           depot bake --project "${{ vars.DEPOT_PROJECT_ID }}" -f etc/docker/docker-bake.hcl "$TARGET" \
             --set "${TARGET}.tags=${IMAGE}" \
