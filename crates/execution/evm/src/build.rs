@@ -7,7 +7,7 @@ use alloy_eips::{eip7685::EMPTY_REQUESTS_HASH, merge::BEACON_NONCE};
 use alloy_primitives::B256;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::DepositReceiptExt;
-use base_common_evm2::BaseBlockExecutionCtx;
+use base_common_evm::BaseBlockExecutionCtx;
 use base_execution_consensus::{calculate_receipt_root_and_logs_bloom, isthmus};
 use reth_evm::{
     BlockAssembler, BlockAssemblerInput, BlockExecutionError, BlockExecutorFactory, EvmEnv,

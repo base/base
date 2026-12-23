@@ -950,7 +950,7 @@ mod tests {
     use base_common_consensus::{
         BaseTransactionSigned, Predeploys, TxBase, TxBaseConstants, TxBaseSigned,
     };
-    use base_common_evm2::L1Block;
+    use base_common_evm::L1Block;
     use base_common_genesis::RuntimeUpgradeRegistry;
     use base_common_precompiles::{
         ActivationFeature, IActivationRegistry, IB20, IB20Factory, IB20Stablecoin, IPolicyRegistry,
@@ -975,7 +975,7 @@ mod tests {
     use super::*;
 
     fn azul_version() -> Version {
-        Version::new(base_common_evm2::BaseSpecId::new(BaseUpgrade::Azul).into())
+        Version::new(base_common_evm::BaseSpecId::new(BaseUpgrade::Azul).into())
     }
     use crate::TestSupport;
 

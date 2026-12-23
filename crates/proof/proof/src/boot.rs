@@ -196,7 +196,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     /// Whether this build's EVM executes Base transactions. Both features enable
-    /// `base-common-evm2/std`, which carries the Base transaction pipeline.
+    /// `base-common-evm/std`, which carries the Base transaction pipeline.
     pub const EXECUTES_BASE_TX: bool = cfg!(any(feature = "std", feature = "evm-std"));
 
     /// Read an optional local preimage by key.
@@ -464,7 +464,7 @@ impl BootInfo {
             None => {}
         }
 
-        // Without `base-common-evm2/std` the EVM cannot execute Base transactions, and the
+        // Without `base-common-evm/std` the EVM cannot execute Base transactions, and the
         // resulting validation error would make the driver re-execute the block as deposits only,
         // diverging from the node. Refuse to prove any range in which Everest is active.
         if !Self::EXECUTES_BASE_TX

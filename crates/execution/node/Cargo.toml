@@ -49,7 +49,7 @@ base-execution-evm = { workspace = true, features = ["std", "rpc"] }
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 base-common-chains.workspace = true
-base-common-evm2.workspace = true
+base-common-evm.workspace = true
 base-upgrade-signal.workspace = true
 alloy-rpc-types-eth.workspace = true
 base-common-network.workspace = true

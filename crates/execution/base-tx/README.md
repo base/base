@@ -14,7 +14,7 @@ This crate owns the reusable Base transaction validation pipeline:
 - intrinsic gas accounting and fee/balance validation (`IntrinsicGas`,
   `TxBaseGasSchedule`, `FeeCheck`), and
 - the engine-neutral execution pipeline (`TxBasePipeline`, `TxBaseCalls`) invoked by
-  `base-common-evm2`.
+  `base-common-evm`.
 
 ## Validation Layers
 

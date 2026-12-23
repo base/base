@@ -6,7 +6,7 @@ use alloy_eips::{Encodable2718, eip7685::Requests};
 use alloy_primitives::{B256, Signature, uint};
 use base_common_chains::{BaseUpgrade, Upgrades};
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned, BaseTxEnvelope};
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseBlockState, BaseEvmTypes, BaseExecutedTx,
     BaseForkActivations, BlockGasLimitExceeded, PreExecutionError,
 };
@@ -327,7 +327,7 @@ fn simulation_encoded_2718(tx: &BaseTxEnvelope) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::U256;
-    use base_common_evm2::DaFootprintAboveGasLimit;
+    use base_common_evm::DaFootprintAboveGasLimit;
     use evm2::DatabaseError;
 
     use super::*;

@@ -16,7 +16,7 @@ normal = ["getrandom"]
 
 [dependencies]
 # Execution
-base-common-evm2.workspace = true
+base-common-evm.workspace = true
 evm2 = { workspace = true, features = ["block"] }
 
 # Workspace
@@ -54,7 +54,7 @@ std = [
 	"alloy-rlp/std",
 	"alloy-trie/std",
 	"base-common-consensus/std",
-	"base-common-evm2/std",
+	"base-common-evm/std",
 	"base-common-genesis/std",
 	"base-common-rpc-types-engine/std",
 	"base-proof-mpt/std",
@@ -65,4 +65,4 @@ std = [
 	"tracing/std",
 ]
 # Base transactions without Tokio. Off in guests until Everest; do not pair with `metrics`.
-evm-std = [ "base-common-evm2/std" ]
+evm-std = [ "base-common-evm/std" ]

@@ -26,7 +26,7 @@ base-proof-tee-nitro-enclave = { workspace = true, optional = true }
 # so the host's backends are chosen independently of the enclave's. `portable`, which the
 # node does not set, makes blst pick ADX at run time instead of probing the build machine's
 # CPU, so the host image also runs on CPUs without ADX.
-base-common-evm2 = { workspace = true, features = ["blst", "c-kzg", "portable", "secp256k1"] }
+base-common-evm = { workspace = true, features = ["blst", "c-kzg", "portable", "secp256k1"] }
 
 # CLI / errors
 eyre.workspace = true

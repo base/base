@@ -8,7 +8,7 @@ use alloc::{string::ToString, vec::Vec};
 use core::fmt::Debug;
 
 use alloy_consensus::{Header, Sealed, crypto::RecoveryError};
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseBlockState, BaseEvmTypes, BaseSpecId,
     BaseTxEnvelope, BlockExecutionResult,
 };

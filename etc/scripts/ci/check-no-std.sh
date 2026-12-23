@@ -8,7 +8,7 @@ no_std_packages=(
   # common crates (ported from op-alloy)
   base-common-blobs
   base-common-consensus
-  base-common-evm2
+  base-common-evm
   base-common-chains
   base-common-rpc-types
   base-common-rpc-types-engine

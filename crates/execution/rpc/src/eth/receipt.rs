@@ -679,7 +679,7 @@ mod tests {
 
         let receipt_meta = ReceiptFieldsBuilder::new(1730216981)
             .l1_block_info(&BaseChainSpec::mainnet(), &deposit_tx, &mut l1_block_info)
-            .expect("should parse revm l1 info")
+            .expect("should parse l1 block info")
             .build();
 
         assert_eq!(receipt_meta.l1_block_info.l1_gas_used, Some(0));

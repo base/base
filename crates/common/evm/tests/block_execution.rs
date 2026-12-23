@@ -1,4 +1,4 @@
-//! Block-executor tests for `base-common-evm2`.
+//! Block-executor tests for `base-common-evm`.
 //!
 //! Runs a block of a deposit followed by a standard EIP-1559 transaction through the
 //! [`BaseBlockExecutor`] and asserts the receipts (types, status, cumulative gas, deposit
@@ -11,7 +11,7 @@ use alloy_primitives::{Address, Bytes, TxKind, U256};
 use base_common_consensus::{
     BaseReceipt, Predeploys, TxBase, TxBaseConstants, TxBaseSigned, TxDeposit,
 };
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope,
     L1Block, TxBaseSimulation, TxBaseSimulationMode,
 };
@@ -44,9 +44,8 @@ fn balance(evm: &mut Evm<'static, BaseEvmTypes>, addr: Address) -> U256 {
     evm.state_mut().account_info_untracked(&addr).unwrap().map(|i| i.balance).unwrap_or_default()
 }
 
-/// Marks `block`'s L1 fee parameters as already loaded for its number, like the revm reference's
-/// preloaded `L1BlockInfo { l2_block: Some(0), .. }`, so execution prices fees from
-/// them instead of reading the (empty) `L1Block` predeploy.
+/// Marks `block`'s L1 fee parameters as already loaded for its number, so execution prices fees
+/// from them instead of reading the (empty) `L1Block` predeploy.
 fn preloaded_l1_fee_params(block: &BlockEnv<BaseEvmTypes>) -> BaseEvmExt {
     BaseEvmExt { l1_fee_params: Some((block.number, block.ext)), ..Default::default() }
 }
@@ -459,7 +458,7 @@ fn exempts_pre_regolith_deposit_from_block_gas_limit() {
 
 /// `eth_simulateV1` passes an empty envelope with fallback bytes. With fee charging on, the
 /// fallback must price the L1 data fee, operator fee, and DA footprint exactly as the real
-/// envelope does, as in revm.
+/// envelope does.
 #[test]
 fn simulation_prices_fees_from_da_fallback() {
     let real = jovian_transfer();

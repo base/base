@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use alloy_primitives::{Address, map::HashMap};
-use base_common_evm2::BaseEvmTypes;
+use base_common_evm::BaseEvmTypes;
 use evm2::{
     Inspector, InspectorConfig, OpcodeSet,
     interpreter::{
@@ -243,7 +243,7 @@ mod tests {
     use alloy_consensus::{Header, Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{Bytes, Signature, TxKind, U256};
     use base_common_consensus::BaseTxEnvelope;
-    use base_common_evm2::BaseTxEnvelope as BaseTxEnv;
+    use base_common_evm::BaseTxEnvelope as BaseTxEnv;
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::BaseEvmConfig;
     use evm2::{

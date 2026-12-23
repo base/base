@@ -1,4 +1,4 @@
-//! Standard-transaction fee tests for `base-common-evm2`.
+//! Standard-transaction fee tests for `base-common-evm`.
 //!
 //! Asserts evm2's fee routing directly, computing the expected fees from the engine-neutral
 //! [`L1FeeParams`] (the fee-math source of truth).
@@ -10,7 +10,7 @@
 use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256};
 use base_common_consensus::{Predeploys, TxDeposit};
-use base_common_evm2::{
+use base_common_evm::{
     BaseEvmExt, BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks, L1Block,
 };
 use base_common_genesis::BaseUpgrade;

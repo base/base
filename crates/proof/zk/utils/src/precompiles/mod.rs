@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use alloy_primitives::Address;
-use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+use base_common_evm::{BaseEvmTypes, BaseSpecId};
 use base_common_precompiles::{BaseEvm2Precompiles, PrecompileCallObserver};
 use evm2::{
     Evm, PrecompileError,

@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 
 use base_common_chains::Upgrades;
 use base_common_consensus::{BaseReceipt, BaseTransactionSigned};
-use base_common_evm2::{BaseBlockExecutionCtx, BaseEvmTypes};
+use base_common_evm::{BaseBlockExecutionCtx, BaseEvmTypes};
 use evm2::{Evm, ExecutionConfig, evm::DynDatabase};
 use reth_evm::BlockExecutorFactory;
 

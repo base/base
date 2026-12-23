@@ -5,7 +5,7 @@ use std::fmt::Display;
 use alloy_eips::BlockId;
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_rpc_types::state::EvmOverrides;
-use base_common_evm2::{BaseEvmTypes, BaseTxEnvelope as BaseTxEnv, TxBaseSimulationMode};
+use base_common_evm::{BaseEvmTypes, BaseTxEnvelope as BaseTxEnv, TxBaseSimulationMode};
 use base_common_rpc_types::{BaseRpcTypes, BaseTransactionRequest};
 use base_execution_base_tx::NonceValidator;
 use base_execution_chainspec::BaseChainSpec;
@@ -22,7 +22,7 @@ use reth_rpc_eth_types::{
 };
 
 /// Estimates gas for a Base transaction `eth_estimateGas` request by running a single
-/// read-only Base transaction simulation ([`base_common_evm2::TxBaseSimulation`]) at the block state.
+/// read-only Base transaction simulation ([`base_common_evm::TxBaseSimulation`]) at the block state.
 ///
 /// The Base transaction pipeline prices a deterministic, signature-independent amount
 /// (intrinsic + phased-call gas + payer authentication), so a single simulation
@@ -172,11 +172,10 @@ impl TxBaseGasEstimator {
             gas_cap = gas_cap.min(rpc_gas_cap);
         }
 
-        // Price an omitted `maxFeePerGas` as standard `eth_call` does (alloy-evm's
-        // `CallFees::ensure_fees`): with a tip, the cap is the simulated block's base
-        // fee plus the tip, so the tip is not checked against a zero cap. A `baseFee`
-        // block override is only applied to the env inside the state closure below,
-        // so it must be honored here explicitly.
+        // Price an omitted `maxFeePerGas` as standard `eth_call` does: with a tip,
+        // the cap is the simulated block's base fee plus the tip, so the tip is not checked
+        // against a zero cap. A `baseFee` block override is only applied to the env inside the
+        // state closure below, so it must be honored here explicitly.
         let fees = request.as_mut();
         if fees.max_fee_per_gas.is_none()
             && let Some(tip) = fees.max_priority_fee_per_gas

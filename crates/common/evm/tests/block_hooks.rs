@@ -1,14 +1,14 @@
-//! Pre-execution block-hook tests for `base-common-evm2`.
+//! Pre-execution block-hook tests for `base-common-evm`.
 //!
 //! Validates that [`BaseBlockExecutor::apply_pre_execution`] fires the EIP-4788 (beacon root)
 //! and EIP-2935 (block hashes) system calls at the correct fork and with the correct data, and
-//! that it enforces the reference's block-boundary validation (genesis no-ops, post-Cancun
-//! beacon-root requirement). Each system contract is replaced with a stub that stores its
+//! that it enforces block-boundary validation (genesis no-ops, post-Cancun beacon-root
+//! requirement). Each system contract is replaced with a stub that stores its
 //! calldata to slot 0, so the test asserts the executor's gating and data-passing without
 //! depending on the real system-contract bytecode.
 
 use alloy_primitives::{Address, B256, U256};
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, PreExecutionError,
 };
 use base_common_genesis::BaseUpgrade;
@@ -160,8 +160,8 @@ fn block_hashes_system_call_is_skipped_before_prague() {
 
 #[test]
 fn missing_beacon_root_is_rejected_post_cancun() {
-    // Post-Cancun the reference rejects a block that carries no parent beacon block root; the
-    // executor must surface that as an error rather than silently skipping the 4788 update.
+    // Post-Cancun, a block that carries no parent beacon block root must be rejected as an error
+    // rather than silently skipping the EIP-4788 update.
     let evm = evm_with_stubs(BaseUpgrade::Ecotone, NORMAL_BLOCK, &[BEACON_ROOTS_ADDRESS]);
     let mut executor = BaseBlockExecutor::new(
         evm,
@@ -180,7 +180,7 @@ fn missing_beacon_root_is_rejected_post_cancun() {
 #[test]
 fn genesis_block_skips_system_calls() {
     // At genesis (block 0) neither EIP-2935 nor EIP-4788 runs, even at a fork where both are
-    // active. The beacon root must be zero, matching the reference.
+    // active, and the genesis beacon root must be zero.
     let parent_hash = B256::repeat_byte(0x29);
     let evm =
         evm_with_stubs(BaseUpgrade::Isthmus, 0, &[HISTORY_STORAGE_ADDRESS, BEACON_ROOTS_ADDRESS]);

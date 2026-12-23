@@ -76,7 +76,7 @@ alloy-sol-types = { workspace = true, features = ["json", "std"] }
 
 # base-common
 base-common-flz.workspace = true
-base-common-evm2.workspace = true
+base-common-evm.workspace = true
 base-common-chains.workspace = true
 base-common-network.workspace = true
 base-common-rpc-types.workspace = true
@@ -174,7 +174,7 @@ http-body-util.workspace = true
 [features]
 default = [ "jemalloc", "metrics" ]
 metrics = [
-	"base-common-evm2/metrics",
+	"base-common-evm/metrics",
 	"base-execution-payload-builder/metrics",
 	"base-metrics/metrics",
 	"base-observability-events/metrics",

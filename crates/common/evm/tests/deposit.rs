@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
-// shared consensus deposit type.
 use base_common_consensus::TxDeposit;
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
+use base_common_evm::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope, BaseTxHandlerHooks};
 use base_common_genesis::BaseUpgrade;
 use evm2::{
     Evm, ExecutionConfig, Precompiles, Version, bytecode::Bytecode as Evm2Bytecode, env::BlockEnv,
@@ -181,7 +180,7 @@ fn assert_deposit(
 }
 
 #[test]
-fn parity_mint_only_to_eoa() {
+fn mint_only_to_eoa() {
     assert_deposit(
         Fixture {
             seed: vec![],
@@ -200,7 +199,7 @@ fn parity_mint_only_to_eoa() {
 }
 
 #[test]
-fn parity_mint_and_value_transfer() {
+fn mint_and_value_transfer() {
     assert_deposit(
         Fixture {
             seed: vec![],
@@ -219,7 +218,7 @@ fn parity_mint_and_value_transfer() {
 }
 
 #[test]
-fn parity_call_contract_with_sstore() {
+fn call_contract_with_sstore() {
     // Runtime code: PUSH1 0x2a, PUSH1 0x00, SSTORE, STOP  (stores 42 at slot 0).
     let target = Address::repeat_byte(0x33);
     assert_deposit(
@@ -245,7 +244,7 @@ fn parity_call_contract_with_sstore() {
 }
 
 #[test]
-fn parity_deposit_sender_is_warm() {
+fn deposit_sender_is_warm() {
     // Runtime code: CALLER, EXTCODESIZE, POP, STOP. A cold sender would cost 2,500 extra gas.
     let target = Address::repeat_byte(0x34);
     assert_deposit(
@@ -275,7 +274,7 @@ fn parity_deposit_sender_is_warm() {
 /// transaction, too little intrinsic gas, or a halt) keeps only its mint and nonce bump, not the
 /// lift.
 #[test]
-fn parity_balance_check_disabled_lifts_depositor_to_value() {
+fn balance_check_disabled_lifts_depositor_to_value() {
     let target = Address::repeat_byte(0x22);
     let deposit = |is_system: bool, gas_limit: u64, code: Vec<u8>| Fixture {
         seed: vec![Seed { address: target, balance: U256::ZERO, nonce: 0, code }],
@@ -316,7 +315,7 @@ fn parity_balance_check_disabled_lifts_depositor_to_value() {
 }
 
 #[test]
-fn parity_create_deposit() {
+fn create_deposit() {
     // Init code: PUSH1 0x00, PUSH1 0x00, RETURN  (deploys empty runtime code, succeeds).
     let fixture = Fixture {
         seed: vec![],
@@ -339,7 +338,7 @@ fn parity_create_deposit() {
 }
 
 #[test]
-fn parity_reverted_deposit() {
+fn reverted_deposit() {
     // Init code: PUSH1 0x00, PUSH1 0x00, REVERT.
     let fixture = Fixture {
         seed: vec![],
@@ -362,7 +361,7 @@ fn parity_reverted_deposit() {
 }
 
 #[test]
-fn parity_halted_deposit() {
+fn halted_deposit() {
     // Init code: INVALID.
     assert_deposit(
         Fixture {
@@ -382,7 +381,7 @@ fn parity_halted_deposit() {
 }
 
 #[test]
-fn parity_system_transaction_rejected() {
+fn system_transaction_rejected() {
     let fixture = Fixture {
         seed: vec![],
         to: TxKind::Call(Address::repeat_byte(0x22)),
@@ -405,7 +404,7 @@ fn parity_system_transaction_rejected() {
 }
 
 #[test]
-fn parity_halted_call_with_value_rolls_back_transfer() {
+fn halted_call_with_value_rolls_back_transfer() {
     // Call a target whose code is `INVALID` (0xfe) with a nonzero value: the executor must
     // transfer the value, halt, then roll the transfer back — leaving the value with the sender
     // (mint kept) and nothing at the target. This checks the
@@ -429,7 +428,7 @@ fn parity_halted_call_with_value_rolls_back_transfer() {
 }
 
 #[test]
-fn parity_value_exceeding_post_mint_balance_charges_full_gas_limit() {
+fn value_exceeding_post_mint_balance_charges_full_gas_limit() {
     // The sender holds only the 1_000 minted wei but sends 5_000. The OP-stack treats the failed
     // top-level transfer as a failed deposit charged the full gas limit, for calls and creates.
     let target = Address::repeat_byte(0x66);
@@ -466,9 +465,9 @@ fn parity_value_exceeding_post_mint_balance_charges_full_gas_limit() {
 }
 
 #[test]
-fn parity_warm_account_access() {
+fn warm_account_access() {
     // The called contract runs `EXTCODESIZE(0x1)` — an account access whose EIP-2929 warm/cold
-    // gas only agrees with the reference if the deposit handler pre-warms the same base set
+    // gas is only charged as warm if the deposit handler pre-warms the same base set
     // (sender, coinbase, destination, precompiles) that the standard handlers do. This is the
     // account-warmth gas path the value-transfer/SSTORE fixtures never exercise.
     let target = Address::repeat_byte(0x55);
@@ -496,7 +495,7 @@ fn parity_warm_account_access() {
 }
 
 #[test]
-fn parity_l1_info_system_deposit_executes_only_before_regolith() {
+fn l1_info_system_deposit_executes_only_before_regolith() {
     // Runtime code: PUSH1 0x2a, PUSH1 0x00, SSTORE, PUSH1 0x00, PUSH1 0x00, LOG0, STOP.
     let l1_block = Address::repeat_byte(0x15);
     const GAS_LIMIT: u64 = 150_000_000;
@@ -542,7 +541,7 @@ fn calldata_heavy_input() -> Vec<u8> {
 }
 
 #[test]
-fn parity_calldata_heavy_deposit_pays_the_calldata_floor() {
+fn calldata_heavy_deposit_pays_the_calldata_floor() {
     let fixture = Fixture {
         seed: vec![],
         to: TxKind::Call(Address::repeat_byte(0x22)),
@@ -560,7 +559,7 @@ fn parity_calldata_heavy_deposit_pays_the_calldata_floor() {
 }
 
 #[test]
-fn parity_deposit_below_the_calldata_floor_fails() {
+fn deposit_below_the_calldata_floor_fails() {
     let fixture = Fixture {
         seed: vec![],
         to: TxKind::Call(Address::repeat_byte(0x22)),

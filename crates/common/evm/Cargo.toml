@@ -1,5 +1,5 @@
 [package]
-name = "base-common-evm2"
+name = "base-common-evm"
 description = "Base execution engine on EVM2"
 version.workspace = true
 edition.workspace = true
@@ -46,7 +46,7 @@ base-common-precompiles = { workspace = true, default-features = false, features
 k256 = { workspace = true, features = ["ecdsa"] }
 
 [[test]]
-name = "base_tx_parity"
+name = "base_tx"
 required-features = ["std"]
 
 [[bench]]

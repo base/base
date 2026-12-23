@@ -109,8 +109,8 @@ impl BaseBlockState for BlockStateAccumulator {
 /// info (with optional bytecode), and any storage-slot writes.
 ///
 /// Applying it via [`apply`](Self::apply) commits it like a transaction's state: later
-/// transactions in the block observe it, and it appears in the block's state delta — mirroring
-/// the reference `DatabaseCommit::commit` of a touched account.
+/// transactions in the block observe it, and it appears in the block's state delta as a touched
+/// account.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IrregularStateChange {
     address: Address,

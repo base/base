@@ -89,7 +89,7 @@ pub struct BaseEvmExt {
     /// [`L1Block::ensure_fee_params`](crate::L1Block::ensure_fee_params) loaded into the block
     /// environment extension, or `None` until it does.
     ///
-    /// Like the revm reference's `L1BlockInfo`, the cache key and the values are kept together:
+    /// The cache key and the values are kept together:
     /// the parameters are read from the `L1Block` predeploy once per block, at its first
     /// non-deposit transaction, and reused only while the block environment still holds them at
     /// that number. Replacing the block environment, even at the same height, reloads them.

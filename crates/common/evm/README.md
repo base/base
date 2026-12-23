@@ -1,4 +1,4 @@
-# base-common-evm2
+# base-common-evm
 
 Base's execution engine on [EVM2](https://github.com/alloy-rs/evm2), used across the Base node,
 builder, and proof stack.
@@ -74,8 +74,8 @@ transaction registry and static handler hooks. This crate defines that family fo
 The `tests/` harnesses exercise execution across the Base fork ladder
 (`BaseUpgrade::EXECUTION_VARIANTS`):
 
-- `deposit_parity`: deposit outcome, gas, logs, created address, and post-state, including
+- `deposit`: deposit outcome, gas, logs, created address, and post-state, including
   pre-Regolith system deposits.
 - `standard_fee`: gas used and every fee recipient's balance for a standard transaction.
 - `transition_hooks`: the state each transition-block hook installs and its idempotency.
-- `base_tx_parity` / `eip7702_parity`: Base transaction (type `0x79`) and EIP-7702 execution.
+- `base_tx` / `eip7702`: Base transaction (type `0x79`) and EIP-7702 execution.

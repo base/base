@@ -3,7 +3,7 @@
 use alloy_consensus::transaction::Recovered;
 use alloy_primitives::{Address, B256};
 use base_common_consensus::TxDeposit;
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_evm::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
 use base_common_genesis::BaseUpgrade;
 use evm2::{Evm, env::BlockEnv, evm::InMemoryDB};
 

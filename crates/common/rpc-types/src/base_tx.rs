@@ -10,7 +10,7 @@ use base_common_consensus::{
     BaseTxEnvelope, Call, TxBase, TxBaseConstants, TxBaseSigned, TxBaseStructuralError,
     TxBaseStructure,
 };
-use base_common_evm2::{BaseTxEnvelope as BaseTxEnv, TxBaseSimulation, TxBaseSimulationMode};
+use base_common_evm::{BaseTxEnvelope as BaseTxEnv, TxBaseSimulation, TxBaseSimulationMode};
 
 use crate::BaseTransactionRequest;
 
@@ -253,7 +253,7 @@ mod tests {
     use alloy_rpc_types_eth::state::AccountOverride;
     use base_common_chains::BaseUpgrade;
     use base_common_consensus::{TxBaseConstants, TxBaseSigned};
-    use base_common_evm2::{BaseEvmTypes, BaseSpecId};
+    use base_common_evm::{BaseEvmTypes, BaseSpecId};
     use evm2::{Evm, ExecutionConfig, Version, env::BlockEnv, evm::InMemoryDB};
     use k256::ecdsa::SigningKey;
     use serde_json::json;

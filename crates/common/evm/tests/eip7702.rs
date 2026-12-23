@@ -3,7 +3,7 @@
 use alloy_consensus::{TxEip7702, transaction::Recovered};
 use alloy_eips::eip7702::{Authorization, SignedAuthorization};
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use base_common_evm2::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
+use base_common_evm::{BaseEvmTypes, BaseSpecId, BaseTxEnvelope};
 use base_common_genesis::{BaseFeature, BaseUpgrade};
 use evm2::{Evm, env::BlockEnv, ethereum::TxEnvelope, evm::InMemoryDB, registry::HandlerError};
 

@@ -17,7 +17,7 @@ pub enum BaseTxEnvelope {
         /// The decoded standard transaction.
         tx: TxEnvelope,
         /// The EIP-2718 encoded bytes the transaction was decoded from, as posted to L1. Used
-        /// to price the L1 data fee over the full transaction (matching the revm integration),
+        /// to price the L1 data fee over the full transaction,
         /// which `TxEnvelope` alone cannot reproduce.
         enveloped: Bytes,
     },
@@ -79,8 +79,7 @@ impl BaseTxEnvelope {
     ///
     /// Empty `encoded` bytes price a non-deposit transaction's L1 data and operator fees as zero.
     /// Reth's `eth_simulateV1` executes its calls with an empty encoding; with fee charging on,
-    /// the block executor then prices them from its `da_fallback` bytes, as the revm reference
-    /// does.
+    /// the block executor then prices them from its `da_fallback` bytes.
     pub fn from_signed(tx: BaseTransactionSigned, encoded: Bytes) -> Self {
         let standard = |tx: EthereumTxEnvelope<_>| Self::Standard {
             tx: TxEnvelope::from(tx),

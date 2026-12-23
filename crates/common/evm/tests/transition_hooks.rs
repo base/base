@@ -1,4 +1,4 @@
-//! Transition-block hook tests for `base-common-evm2`.
+//! Transition-block hook tests for `base-common-evm`.
 //!
 //! Validates the Canyon create2-deployer, Denim `BaseTime`, and Everest Base transaction
 //! system-account irregular state transitions applied by
@@ -7,7 +7,7 @@
 
 use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, address, b256, uint};
 use base_common_consensus::Predeploys;
-use base_common_evm2::{
+use base_common_evm::{
     BaseBlockExecutionCtx, BaseBlockExecutor, BaseEvmTypes, BaseSpecId, BaseTime,
 };
 use base_common_genesis::{BaseUpgrade, UpgradeConfig};

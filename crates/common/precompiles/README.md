@@ -4,7 +4,7 @@ Base precompile definitions and fork-specific precompile sets.
 
 ## Overview
 
-Provides the Base-specific precompile layer used by the Base EVM (`base-common-evm2`). The crate
+Provides the Base-specific precompile layer used by the Base EVM (`base-common-evm`). The crate
 defines the fork-specific BN254 and BLS12-381 input-size limits and capped EVM2 precompile
 wrappers, and it owns the native precompiles (Beryl B-20 token system and Cobalt Base transaction
 precompiles) installed via `BaseEvm2Precompiles`.

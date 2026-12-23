@@ -75,7 +75,7 @@ echo "$ENCLAVE_PACKAGE blst features: $(on_one_line "$enclave_blst_features")"
 
 for backend in "${NATIVE_BACKENDS[@]}"; do
   if ! has_feature "$host_features" "$backend"; then
-    failures+=("$HOST_PACKAGE is missing evm2 '$backend'; enable it on base-common-evm2 in bin/prover/nitro-host/Cargo.toml.")
+    failures+=("$HOST_PACKAGE is missing evm2 '$backend'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
   fi
 done
 
@@ -93,7 +93,7 @@ while IFS= read -r feature; do
 done <<< "$enclave_features"
 
 if ! has_feature "$host_blst_features" portable; then
-  failures+=("$HOST_PACKAGE builds blst without 'portable'; enable it on base-common-evm2 in bin/prover/nitro-host/Cargo.toml.")
+  failures+=("$HOST_PACKAGE builds blst without 'portable'; enable it on base-common-evm in bin/prover/nitro-host/Cargo.toml.")
 fi
 
 if ! has_feature "$enclave_blst_features" portable; then

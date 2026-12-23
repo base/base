@@ -28,7 +28,7 @@ impl Canyon {
     /// timestamp activation of the fork.
     ///
     /// It fires once, on the first Canyon-active block — detected as "Canyon active now but not at
-    /// `timestamp - 2`" (the reference's block-time heuristic; Base blocks are ~2s) — preserving
+    /// `timestamp - 2`" (Base blocks are ~2s) — preserving
     /// the account's balance and nonce.
     pub fn ensure_create2_deployer(
         chain_spec: &impl BaseForkActivations,
