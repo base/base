@@ -1,6 +1,11 @@
 name: Lychee Checks
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/lychee.yml
   pull_request:
   merge_group:
   workflow_dispatch:
@@ -50,6 +55,18 @@ jobs:
           rm -f "${archive}"
       - name: Run lychee
         run: |
-          "$HOME/.cache/lychee/bin/lychee" --config ./lychee.toml .
+          set -euo pipefail
+          report="${RUNNER_TEMP}/lychee-report.md"
+          set +e
+          "$HOME/.cache/lychee/bin/lychee" --config ./lychee.toml --format markdown --output "${report}" .
+          status=$?
+          set -e
+          cat "${report}"
+          cat "${report}" >> "$GITHUB_STEP_SUMMARY"
+          if grep -Eq 'Total[[:space:]]+\|[[:space:]]+0[[:space:]]*\|' "${report}"; then
+            echo "::error::lychee checked 0 links; check lychee.toml exclusions"
+            exit 1
+          fi
+          exit "${status}"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

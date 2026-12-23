@@ -19,7 +19,7 @@ variable "VERGEN_GIT_SHA" {
 }
 
 variable "VERGEN_GIT_DESCRIBE" {
-  default = "unknown"
+  default = "unknown-g0000000"
 }
 
 variable "VERGEN_GIT_DIRTY" {
