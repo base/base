@@ -13,7 +13,7 @@ use tracing::error;
 
 use crate::{
     ErrorChain, IAggregateVerifier, IDisputeGameFactory, IFaultDisputeGame, MetricNames, Metrics,
-    Recorder, Rpc,
+    Recorder,
 };
 
 /// Counts proofs and challenges of the dispute games registered in a factory.
@@ -87,12 +87,7 @@ impl Recorder<Ethereum> for AggregateVerifierRecorder {
             IAggregateVerifier::Proved::SIGNATURE_HASH,
             IAggregateVerifier::Challenged::SIGNATURE_HASH,
         ]);
-        let logs = self
-            .provider
-            .get_logs(&filter)
-            .await
-            .map_err(Rpc::omit_body)
-            .context("failed to fetch game logs")?;
+        let logs = self.provider.get_logs(&filter).await.context("failed to fetch game logs")?;
 
         let mut registrations = HashMap::new();
         for log in &logs {

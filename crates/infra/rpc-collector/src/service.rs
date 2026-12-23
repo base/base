@@ -74,8 +74,16 @@ impl RpcCollector {
         }
 
         tasks.spawn("health server", |cancel| health.run(cancel));
-        tasks.spawn("metrics flusher", |cancel| metrics.run_flusher(cancel));
-        tasks.run().await
+        Self::run_tasks(tasks, metrics).await
+    }
+
+    /// Runs the tasks while flushing metrics, then sends the metrics left once all have stopped.
+    pub async fn run_tasks(mut tasks: TaskGroup, metrics: Metrics) -> anyhow::Result<()> {
+        let flusher = metrics.clone();
+        tasks.spawn("metrics flusher", |cancel| flusher.run_flusher(cancel));
+        let result = tasks.run().await;
+        metrics.close().await;
+        result
     }
 
     /// Recorders run on every L1 block.
@@ -140,11 +148,24 @@ impl RpcCollector {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
     use alloy_transport::mock::Asserter;
+    use cadence::MetricSink;
     use rstest::rstest;
 
     use super::*;
-    use crate::test_utils::{MockRpc, TestArgs};
+    use crate::{
+        DefaultTags,
+        test_utils::{MockRpc, TestArgs},
+    };
 
     const FACTORY: &str =
         "--dispute-game-factory-address=0x1111111111111111111111111111111111111111";
@@ -164,5 +185,53 @@ mod tests {
             recorders.iter().any(|recorder| recorder.name() == "aggregate_verifier")
         });
         assert_eq!(watched, expected);
+    }
+
+    /// Holds metrics back until it is dropped, like the buffer of a real sink, and sends slowly.
+    #[derive(Default)]
+    struct BufferingSink {
+        buffered: AtomicUsize,
+        sent: Arc<AtomicUsize>,
+    }
+
+    impl MetricSink for BufferingSink {
+        fn emit(&self, metric: &str) -> io::Result<usize> {
+            self.buffered.fetch_add(1, Ordering::Relaxed);
+            Ok(metric.len())
+        }
+    }
+
+    impl Drop for BufferingSink {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(100));
+            self.sent.store(self.buffered.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    #[rstest]
+    #[case::stopped(true)]
+    #[case::failed(false)]
+    #[tokio::test]
+    async fn sends_metrics_emitted_while_tasks_drain(#[case] succeeds: bool) {
+        let sink = BufferingSink::default();
+        let sent = Arc::clone(&sink.sent);
+        let metrics = Metrics::with_queue(sink, &DefaultTags::default());
+
+        let mut tasks = TaskGroup::new(CancellationToken::new());
+        let emitter = metrics.clone();
+        tasks.spawn("draining", async move |cancel| {
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            emitter.count("c", 1, &[]);
+            Ok(())
+        });
+        tasks.spawn("stopping", async move |cancel| {
+            anyhow::ensure!(succeeds, "broken");
+            cancel.cancel();
+            Ok(())
+        });
+
+        assert_eq!(RpcCollector::run_tasks(tasks, metrics).await.is_ok(), succeeds);
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
     }
 }

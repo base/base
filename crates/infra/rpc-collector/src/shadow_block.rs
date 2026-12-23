@@ -106,7 +106,7 @@ impl Poller for ShadowBlockComposer {
                 self.metrics.count(MetricNames::SHADOW_BLOCK_ERROR, 1, &[("canary", &self.canary)]);
                 error!(
                     canary = %self.canary,
-                    error = %error,
+                    error = %ErrorChain(&error),
                     "failed to fetch shadow builder head"
                 );
                 return;

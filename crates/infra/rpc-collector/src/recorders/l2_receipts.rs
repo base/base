@@ -6,7 +6,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use base_common_network::Base;
 
-use crate::{MetricNames, Metrics, Recorder, Rpc, Wei};
+use crate::{MetricNames, Metrics, Recorder, Wei};
 
 /// Reports the status and paid fees of the transactions in each L2 block.
 #[derive(Debug, Clone)]
@@ -51,7 +51,6 @@ impl Recorder<Base> for L2ReceiptsRecorder {
             .provider
             .get_block_receipts(block.header.hash.into())
             .await
-            .map_err(Rpc::omit_body)
             .context("failed to fetch receipts")?
             .context("receipts not found")?;
         ensure!(

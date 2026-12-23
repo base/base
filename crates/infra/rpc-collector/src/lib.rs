@@ -14,7 +14,7 @@ pub use contracts::{
 };
 
 mod metrics;
-pub use metrics::{DefaultTags, Metrics, StatsdArgs};
+pub use metrics::{ClosingSink, DefaultTags, Metrics, StatsdArgs};
 
 mod names;
 pub use names::MetricNames;

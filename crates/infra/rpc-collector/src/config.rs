@@ -283,7 +283,8 @@ pub struct RpcCollectorArgs {
         long,
         env = "RPC_COLLECTOR_SNAPSHOT_V2_API_URL",
         default_value = "",
-        hide_default_value = true
+        hide_default_value = true,
+        hide_env_values = true
     )]
     pub snapshots_v2_api_url: Optional<RpcUrl>,
 

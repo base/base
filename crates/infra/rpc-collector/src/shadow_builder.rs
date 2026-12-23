@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use base_common_network::Base;
 use tracing::{debug, error, warn};
 
-use crate::{CanaryBuilder, MetricNames, Metrics, Poller, Rpc, UnixTime};
+use crate::{CanaryBuilder, ErrorChain, MetricNames, Metrics, Poller, Rpc, UnixTime};
 
 /// Reports whether a shadow builder, a node that builds its own blocks while following the
 /// canonical chain, is alive.
@@ -64,7 +64,7 @@ impl Poller for ShadowBuilderMonitor {
                 self.metrics.count(metric, 1, &tags);
                 error!(
                     canary = %self.canary,
-                    error = %error,
+                    error = %ErrorChain(&error),
                     "failed to fetch shadow builder head"
                 );
                 return;

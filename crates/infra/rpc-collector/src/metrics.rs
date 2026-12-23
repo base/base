@@ -1,7 +1,9 @@
 use std::{
     collections::BTreeMap,
+    io,
     net::{Ipv4Addr, UdpSocket},
     os::unix::net::UnixDatagram,
+    panic::RefUnwindSafe,
     str::FromStr,
     sync::Arc,
     time::Duration,
@@ -13,7 +15,7 @@ use cadence::{
     MetricSink, NopMetricSink, QueuingMetricSink, StatsdClient,
 };
 use clap::Args;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, warn};
 
 /// Tags added to every metric, written as a JSON object of strings.
@@ -61,10 +63,30 @@ impl StatsdArgs {
     }
 }
 
+/// Tells when the queue's thread has sent all metrics and dropped the sink it writes to.
+#[derive(Debug)]
+pub struct ClosingSink<S> {
+    /// Sends what it still buffers when dropped, so it must be declared before the guard.
+    pub sink: S,
+    /// Cancels its token when dropped.
+    pub closed: DropGuard,
+}
+
+impl<S: MetricSink> MetricSink for ClosingSink<S> {
+    fn emit(&self, metric: &str) -> io::Result<usize> {
+        self.sink.emit(metric)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.sink.flush()
+    }
+}
+
 /// Emits `DogStatsD` metrics without blocking. Failures to send never reach the caller.
 #[derive(Debug, Clone)]
 pub struct Metrics {
     client: Arc<StatsdClient>,
+    closed: CancellationToken,
 }
 
 impl Metrics {
@@ -76,11 +98,8 @@ impl Metrics {
     pub const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
     /// Longest a Unix socket write waits for a slow agent.
     pub const UNIX_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
-
-    /// Wraps a configured client.
-    pub fn new(client: StatsdClient) -> Self {
-        Self { client: Arc::new(client) }
-    }
+    /// Longest [`Self::close`] waits for the remaining metrics to be sent.
+    pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
     /// Creates an emitter for the configured destination.
     pub fn connect(args: &StatsdArgs) -> anyhow::Result<Self> {
@@ -90,41 +109,56 @@ impl Metrics {
             return Ok(Self::with_sink(NopMetricSink, &args.statsd_default_tags));
         }
 
-        let sink = if let Some(path) = address.strip_prefix("unix://") {
+        let tags = &args.statsd_default_tags;
+        let metrics = if let Some(path) = address.strip_prefix("unix://") {
             let socket = UnixDatagram::unbound().context("failed to create StatsD socket")?;
             socket.set_write_timeout(Some(Self::UNIX_WRITE_TIMEOUT))?;
-            QueuingMetricSink::with_capacity(
+            Self::with_queue(
                 BufferedUnixMetricSink::with_capacity(path, socket, Self::MAX_DATAGRAM_BYTES),
-                Self::QUEUE_CAPACITY,
+                tags,
             )
         } else {
             let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
                 .context("failed to create StatsD socket")?;
             socket.set_nonblocking(true)?;
-            QueuingMetricSink::with_capacity(
+            Self::with_queue(
                 BufferedUdpMetricSink::with_capacity(
                     address.as_str(),
                     socket,
                     Self::MAX_DATAGRAM_BYTES,
                 )
                 .with_context(|| format!("invalid StatsD address {address}"))?,
-                Self::QUEUE_CAPACITY,
+                tags,
             )
         };
         info!(address = %address, "sending metrics to StatsD");
-        Ok(Self::with_sink(sink, &args.statsd_default_tags))
+        Ok(metrics)
+    }
+
+    /// Like [`Self::with_sink`], but writes to `sink` from a separate thread.
+    pub fn with_queue<S>(sink: S, tags: &DefaultTags) -> Self
+    where
+        S: MetricSink + Send + Sync + RefUnwindSafe + 'static,
+    {
+        let closed = CancellationToken::new();
+        let sink = ClosingSink { sink, closed: closed.clone().drop_guard() };
+        let queue = QueuingMetricSink::with_capacity(sink, Self::QUEUE_CAPACITY);
+        Self { closed, ..Self::with_sink(queue, tags) }
     }
 
     /// Creates an emitter that adds `tags` to every metric written to `sink`.
     pub fn with_sink<S>(sink: S, tags: &DefaultTags) -> Self
     where
-        S: MetricSink + Send + Sync + std::panic::RefUnwindSafe + 'static,
+        S: MetricSink + Send + Sync + RefUnwindSafe + 'static,
     {
         let builder = StatsdClient::builder("", sink)
             .with_error_handler(|error| debug!(error = %error, "dropped metric"));
         let builder =
             tags.0.iter().fold(builder, |builder, (key, value)| builder.with_tag(key, value));
-        Self::new(builder.build())
+        // Without a queue nothing is left to send on close.
+        let closed = CancellationToken::new();
+        closed.cancel();
+        Self { client: Arc::new(builder.build()), closed }
     }
 
     /// Sets a gauge.
@@ -150,21 +184,25 @@ impl Metrics {
         tags.iter().fold(metric, |metric, (key, value)| metric.with_tag(key, value)).send();
     }
 
-    /// Flushes partly filled datagrams periodically, and once more on cancellation.
+    /// Flushes partly filled datagrams periodically until cancelled.
     pub async fn run_flusher(self, cancel: CancellationToken) -> anyhow::Result<()> {
-        loop {
-            let cancelled = cancel
-                .run_until_cancelled(tokio::time::sleep(Self::FLUSH_INTERVAL))
-                .await
-                .is_none();
+        while cancel.run_until_cancelled(tokio::time::sleep(Self::FLUSH_INTERVAL)).await.is_some() {
             let client = Arc::clone(&self.client);
             // A Unix socket write can block for `UNIX_WRITE_TIMEOUT`.
             if let Err(error) = tokio::task::spawn_blocking(move || client.flush()).await? {
                 warn!(error = %error, "failed to send metrics");
             }
-            if cancelled {
-                return Ok(());
-            }
+        }
+        Ok(())
+    }
+
+    /// Sends everything still queued or buffered, for up to [`Self::CLOSE_TIMEOUT`]. All other
+    /// clones must be dropped first. Flushing instead would miss metrics that are still queued.
+    pub async fn close(self) {
+        let closed = self.closed.clone();
+        drop(self);
+        if tokio::time::timeout(Self::CLOSE_TIMEOUT, closed.cancelled()).await.is_err() {
+            warn!("timed out sending the last metrics");
         }
     }
 }
@@ -242,15 +280,23 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Checks delivery by the periodic flush and then on close.
     async fn assert_delivered(metrics: Metrics, receive: impl AsyncFn(&mut [u8]) -> usize) {
+        let assert_received = async || {
+            let mut buffer = [0; Metrics::MAX_DATAGRAM_BYTES];
+            let length =
+                tokio::time::timeout(Duration::from_secs(10), receive(&mut buffer)).await.unwrap();
+            assert_eq!(&buffer[..length], b"c:1|c|#env:test,k:v\n");
+        };
         let cancel = CancellationToken::new();
         let flusher = tokio::spawn(metrics.clone().run_flusher(cancel.clone()));
         metrics.count("c", 1, &[("k", "v")]);
-        let mut buffer = [0; Metrics::MAX_DATAGRAM_BYTES];
-        let length =
-            tokio::time::timeout(Duration::from_secs(10), receive(&mut buffer)).await.unwrap();
-        assert_eq!(&buffer[..length], b"c:1|c|#env:test,k:v\n");
+        assert_received().await;
         cancel.cancel();
         flusher.await.unwrap().unwrap();
+
+        metrics.count("c", 1, &[("k", "v")]);
+        metrics.close().await;
+        assert_received().await;
     }
 }

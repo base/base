@@ -20,7 +20,7 @@ endpoints and reports chain and node metrics to Datadog over `DogStatsD`.
 - [`SnapshotsCollector`] checks the age and size of published snapshots hourly, if configured.
 - [`RpcCollector`] builds the recorders and runs all services in a [`TaskGroup`]. If any service
   stops or panics, the others are cancelled and the process exits with an error. Shutdown waits up to
-  15 seconds.
+  15 seconds for them to stop, then up to 2 seconds to send the remaining metrics.
 - `GET /_health` on port 3001 returns `{"status":"healthy"}` while the process runs. It does not
   reflect the state of the RPC endpoints.
 

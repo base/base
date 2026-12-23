@@ -9,7 +9,7 @@ use base_common_network::Base;
 use futures::future::join_all;
 use tracing::{debug, error, warn};
 
-use crate::{MetricNames, Metrics, Poller, Rpc, RpcCollectorArgs, RpcUrl, UnixTime};
+use crate::{ErrorChain, MetricNames, Metrics, Poller, Rpc, RpcCollectorArgs, RpcUrl, UnixTime};
 
 /// An RPC node to health check.
 #[derive(Debug, Clone)]
@@ -124,7 +124,7 @@ impl<N: Network> NodeHealthChecker<N> {
         error!(
             layer = self.layer,
             node = %node.url_tag,
-            error = %error,
+            error = %ErrorChain(&error),
             "failed to fetch latest block"
         );
         let metric = if Rpc::is_rate_limited(&error) {

@@ -11,7 +11,7 @@ use tracing::error;
 
 use crate::{
     IBalanceTracker, IFeeDisburser, IL1StandardBridge, IL2StandardBridge, IL2ToL1MessagePasser,
-    IOptimismPortal, MetricNames, Metrics, Recorder, Rpc, RpcCollectorArgs,
+    IOptimismPortal, MetricNames, Metrics, Recorder, RpcCollectorArgs,
 };
 
 /// Derives metric tags from an event log.
@@ -130,12 +130,7 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
             .select(block.header().number())
             .address(self.rules.iter().map(|rule| rule.address).collect::<Vec<_>>())
             .event_signature(self.rules.iter().map(|rule| rule.topic).collect::<Vec<_>>());
-        let logs = self
-            .provider
-            .get_logs(&filter)
-            .await
-            .map_err(Rpc::omit_body)
-            .context("failed to fetch event logs")?;
+        let logs = self.provider.get_logs(&filter).await.context("failed to fetch event logs")?;
 
         for log in &logs {
             // The query also returns a watched topic emitted by a contract watched for another one.

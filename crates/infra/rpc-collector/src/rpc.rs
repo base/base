@@ -180,7 +180,7 @@ impl Rpc {
         provider: &RootProvider<N>,
         block: BlockNumberOrTag,
     ) -> Result<N::HeaderResponse, TransportError> {
-        let block = provider.get_block_by_number(block).await.map_err(Self::omit_body)?;
+        let block = provider.get_block_by_number(block).await?;
         block.map(|block| block.header().clone()).ok_or(RpcError::NullResp)
     }
 
@@ -189,23 +189,14 @@ impl Rpc {
         provider: &RootProvider<N>,
         number: u64,
     ) -> Result<Option<N::BlockResponse>, TransportError> {
-        provider.get_block_by_number(number.into()).full().await.map_err(Self::omit_body)
-    }
-
-    /// Removes the response from a decode error, which otherwise repeats it in full.
-    pub fn omit_body(error: TransportError) -> TransportError {
-        match error {
-            RpcError::DeserError { err, .. } => {
-                RpcError::DeserError { err, text: HttpTransport::OMITTED.to_string() }
-            }
-            error => error,
-        }
+        provider.get_block_by_number(number.into()).full().await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_network::Ethereum;
+    use alloy_primitives::Address;
     use axum::{
         Router,
         http::{HeaderMap, StatusCode, header::USER_AGENT},
@@ -215,7 +206,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::test_utils::TestServer;
+    use crate::{IGasPriceOracle, test_utils::TestServer};
 
     /// Serves one fixed response and returns a credential-bearing URL for it.
     async fn serve(status: StatusCode, body: &'static str) -> RpcUrl {
@@ -278,16 +269,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decode_errors_omit_the_response() {
+    async fn logged_decode_errors_omit_the_response() {
         let body = r#"{"jsonrpc":"2.0","id":0,"result":{"secret-key":1}}"#;
         let url = serve(StatusCode::OK, body).await;
         let provider = Rpc::connect::<Ethereum>(&url, Rpc::PROBE_TIMEOUT).unwrap();
+        let contract = IGasPriceOracle::new(Address::ZERO, &provider);
+        let provider_error = || async { provider.get_block_number().await.unwrap_err() };
+        let contract_error = || async { contract.l1BaseFee().call().await.unwrap_err() };
+
         for error in [
-            Rpc::header(&provider, BlockNumberOrTag::Latest).await.unwrap_err(),
-            Rpc::block_by_number(&provider, 1).await.unwrap_err(),
+            anyhow::Error::new(provider_error().await),
+            anyhow::Error::new(provider_error().await).context("inner").context("outer"),
+            anyhow::Error::new(contract_error().await),
+            anyhow::Error::new(contract_error().await).context("inner").context("outer"),
         ] {
-            assert!(error.is_deser_error(), "{error}");
-            assert!(!format!("{error} {error:?}").contains("secret-key"), "{error}");
+            let logged = ErrorChain(error.as_ref()).to_string();
+            assert!(logged.contains("deserialization error: invalid type: map"), "{logged}");
+            assert!(!logged.contains("secret-key"), "{logged}");
         }
     }
 
