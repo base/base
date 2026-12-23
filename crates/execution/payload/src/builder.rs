@@ -2,7 +2,7 @@
 use std::{
     marker::PhantomData,
     ops::DerefMut,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -69,12 +69,12 @@ use tracing::{debug, debug_span, info, instrument, trace, warn};
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
     InclusionTracker, LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot,
-    LookaheadDropEviction, LookaheadFollower, LookaheadRuntime, LookaheadScoutError,
-    LookaheadScoutOutput, LookaheadScoutResult, MeteringProvider, ParkableBestPayloadTransactions,
-    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, ResourceMeteringConfig, ScoutBlockBuilder,
-    ScoutPublisher, ScoutRun, SlotRecordingTransactions, StateChangeEffects,
-    ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
+    LookaheadDropCap, LookaheadDropEviction, LookaheadFollower, LookaheadRuntime,
+    LookaheadScoutError, LookaheadScoutOutput, LookaheadScoutResult, MeteringProvider,
+    ParkableBestPayloadTransactions, ParkablePayloadTransactions, ParkedPredicateIndex,
+    PayloadPrimitives, PredicateLoadTracker, PredicateReadRecorder, RejectionCacheMetrics,
+    ResourceMeteringConfig, ScoutBlockBuilder, ScoutPublisher, ScoutRun, SlotRecordingTransactions,
+    StateChangeEffects, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
     ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
     payload::BaseBuiltPayload,
 };
@@ -551,7 +551,7 @@ where
         let scout_slot = Arc::clone(&slot);
         let stop_token_for_check = stop_token.clone();
         let scout_config = lookahead_config;
-        let drop_cap_flag = Arc::new(AtomicBool::new(false));
+        let drop_cap = Arc::new(LookaheadDropCap::new(stop_token.clone()));
 
         let scout = move || {
             let scout_start = Instant::now();
@@ -588,7 +588,7 @@ where
                     &scout_config,
                     Arc::clone(&scout_slot),
                 )
-                .with_drop_cap_flag(Arc::clone(&drop_cap_flag))
+                .with_drop_cap(Arc::clone(&drop_cap))
                 .with_run(scout_run);
                 if let Err(err) = scout_builder.apply_pre_execution_changes() {
                     if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
@@ -633,7 +633,7 @@ where
                 );
                 let best_txs = SlotRecordingTransactions::new(raw_best, scout_slot)
                     .with_considerations(scout_considerations)
-                    .with_drop_cap_flag(drop_cap_flag);
+                    .with_drop_cap(drop_cap);
                 scout_builder.enable_feed();
                 let cancelled = match scout_ctx.execute_best_transactions(
                     &mut scout_info,
@@ -658,7 +658,7 @@ where
                     accepted_count: summary.accepted_count,
                     cumulative_gas_used: summary.cumulative_gas_used,
                     cumulative_da_bytes: summary.cumulative_da_bytes,
-                    drop_cap_reached: summary.drop_cap_reached,
+                    stopped_at_drop_cap: summary.stopped_at_drop_cap,
                     permanently_rejected_txs: scout_info.permanently_rejected_txs,
                     unpayable_validity_txs: scout_info.unpayable_validity_txs,
                     nonce_too_low_txs: scout_info.nonce_too_low_txs,
@@ -2500,7 +2500,7 @@ mod tests {
         mem::ManuallyDrop,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -5559,8 +5559,11 @@ mod tests {
     }
 
     /// Every candidate exceeds a 1 ns deadline, so the first one reaches the cap of one drop.
-    #[test]
-    fn scout_stops_selecting_at_drop_cap_and_counts_each_drop_once() {
+    /// The cap is not reported as the cause if the build had already stopped the scout.
+    #[rstest::rstest]
+    #[case::cap_ends_selection(false)]
+    #[case::build_already_stopped_scout(true)]
+    fn scout_stops_selecting_at_drop_cap_and_counts_each_drop_once(#[case] stopped: bool) {
         let config = LookaheadConfig {
             mode: LookaheadMode::Enforce,
             deadline: Duration::from_nanos(1),
@@ -5581,7 +5584,11 @@ mod tests {
             .build();
         let ctx = pool_payload_context(DENIM_TIMESTAMP);
         let slot = Arc::new(Mutex::new(None));
-        let drop_cap_flag = Arc::new(AtomicBool::new(false));
+        let (stop_handle, stop_token) = LookaheadStopHandle::new();
+        if stopped {
+            stop_handle.stop();
+        }
+        let drop_cap = Arc::new(LookaheadDropCap::new(stop_token));
 
         let runtime = observe_runtime();
         let run = Arc::new(ScoutRun::new(Arc::clone(&runtime)));
@@ -5597,7 +5604,7 @@ mod tests {
                 &config,
                 Arc::clone(&slot),
             )
-            .with_drop_cap_flag(Arc::clone(&drop_cap_flag))
+            .with_drop_cap(Arc::clone(&drop_cap))
             .with_run(Arc::clone(&run));
             builder.apply_pre_execution_changes().expect("pre-execution changes");
             builder.enable_feed();
@@ -5605,19 +5612,19 @@ mod tests {
             ctx.execute_best_transactions(
                 &mut info,
                 &mut builder,
-                SlotRecordingTransactions::new(candidates, slot).with_drop_cap_flag(drop_cap_flag),
+                SlotRecordingTransactions::new(candidates, slot).with_drop_cap(drop_cap),
                 None,
             )
             .expect("selection");
             let summary = builder.summary();
             assert_eq!(calls.lock().unwrap().pulled, vec![first], "selection stops at the cap");
             assert_eq!(summary.accepted_count, 0);
-            assert!(summary.drop_cap_reached);
+            assert_eq!(summary.stopped_at_drop_cap, !stopped);
 
             // Stitching the reported drops must not count them again.
             let worker = runtime.try_spawn(|| ()).ok().expect("spawn scout");
             run.publish(Ok(LookaheadScoutOutput {
-                drop_cap_reached: summary.drop_cap_reached,
+                stopped_at_drop_cap: summary.stopped_at_drop_cap,
                 cancelled: false,
                 ..LookaheadScoutOutput::cancelled(Duration::ZERO)
             }));
@@ -5647,7 +5654,7 @@ mod tests {
                 &rendered,
                 "base_builder_lookahead_truncated_builds_total{cause=\"drop_cap\"} "
             ),
-            1
+            u64::from(!stopped)
         );
     }
 

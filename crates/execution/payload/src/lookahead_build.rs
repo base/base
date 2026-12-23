@@ -501,8 +501,8 @@ pub struct LookaheadScoutOutput {
     pub cumulative_gas_used: u64,
     /// Cumulative DA bytes of accepted pool candidates on the scout.
     pub cumulative_da_bytes: u64,
-    /// Whether the scout reached the configured per-build drop cap.
-    pub drop_cap_reached: bool,
+    /// Whether reaching the per-build drop cap ended the scout's selection.
+    pub stopped_at_drop_cap: bool,
     /// Permanently rejected pool transaction hashes collected on the scout.
     pub permanently_rejected_txs: Vec<TxHash>,
     /// Unpayable validity transaction hashes collected on the scout.
@@ -525,7 +525,7 @@ impl LookaheadScoutOutput {
             accepted_count: 0,
             cumulative_gas_used: 0,
             cumulative_da_bytes: 0,
-            drop_cap_reached: false,
+            stopped_at_drop_cap: false,
             permanently_rejected_txs: Vec::new(),
             unpayable_validity_txs: Vec::new(),
             nonce_too_low_txs: Vec::new(),
@@ -543,7 +543,7 @@ impl LookaheadScoutOutput {
         for _ in 0..self.would_drops {
             metrics.record_would_drop();
         }
-        if self.drop_cap_reached {
+        if self.stopped_at_drop_cap {
             metrics.record_truncated(LookaheadTruncationCause::DropCap);
         }
         let ratio = if self.accepted_count == 0 {
@@ -799,6 +799,45 @@ impl LookaheadConsiderations {
     }
 }
 
+/// Per-build drop cap, shared by the scout's [`ScoutBlockBuilder`], which reaches it, and its
+/// [`SlotRecordingTransactions`], which ends selection.
+///
+/// Stopping a scout interrupts its current transaction, and that drop can be the one that reaches
+/// the cap. The build ended selection then, not the cap, so the two are tracked separately.
+#[derive(Debug)]
+pub struct LookaheadDropCap {
+    stop: LookaheadStopToken,
+    reached: AtomicBool,
+    stopped_selection: AtomicBool,
+}
+
+impl LookaheadDropCap {
+    /// Creates a cap that has not been reached, for a scout that `stop` can stop.
+    pub const fn new(stop: LookaheadStopToken) -> Self {
+        Self { stop, reached: AtomicBool::new(false), stopped_selection: AtomicBool::new(false) }
+    }
+
+    /// Marks the cap reached, so the next request for a candidate ends selection.
+    pub fn reach(&self) {
+        self.reached.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if a request for another candidate must end selection, and remembers that the
+    /// cap ended it unless the scout was already stopped.
+    pub fn stops_selection(&self) -> bool {
+        let reached = self.reached.load(Ordering::Relaxed);
+        if reached && !self.stop.is_stopped() {
+            self.stopped_selection.store(true, Ordering::Relaxed);
+        }
+        reached
+    }
+
+    /// Returns `true` if the cap ended selection.
+    pub fn stopped_selection(&self) -> bool {
+        self.stopped_selection.load(Ordering::Relaxed)
+    }
+}
+
 /// Wraps [`LookaheadCandidates`] on the scout thread and mirrors the current candidate handle into
 /// a shared slot so [`ScoutBlockBuilder`] can build metadata and forward accepted items.
 #[derive(Debug)]
@@ -809,7 +848,7 @@ where
     inner: LookaheadCandidates<I>,
     slot: LookaheadCurrentSlot<I::Pooled>,
     considerations: LookaheadConsiderations,
-    drop_cap_flag: Arc<AtomicBool>,
+    drop_cap: Option<Arc<LookaheadDropCap>>,
 }
 
 impl<I> SlotRecordingTransactions<I>
@@ -822,13 +861,13 @@ where
             inner: LookaheadCandidates::new(inner),
             slot,
             considerations: LookaheadConsiderations::default(),
-            drop_cap_flag: Arc::default(),
+            drop_cap: None,
         }
     }
 
-    /// Attaches a flag that ends selection once the build reaches its drop cap.
-    pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.drop_cap_flag = flag;
+    /// Ends selection once `drop_cap` is reached.
+    pub fn with_drop_cap(mut self, drop_cap: Arc<LookaheadDropCap>) -> Self {
+        self.drop_cap = Some(drop_cap);
         self
     }
 
@@ -851,7 +890,7 @@ where
     type Transaction = Arc<ValidPoolTransaction<I::Pooled>>;
 
     fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
-        if self.drop_cap_flag.load(Ordering::Relaxed) {
+        if self.drop_cap.as_ref().is_some_and(|cap| cap.stops_selection()) {
             *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return None;
         }
@@ -932,7 +971,7 @@ where
     adapter: LookaheadBlockBuilder<B, P, Arc<ValidPoolTransaction<T>>>,
     slot: LookaheadCurrentSlot<T>,
     feed_active: bool,
-    drop_cap_flag: Arc<AtomicBool>,
+    drop_cap: Option<Arc<LookaheadDropCap>>,
     run: Option<Arc<ScoutRun>>,
 }
 
@@ -956,14 +995,14 @@ where
             adapter: LookaheadBlockBuilder::new(inner, policy, consumers, feed, progress, config),
             slot,
             feed_active: false,
-            drop_cap_flag: Arc::default(),
+            drop_cap: None,
             run: None,
         }
     }
 
-    /// Attaches a flag raised once policy drops reach the per-build cap.
-    pub fn with_drop_cap_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.drop_cap_flag = flag;
+    /// Marks `drop_cap` reached once policy drops reach the per-build cap.
+    pub fn with_drop_cap(mut self, drop_cap: Arc<LookaheadDropCap>) -> Self {
+        self.drop_cap = Some(drop_cap);
         self
     }
 
@@ -986,13 +1025,13 @@ where
     /// Returns the summary fields collected during the scout run.
     ///
     /// Borrows the builder so the feed stays open until the scout has published its result.
-    pub const fn summary(&self) -> ScoutSummaryParts {
+    pub fn summary(&self) -> ScoutSummaryParts {
         ScoutSummaryParts {
             would_drops: self.adapter.would_drops(),
             accepted_count: self.adapter.accepted_count(),
             cumulative_gas_used: self.adapter.cumulative_gas_used(),
             cumulative_da_bytes: self.adapter.cumulative_da_bytes(),
-            drop_cap_reached: self.adapter.drop_cap_reached(),
+            stopped_at_drop_cap: self.drop_cap.as_ref().is_some_and(|cap| cap.stopped_selection()),
         }
     }
 }
@@ -1008,8 +1047,8 @@ pub struct ScoutSummaryParts {
     pub cumulative_gas_used: u64,
     /// Cumulative DA bytes across accepted candidates on the scout.
     pub cumulative_da_bytes: u64,
-    /// Whether the scout reached the configured per-build drop cap.
-    pub drop_cap_reached: bool,
+    /// Whether reaching the per-build drop cap ended the scout's selection.
+    pub stopped_at_drop_cap: bool,
 }
 
 impl<B, P, T> BlockBuilder for ScoutBlockBuilder<B, P, T>
@@ -1057,8 +1096,10 @@ where
                 if let (Some(run), Some(dropped)) = (&self.run, self.adapter.drops().last()) {
                     run.record_drop(*dropped);
                 }
-                if self.adapter.drop_cap_reached() {
-                    self.drop_cap_flag.store(true, Ordering::Relaxed);
+                if let Some(drop_cap) = &self.drop_cap
+                    && self.adapter.drop_cap_reached()
+                {
+                    drop_cap.reach();
                 }
                 Ok(None)
             }
@@ -1146,11 +1187,19 @@ mod tests {
     }
 
     fn observe_runtime(max_stuck_workers: usize, breaker_failures: usize) -> Arc<LookaheadRuntime> {
+        observe_runtime_with_cooloff(max_stuck_workers, breaker_failures, 0)
+    }
+
+    fn observe_runtime_with_cooloff(
+        max_stuck_workers: usize,
+        breaker_failures: usize,
+        breaker_cooloff_builds: u64,
+    ) -> Arc<LookaheadRuntime> {
         let config = LookaheadConfig {
             mode: LookaheadMode::Observe,
             max_stuck_workers,
             breaker_failures,
-            breaker_cooloff_builds: 0,
+            breaker_cooloff_builds,
             ..LookaheadConfig::default()
         };
         Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"))
@@ -1475,6 +1524,37 @@ mod tests {
         assert!(runtime.is_breaker_open());
     }
 
+    /// A probe that is sealed early proves nothing, so the next build may probe at once. If its scout
+    /// then panics, builds must wait for a full cooloff again, whether or not a newer probe started.
+    #[rstest::rstest]
+    fn late_panic_of_an_early_sealed_probe_starts_a_full_cooloff(
+        #[values(false, true)] newer_probe: bool,
+    ) {
+        let cooloff = 2;
+        let runtime = observe_runtime_with_cooloff(2, 1, cooloff);
+        let wait_for_cooloff = || {
+            for _ in 0..cooloff {
+                assert_eq!(runtime.decide_path().path, LookaheadBuildPath::BreakerOpen);
+            }
+        };
+        runtime.record_failure(LookaheadFailureKind::Panic);
+        wait_for_cooloff();
+        let (mut probe, gate) = gated_run(&runtime, None, true);
+        finish(&mut probe, 0, LookaheadFollowerStop::SealRequested);
+        let mut newer =
+            newer_probe.then(|| gated_run(&runtime, Some(Ok(finished_output(None))), false));
+
+        drop(gate);
+        let still_running = usize::from(newer_probe);
+        wait_until("the panicked scout has exited", || runtime.running_scouts() == still_running);
+        if let Some((newer, _gate)) = &mut newer {
+            finish(newer, 3, LookaheadFollowerStop::ScoutFinished);
+        }
+        assert!(runtime.is_breaker_open(), "the newer probe's success is stale");
+        wait_for_cooloff();
+        assert_eq!(runtime.decide_path().path, LookaheadBuildPath::Lookahead);
+    }
+
     /// A scout can outlive its build while overlapping builds open the breaker and probe it. Its
     /// late panic counts against the state it finds.
     #[rstest::rstest]
@@ -1756,6 +1836,41 @@ mod tests {
         assert!(!rejection_cache.is_rejected(&unconfirmed.tx_hash));
         assert_eq!(runtime.unconfirmed_drops(), 1);
         assert!(runtime.is_breaker_open());
+    }
+
+    /// The scout makes drops while its build seals. Whichever side the run's lock assigns each drop
+    /// to, it is evicted or counted exactly once.
+    #[test]
+    fn drops_racing_the_seal_are_accounted_for_once() {
+        let runtime = enforce_runtime(2);
+        for round in 1..=40 {
+            // The follower stops after one transaction, so it confirms every other drop.
+            let drops = [(1, 1), (2, 2), (3, 1), (4, 2), (5, 1), (6, 2), (7, 1), (8, 2)]
+                .map(|(byte, accepted_before)| dropped(byte, 60, accepted_before));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let scout_barrier = Arc::clone(&barrier);
+            let (mut handle, _rejection_cache, removed) = enforced_run(&runtime, move |run| {
+                scout_barrier.wait();
+                for dropped in drops {
+                    run.record_drop(dropped);
+                }
+                run.publish(Ok(LookaheadScoutOutput::cancelled(Duration::ZERO)));
+            });
+            barrier.wait();
+            finish(&mut handle, 1, LookaheadFollowerStop::SealRequested);
+            settle(&runtime);
+
+            let mut evicted = Vec::new();
+            while evicted.len() < 4 {
+                evicted.extend(
+                    removed.recv_timeout(Duration::from_secs(10)).expect("confirmed drop evicted"),
+                );
+            }
+            evicted.sort_unstable();
+            assert_eq!(evicted, [1, 3, 5, 7].map(TxHash::with_last_byte));
+            assert_eq!(runtime.eviction_stats().enqueued, round * 4);
+            assert_eq!(runtime.unconfirmed_drops(), round * 4);
+        }
     }
 
     #[test]
