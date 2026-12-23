@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "audit-archiver"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "audit-archiver-lib",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "audit-archiver-lib"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "base"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-rpc-types-engine",
@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "base-action-harness"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "base-balance-monitor"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-network 2.8.0",
  "alloy-node-bindings",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-admin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-batcher-core",
  "base-runtime",
@@ -2988,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-batcher-cli",
  "base-cli-utils",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-cli"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-signer-local 2.8.0",
@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-core"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-encoder"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-service"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-node-bindings",
  "alloy-primitives",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "base-batcher-source"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "base-builder-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-builder-cli",
  "base-builder-core",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "base-builder-cli"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-builder-core",
@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "base-builder-core"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "base-builder-metering"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-builder-core",
@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "base-bundles"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -3320,7 +3320,7 @@ dependencies = [
 
 [[package]]
 name = "base-challenger"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-contract",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "base-challenger-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-challenger",
  "base-cli-utils",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "base-challenger-e2e"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-node-bindings",
@@ -3408,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "base-challenger-e2e-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-challenger-e2e",
  "tokio",
@@ -3418,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "base-cli-utils"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "backtrace",
  "base-metrics",
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-base-tx"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-common-consensus",
@@ -3452,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-blobs"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-primitives",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-chains"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-eips 2.8.0",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-consensus"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-evm"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-flz"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "criterion",
  "hex-literal 1.1.0",
@@ -3542,7 +3542,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-genesis"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 2.8.0",
@@ -3564,14 +3564,14 @@ dependencies = [
 
 [[package]]
 name = "base-common-genesis-json"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-common-chains",
 ]
 
 [[package]]
 name = "base-common-l1-fees"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-common-flz",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-network"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-network 2.8.0",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-precompiles"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -3618,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-rpc-types"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-rpc-types-engine"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "base-common-signer"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3691,7 +3691,7 @@ dependencies = [
 
 [[package]]
 name = "base-comp"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-common-genesis",
  "base-protocol",
@@ -3702,7 +3702,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-consensus-cli",
@@ -3711,7 +3711,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-cli"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-genesis",
@@ -3763,7 +3763,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-derive"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3795,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-disc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-rlp",
  "backon",
@@ -3817,7 +3817,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-engine"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-gossip"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 2.8.0",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-node"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 2.8.0",
@@ -3984,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-peer-types"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "thiserror 2.0.21",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-peers"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -4019,7 +4019,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-providers"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4059,7 +4059,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-primitives",
@@ -4086,7 +4086,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-rpc-types"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-primitives",
@@ -4108,7 +4108,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-safedb"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-primitives",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-sources"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-client",
@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "base-consensus-upgrades"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4161,7 +4161,7 @@ dependencies = [
 
 [[package]]
 name = "base-docs"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anstyle",
  "clap",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-base-tx"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-common-base-tx",
@@ -4194,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-base-tx-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4223,7 +4223,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-base-tx-rpc-node"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-genesis",
@@ -4249,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-chainspec"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 2.8.0",
@@ -4275,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-cli"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4352,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-consensus"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 2.8.0",
@@ -4383,7 +4383,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-evm"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eip7928 0.4.13",
@@ -4422,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-exex"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4451,7 +4451,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-payer-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4482,7 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-payload-builder"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4625,7 +4625,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-trie"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4677,7 +4677,7 @@ dependencies = [
 
 [[package]]
 name = "base-execution-txpool"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4738,7 +4738,7 @@ dependencies = [
 
 [[package]]
 name = "base-fee-jobs"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-network 2.8.0",
  "alloy-primitives",
@@ -4770,7 +4770,7 @@ dependencies = [
 
 [[package]]
 name = "base-fee-jobs-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-fee-jobs",
@@ -4780,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "base-health"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-transport-http",
  "async-trait",
@@ -4801,7 +4801,7 @@ dependencies = [
 
 [[package]]
 name = "base-jwt"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -4817,7 +4817,7 @@ dependencies = [
 
 [[package]]
 name = "base-l1-head"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -4831,7 +4831,7 @@ dependencies = [
 
 [[package]]
 name = "base-load-tester-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-network 2.8.0",
  "alloy-primitives",
@@ -4852,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "base-load-tests"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4895,7 +4895,7 @@ dependencies = [
 
 [[package]]
 name = "base-metering"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -4942,7 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "base-metrics"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "ctor",
  "metrics",
@@ -4952,7 +4952,7 @@ dependencies = [
 
 [[package]]
 name = "base-node-core"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5026,7 +5026,7 @@ dependencies = [
 
 [[package]]
 name = "base-node-runner"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-genesis",
@@ -5083,7 +5083,7 @@ dependencies = [
 
 [[package]]
 name = "base-observability-events"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-metrics",
@@ -5103,7 +5103,7 @@ dependencies = [
 
 [[package]]
 name = "base-optimism-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-network 2.8.0",
@@ -5116,7 +5116,7 @@ dependencies = [
 
 [[package]]
 name = "base-precompile-abi"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -5124,7 +5124,7 @@ dependencies = [
 
 [[package]]
 name = "base-precompile-macros"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "proc-macro2",
@@ -5134,7 +5134,7 @@ dependencies = [
 
 [[package]]
 name = "base-precompile-storage"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -5150,7 +5150,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5186,7 +5186,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-client"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -5205,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-contracts"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-contract",
  "alloy-eips 2.8.0",
@@ -5226,7 +5226,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-driver"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -5245,7 +5245,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-executor"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5267,7 +5267,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-host"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5311,7 +5311,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-mpt"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -5332,7 +5332,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-preimage"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "async-channel",
@@ -5346,7 +5346,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-primitives"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-common-genesis",
@@ -5360,7 +5360,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-json-rpc 2.8.0",
@@ -5392,7 +5392,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-submission"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth 2.8.0",
@@ -5407,11 +5407,11 @@ dependencies = [
 
 [[package]]
 name = "base-proof-succinct-elfs"
-version = "0.0.0"
+version = "1.8.0"
 
 [[package]]
 name = "base-proof-succinct-scripts"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -5427,7 +5427,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-tee-nitro-enclave"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus 2.8.0",
@@ -5464,7 +5464,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-tee-nitro-host"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-genesis",
  "alloy-primitives",
@@ -5497,7 +5497,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-tee-nitro-verifier"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "hex",
  "p384",
@@ -5510,7 +5510,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-tee-registrar"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -5552,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-tee-registrar-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-signer-local 2.8.0",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-worker"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "async-trait",
  "backon",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-zk-backend"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -5624,7 +5624,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-zk-host"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "async-trait",
@@ -5642,7 +5642,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-zk-utils"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5678,7 +5678,7 @@ dependencies = [
 
 [[package]]
 name = "base-proof-zk-witness"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5713,7 +5713,7 @@ dependencies = [
 
 [[package]]
 name = "base-proofs-extension"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-execution-exex",
  "base-execution-rpc",
@@ -5730,7 +5730,7 @@ dependencies = [
 
 [[package]]
 name = "base-proposer"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5774,7 +5774,7 @@ dependencies = [
 
 [[package]]
 name = "base-proposer-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-proposer",
@@ -5785,7 +5785,7 @@ dependencies = [
 
 [[package]]
 name = "base-protocol"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -5820,7 +5820,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-nitro-enclave"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-proof-tee-nitro-enclave",
  "eyre",
@@ -5829,7 +5829,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-nitro-host"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-cli-utils",
@@ -5852,7 +5852,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-service"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base-prover-service-db",
@@ -5871,7 +5871,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-service-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-prover-service",
@@ -5887,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-service-client"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "async-trait",
  "backon",
@@ -5904,7 +5904,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-service-db"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -5924,7 +5924,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-service-protocol"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-proof-primitives",
@@ -5939,7 +5939,7 @@ dependencies = [
 
 [[package]]
 name = "base-prover-zk-host"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-proof-worker",
@@ -5957,7 +5957,7 @@ dependencies = [
 
 [[package]]
 name = "base-reth-cli"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-common-chains",
@@ -5970,7 +5970,7 @@ dependencies = [
 
 [[package]]
 name = "base-reth-node"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-execution-cli",
@@ -5982,14 +5982,14 @@ dependencies = [
 
 [[package]]
 name = "base-retry"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "backon",
 ]
 
 [[package]]
 name = "base-runtime"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "futures",
  "rand 0.9.5",
@@ -6001,7 +6001,7 @@ dependencies = [
 
 [[package]]
 name = "base-shadow-indexer"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -6035,7 +6035,7 @@ dependencies = [
 
 [[package]]
 name = "base-shadow-indexer-db"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -6052,7 +6052,7 @@ dependencies = [
 
 [[package]]
 name = "base-shadow-metrics"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
@@ -6071,7 +6071,7 @@ dependencies = [
 
 [[package]]
 name = "base-shadow-metrics-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -6086,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "base-sidecrush"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-provider",
  "alloy-pubsub",
@@ -6104,7 +6104,7 @@ dependencies = [
 
 [[package]]
 name = "base-sidecrush-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-sidecrush",
  "cadence",
@@ -6116,7 +6116,7 @@ dependencies = [
 
 [[package]]
 name = "base-snapshot-manifest"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6132,7 +6132,7 @@ dependencies = [
 
 [[package]]
 name = "base-snapshotter"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-provider",
@@ -6159,7 +6159,7 @@ dependencies = [
 
 [[package]]
 name = "base-snapshotter-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "aws-config",
@@ -6176,7 +6176,7 @@ dependencies = [
 
 [[package]]
 name = "base-snark-e2e"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -6198,7 +6198,7 @@ dependencies = [
 
 [[package]]
 name = "base-snark-e2e-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-snark-e2e",
  "tokio",
@@ -6208,7 +6208,7 @@ dependencies = [
 
 [[package]]
 name = "base-system-tests"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -6308,7 +6308,7 @@ dependencies = [
 
 [[package]]
 name = "base-telemetry-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "base-cli-utils",
@@ -6322,7 +6322,7 @@ dependencies = [
 
 [[package]]
 name = "base-telemetry-service"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -6352,7 +6352,7 @@ dependencies = [
 
 [[package]]
 name = "base-test-utils"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-contract",
@@ -6372,7 +6372,7 @@ dependencies = [
 
 [[package]]
 name = "base-trusted-proxy"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "http 1.4.2",
  "ipnet",
@@ -6382,7 +6382,7 @@ dependencies = [
 
 [[package]]
 name = "base-tx-forwarding"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -6427,7 +6427,7 @@ dependencies = [
 
 [[package]]
 name = "base-tx-manager"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -6468,7 +6468,7 @@ dependencies = [
 
 [[package]]
 name = "base-txpool-rpc"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -6507,7 +6507,7 @@ dependencies = [
 
 [[package]]
 name = "base-txpool-tracing"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "base-execution-txpool",
@@ -6534,7 +6534,7 @@ dependencies = [
 
 [[package]]
 name = "base-upgrade-signal"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-json-rpc 2.8.0",
  "alloy-primitives",
@@ -6566,7 +6566,7 @@ dependencies = [
 
 [[package]]
 name = "base-upgrade-signal-types"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "clap",
  "serde",
@@ -6575,7 +6575,7 @@ dependencies = [
 
 [[package]]
 name = "base-withdrawer"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-eips 2.8.0",
@@ -6617,7 +6617,7 @@ dependencies = [
 
 [[package]]
 name = "base-withdrawer-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-withdrawer",
  "clap",
@@ -6628,7 +6628,7 @@ dependencies = [
 
 [[package]]
 name = "base-witness-diff"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-primitives",
  "alloy-provider",
@@ -6654,7 +6654,7 @@ checksum = "4cbbc9d0964165b47557570cce6c952866c2678457aca742aafc9fb771d30270"
 
 [[package]]
 name = "base-zk-benchmarks"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-eips 2.8.0",
  "alloy-primitives",
@@ -6672,7 +6672,7 @@ dependencies = [
 
 [[package]]
 name = "base-zk-benchmarks-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-load-tests",
@@ -6685,7 +6685,7 @@ dependencies = [
 
 [[package]]
 name = "base-zk-fork-dispute"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-node-bindings",
  "alloy-primitives",
@@ -6713,7 +6713,7 @@ dependencies = [
 
 [[package]]
 name = "base-zk-fork-dispute-bin"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "base-cli-utils",
  "base-zk-fork-dispute",
@@ -6786,7 +6786,7 @@ checksum = "8c3c1a368f70d6cf7302d78f8f7093da241fb8e8807c05cc9e51a125895a6d5b"
 
 [[package]]
 name = "basectl"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "basectl-cli",
@@ -6798,7 +6798,7 @@ dependencies = [
 
 [[package]]
 name = "basectl-cli"
-version = "0.0.0"
+version = "1.8.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-contract",
