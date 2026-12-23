@@ -93,7 +93,7 @@ pub use rpc::{
     PeerSummary, PodGroupStatus, PodStatus, PodsPoller, PodsSnapshot, ProofProposeRequest,
     ProofsClient, ProofsSnapshot, ProposalProofSubmitter, ProposalStatusResponse, ProposeResponse,
     RawInfoReport, RawPeerCounts, RawPeersReport, ReachabilityOutcome, ReachabilityResponse,
-    ReceivedToken, ReviewApproval, SnarkPlonkProofBytes, SubmittedProof, SubmitterKey,
+    ReceivedToken, ReviewApproval, RpcEndpoint, SnarkPlonkProofBytes, SubmittedProof, SubmitterKey,
     SyncStatusReport, TelemetryApiError, TelemetryClient, TelemetryClientError,
     TelemetryErrorResponse, TerminalPrompter, TokenCache, TokenPrompter, TransferAction,
     TransferOutcome, TxSummary, TxpoolClient, TxpoolCounts, TxpoolReport, TxpoolScope,

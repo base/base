@@ -9,6 +9,10 @@ use alloy_transport_http::Http;
 use anyhow::{Context, Result};
 use base_common_genesis::UpgradeConfig;
 use base_common_network::Base;
+use base_proof_contracts::{
+    AggregateVerifierClient, AggregateVerifierContractClient, IAnchorStateRegistry,
+    IDisputeGameFactory,
+};
 use base_protocol::SyncStatus;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
 use tokio::sync::mpsc;
@@ -241,31 +245,12 @@ pub async fn run_validator_poller(
     }
 }
 
-// =============================================================================
-// Proof system contract interfaces
-// =============================================================================
-
 sol! {
+    /// `AnchorStateRegistry.respectedGameType()`, which the shared
+    /// [`IAnchorStateRegistry`] binding does not declare.
     #[sol(rpc)]
-    interface IAnchorStateRegistry {
-        function getAnchorRoot() external view returns (bytes32 root, uint256 l2SequenceNumber);
+    interface IRespectedGameType {
         function respectedGameType() external view returns (uint32);
-        function paused() external view returns (bool);
-    }
-
-    #[sol(rpc)]
-    interface IDisputeGameFactory {
-        function gameCount() external view returns (uint256);
-        function gameAtIndex(uint256 index) external view returns (
-            uint32 gameType, uint64 timestamp, address proxy
-        );
-    }
-
-    #[sol(rpc)]
-    interface IAggregateVerifier {
-        function rootClaim() external pure returns (bytes32);
-        function l2SequenceNumber() external pure returns (uint256);
-        function status() external view returns (uint8);
     }
 }
 
@@ -337,13 +322,17 @@ pub async fn run_proofs_poller(
     };
 
     let asr = IAnchorStateRegistry::new(proofs_config.anchor_state_registry, &*l1_provider);
+    let respected_game_type =
+        IRespectedGameType::new(proofs_config.anchor_state_registry, &*l1_provider);
     let factory = IDisputeGameFactory::new(proofs_config.dispute_game_factory, &*l1_provider);
 
     let mut interval = tokio::time::interval(Duration::from_secs(10));
     loop {
         interval.tick().await;
 
-        let snapshot = fetch_proofs_snapshot(&asr, &factory, &l1_provider, &l2_provider).await;
+        let snapshot =
+            fetch_proofs_snapshot(&asr, &respected_game_type, &factory, &l1_provider, &l2_provider)
+                .await;
 
         if tx.send(snapshot).await.is_err() {
             break;
@@ -353,6 +342,7 @@ pub async fn run_proofs_poller(
 
 async fn fetch_proofs_snapshot<P: Provider + Clone>(
     asr: &IAnchorStateRegistry::IAnchorStateRegistryInstance<&P>,
+    respected_game_type: &IRespectedGameType::IRespectedGameTypeInstance<&P>,
     factory: &IDisputeGameFactory::IDisputeGameFactoryInstance<&P>,
     l1_provider: &P,
     l2_provider: &impl Provider,
@@ -361,7 +351,7 @@ async fn fetch_proofs_snapshot<P: Provider + Clone>(
     let (chain, anchor, game_type, paused, game_count) = tokio::join!(
         fetch_chain_heads(l1_provider, l2_provider),
         async { asr.getAnchorRoot().call().await.ok() },
-        async { asr.respectedGameType().call().await.ok() },
+        async { respected_game_type.respectedGameType().call().await.ok() },
         async { asr.paused().call().await.ok() },
         async { factory.gameCount().call().await.ok() },
     );
@@ -445,19 +435,17 @@ async fn find_latest_proposal<P: Provider + Clone>(
         }
 
         // Found a matching game — query its details.
-        let verifier = IAggregateVerifier::new(game.proxy, l1_provider);
+        let verifier = AggregateVerifierContractClient::new(l1_provider.root().clone());
 
-        let (root_claim, l2_seq, status) = tokio::join!(
-            async { verifier.rootClaim().call().await.ok() },
-            async { verifier.l2SequenceNumber().call().await.ok() },
-            async { verifier.status().call().await.ok() },
-        );
+        let (info, status) =
+            tokio::join!(verifier.game_info(game.proxy), verifier.status(game.proxy));
+        let info = info.ok();
 
         return Some(LatestProposal {
             game_address: game.proxy,
-            l2_block: l2_seq.and_then(|s| s.try_into().ok()).unwrap_or(0),
-            root_claim: root_claim.unwrap_or_default(),
-            status: status.unwrap_or(0),
+            l2_block: info.map_or(0, |info| info.l2_block_number),
+            root_claim: info.map(|info| info.root_claim).unwrap_or_default(),
+            status: status.map_or(0, |status| status as u8),
             created_at: game.timestamp,
         });
     }

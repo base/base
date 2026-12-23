@@ -2,10 +2,10 @@ use std::time::Duration;
 
 use alloy_primitives::B256;
 use anyhow::Context;
-use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
+use jsonrpsee::{core::client::ClientT, rpc_params};
 use tokio::sync::mpsc;
 
-use super::{ConsensusClient, PausedPeers};
+use super::{ConsensusClient, PausedPeers, RpcEndpoint};
 use crate::config::ConductorNodeConfig;
 
 /// Starts the sequencer on a single node via [`ConsensusClient::start_sequencer`].
@@ -72,10 +72,8 @@ pub async fn pause_sequencer_node(
         // Remove EL peers (best-effort; skip if EL not configured).
         let mut el_enodes = Vec::new();
         if let Some(ref el_rpc) = node.el_rpc {
-            let el_client = HttpClientBuilder::default()
-                .request_timeout(TIMEOUT)
-                .build(el_rpc.as_str())
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let el_client =
+                RpcEndpoint::http_client(el_rpc, TIMEOUT).map_err(|e| anyhow::anyhow!("{e}"))?;
 
             let peers: Vec<serde_json::Value> =
                 ClientT::request(&el_client, "admin_peers", rpc_params![])
@@ -125,10 +123,8 @@ pub async fn unpause_sequencer_node(
 
         let mut el_ok = 0usize;
         if let Some(ref el_rpc) = node.el_rpc {
-            let el_client = HttpClientBuilder::default()
-                .request_timeout(TIMEOUT)
-                .build(el_rpc.as_str())
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let el_client =
+                RpcEndpoint::http_client(el_rpc, TIMEOUT).map_err(|e| anyhow::anyhow!("{e}"))?;
 
             for enode in &peers.el_enodes {
                 let r: Result<bool, _> =

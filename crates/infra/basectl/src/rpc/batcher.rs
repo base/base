@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use jsonrpsee::{
     core::client::{ClientT, Error as JsonRpcClientError},
-    http_client::HttpClientBuilder,
     rpc_params,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::errors::BatcherCommandError;
 
 /// Runtime state returned by `admin_getBatcherStatus`.
@@ -53,20 +53,16 @@ impl BatcherClient {
 
     /// Origin-only URL for output, logs and errors so credentials never leak.
     pub fn display_url(rpc: &Url) -> String {
-        rpc.origin().ascii_serialization()
+        RpcEndpoint::origin(rpc)
     }
 
     async fn call<T: DeserializeOwned>(
         rpc: &Url,
         method: &'static str,
     ) -> Result<T, BatcherCommandError> {
-        let client = HttpClientBuilder::default()
-            .request_timeout(Self::RPC_TIMEOUT)
-            .build(rpc.as_str())
-            .map_err(|source| BatcherCommandError::BuildClient {
-                rpc: Self::display_url(rpc),
-                source,
-            })?;
+        let client = RpcEndpoint::http_client(rpc, Self::RPC_TIMEOUT).map_err(|source| {
+            BatcherCommandError::BuildClient { rpc: Self::display_url(rpc), source }
+        })?;
 
         ClientT::request(&client, method, rpc_params![]).await.map_err(|source| match source {
             JsonRpcClientError::Call(rejection) => BatcherCommandError::Rejected {

@@ -13,6 +13,7 @@ use base_tx_manager::{
 use tokio::time::timeout;
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::errors::ProofsCommandError;
 
 /// Upper bound for the initial L1 chain-ID request when connecting a
@@ -168,7 +169,7 @@ impl ProposalProofSubmitter {
         let chain_id = timeout(CHAIN_ID_TIMEOUT, provider.get_chain_id())
             .await
             .map_err(|_| ProofsCommandError::BuildTxManager {
-                endpoint: l1_rpc.origin().ascii_serialization(),
+                endpoint: RpcEndpoint::origin(l1_rpc),
                 source: TxManagerError::Rpc(format!(
                     "fetching L1 chain ID timed out after {CHAIN_ID_TIMEOUT:?}"
                 )),
@@ -176,7 +177,7 @@ impl ProposalProofSubmitter {
             .map_err(|_| ProofsCommandError::BuildTxManager {
                 // Origin only: operator L1 URLs commonly embed API keys in
                 // the path or userinfo, which must not leak into error output.
-                endpoint: l1_rpc.origin().ascii_serialization(),
+                endpoint: RpcEndpoint::origin(l1_rpc),
                 source: TxManagerError::Rpc("fetching L1 chain ID failed".to_string()),
             })?;
         let config = TxManagerConfig {
@@ -193,7 +194,7 @@ impl ProposalProofSubmitter {
         )
         .await
         .map_err(|source| ProofsCommandError::BuildTxManager {
-            endpoint: l1_rpc.origin().ascii_serialization(),
+            endpoint: RpcEndpoint::origin(l1_rpc),
             source: Self::sanitize_tx_manager_error(source),
         })?;
         Ok(Self { tx_manager })

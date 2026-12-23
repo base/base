@@ -19,7 +19,10 @@ use url::Url;
 
 use crate::{
     errors::ProofsCommandError,
-    rpc::games::{GameDetails, GameStatus},
+    rpc::{
+        RpcEndpoint,
+        games::{GameDetails, GameStatus},
+    },
 };
 
 /// Parameters for a `basectl proofs propose` game-matched PLONK proof request.
@@ -297,13 +300,10 @@ impl ProofsClient {
                 }
                 other => other,
             };
-            ProofsCommandError::BuildClient {
-                endpoint: endpoint.origin().ascii_serialization(),
-                source,
-            }
+            ProofsCommandError::BuildClient { endpoint: RpcEndpoint::origin(endpoint), source }
         })?;
         Ok(Self {
-            endpoint: endpoint.origin().ascii_serialization(),
+            endpoint: RpcEndpoint::origin(endpoint),
             requester,
             poll_interval: Self::POLL_INTERVAL,
             max_wait: Self::MAX_WAIT,

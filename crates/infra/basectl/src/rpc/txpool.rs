@@ -14,12 +14,13 @@ use alloy_transport_http::Http;
 use base_common_network::Base;
 use jsonrpsee::{
     core::client::{ClientT, Error as JsonRpcClientError},
-    http_client::HttpClientBuilder,
+    http_client::HttpClient,
     rpc_params,
 };
 use serde::Serialize;
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::errors::TxpoolCommandError;
 
 /// Full txpool content shape for Base transaction responses.
@@ -384,12 +385,8 @@ impl TxpoolClient {
             .connect_client(RpcClient::new(transport, false)))
     }
 
-    fn connect_admin_client(
-        rpc: &Url,
-    ) -> Result<jsonrpsee::http_client::HttpClient, TxpoolCommandError> {
-        HttpClientBuilder::default()
-            .request_timeout(Duration::from_secs(30))
-            .build(rpc.as_str())
+    fn connect_admin_client(rpc: &Url) -> Result<HttpClient, TxpoolCommandError> {
+        RpcEndpoint::http_client(rpc, Duration::from_secs(30))
             .map_err(|source| TxpoolCommandError::BuildAdminClient { rpc: rpc.to_string(), source })
     }
 
@@ -410,7 +407,7 @@ impl TxpoolClient {
         method: &'static str,
         error: JsonRpcClientError,
     ) -> TxpoolCommandError {
-        if Self::is_jsonrpc_method_not_found(&error) {
+        if RpcEndpoint::is_method_not_found(&error) {
             TxpoolCommandError::AdminMethodUnavailable { rpc: rpc.to_string(), method }
         } else {
             TxpoolCommandError::AdminRpc { rpc: rpc.to_string(), method, source: error }
@@ -419,10 +416,6 @@ impl TxpoolClient {
 
     const fn is_transport_method_not_found(error: &TransportError) -> bool {
         matches!(error, TransportError::ErrorResp(payload) if payload.code == -32601)
-    }
-
-    fn is_jsonrpc_method_not_found(error: &JsonRpcClientError) -> bool {
-        matches!(error, JsonRpcClientError::Call(payload) if payload.code() == -32601)
     }
 
     fn rows_from_sender_maps<T>(

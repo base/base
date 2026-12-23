@@ -161,537 +161,164 @@ impl MonitorCommands {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use rstest::rstest;
 
     use super::Cli;
     use crate::{Commands, ProofsCommands, ZkBackendOption};
 
-    fn try_parse<const N: usize>(args: [&str; N]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(args)
+    /// Parses `args` after `basectl`, expanding the `$NAME` value placeholders.
+    fn try_parse(args: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("basectl").chain(args.split_whitespace().map(|arg| {
+            match arg {
+                "$ADDR" => "0x1111111111111111111111111111111111111111",
+                "$GAME" => "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "$PROVER" => "0xdddddddddddddddddddddddddddddddddddddddd",
+                "$FACTORY" => "0xffffffffffffffffffffffffffffffffffffffff",
+                "$HEAD" => "0x1111111111111111111111111111111111111111111111111111111111111111",
+                "$TX" => "0x9999999999999999999999999999999999999999999999999999999999999999",
+                other => other,
+            }
+        })))
     }
 
-    #[test]
-    fn block_alias_parses() {
-        assert!(try_parse(["basectl", "b", "latest"]).is_ok());
-    }
-
-    #[test]
-    fn monitor_aliases_parse() {
-        for alias in ["c", "d", "cc", "co", "po", "u"] {
-            assert!(try_parse(["basectl", "monitor", alias]).is_ok(), "alias: {alias}");
+    #[rstest]
+    #[case::block_alias("b latest")]
+    #[case::monitor_config_alias("monitor c")]
+    #[case::monitor_da_alias("monitor d")]
+    #[case::monitor_command_center_alias("monitor cc")]
+    #[case::monitor_conductor_alias("monitor co")]
+    #[case::monitor_pods_alias("monitor po")]
+    #[case::monitor_upgrades_alias("monitor u")]
+    #[case::p2p_remove_peer_json_yes("p2p remove-peer 16Uiu2HAmExamplePeerId --json --yes")]
+    #[case::p2p_ban_json_yes(
+        "p2p ban 16Uiu2HAmExamplePeerId --cl-rpc http://127.0.0.1:9545 --json --yes"
+    )]
+    #[case::p2p_unban_json_yes(
+        "p2p unban enode://example@127.0.0.1:30303 --el-rpc http://127.0.0.1:8545 --json --yes"
+    )]
+    #[case::p2p_unban_all_json_yes("p2p unban-all --cl-rpc http://127.0.0.1:9545 --json --yes")]
+    #[case::p2p_reachability("p2p reachability enode://example --json")]
+    #[case::txpool_pending("txpool pending")]
+    #[case::txpool_pending_sender("txpool pending $ADDR")]
+    #[case::txpool_queued_json("txpool queued --el-rpc http://127.0.0.1:8545 --json")]
+    #[case::txpool_all_sender_raw("txpool all $ADDR --json --raw")]
+    #[case::txpool_all_raw("txpool all --json --raw")]
+    #[case::txpool_clear_yes("txpool clear --yes")]
+    #[case::txpool_clear_yes_json("txpool clear --yes --json")]
+    #[case::txpool_clear_sender_yes_json("txpool clear --sender $ADDR --yes --json")]
+    #[case::batcher_status("batcher status")]
+    #[case::batcher_stop("batcher stop")]
+    #[case::batcher_start("batcher start")]
+    #[case::batcher_flush("batcher flush")]
+    #[case::batcher_status_json("batcher status --batcher-rpc http://127.0.0.1:6545 --json")]
+    #[case::batcher_stop_yes_json("batcher stop --yes --json")]
+    #[case::batcher_start_yes_json("batcher start --yes --json")]
+    #[case::batcher_flush_yes_json("batcher flush --yes --json")]
+    #[case::conductor_status_json("conductor status --json")]
+    #[case::conductor_transfer_leader_yes_json(
+        "conductor transfer-leader op-conductor-1 --yes --json"
+    )]
+    #[case::conductor_pause_yes("conductor pause op-conductor-0 --yes")]
+    #[case::conductor_unpause_yes("conductor unpause op-conductor-0 --yes")]
+    #[case::conductor_pause_all_yes_json("conductor pause-all --yes --json")]
+    #[case::conductor_unpause_all("conductor unpause-all")]
+    #[case::conductor_unpause_all_yes_json("conductor unpause-all --yes --json")]
+    #[case::sequencer_status_json("sequencer status --json")]
+    #[case::sequencer_status_node("sequencer status op-conductor-0")]
+    #[case::sequencer_start_head_yes_json("sequencer start op-conductor-0 $HEAD --yes --json")]
+    #[case::sequencer_start_yes_json("sequencer start op-conductor-0 --yes --json")]
+    #[case::sequencer_stop_yes("sequencer stop op-conductor-0 --yes")]
+    #[case::sequencer_stop_yes_json("sequencer stop op-conductor-0 --yes --json")]
+    #[case::proofs_status("proofs status session-1")]
+    #[case::proofs_status_json_raw("proofs status session-1 --json --raw")]
+    #[case::proofs_status_all_flags(
+        "proofs status session-1 --prover-rpc http://127.0.0.1:9000 --json --raw"
+    )]
+    #[case::proofs_list("proofs list")]
+    #[case::proofs_list_all_flags("proofs list --status succeeded --offset 10 --limit 5 --json")]
+    #[case::proofs_games("proofs games")]
+    #[case::proofs_games_inspect(
+        "proofs games $GAME --factory $FACTORY --l1-rpc http://127.0.0.1:8545 --json"
+    )]
+    #[case::proofs_games_filters("proofs games --limit 5 --game-type 3 --missing-zk")]
+    #[case::proofs_propose("proofs propose $GAME --prover-address $PROVER")]
+    #[case::proofs_propose_all_flags(
+        "proofs propose $GAME --prover-address $PROVER --zk-backend cluster \
+         --session-id custom-session --intermediate-root-interval 100 --wait \
+         --prover-rpc http://127.0.0.1:9000 --factory $FACTORY --l1-rpc http://127.0.0.1:8545 \
+         --yes --json"
+    )]
+    // The submitter key comes from a key file or the environment at runtime,
+    // never from a command-line value.
+    #[case::proofs_submit("proofs submit $GAME")]
+    #[case::proofs_submit_all_flags(
+        "proofs submit $GAME --private-key-file /tmp/submitter.key --session-id custom-session \
+         --zk-backend cluster --wait --prover-rpc http://127.0.0.1:9000 --factory $FACTORY \
+         --l1-rpc http://127.0.0.1:8545 --yes --json"
+    )]
+    #[case::proofs_finalize_game("proofs finalize $GAME")]
+    #[case::proofs_finalize_tx("proofs finalize $TX")]
+    #[case::proofs_finalize_all_flags(
+        "proofs finalize $TX --private-key-file /tmp/submitter.key --zk-backend cluster \
+         --session-id custom-session --intermediate-root-interval 100 \
+         --prover-rpc http://127.0.0.1:9000 --factory $FACTORY --l1-rpc http://127.0.0.1:8545 \
+         --yes --json"
+    )]
+    fn parses(#[case] args: &str) {
+        if let Err(error) = try_parse(args) {
+            panic!("`basectl {args}` should parse: {error}");
         }
     }
 
-    #[test]
-    fn destructive_p2p_json_requires_yes() {
-        assert!(try_parse(["basectl", "p2p", "add-peer", "enr:example", "--json"]).is_err());
-        assert!(try_parse(["basectl", "p2p", "ban", "16Uiu2HAmExamplePeerId", "--json",]).is_err());
-        assert!(
-            try_parse(["basectl", "p2p", "unban", "16Uiu2HAmExamplePeerId", "--json",]).is_err()
-        );
-        assert!(try_parse(["basectl", "p2p", "unban-all", "--json"]).is_err());
-        assert!(
-            try_parse([
-                "basectl",
-                "p2p",
-                "remove-peer",
-                "16Uiu2HAmExamplePeerId",
-                "--json",
-                "--yes",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "p2p",
-                "ban",
-                "16Uiu2HAmExamplePeerId",
-                "--cl-rpc",
-                "http://127.0.0.1:9545",
-                "--json",
-                "--yes",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "p2p",
-                "unban",
-                "enode://example@127.0.0.1:30303",
-                "--el-rpc",
-                "http://127.0.0.1:8545",
-                "--json",
-                "--yes",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "p2p",
-                "unban-all",
-                "--cl-rpc",
-                "http://127.0.0.1:9545",
-                "--json",
-                "--yes",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn p2p_reachability_parses() {
-        assert!(try_parse(["basectl", "p2p", "reachability", "enode://example", "--json"]).is_ok());
-    }
-
-    #[test]
-    fn txpool_commands_parse() {
-        assert!(try_parse(["basectl", "txpool", "pending"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "txpool",
-                "pending",
-                "0x1111111111111111111111111111111111111111",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "txpool",
-                "queued",
-                "--el-rpc",
-                "http://127.0.0.1:8545",
-                "--json",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "txpool",
-                "all",
-                "0x1111111111111111111111111111111111111111",
-                "--json",
-                "--raw",
-            ])
-            .is_ok()
-        );
-        assert!(try_parse(["basectl", "txpool", "clear", "--yes"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "txpool",
-                "clear",
-                "--sender",
-                "0x1111111111111111111111111111111111111111",
-                "--yes",
-                "--json",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn txpool_raw_requires_json() {
-        assert!(try_parse(["basectl", "txpool", "pending", "--raw"]).is_err());
-        assert!(
-            try_parse([
-                "basectl",
-                "txpool",
-                "queued",
-                "0x1111111111111111111111111111111111111111",
-                "--raw",
-            ])
-            .is_err()
-        );
-        assert!(try_parse(["basectl", "txpool", "all", "--json", "--raw"]).is_ok());
-    }
-
-    #[test]
-    fn destructive_txpool_json_requires_yes() {
-        assert!(try_parse(["basectl", "txpool", "clear", "--json"]).is_err());
-        assert!(
-            try_parse([
-                "basectl",
-                "txpool",
-                "clear",
-                "--sender",
-                "0x1111111111111111111111111111111111111111",
-                "--json",
-            ])
-            .is_err()
-        );
-        assert!(try_parse(["basectl", "txpool", "clear", "--yes", "--json"]).is_ok());
-    }
-
-    #[test]
-    fn batcher_commands_parse() {
-        for command in ["status", "stop", "start", "flush"] {
-            assert!(try_parse(["basectl", "batcher", command]).is_ok());
-        }
-        assert!(
-            try_parse([
-                "basectl",
-                "batcher",
-                "status",
-                "--batcher-rpc",
-                "http://127.0.0.1:6545",
-                "--json",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn destructive_batcher_json_requires_yes() {
-        for command in ["stop", "start", "flush"] {
-            assert!(try_parse(["basectl", "batcher", command, "--json"]).is_err());
-            assert!(try_parse(["basectl", "batcher", command, "--yes", "--json"]).is_ok());
-        }
-    }
-
-    #[test]
-    fn unban_all_rejects_el_rpc() {
-        assert!(
-            try_parse(["basectl", "p2p", "unban-all", "--el-rpc", "http://127.0.0.1:8545",])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn conductor_commands_parse() {
-        assert!(try_parse(["basectl", "conductor", "status", "--json"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "conductor",
-                "transfer-leader",
-                "op-conductor-1",
-                "--yes",
-                "--json",
-            ])
-            .is_ok()
-        );
-        assert!(try_parse(["basectl", "conductor", "pause", "op-conductor-0", "--yes",]).is_ok());
-        assert!(try_parse(["basectl", "conductor", "unpause", "op-conductor-0", "--yes",]).is_ok());
-        assert!(try_parse(["basectl", "conductor", "pause-all", "--yes", "--json",]).is_ok());
-        assert!(try_parse(["basectl", "conductor", "unpause-all"]).is_ok());
-    }
-
-    #[test]
-    fn sequencer_commands_parse() {
-        assert!(try_parse(["basectl", "sequencer", "status", "--json"]).is_ok());
-        assert!(try_parse(["basectl", "sequencer", "status", "op-conductor-0"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "sequencer",
-                "start",
-                "op-conductor-0",
-                "0x1111111111111111111111111111111111111111111111111111111111111111",
-                "--yes",
-                "--json",
-            ])
-            .is_ok()
-        );
-        assert!(try_parse(["basectl", "sequencer", "stop", "op-conductor-0", "--yes",]).is_ok());
-    }
-
-    #[test]
-    fn destructive_conductor_json_requires_yes() {
-        assert!(try_parse(["basectl", "conductor", "pause", "op-conductor-0", "--json",]).is_err());
-        assert!(try_parse(["basectl", "conductor", "transfer-leader", "--json"]).is_err());
-        assert!(try_parse(["basectl", "conductor", "pause-all", "--json"]).is_err());
-        assert!(try_parse(["basectl", "conductor", "unpause-all", "--json"]).is_err());
-        assert!(try_parse(["basectl", "conductor", "pause-all", "--yes", "--json"]).is_ok());
-        assert!(try_parse(["basectl", "conductor", "unpause-all", "--yes", "--json"]).is_ok());
-    }
-
-    #[test]
-    fn proofs_commands_parse() {
-        assert!(try_parse(["basectl", "proofs", "status", "session-1"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "status",
-                "session-1",
-                "--prover-rpc",
-                "http://127.0.0.1:9000",
-                "--json",
-                "--raw",
-            ])
-            .is_ok()
-        );
-        assert!(try_parse(["basectl", "proofs", "list"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "list",
-                "--status",
-                "succeeded",
-                "--offset",
-                "10",
-                "--limit",
-                "5",
-                "--json",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn proofs_games_parse() {
-        assert!(try_parse(["basectl", "proofs", "games"]).is_ok());
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "games",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--factory",
-                "0xffffffffffffffffffffffffffffffffffffffff",
-                "--l1-rpc",
-                "http://127.0.0.1:8545",
-                "--json",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "games",
-                "--limit",
-                "5",
-                "--game-type",
-                "3",
-                "--missing-zk",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn proofs_propose_parse() {
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "propose",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--prover-address",
-                "0xdddddddddddddddddddddddddddddddddddddddd",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "propose",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--prover-address",
-                "0xdddddddddddddddddddddddddddddddddddddddd",
-                "--zk-backend",
-                "cluster",
-                "--session-id",
-                "custom-session",
-                "--intermediate-root-interval",
-                "100",
-                "--wait",
-                "--prover-rpc",
-                "http://127.0.0.1:9000",
-                "--factory",
-                "0xffffffffffffffffffffffffffffffffffffffff",
-                "--l1-rpc",
-                "http://127.0.0.1:8545",
-                "--yes",
-                "--json",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn proofs_propose_rejects_bad_inputs() {
-        // Game address and prover address are both required.
-        assert!(try_parse(["basectl", "proofs", "propose"]).is_err());
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "propose",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ])
-            .is_err()
-        );
-        // JSON output requires --yes so scripts do not hang on the prompt.
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "propose",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--prover-address",
-                "0xdddddddddddddddddddddddddddddddddddddddd",
-                "--json",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn proofs_submit_parse() {
-        // The submitter key comes from a key file or the environment at
-        // runtime, never from a command-line value.
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "submit",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "submit",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--private-key-file",
-                "/tmp/submitter.key",
-                "--session-id",
-                "custom-session",
-                "--zk-backend",
-                "cluster",
-                "--wait",
-                "--prover-rpc",
-                "http://127.0.0.1:9000",
-                "--factory",
-                "0xffffffffffffffffffffffffffffffffffffffff",
-                "--l1-rpc",
-                "http://127.0.0.1:8545",
-                "--yes",
-                "--json",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn proofs_submit_rejects_bad_inputs() {
-        // Game address is required.
-        assert!(try_parse(["basectl", "proofs", "submit"]).is_err());
-        // JSON output requires --yes so scripts do not hang on the prompt.
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "submit",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "--json",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn proofs_finalize_parse() {
-        // The submitter key comes from a key file or the environment at
-        // runtime, never from a command-line value.
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "finalize",
-                "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "finalize",
-                "0x9999999999999999999999999999999999999999999999999999999999999999",
-            ])
-            .is_ok()
-        );
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "finalize",
-                "0x9999999999999999999999999999999999999999999999999999999999999999",
-                "--private-key-file",
-                "/tmp/submitter.key",
-                "--zk-backend",
-                "cluster",
-                "--session-id",
-                "custom-session",
-                "--intermediate-root-interval",
-                "100",
-                "--prover-rpc",
-                "http://127.0.0.1:9000",
-                "--factory",
-                "0xffffffffffffffffffffffffffffffffffffffff",
-                "--l1-rpc",
-                "http://127.0.0.1:8545",
-                "--yes",
-                "--json",
-            ])
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn proofs_finalize_rejects_bad_inputs() {
-        // Game/transaction target is required.
-        assert!(try_parse(["basectl", "proofs", "finalize"]).is_err());
-        // Target must be a 20-byte game address or 32-byte transaction hash.
-        assert!(try_parse(["basectl", "proofs", "finalize", "not-a-hash"]).is_err());
-        // JSON output requires --yes so scripts do not hang on the prompt.
-        assert!(
-            try_parse([
-                "basectl",
-                "proofs",
-                "finalize",
-                "0x9999999999999999999999999999999999999999999999999999999999999999",
-                "--json",
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn proofs_games_rejects_bad_inputs() {
-        // Limit must be within 1..=100.
-        assert!(try_parse(["basectl", "proofs", "games", "--limit", "0"]).is_err());
-        assert!(try_parse(["basectl", "proofs", "games", "--limit", "101"]).is_err());
-        // Game address must be a 20-byte hex address.
-        assert!(try_parse(["basectl", "proofs", "games", "not-an-address"]).is_err());
-        // List-only filters conflict with inspecting a single game.
-        let game = "0x1111111111111111111111111111111111111111";
-        assert!(try_parse(["basectl", "proofs", "games", game, "--limit", "5"]).is_err());
-        assert!(try_parse(["basectl", "proofs", "games", game, "--game-type", "3"]).is_err());
-        assert!(try_parse(["basectl", "proofs", "games", game, "--missing-zk"]).is_err());
+    #[rstest]
+    // Destructive commands require `--yes` with `--json` so scripts do not
+    // hang on the confirmation prompt.
+    #[case::p2p_add_peer_json("p2p add-peer enr:example --json")]
+    #[case::p2p_ban_json("p2p ban 16Uiu2HAmExamplePeerId --json")]
+    #[case::p2p_unban_json("p2p unban 16Uiu2HAmExamplePeerId --json")]
+    #[case::p2p_unban_all_json("p2p unban-all --json")]
+    #[case::txpool_clear_json("txpool clear --json")]
+    #[case::txpool_clear_sender_json("txpool clear --sender $ADDR --json")]
+    #[case::batcher_stop_json("batcher stop --json")]
+    #[case::batcher_start_json("batcher start --json")]
+    #[case::batcher_flush_json("batcher flush --json")]
+    #[case::conductor_pause_json("conductor pause op-conductor-0 --json")]
+    #[case::conductor_transfer_leader_json("conductor transfer-leader --json")]
+    #[case::conductor_pause_all_json("conductor pause-all --json")]
+    #[case::conductor_unpause_all_json("conductor unpause-all --json")]
+    #[case::sequencer_start_json("sequencer start op-conductor-0 --json")]
+    #[case::sequencer_stop_json("sequencer stop op-conductor-0 --json")]
+    #[case::proofs_propose_json("proofs propose $GAME --prover-address $PROVER --json")]
+    #[case::proofs_submit_json("proofs submit $GAME --json")]
+    #[case::proofs_finalize_json("proofs finalize $TX --json")]
+    // `--raw` requires `--json`.
+    #[case::txpool_pending_raw("txpool pending --raw")]
+    #[case::txpool_queued_sender_raw("txpool queued $ADDR --raw")]
+    #[case::proofs_status_raw("proofs status session-1 --raw")]
+    #[case::p2p_unban_all_el_rpc("p2p unban-all --el-rpc http://127.0.0.1:8545")]
+    // Game address and prover address are both required.
+    #[case::proofs_propose_missing_game("proofs propose")]
+    #[case::proofs_propose_missing_prover("proofs propose $GAME")]
+    #[case::proofs_submit_missing_game("proofs submit")]
+    #[case::proofs_finalize_missing_target("proofs finalize")]
+    // Target must be a 20-byte game address or 32-byte transaction hash.
+    #[case::proofs_finalize_bad_target("proofs finalize not-a-hash")]
+    // Limit must be within 1..=100.
+    #[case::proofs_games_limit_zero("proofs games --limit 0")]
+    #[case::proofs_games_limit_too_high("proofs games --limit 101")]
+    #[case::proofs_games_bad_address("proofs games not-an-address")]
+    // List-only filters conflict with inspecting a single game.
+    #[case::proofs_games_inspect_limit("proofs games $ADDR --limit 5")]
+    #[case::proofs_games_inspect_game_type("proofs games $ADDR --game-type 3")]
+    #[case::proofs_games_inspect_missing_zk("proofs games $ADDR --missing-zk")]
+    #[case::proofs_list_unknown_status("proofs list --status unknown")]
+    fn rejects(#[case] args: &str) {
+        assert!(try_parse(args).is_err(), "`basectl {args}` should be rejected");
     }
 
     #[test]
     fn proofs_finalize_defaults_to_network_backend() {
-        let cli = try_parse([
-            "basectl",
-            "proofs",
-            "finalize",
-            "0x9999999999999999999999999999999999999999999999999999999999999999",
-        ])
-        .expect("finalize should parse");
+        let cli = try_parse("proofs finalize $TX").expect("finalize should parse");
         match cli.command {
             Some(Commands::Proofs(crate::ProofsCommand {
                 command: ProofsCommands::Finalize(args),
@@ -700,30 +327,5 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
-    }
-
-    #[test]
-    fn proofs_status_raw_requires_json() {
-        assert!(try_parse(["basectl", "proofs", "status", "session-1", "--raw"]).is_err());
-        assert!(try_parse(["basectl", "proofs", "status", "session-1", "--json", "--raw"]).is_ok());
-    }
-
-    #[test]
-    fn proofs_list_rejects_unknown_status() {
-        assert!(try_parse(["basectl", "proofs", "list", "--status", "unknown"]).is_err());
-    }
-
-    #[test]
-    fn destructive_sequencer_json_requires_yes() {
-        assert!(try_parse(["basectl", "sequencer", "start", "op-conductor-0", "--json",]).is_err());
-        assert!(try_parse(["basectl", "sequencer", "stop", "op-conductor-0", "--json",]).is_err());
-        assert!(
-            try_parse(["basectl", "sequencer", "start", "op-conductor-0", "--yes", "--json",])
-                .is_ok()
-        );
-        assert!(
-            try_parse(["basectl", "sequencer", "stop", "op-conductor-0", "--yes", "--json",])
-                .is_ok()
-        );
     }
 }

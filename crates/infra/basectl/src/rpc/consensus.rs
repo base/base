@@ -10,14 +10,11 @@ use base_consensus_rpc_types::{
 };
 use base_protocol::SyncStatus;
 use base_upgrade_signal_types::UpgradeReadiness;
-use jsonrpsee::{
-    core::client::Error as JsonRpcClientError,
-    http_client::{HttpClient, HttpClientBuilder},
-    types::error::METHOD_NOT_FOUND_CODE,
-};
+use jsonrpsee::{core::client::Error as JsonRpcClientError, http_client::HttpClient};
 use tracing::warn;
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::ConsensusRpcError;
 
 /// Client for one consensus node's JSON-RPC endpoint.
@@ -58,10 +55,8 @@ impl ConsensusClient {
 
     /// Builds a client for `rpc` with the [`Self::REQUEST_TIMEOUT`] request timeout.
     pub fn connect(rpc: &Url) -> Result<Self, ConsensusRpcError> {
-        let origin = rpc.origin().ascii_serialization();
-        let client = HttpClientBuilder::default()
-            .request_timeout(Self::STOP_SEQUENCER_TIMEOUT)
-            .build(rpc.as_str())
+        let origin = RpcEndpoint::origin(rpc);
+        let client = RpcEndpoint::http_client(rpc, Self::STOP_SEQUENCER_TIMEOUT)
             .map_err(|source| ConsensusRpcError::BuildClient { rpc: origin.clone(), source })?;
         Ok(Self { origin, client, timeout: Self::REQUEST_TIMEOUT })
     }
@@ -221,9 +216,7 @@ impl ConsensusClient {
         let rpc = || self.origin.clone();
         match tokio::time::timeout(timeout, request).await {
             Ok(Ok(response)) => Ok(response),
-            Ok(Err(JsonRpcClientError::Call(payload)))
-                if payload.code() == METHOD_NOT_FOUND_CODE =>
-            {
+            Ok(Err(error)) if RpcEndpoint::is_method_not_found(&error) => {
                 Err(ConsensusRpcError::MethodUnavailable { rpc: rpc(), method })
             }
             Ok(Err(JsonRpcClientError::RequestTimeout)) | Err(_) => {

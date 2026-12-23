@@ -20,6 +20,7 @@ use futures::{StreamExt, stream, try_join};
 use tracing::debug;
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::errors::ProofsCommandError;
 
 /// Sentinel `expectedResolution` value meaning no proof has been verified yet
@@ -116,7 +117,7 @@ pub struct GamesClient {
 impl fmt::Debug for GamesClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GamesClient")
-            .field("endpoint", &self.endpoint.origin().ascii_serialization())
+            .field("endpoint", &RpcEndpoint::origin(&self.endpoint))
             .field("factory_address", &self.factory_address)
             .finish_non_exhaustive()
     }
@@ -477,7 +478,7 @@ impl GamesClient {
         // Origin only: operator L1 URLs commonly embed API keys in the path
         // or userinfo, which must not leak into error output or its source
         // chain.
-        let origin = self.endpoint.origin().ascii_serialization();
+        let origin = RpcEndpoint::origin(&self.endpoint);
         let sanitize_transport =
             |_: TransportError| TransportErrorKind::custom_str("L1 transport request failed");
         let source = match source {
