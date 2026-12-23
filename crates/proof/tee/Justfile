@@ -8,8 +8,8 @@ eif_output := "eif.bin"
 eif_build_repo := "https://github.com/aws/aws-nitro-enclaves-image-format.git"
 eif_build_commit := "483114f1da3bad913ad1fb7d5c00dadacc6cbae6"
 nitro_cli_repo := "https://github.com/aws/aws-nitro-enclaves-cli.git"
-# v1.3.3
-nitro_cli_commit := "afb7264b477ad241922236dd61f1730154212034"
+# v1.5.5
+nitro_cli_commit := "1dcf6f29ca3d5a143e1b532ac2f32ecc07fb02b7"
 # Linuxkit version required by build-enclave-binary-and-ramdisks. Pinned here
 # because ramdisk content varies by linuxkit version, which would change PCR0.
 linuxkit_required_version := "1.8.2"
