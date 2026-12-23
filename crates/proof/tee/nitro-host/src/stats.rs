@@ -265,7 +265,7 @@ impl EnclaveStatsReporter {
     }
 }
 
-/// RAII guard scoped to [`crate::NitroEnclavePool::prove`] that dispatches a bounded,
+/// RAII guard scoped to [`crate::EnclaveReservation::prove`] that dispatches a bounded,
 /// shutdown-cancellable `after_prove` stats poll when dropped (including on cancellation).
 #[derive(Debug)]
 pub struct AfterProveReport {

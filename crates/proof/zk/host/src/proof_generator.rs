@@ -637,8 +637,17 @@ where
     Client: Clone + ProverWorkerProvider + 'static,
 {
     type Error = ProofGeneratorError;
+    type ClaimReservation = ();
 
-    async fn handle_claimed_job(&self, job: ProofJob) -> Result<(), Self::Error> {
+    async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+        Some(())
+    }
+
+    async fn handle_claimed_job(
+        &self,
+        job: ProofJob,
+        (): Self::ClaimReservation,
+    ) -> Result<(), Self::Error> {
         Self::generate_and_submit(self, job).await
     }
 
