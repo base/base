@@ -1,3 +1,4 @@
+use alloy_consensus::BlockHeader;
 use alloy_network::Network;
 use alloy_provider::RootProvider;
 use anyhow::Context;
@@ -7,14 +8,14 @@ use base_common_network::Base;
 
 use crate::{IL1Block, MetricNames, Metrics, Recorder};
 
-/// Reports the active data availability footprint gas scalar with each L2 block.
+/// Reports the data availability footprint gas scalar active as of each L2 block.
 #[derive(Debug, Clone)]
 pub struct DaFootprintScalarRecorder {
     l1_block: IL1Block::IL1BlockInstance<RootProvider<Base>, Base>,
 }
 
 impl DaFootprintScalarRecorder {
-    /// Creates a recorder reading the latest scalar from the L1 block predeploy.
+    /// Creates a recorder reading the L1 block predeploy.
     pub const fn new(l2: RootProvider<Base>) -> Self {
         Self { l1_block: IL1Block::new(Predeploys::L1_BLOCK_INFO, l2) }
     }
@@ -28,12 +29,13 @@ impl Recorder<Base> for DaFootprintScalarRecorder {
 
     async fn record(
         &mut self,
-        _: &<Base as Network>::BlockResponse,
+        block: &<Base as Network>::BlockResponse,
         metrics: &Metrics,
     ) -> anyhow::Result<()> {
         let scalar = self
             .l1_block
             .daFootprintGasScalar()
+            .block(block.header.number().into())
             .call()
             .await
             .context("failed to read DA footprint gas scalar")?;
@@ -52,7 +54,7 @@ mod tests {
     use crate::test_utils::{MetricsCapture, MockRpc, TestBlock};
 
     #[tokio::test]
-    async fn reports_the_latest_scalar() {
+    async fn reports_the_scalar_at_the_block() {
         let asserter = Asserter::new();
         let capture = MetricsCapture::new();
         MockRpc::push_output(&asserter, U256::from(400));
@@ -62,7 +64,7 @@ mod tests {
             .unwrap();
         assert_eq!(capture.lines(), ["base.gas.dafootprintscalar:400|g"]);
         let input = IL1Block::daFootprintGasScalarCall {}.abi_encode().into();
-        let expected = (Predeploys::L1_BLOCK_INFO, input, "latest".to_string());
+        let expected = (Predeploys::L1_BLOCK_INFO, input, "0xa".to_string());
         assert_eq!(MockRpc::calls(&asserter), [expected]);
     }
 }
