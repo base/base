@@ -55,8 +55,9 @@ impl CrlClient {
         self.check_chain_with(cert_infos, Self::now_secs, VerifiedCrl::from_der).await
     }
 
+    /// Checks all intermediate CRL distribution points at a deterministic Unix timestamp.
     #[cfg(test)]
-    pub(super) async fn check_chain_at<'a>(
+    pub async fn check_chain_at<'a>(
         &self,
         cert_infos: &'a [CertCrlInfo],
         now_secs: i64,

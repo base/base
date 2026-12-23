@@ -13,7 +13,7 @@ use std::{
 
 use futures::FutureExt;
 use tokio::sync::watch;
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
 use super::{CertCrlInfo, CrlClient, CrlError, CrlErrorKind, CrlWatermark, VerifiedCrl};
@@ -21,6 +21,7 @@ use crate::RegistrarMetrics;
 
 /// Maximum duration a verified CRL remains cached before refreshing (5 minutes).
 pub const CRL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const UNPUBLISHED_MIN_NEXT_UPDATE: i64 = i64::MIN;
 
 type FlightResult = Result<Arc<VerifiedCrl>, CrlError>;
 type FlightRx = watch::Receiver<Option<FlightResult>>;
@@ -85,11 +86,13 @@ impl CrlCacheEntry {
         self.last_checked_at_secs.fetch_max(now_secs, Ordering::Relaxed);
     }
 
-    fn should_retain(&self, now_secs: i64) -> bool {
+    fn is_recently_checked(&self, now_secs: i64) -> bool {
         let ttl_secs = i64::try_from(CRL_CACHE_TTL.as_secs()).unwrap_or(i64::MAX);
-        self.watermark.max_next_update_secs() > now_secs
-            || now_secs.saturating_sub(self.last_checked_at_secs.load(Ordering::Relaxed))
-                <= ttl_secs
+        now_secs.saturating_sub(self.last_checked_at_secs.load(Ordering::Relaxed)) <= ttl_secs
+    }
+
+    fn should_retain(&self, now_secs: i64) -> bool {
+        self.watermark.max_next_update_secs() > now_secs || self.is_recently_checked(now_secs)
     }
 }
 
@@ -101,18 +104,33 @@ impl CrlCacheEntry {
 /// freshness until `nextUpdate`. Stale entries remain stored until their watermark's
 /// `max_next_update_secs` passes and the key has not been checked for [`CRL_CACHE_TTL`], so
 /// rollback protection holds across cache expiry and an actively failing expired key continues to
-/// pin `crl_min_next_update_timestamp_secs` even while sibling keys stay healthy.
-#[derive(Debug, Clone, Default)]
+/// pin `crl_min_next_update_timestamp_secs` even while sibling keys stay healthy. Entries that
+/// have not been checked within [`CRL_CACHE_TTL`] are excluded from
+/// `crl_min_next_update_timestamp_secs` while other active keys exist so retired keys do not cause
+/// false expiry alerts.
+#[derive(Debug, Clone)]
 pub struct CrlCache {
     entries: Arc<RwLock<HashMap<CrlCacheKey, CrlCacheEntry>>>,
     in_flight: Arc<Mutex<FlightMap>>,
     next_flight_id: Arc<AtomicU64>,
+    last_published_min: Arc<AtomicI64>,
+}
+
+impl Default for CrlCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CrlCache {
     /// Creates an empty CRL cache.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Arc::new(RwLock::new(HashMap::new())),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            next_flight_id: Arc::new(AtomicU64::new(0)),
+            last_published_min: Arc::new(AtomicI64::new(UNPUBLISHED_MIN_NEXT_UPDATE)),
+        }
     }
 
     fn get_fresh(&self, key: &CrlCacheKey, now_secs: i64) -> Option<Arc<VerifiedCrl>> {
@@ -156,7 +174,7 @@ impl CrlCache {
             shared
         };
         entries.retain(|_, entry| entry.should_retain(now_secs));
-        Self::record_min_next_update(&entries);
+        self.record_min_next_update(&entries, now_secs);
         Ok(shared)
     }
 
@@ -169,33 +187,51 @@ impl CrlCache {
 
     /// Prunes entries whose watermark `max_next_update_secs` has passed and that have not been
     /// checked within [`CRL_CACHE_TTL`], updating `crl_min_next_update_timestamp_secs` under the
-    /// write lock whenever pruning runs.
+    /// write lock whenever pruning runs or the active minimum `nextUpdate` changes.
     ///
     /// Steady-state calls only acquire a shared read lock; the write lock is taken only when at
-    /// least one entry needs pruning.
+    /// least one entry needs pruning or the published gauge value must change.
     pub fn prune_expired(&self, now_secs: i64) {
         let entries = self.entries.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entries.values().all(|entry| entry.should_retain(now_secs)) {
+        let needs_prune = entries.values().any(|entry| !entry.should_retain(now_secs));
+        let needs_gauge_update = Self::min_next_update(&entries, now_secs)
+            .is_some_and(|min| self.last_published_min.load(Ordering::Relaxed) != min);
+        if !needs_prune && !needs_gauge_update {
             return;
         }
         drop(entries);
 
         let mut entries = self.entries.write().unwrap_or_else(|poisoned| poisoned.into_inner());
         entries.retain(|_, entry| entry.should_retain(now_secs));
-        Self::record_min_next_update(&entries);
+        self.record_min_next_update(&entries, now_secs);
     }
 
-    fn record_min_next_update(entries: &HashMap<CrlCacheKey, CrlCacheEntry>) {
-        if let Some(min_next_update) =
-            entries.values().map(|entry| entry.verified.next_update_secs()).min()
-        {
+    fn min_next_update(
+        entries: &HashMap<CrlCacheKey, CrlCacheEntry>,
+        now_secs: i64,
+    ) -> Option<i64> {
+        entries
+            .values()
+            .filter(|entry| entry.is_recently_checked(now_secs))
+            .map(|entry| entry.verified.next_update_secs())
+            .min()
+            .or_else(|| entries.values().map(|entry| entry.verified.next_update_secs()).min())
+    }
+
+    fn record_min_next_update(&self, entries: &HashMap<CrlCacheKey, CrlCacheEntry>, now_secs: i64) {
+        if let Some(min_next_update) = Self::min_next_update(entries, now_secs) {
             RegistrarMetrics::crl_min_next_update_timestamp_secs().set(min_next_update as f64);
+            self.last_published_min.store(min_next_update, Ordering::Relaxed);
         }
     }
 
     /// Returns a fresh cached [`VerifiedCrl`] for `key`, or coalesces concurrent misses into one
     /// background `fetch` whose result (success or failure) is fanned out to every waiter without
     /// caching errors.
+    ///
+    /// `fetch` returns `(verified, verify_now_secs)` where `verify_now_secs` is the Unix timestamp
+    /// in seconds sampled when `verified` was validated; [`CrlCache`] uses it to bound the entry's
+    /// freshness window to `[verify_now_secs, min(nextUpdate, verify_now_secs + CRL_CACHE_TTL))`.
     ///
     /// Cancelling the leader does not abort waiting followers; cancelling all waiters signals
     /// `tx.closed()` so the background task drops the in-flight future and clears `in_flight`.
@@ -250,11 +286,23 @@ impl CrlCache {
                             cache.insert_checked(&worker_key, verified, verify_now)
                         })
                         .catch_unwind() => {
-                            res.unwrap_or_else(|_| {
+                            res.unwrap_or_else(|payload| {
+                                let detail = payload
+                                    .downcast_ref::<&str>()
+                                    .copied()
+                                    .or_else(|| {
+                                        payload.downcast_ref::<String>().map(String::as_str)
+                                    })
+                                    .unwrap_or("unknown panic payload");
+                                warn!(
+                                    url = %worker_key.crl_url,
+                                    panic = %detail,
+                                    "in-flight CRL fetch task panicked"
+                                );
                                 Err(CrlError::new(
                                     CrlErrorKind::Internal,
                                     format!(
-                                        "CRL fetch error: {}: in-flight fetch task panicked",
+                                        "CRL fetch error: {}: in-flight fetch task panicked: {detail}",
                                         worker_key.crl_url
                                     ),
                                 ))
@@ -976,6 +1024,68 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn retired_unexpired_key_ages_out_of_gauge_while_retaining_rollback_watermark() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
+                let (pki, infos) = test_pki_and_infos(&server);
+                let client = server.crl_client();
+
+                let mut reg_opts = TestCrlOptions::valid_at(TEST_NOW);
+                reg_opts.next_update = Some(TEST_NOW + 3_600);
+                let mut zon_v10 = TestCrlOptions::valid_at(TEST_NOW);
+                zon_v10.next_update = Some(TEST_NOW + 1_800);
+                zon_v10.extensions_der.push(TestNitroPki::crl_number_extension_der(10));
+                set_ok(&server, 0, &pki.sign_regional_crl(&reg_opts));
+                set_ok(&server, 1, &pki.sign_zonal_crl(&zon_v10));
+
+                assert!(client.check_chain_at(&infos, TEST_NOW).await.is_clean());
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1_800) as f64));
+
+                // Refresh Regional at +300s (past its initial TTL) while Zonal is still at the
+                // inclusive 300s active boundary and continues setting the minimum.
+                let mut reg_v2 = TestCrlOptions::valid_at(TEST_NOW + 300);
+                reg_v2.next_update = Some(TEST_NOW + 4_300);
+                set_ok(&server, 0, &pki.sign_regional_crl(&reg_v2));
+                assert!(client.check_chain_at(&infos[..1], TEST_NOW + 300).await.is_clean());
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1_800) as f64));
+
+                // At +301s, Regional is a cache hit (no insert_checked), and retired Zonal is past
+                // CRL_CACHE_TTL but still unexpired (+1800s). Zonal must stay retained for rollback
+                // protection while aging out of the gauge so it cannot false-page on expiry.
+                assert!(client.check_chain_at(&infos[..1], TEST_NOW + 301).await.is_clean());
+                assert_eq!(client.cache.entry_count(), 2);
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 4_300) as f64));
+
+                // A later Regional refresh still excludes retired Zonal from the gauge.
+                let mut reg_v3 = TestCrlOptions::valid_at(TEST_NOW + 600);
+                reg_v3.next_update = Some(TEST_NOW + 4_600);
+                set_ok(&server, 0, &pki.sign_regional_crl(&reg_v3));
+                assert!(client.check_chain_at(&infos[..1], TEST_NOW + 600).await.is_clean());
+                assert_eq!(client.cache.entry_count(), 2);
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 4_600) as f64));
+
+                // Replaying an older CRL for Zonal before its max_next_update_secs is still
+                // rejected by the retained rollback watermark, and checking Zonal makes it active
+                // in the gauge again.
+                let mut zon_v9 = TestCrlOptions::valid_at(TEST_NOW);
+                zon_v9.next_update = Some(TEST_NOW + 1_800);
+                zon_v9.extensions_der.push(TestNitroPki::crl_number_extension_der(9));
+                set_ok(&server, 1, &pki.sign_zonal_crl(&zon_v9));
+                let replay = client.check_chain_at(&infos[1..2], TEST_NOW + 601).await;
+                assert_eq!(replay.errors.len(), 1, "{replay:?}");
+                assert_eq!(replay.errors[0].kind(), CrlErrorKind::Rollback);
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1_800) as f64));
+            });
+        });
+    }
+
     #[tokio::test]
     async fn panicking_fetch_cleans_up_in_flight_slot_and_allows_retry() {
         let server = CrlTestServer::new(vec![Vec::new()]);
@@ -988,6 +1098,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), CrlErrorKind::Internal);
+        assert!(err.to_string().contains("boom"), "got: {err}");
         assert_eq!(cache.in_flight_len(), 0);
 
         let opts = TestCrlOptions::valid_at(TEST_NOW);
