@@ -13,7 +13,7 @@ use tracing::error;
 
 use crate::{
     ErrorChain, IAggregateVerifier, IDisputeGameFactory, IFaultDisputeGame, MetricNames, Metrics,
-    Recorder,
+    Recorder, Rpc,
 };
 
 /// Counts proofs and challenges of the dispute games registered in a factory.
@@ -87,7 +87,10 @@ impl Recorder<Ethereum> for AggregateVerifierRecorder {
             IAggregateVerifier::Proved::SIGNATURE_HASH,
             IAggregateVerifier::Challenged::SIGNATURE_HASH,
         ]);
-        let logs = self.provider.get_logs(&filter).await.context("failed to fetch game logs")?;
+        let logs =
+            Rpc::retry(self.name(), &block.header, async || self.provider.get_logs(&filter).await)
+                .await
+                .context("failed to fetch game logs")?;
 
         let mut registrations = HashMap::new();
         for log in &logs {
@@ -126,7 +129,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock, TestLog};
+    use crate::{
+        UnixTime,
+        test_utils::{MetricsCapture, MockRpc, TestBlock, TestLog},
+    };
 
     const FACTORY: Address = Address::repeat_byte(0x0f);
     const GAME: Address = Address::repeat_byte(0x22);
@@ -236,6 +242,22 @@ mod tests {
         let asserter = Asserter::new();
         asserter.push_failure_msg("unavailable");
         record(&asserter).await.unwrap_err();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_once_after_a_transient_log_query_error() {
+        let asserter = Asserter::new();
+        let capture = MetricsCapture::new();
+        let mut block = TestBlock::l1(10);
+        block.header.inner.timestamp = UnixTime::now().as_secs();
+        asserter.push_failure_msg("unknown block");
+        asserter.push_success(&vec![challenged(GAME)]);
+        push_registration(&asserter, GAME);
+        AggregateVerifierRecorder::new(MockRpc::provider(&asserter), FACTORY)
+            .record(&block, &capture.metrics)
+            .await
+            .unwrap();
+        assert_eq!(capture.lines(), ["base.aggregate_verifier.challenged.count:1|c"]);
     }
 
     #[rstest]

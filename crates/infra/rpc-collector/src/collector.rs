@@ -108,12 +108,12 @@ mod tests {
     use alloy_rpc_types_eth::Block;
     use alloy_transport::mock::Asserter;
     use serde_json::json;
-    use tokio::sync::Barrier;
+    use tokio::{sync::Barrier, time::Instant};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
-        MockRecorder,
+        EventCountRecorder, MockRecorder, UnixTime,
         test_utils::{MetricsCapture, MockRpc, TestBlock},
     };
 
@@ -182,6 +182,29 @@ mod tests {
         });
         let run = collector(&asserter, vec![Box::new(recorder)]).run(cancel);
         tokio::time::timeout(POLL_INTERVAL * 3, run).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_interrupts_a_retry_delay() {
+        let asserter = Asserter::new();
+        let mut block = TestBlock::l1(100);
+        block.header.inner.timestamp = UnixTime::now().as_secs();
+        asserter.push_success(&"0x64");
+        asserter.push_success(&block);
+        asserter.push_failure_msg("unknown block");
+        let recorder = EventCountRecorder::new(MockRpc::provider(&asserter), vec![]);
+
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let run = collector(&asserter, vec![Box::new(recorder)]).run(cancel.clone());
+        let stop = async {
+            tokio::time::sleep(Rpc::RETRY_DELAY / 2).await;
+            assert_eq!(MockRpc::requests(&asserter).len(), 3, "the log query has failed");
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::join!(run, stop);
+        result.unwrap();
+        assert!(start.elapsed() < Rpc::RETRY_DELAY);
     }
 
     #[tokio::test]

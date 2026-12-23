@@ -1,4 +1,5 @@
 use alloy_consensus::{BlockHeader, Transaction};
+use alloy_json_rpc::RpcError;
 use alloy_network::{Network, ReceiptResponse};
 use alloy_primitives::U256;
 use alloy_provider::{Provider, RootProvider};
@@ -6,7 +7,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use base_common_network::Base;
 
-use crate::{MetricNames, Metrics, Recorder, Wei};
+use crate::{MetricNames, Metrics, Recorder, Rpc, Wei};
 
 /// Reports the status and paid fees of the transactions in each L2 block.
 #[derive(Debug, Clone)]
@@ -47,12 +48,12 @@ impl Recorder<Base> for L2ReceiptsRecorder {
     ) -> anyhow::Result<()> {
         let transactions = block.transactions.as_transactions().context("missing transactions")?;
         let base_fee = block.header.base_fee_per_gas().context("missing base fee")?;
-        let receipts = self
-            .provider
-            .get_block_receipts(block.header.hash.into())
-            .await
-            .context("failed to fetch receipts")?
-            .context("receipts not found")?;
+        let receipts = Rpc::retry(self.name(), &block.header, async || {
+            let receipts = self.provider.get_block_receipts(block.header.hash.into()).await?;
+            receipts.ok_or(RpcError::NullResp)
+        })
+        .await
+        .context("failed to fetch receipts")?;
         ensure!(
             receipts.len() == transactions.len(),
             "got {} receipts for {} transactions",
@@ -94,7 +95,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock, TestTransaction};
+    use crate::{
+        UnixTime,
+        test_utils::{MetricsCapture, MockRpc, TestBlock, TestTransaction},
+    };
 
     const GWEI: u128 = 1_000_000_000;
 
@@ -187,6 +191,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(capture.lines().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_for_the_receipts_of_a_recent_block() {
+        let asserter = Asserter::new();
+        let capture = MetricsCapture::new();
+        let mut block = block(vec![TestTransaction::deposit(Address::ZERO, Bytes::new())]);
+        block.header.inner.inner.timestamp = UnixTime::now().as_secs();
+        asserter.push_failure_msg("header not found");
+        asserter.push_success(&Value::Null);
+        asserter.push_success(&json!([receipt("0x7e", "0x1", 0, json!({}))]));
+        L2ReceiptsRecorder::new(MockRpc::provider(&asserter))
+            .record(&block, &capture.metrics)
+            .await
+            .unwrap();
+        assert_eq!(
+            capture.lines(),
+            ["base.l2.txn.success:1|c", "base.txn.gas.totalpriorityfee:0|g"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_a_receipt_count_mismatch() {
+        let asserter = Asserter::new();
+        let mut block = block(vec![TestTransaction::legacy(3 * GWEI)]);
+        block.header.inner.inner.timestamp = UnixTime::now().as_secs();
+        asserter.push_success(&json!([]));
+        L2ReceiptsRecorder::new(MockRpc::provider(&asserter))
+            .record(&block, &MetricsCapture::new().metrics)
+            .await
+            .unwrap_err();
+        assert_eq!(MockRpc::requests(&asserter).len(), 1);
     }
 
     #[tokio::test]

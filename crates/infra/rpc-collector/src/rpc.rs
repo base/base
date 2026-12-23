@@ -7,15 +7,17 @@ use std::{
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_json_rpc::{RequestPacket, ResponsePacket, RpcError};
-use alloy_network::{BlockResponse, Network};
+use alloy_network::{BlockResponse, Network, primitives::HeaderResponse};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::ClientBuilder;
 use alloy_transport::{TransportError, TransportErrorKind, TransportFut, utils::guess_local_url};
 use anyhow::{Context as _, ensure};
+use backon::{ExponentialBuilder, Retryable};
 use tower::Service;
+use tracing::debug;
 use url::Url;
 
-use crate::ErrorChain;
+use crate::{ErrorChain, UnixTime};
 
 /// An HTTP(S) endpoint. Its `Debug` output shows the host only, because the path, query and user
 /// info can carry credentials.
@@ -157,6 +159,16 @@ impl Rpc {
     pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
     /// Request timeout for node health checks and canary builders.
     pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Most retries of one request.
+    pub const MAX_RETRIES: usize = 3;
+    /// Delay before the first retry. It doubles for each further one.
+    pub const RETRY_DELAY: Duration = Duration::from_millis(200);
+    /// Block age from which requests are not retried, so that retries cannot keep a collector
+    /// behind the chain. It leaves room to retry a request that timed out.
+    pub const MAX_RETRY_BLOCK_AGE: Duration = Duration::from_secs(30);
+    /// JSON-RPC errors that repeating the request cannot fix: invalid request, method not found
+    /// and invalid params.
+    pub const PERMANENT_ERROR_CODES: [i64; 3] = [-32600, -32601, -32602];
 
     /// Creates a provider without contacting the endpoint.
     pub fn connect<N: Network>(url: &RpcUrl, timeout: Duration) -> anyhow::Result<RootProvider<N>> {
@@ -173,6 +185,54 @@ impl Rpc {
             RpcError::Transport(kind)
                 if kind.as_http_error().is_some_and(|http| http.is_rate_limit_err())
         )
+    }
+
+    /// Whether repeating the request can succeed: the endpoint could not be reached, was
+    /// overloaded, or does not know the block yet.
+    pub fn is_transient(error: &TransportError) -> bool {
+        match error {
+            RpcError::Transport(kind) => kind
+                .as_http_error()
+                .is_none_or(|http| http.is_rate_limit_err() || http.status >= 500),
+            RpcError::ErrorResp(response) => !Self::PERMANENT_ERROR_CODES.contains(&response.code),
+            RpcError::NullResp => true,
+            _ => false,
+        }
+    }
+
+    /// Runs a request of `recorder` about the block with `header`, retrying transient failures
+    /// while the block is recent.
+    pub async fn retry<H, T, F>(
+        recorder: &'static str,
+        header: &H,
+        request: impl FnMut() -> F,
+    ) -> Result<T, TransportError>
+    where
+        H: HeaderResponse,
+        F: Future<Output = Result<T, TransportError>>,
+    {
+        let backoff = ExponentialBuilder::default()
+            .with_min_delay(Self::RETRY_DELAY)
+            .with_max_times(Self::MAX_RETRIES);
+        request
+            .retry(backoff)
+            .when(Self::is_transient)
+            .adjust(|_, delay| {
+                let age = UnixTime::age_seconds(header.timestamp());
+                delay.filter(|delay| {
+                    age + delay.as_secs_f64() < Self::MAX_RETRY_BLOCK_AGE.as_secs_f64()
+                })
+            })
+            .notify(|error, delay| {
+                debug!(
+                    recorder,
+                    block = header.number(),
+                    delay = ?delay,
+                    error = %ErrorChain(error),
+                    "retrying request"
+                );
+            })
+            .await
     }
 
     /// Fetches the header of a block.
@@ -314,13 +374,29 @@ mod tests {
         assert!(!format!("{error} {error:?}").contains("secret-key"));
     }
 
+    #[rstest]
+    #[case(429, true)]
+    #[case(500, true)]
+    #[case(502, true)]
+    #[case(400, false)]
+    #[case(404, false)]
+    fn only_overload_and_server_statuses_are_transient(
+        #[case] status: u16,
+        #[case] expected: bool,
+    ) {
+        let error = TransportErrorKind::http_error(status, String::new());
+        assert_eq!(Rpc::is_transient(&error), expected);
+    }
+
     #[tokio::test]
     async fn connection_errors_name_the_cause_but_not_the_url() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
         let url = format!("http://{address}/secret-key").parse().unwrap();
-        let error = format!("{:?}", block_number_error(&url, Rpc::PROBE_TIMEOUT).await);
+        let error = block_number_error(&url, Rpc::PROBE_TIMEOUT).await;
+        assert!(Rpc::is_transient(&error));
+        let error = format!("{error:?}");
         assert!(error.contains("refused"), "{error}");
         assert!(!error.contains("secret-key"), "{error}");
     }
@@ -329,7 +405,8 @@ mod tests {
     async fn unresponsive_endpoints_time_out() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/secret-key", listener.local_addr().unwrap()).parse().unwrap();
-        let error = block_number_error(&url, Duration::from_millis(50)).await.to_string();
-        assert!(error.contains("timed out"), "{error}");
+        let error = block_number_error(&url, Duration::from_millis(50)).await;
+        assert!(Rpc::is_transient(&error));
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 }

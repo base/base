@@ -10,7 +10,7 @@ use tracing::error;
 
 use crate::{
     IBalanceTracker, IFeeDisburser, IL1StandardBridge, IL2StandardBridge, IL2ToL1MessagePasser,
-    IOptimismPortal, MetricNames, Metrics, Recorder, RpcCollectorArgs,
+    IOptimismPortal, MetricNames, Metrics, Recorder, Rpc, RpcCollectorArgs,
 };
 
 /// Derives metric tags from an event log.
@@ -129,7 +129,10 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
             .at_block_hash(block.header().hash())
             .address(self.rules.iter().map(|rule| rule.address).collect::<Vec<_>>())
             .event_signature(self.rules.iter().map(|rule| rule.topic).collect::<Vec<_>>());
-        let logs = self.provider.get_logs(&filter).await.context("failed to fetch event logs")?;
+        let logs =
+            Rpc::retry(self.name(), block.header(), async || self.provider.get_logs(&filter).await)
+                .await
+                .context("failed to fetch event logs")?;
 
         for log in &logs {
             // The query also returns a watched topic emitted by a contract watched for another one.
@@ -161,14 +164,22 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use alloy_json_rpc::ErrorPayload;
     use alloy_network::Ethereum;
     use alloy_primitives::{Bytes, U256, address};
     use alloy_rpc_types_eth::Log;
     use alloy_transport::mock::Asserter;
+    use rstest::rstest;
     use serde_json::json;
+    use tokio::time::Instant;
 
     use super::*;
-    use crate::test_utils::{MetricsCapture, MockRpc, TestArgs, TestBlock, TestLog};
+    use crate::{
+        UnixTime,
+        test_utils::{MetricsCapture, MockRpc, TestArgs, TestBlock, TestLog},
+    };
 
     const TRACKER: Address = Address::repeat_byte(0xb1);
     const WALLET: Address = address!("5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
@@ -186,6 +197,22 @@ mod tests {
             .await
             .unwrap();
         capture.lines()
+    }
+
+    /// Records one withdrawal rule for a block of the given age.
+    async fn record_aged(asserter: &Asserter, age_seconds: u64) -> anyhow::Result<Vec<String>> {
+        let capture = MetricsCapture::new();
+        let mut block = TestBlock::l1(10);
+        block.header.inner.timestamp = UnixTime::now().as_secs() - age_seconds;
+        let rule = EventRule::new::<IOptimismPortal::WithdrawalFinalized>(TRACKER, "test.count");
+        EventCountRecorder::<Ethereum>::new(MockRpc::provider(asserter), vec![rule])
+            .record(&block, &capture.metrics)
+            .await?;
+        Ok(capture.lines())
+    }
+
+    fn withdrawal() -> Vec<Log> {
+        vec![bare(TRACKER, IOptimismPortal::WithdrawalFinalized::SIGNATURE_HASH)]
     }
 
     #[tokio::test]
@@ -271,6 +298,57 @@ mod tests {
                 "base.sent.profit.count:1|c|#profitWallet:0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed,success:true,balanceSent:7",
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn counts_once_after_a_transient_error() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("unknown block");
+        asserter.push_success(&withdrawal());
+        assert_eq!(record_aged(&asserter, 0).await.unwrap(), ["test.count:1|c"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gives_up_after_three_retries() {
+        let asserter = Asserter::new();
+        for _ in 0..4 {
+            asserter.push_failure_msg("unknown block");
+        }
+        asserter.push_success(&withdrawal());
+        let start = Instant::now();
+        record_aged(&asserter, 0).await.unwrap_err();
+        assert_eq!(MockRpc::requests(&asserter).len(), 4);
+        let delays = Duration::from_millis(200 + 400 + 800);
+        // The timer rounds each delay up to the next millisecond.
+        assert!((delays..delays + Duration::from_millis(10)).contains(&start.elapsed()));
+    }
+
+    #[rstest]
+    #[case::invalid_request(-32600)]
+    #[case::method_not_found(-32601)]
+    #[case::invalid_params(-32602)]
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_permanent_errors(#[case] code: i64) {
+        let asserter = Asserter::new();
+        asserter.push_failure(ErrorPayload { code, message: "rejected".into(), data: None });
+        asserter.push_success(&withdrawal());
+        record_aged(&asserter, 0).await.unwrap_err();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_undecodable_responses() {
+        let asserter = Asserter::new();
+        asserter.push_success(&"not logs");
+        asserter.push_success(&withdrawal());
+        record_aged(&asserter, 0).await.unwrap_err();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_for_an_old_block() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("unknown block");
+        asserter.push_success(&withdrawal());
+        record_aged(&asserter, 31).await.unwrap_err();
     }
 
     #[tokio::test]

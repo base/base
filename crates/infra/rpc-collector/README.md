@@ -11,7 +11,10 @@ endpoints and reports chain and node metrics to Datadog over `DogStatsD`.
   service is down are not replayed.
 - Chain recorders cover block contents, fees and receipts, contract events, balances, batches,
   output proposals, dispute game proofs and reorgs.
-- A recorder that fails is logged and skipped for that block. A failed block fetch, including the
+- Receipt and event log requests that fail for a transient reason, such as a node that does not know
+  the block yet, are retried up to 3 times with short delays. Requests for blocks older than 30
+  seconds are not retried, so that a collector that is behind can catch up.
+- A recorder that still fails is logged and skipped for that block. A failed block fetch, including the
   first one, is retried on the next poll.
 - [`NodeHealthChecker`] compares the head of each configured node with its grace period and, on L2,
   with the sequencer. L2 nodes are skipped for a round in which the sequencer cannot be read.

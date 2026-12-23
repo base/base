@@ -6005,6 +6005,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.8.9",
+ "backon",
  "base-common-consensus",
  "base-common-network",
  "base-proof-primitives",
