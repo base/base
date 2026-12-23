@@ -5,9 +5,7 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
-use crate::{
-    ReachabilityProber, RlpxProbeOutcome, RlpxProbeResult, RlpxProbeStage, RlpxProbeTarget,
-};
+use crate::{ProbeOutcome, ProbeResult, ReachabilityProber, RlpxProbeStage, RlpxProbeTarget};
 
 /// Prober whose probes park until the test releases them.
 ///
@@ -25,11 +23,11 @@ pub struct BlockingProber {
 
 #[async_trait]
 impl ReachabilityProber for BlockingProber {
-    async fn probe(&self, _: RlpxProbeTarget) -> RlpxProbeResult {
+    async fn probe(&self, _: RlpxProbeTarget) -> ProbeResult<RlpxProbeStage> {
         self.entered.add_permits(1);
         self.release.acquire().await.unwrap().forget();
-        RlpxProbeResult {
-            outcome: RlpxProbeOutcome::Reachable,
+        ProbeResult {
+            outcome: ProbeOutcome::Reachable,
             stage: RlpxProbeStage::Devp2pHello,
             elapsed: Duration::from_millis(1),
             client_version: None,
