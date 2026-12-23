@@ -57,10 +57,10 @@ pub use lookahead_follower::{
 mod lookahead_build;
 pub use lookahead_build::{
     DEFAULT_EVICTION_QUEUE_CAPACITY, LookaheadBuildHandle, LookaheadConsiderations,
-    LookaheadCurrentSlot, LookaheadEvictionCounters, LookaheadEvictionJob, LookaheadEvictionQueue,
-    LookaheadEvictionStats, LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError,
-    LookaheadScoutOutput, LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts,
-    SlotRecordingTransactions,
+    LookaheadCurrentSlot, LookaheadDropCap, LookaheadEvictionCounters, LookaheadEvictionJob,
+    LookaheadEvictionQueue, LookaheadEvictionStats, LookaheadPathDecision, LookaheadRuntime,
+    LookaheadScoutError, LookaheadScoutOutput, LookaheadStitchOutcome, ScoutBlockBuilder,
+    ScoutSummaryParts, SlotRecordingTransactions,
 };
 mod lookahead_outcome;
 pub use lookahead_outcome::{
