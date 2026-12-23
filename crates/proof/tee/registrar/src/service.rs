@@ -191,7 +191,6 @@ impl RegistrarConfig {
             resolver,
             tx_manager.clone(),
             SignerManagerConfig {
-                registry_address: self.tee_prover_registry_address,
                 max_concurrency: self.max_concurrency,
                 max_tx_retries: self.max_tx_retries,
                 tx_retry_delay: self.tx_retry_delay,
