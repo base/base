@@ -11,7 +11,10 @@ pub enum LookaheadTruncationCause {
     Seal,
     /// The scout exceeded deadline plus stuck grace period and was abandoned.
     Stuck,
-    /// The scout hit the per-build deadline drop cap.
+    /// The scout ended selection because it reached the per-build deadline drop cap.
+    ///
+    /// Includes a cap reached on the last available candidate, because the scout does not look for
+    /// another one. Excludes a scout that its build had already stopped.
     DropCap,
     /// No worker slot was available below `max_stuck_workers`.
     StuckCap,
