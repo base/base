@@ -26,8 +26,8 @@ use tracing::{info, warn};
 
 use crate::{
     Action, AttemptLimits, AttemptReporter, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
-    ChallengerProofAdapter, DisputeAttempt, DisputeIntent, DisputeTarget, DropReason, Event, Need,
-    OutputValidator, SessionReset, ZkFallback,
+    ChallengerProofAdapter, CorruptSessionDelete, DisputeAttempt, DisputeIntent, DisputeTarget,
+    Event, Need, OutputValidator, SessionReset, ZkFallback,
 };
 
 /// Per-game retry cooldown after exhausting proof retries.
@@ -454,6 +454,44 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         proof_requester.prove_block_range(request).await
     }
 
+    /// Deletes a corrupt or malformed `Succeeded` ZK session before reproving.
+    ///
+    /// Guards the delete with `expected_status: Some(ProofStatus::Succeeded)` and the observed
+    /// `expected_generation` so a replacement session already queued by another replica is never
+    /// deleted. `FAILED_PRECONDITION` means the corrupt row was already replaced, so the caller
+    /// treats the reset as done and replays `prove_block_range`.
+    async fn delete_corrupt_succeeded_session(
+        proof_requester: &P,
+        corrupt: &CorruptSessionDelete,
+    ) -> Result<(), ProverServiceClientError> {
+        match proof_requester
+            .delete_proof_request(DeleteProofRequest {
+                session_id: corrupt.session_id.clone(),
+                expected_status: Some(ProofStatus::Succeeded),
+                expected_generation: corrupt.generation,
+            })
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    session_id = %corrupt.session_id,
+                    generation = ?corrupt.generation,
+                    "Deleted corrupt Succeeded ZK proof session before reproving"
+                );
+                Ok(())
+            }
+            Err(error) if error.is_failed_precondition() => {
+                info!(
+                    session_id = %corrupt.session_id,
+                    generation = ?corrupt.generation,
+                    "Corrupt Succeeded ZK proof session already replaced by another replica; replaying request"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn build_tee_request(
         &self,
         proposer: Address,
@@ -603,6 +641,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             .await
                             .map(|_| ()),
                     ),
+                    Action::DeleteCorruptSession(corrupt) => Event::CorruptSessionDeleted(
+                        Self::delete_corrupt_succeeded_session(
+                            self.proof_requester.as_ref(),
+                            &corrupt,
+                        )
+                        .await
+                        .map_err(Into::into),
+                    ),
                     Action::Reprove(reprove) => {
                         let request = ChallengerProofAdapter::snark_plonk_prove_block_range_request(
                             game_address,
@@ -625,7 +671,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                     }
                     Action::Drop(reason) => {
                         self.attempts.remove(&game_address);
-                        if matches!(reason, DropReason::RetriesExhausted { .. }) {
+                        if reason.enters_retry_backoff() {
                             self.record_retry_backoff(game_address);
                         } else {
                             self.backed_off_games.remove(&game_address);

@@ -1,7 +1,7 @@
 //! Integration tests for the challenger [`Driver`] loop.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
     time::Duration,
@@ -2170,4 +2170,316 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     let calls = tx.recorded_calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[2].to, Some(addr(2)));
+}
+
+fn valid_plonk_receipt() -> Vec<u8> {
+    SnarkReceiptFixture::plonk_receipt_bytes([0x5a, 0x09, 0x3a, 0x2f], "cafe")
+}
+
+struct CorruptZkHarness {
+    driver: Driver<MockL2Provider, MockZkProofProvider, MockTxManager>,
+    factory: Arc<MockDisputeGameFactory>,
+    verifier: Arc<MockAggregateVerifier>,
+    zk: Arc<MockZkProofProvider>,
+    tx: MockTxManager,
+}
+
+impl CorruptZkHarness {
+    fn new(state: MockZkProofState) -> Self {
+        let (l2, factory, verifier) = invalid_game_mocks();
+        let zk = Arc::new(MockZkProofProvider { state: Mutex::new(state) });
+        let tx = default_tx_manager();
+        let driver = test_driver(
+            Arc::<MockDisputeGameFactory>::clone(&factory),
+            Arc::clone(&verifier),
+            l2,
+            Arc::clone(&zk),
+            tx.clone(),
+        );
+        Self { driver, factory, verifier, zk, tx }
+    }
+}
+
+#[tokio::test]
+async fn test_step_zk_decode_error_deletes_corrupt_session_with_guards_and_reproves() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        proof_after_delete: Some(valid_plonk_receipt()),
+        generation: Some(12),
+        ..Default::default()
+    });
+
+    // Step 1 initiates the ZK session.
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 1);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Step 2 polls corrupt Succeeded bytes, deletes with Succeeded + generation guards, and reproves.
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+    assert_eq!(
+        h.zk.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(12),
+        }],
+    );
+    assert!(h.tx.recorded_calls().is_empty());
+
+    // Step 3 polls the freshly generated valid receipt and submits the challenge.
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+}
+
+#[tokio::test]
+async fn test_step_zk_malformed_succeeded_deletes_corrupt_session_and_reproves() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        omit_result_on_success: true,
+        proof_after_delete: Some(valid_plonk_receipt()),
+        generation: Some(3),
+        ..Default::default()
+    });
+
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    assert_eq!(
+        h.zk.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(3),
+        }],
+    );
+    assert_zk_requests(&h.zk, 2);
+
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_prover_fix() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        generation: Some(4),
+        ..Default::default()
+    });
+
+    // Step 1 initiates; step 2 deletes corrupt session and reproves; step 3 polls corrupt bytes again.
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+
+    // Second corrupt payload backs off instead of permanently ignoring the game.
+    h.driver.step().await.unwrap();
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+    assert_eq!(h.driver.proof_manager.ignored_games_len(), 0);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(h.driver.proof_manager.backed_off_games_len(), 1);
+    assert_eq!(h.driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 1);
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+    assert!(h.tx.recorded_calls().is_empty());
+
+    // Subsequent steps during backoff stay idle and do not pay for another SNARK proof.
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+
+    // Expire backoff while the prover is still broken: probe resets once, hits corrupt again, doubles backoff.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 3);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 2);
+    assert_zk_requests(&h.zk, 4);
+    h.driver.step().await.unwrap();
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(h.driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 2);
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+
+    // Prover is fixed: next backoff expiry deletes the stale corrupt row, reproves, and submits.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.zk.state.lock().unwrap().proof_after_delete = Some(valid_plonk_receipt());
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 3);
+
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert!(h.driver.proof_manager.retry_backoff(addr(0)).is_none());
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_session_repeat_drops_cleanly_when_already_disputed() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        generation: Some(4),
+        ..Default::default()
+    });
+
+    // Step 1 initiates; step 2 deletes corrupt session and reproves.
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+
+    // Another challenger disputes the game while the replacement ZK proof runs.
+    h.verifier.games.lock().unwrap().get_mut(&addr(0)).unwrap().zk_prover = ZK_PROVER_ADDR;
+    h.factory.games.lock().unwrap().clear();
+
+    // Step 3 polls corrupt bytes again, checks chain state, and drops cleanly without backoff or ignore.
+    h.driver.step().await.unwrap();
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+    assert_eq!(h.driver.proof_manager.ignored_games_len(), 0);
+    assert_eq!(h.driver.proof_manager.backed_off_games_len(), 0);
+    assert!(h.driver.proof_manager.retry_backoff(addr(0)).is_none());
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert!(h.tx.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_failed_precondition_replays_peer_session() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        generation: Some(8),
+        delete_error_codes: VecDeque::from([ProverServiceClientError::ERROR_FAILED_PRECONDITION]),
+        ..Default::default()
+    });
+
+    h.driver.step().await.unwrap();
+    // FAILED_PRECONDITION means a peer already replaced the corrupt session, so prove_block_range replays.
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Peer's replacement session now returns a valid proof.
+    complete_zk_proof(&h.zk);
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_ok_then_prove_error_does_not_redelete() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        proof_after_delete: Some(valid_plonk_receipt()),
+        generation: Some(9),
+        ..Default::default()
+    });
+
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 1);
+
+    // Delete succeeds, then prove_block_range returns a transient UNAVAILABLE error.
+    h.zk.state
+        .lock()
+        .unwrap()
+        .prove_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Next step retries prove_block_range without calling delete_proof_request again.
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 3);
+
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_transport_error_retries_delete_without_replaying() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        proof_after_delete: Some(valid_plonk_receipt()),
+        generation: Some(15),
+        delete_error_codes: VecDeque::from([ProverServiceClientError::ERROR_UNAVAILABLE]),
+        ..Default::default()
+    });
+
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 1);
+
+    // Step 2 attempts delete, hits UNAVAILABLE, and must NOT call prove_block_range yet.
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 1);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Step 3 retries delete (succeeds) and then reproves.
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 2);
+    assert_zk_requests(&h.zk, 2);
+
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_tee_fallback_to_corrupt_zk_session_deletes_and_recovers() {
+    let prover = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            proof_after_delete: Some(valid_plonk_receipt()),
+            generation: Some(21),
+            ..Default::default()
+        }),
+    });
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = tee_driver(&prover, &factory, &tx);
+
+    // Step 1 starts TEE; step 2 gets wrong-variant result (SnarkPlonk) and falls back to ZK.
+    driver.step().await.unwrap();
+    driver.step().await.unwrap();
+    assert_eq!(prover.state.lock().unwrap().delete_requests.len(), 0);
+    assert!(matches!(
+        prover.state.lock().unwrap().prove_block_range_log.last().unwrap().proof.request,
+        ProofRequestKind::SnarkPlonk(_)
+    ));
+
+    // Step 3 polls corrupt ZK bytes, deletes the ZK session with guards, and reproves.
+    driver.step().await.unwrap();
+    assert_eq!(
+        prover.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(21),
+        }],
+    );
+
+    // Step 4 polls the valid replacement ZK receipt and submits the challenge.
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }

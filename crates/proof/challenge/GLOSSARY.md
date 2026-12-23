@@ -13,7 +13,7 @@ One proving job on the prover service, identified by its `session_id`. The chall
 _Avoid_: Proof session, job
 
 **Session reset**:
-Recovering a prover session that the prover service refuses to retry: checking its status, deleting it if it is still failed and was not cancelled, and resubmitting the same request once, so its deterministic `session_id` can be proved again after a prover outage. A session another challenger already requeued or finished is replayed instead of deleted, and a cancelled session is left cancelled and not resubmitted. A dispute attempt resets each prover session at most once.
+Recovering a deterministic prover session so the challenger can submit a fresh `proveBlockRange` request for the same `session_id`. A dispute attempt resets each retry-exhausted failed prover session at most once (`RESOURCE_EXHAUSTED`, checked with `get_proof`, deleted with `expected_status: Failed` and `expected_generation`, never deleting a cancelled session) and gets one corrupt-session reset for a `Succeeded` ZK response whose payload fails local decoding or is absent (`result: None`, deleted with `expected_status: Succeeded` and `expected_generation`). A session another challenger already requeued, replaced, or finished is replayed instead of deleted. If the replacement ZK session also returns an undecodable or absent `Succeeded` payload and the game is still unresolved onchain, the attempt drops into retry backoff.
 _Avoid_: Retry
 
 **Proof source**:
@@ -25,4 +25,4 @@ The switch of a dispute attempt from a TEE proof source to a ZK proof source aft
 _Avoid_: Retry
 
 **Retry backoff**:
-The per-game capped exponential cooldown recorded in `DisputeProofManager` after a dispute attempt drops on `RetriesExhausted`. While the cooldown is active, the driver skips the game without keeping an active attempt, so `BondManager` is not starved. After the cooldown expires, the driver revalidates the game and runs a single retry-free probe (retrying TEE-first when applicable); repeated exhaustions double the cooldown up to `MAX_RETRY_BACKOFF`.
+The per-game capped exponential cooldown recorded in `DisputeProofManager` after a dispute attempt drops on `RetriesExhausted` or repeated corrupt `Succeeded` ZK payloads. While the cooldown is active, the driver skips the game without keeping an active attempt, so `BondManager` is not starved. After the cooldown expires, the driver revalidates the game and runs a zero-retry probe (retrying TEE-first when applicable, and still allowing one corrupt-session reset if a cached `Succeeded` ZK session is corrupt); repeated exhaustions double the cooldown up to `MAX_RETRY_BACKOFF`.

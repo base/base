@@ -28,14 +28,6 @@ impl AttemptReporter {
                 }
                 AttemptUpdate::Ready(_) => {}
                 AttemptUpdate::NeedsRetry(reason) => Self::retry(game, reason),
-                AttemptUpdate::ZkDecodeError(error) => {
-                    warn!(
-                        target: "base_challenger::proof_manager",
-                        error = %error,
-                        game = %game,
-                        "failed to poll/submit pending proof"
-                    )
-                }
                 AttemptUpdate::TeeSubmitRetry { count, limit, has_zk_fallback, error } => {
                     warn!(
                         target: "base_challenger::proof_manager",
@@ -73,6 +65,15 @@ impl AttemptReporter {
                         "proveBlockRange failed on retry, will retry next tick"
                     )
                 }
+                AttemptUpdate::CorruptSessionDeleteFailed { error, retry_count } => {
+                    warn!(
+                        target: "base_challenger::proof_manager",
+                        error = %error,
+                        game = %game,
+                        retry_count = retry_count,
+                        "corrupt ZK session delete failed, will retry next tick"
+                    )
+                }
             },
             Action::Submit { proof_bytes, intent, source, just_obtained, .. } => {
                 info!(
@@ -86,6 +87,7 @@ impl AttemptReporter {
                     ChallengerMetrics::tee_proof_obtained_total().increment(1);
                 }
             }
+            Action::DeleteCorruptSession(_) => {}
             Action::Reprove(reprove) => {
                 Self::submission_failure(game, reprove.submission_failure.as_ref());
                 if reprove.fallback {
@@ -154,6 +156,26 @@ impl AttemptReporter {
                         "dispute proof signer is invalid onchain, dropping pending proof"
                     );
                 }
+                DropReason::ZkCorruptProof { session_id, invalid_index, decode_error } => {
+                    match decode_error {
+                        Some(error) => error!(
+                            target: "base_challenger::proof_manager",
+                            game = %game,
+                            session_id = %session_id,
+                            invalid_index,
+                            error = %error,
+                            "ZK proof receipt still undecodable after session reset; backing off for retry"
+                        ),
+                        None => error!(
+                            target: "base_challenger::proof_manager",
+                            game = %game,
+                            session_id = %session_id,
+                            invalid_index,
+                            "ZK proof still missing result after session reset; backing off for retry"
+                        ),
+                    }
+                    ChallengerMetrics::proof_retries_exhausted_total().increment(1);
+                }
             },
             Action::Ignore(reason) => match reason {
                 IgnoreReason::InvalidParentGame | IgnoreReason::L1OriginTooOld => {
@@ -218,6 +240,15 @@ impl AttemptReporter {
                 );
                 ChallengerMetrics::PROOF_FAILURE_TEE_VALIDATION
             }
+            RetryReason::ZkDecode(error) => {
+                warn!(
+                    target: "base_challenger::pending",
+                    game = %game,
+                    error = %error,
+                    "ZK proof receipt decoding failed, treating as retryable failure"
+                );
+                ChallengerMetrics::PROOF_FAILURE_ZK_DECODE
+            }
             RetryReason::ProverFailed(error_message) => {
                 warn!(
                     target: "base_challenger::pending",
@@ -266,6 +297,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::CorruptSessionDelete;
 
     #[test]
     fn proof_exhaustion_emits_metric() {
@@ -287,5 +319,62 @@ mod tests {
             None
         });
         assert_eq!(count, Some(1));
+    }
+
+    #[test]
+    fn corrupt_zk_retry_and_drop_emit_failure_and_exhaustion_metrics() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            AttemptReporter::retry(Address::ZERO, &RetryReason::ZkDecode(eyre::eyre!("bad bytes")));
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::DeleteCorruptSession(CorruptSessionDelete {
+                    session_id: "sess-1".into(),
+                    generation: Some(1),
+                }),
+            );
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Drop(DropReason::ZkCorruptProof {
+                    session_id: "sess-1".into(),
+                    invalid_index: 2,
+                    decode_error: Some("bad receipt".into()),
+                }),
+            );
+            AttemptReporter::action(
+                Address::ZERO,
+                &Action::Drop(DropReason::ZkCorruptProof {
+                    session_id: "sess-2".into(),
+                    invalid_index: 3,
+                    decode_error: None,
+                }),
+            );
+        });
+        let entries = snapshotter.snapshot().into_vec();
+        let counter_for = |name: &str, reason: Option<&str>| {
+            entries.iter().find_map(|(key, _, _, value)| {
+                let reason_matches = reason.is_none_or(|expected| {
+                    key.key().labels().any(|l| l.key() == "reason" && l.value() == expected)
+                });
+                if key.kind() == MetricKind::Counter
+                    && key.key().name() == name
+                    && reason_matches
+                    && let DebugValue::Counter(count) = value
+                {
+                    return Some(*count);
+                }
+                None
+            })
+        };
+        assert_eq!(
+            counter_for(
+                "base_challenger.proof_session_failures_total",
+                Some(ChallengerMetrics::PROOF_FAILURE_ZK_DECODE),
+            ),
+            Some(1),
+        );
+        assert_eq!(counter_for("base_challenger.proof_retries_total", None), None);
+        assert_eq!(counter_for("base_challenger.proof_retries_exhausted_total", None), Some(2));
     }
 }
