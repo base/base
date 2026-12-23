@@ -829,14 +829,52 @@ fn base_tx_estimate_mode_headroom_succeeds_in_call_mode() {
 fn base_tx_enforces_base_time_millisecond_window() {
     let sender = eoa_address(&Case::sender_key());
     let balance = U256::from(10u128.pow(18));
-    let mut evm = build_evm2_with_accounts(
-        &[(sender, evm2::AccountInfo { balance, ..Default::default() })],
-        Mode::Verified { fee_charge: false },
+    let block_ts_secs: u64 = 1_700_000_000;
+    let millis_part: u64 = 500;
+    let now_ms: u64 = block_ts_secs * 1_000 + millis_part;
+    assert!(
+        now_ms >= base_common_consensus::TxBaseConstants::TIMESTAMP_MS_THRESHOLD,
+        "test timestamp must be in millisecond range (>= TIMESTAMP_MS_THRESHOLD)",
     );
 
+    let mut db = InMemoryDB::default();
+    db.insert_account_info(&sender, evm2::AccountInfo { balance, ..Default::default() });
+    for (address, code) in contracts() {
+        let code = Some(Evm2Bytecode::new_legacy(code));
+        db.insert_account_info(&address, evm2::AccountInfo { code, ..Default::default() });
+    }
+    for (slot, value) in l1_block_storage() {
+        db.insert_account_storage(&Predeploys::L1_BLOCK_INFO, &slot, &value);
+    }
+    db.insert_account_storage(
+        &Predeploys::BASE_TIME,
+        &base_common_evm2::BaseTime::TIMESTAMP_MILLIS_PART_SLOT,
+        &U256::from(millis_part),
+    );
+    let spec = BaseSpecId::new(UPGRADE);
+    let mut version = Version::new(spec.into());
+    version.chain_id = CHAIN_ID;
+    version.features &= !EvmFeatures::FEE_CHARGE;
+    let block = BlockEnv::<BaseEvmTypes> {
+        number: U256::from(1),
+        timestamp: U256::from(block_ts_secs),
+        basefee: U256::from(BASE_FEE),
+        beneficiary: COINBASE,
+        ..Default::default()
+    };
+    let mut evm = Evm::new_with_execution_config(
+        ExecutionConfig::for_spec_and_version(spec, version),
+        spec,
+        block,
+        BaseEvmTypes::tx_registry(spec),
+        db,
+        BaseEvmTypes::native_precompiles(spec, None),
+    );
+
+    // Exact sub-second millisecond match succeeds (would fail if BaseTime millis_part were ignored).
     let mut in_window = Case::new("in_window", vec![vec![call(STORE)]]);
-    in_window.tx.valid_after = NOW;
-    in_window.tx.valid_before = NOW;
+    in_window.tx.valid_after = now_ms;
+    in_window.tx.valid_before = now_ms;
     let (tx_ok, ..) = in_window.signed();
     let ok_res = evm
         .transact(&Recovered::new_unchecked(
@@ -847,9 +885,10 @@ fn base_tx_enforces_base_time_millisecond_window() {
         .commit();
     assert!(ok_res.status);
 
+    // 1 ms too early is rejected.
     let mut too_early = Case::new("too_early", vec![vec![call(STORE)]]);
     too_early.tx.nonce_sequence = 1;
-    too_early.tx.valid_after = NOW + 1;
+    too_early.tx.valid_after = now_ms + 1;
     let (tx_early, ..) = too_early.signed();
     assert!(
         evm.transact(&Recovered::new_unchecked(
@@ -857,12 +896,13 @@ fn base_tx_enforces_base_time_millisecond_window() {
             sender,
         ))
         .is_err(),
-        "tx with valid_after > current block timestamp must be rejected",
+        "tx with valid_after > now_ms ({now_ms}) must be rejected",
     );
 
+    // 1 ms expired is rejected (would succeed if BaseTime millis_part were ignored).
     let mut expired = Case::new("expired", vec![vec![call(STORE)]]);
     expired.tx.nonce_sequence = 1;
-    expired.tx.valid_before = NOW - 1;
+    expired.tx.valid_before = now_ms - 1;
     let (tx_expired, ..) = expired.signed();
     assert!(
         evm.transact(&Recovered::new_unchecked(
@@ -870,7 +910,7 @@ fn base_tx_enforces_base_time_millisecond_window() {
             sender,
         ))
         .is_err(),
-        "tx with valid_before < current block timestamp must be rejected",
+        "tx with valid_before < now_ms ({now_ms}) must be rejected",
     );
 }
 
