@@ -34,9 +34,7 @@ mod storage_ctx;
 pub use storage_ctx::{CheckpointGuard, StorageCtx};
 
 mod types;
-pub use types::{
-    ArrayHandler, BytesLikeHandler, HandlerCache, Mapping, MappingHandler, Slot, VecHandler,
-};
+pub use types::{ArrayHandler, BytesLikeHandler, Mapping, MappingHandler, Slot, VecHandler};
 
 #[cfg(feature = "evm2")]
 mod evm2_compat;

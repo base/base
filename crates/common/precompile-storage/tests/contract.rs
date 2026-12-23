@@ -55,14 +55,14 @@ fn test_contract_macro_basic_roundtrip() {
         assert_eq!(token.total_supply.read().unwrap(), U256::from(1_000_000u64));
 
         // Write and read a mapping entry
-        token.balances.at_mut(&alice).write(U256::from(500u64)).unwrap();
+        token.balances.at(&alice).write(U256::from(500u64)).unwrap();
         assert_eq!(token.balances.at(&alice).read().unwrap(), U256::from(500u64));
         assert_eq!(token.balances.at(&bob).read().unwrap(), U256::ZERO);
 
         // Nested mapping
-        token.allowances[alice][bob].write(U256::from(100u64)).unwrap();
-        assert_eq!(token.allowances[alice][bob].read().unwrap(), U256::from(100u64));
-        assert_eq!(token.allowances[bob][alice].read().unwrap(), U256::ZERO);
+        token.allowances.at(&alice).at(&bob).write(U256::from(100u64)).unwrap();
+        assert_eq!(token.allowances.at(&alice).at(&bob).read().unwrap(), U256::from(100u64));
+        assert_eq!(token.allowances.at(&bob).at(&alice).read().unwrap(), U256::ZERO);
     });
 }
 
@@ -106,9 +106,9 @@ fn test_contract_mapping_slot_derivation() {
 
     let (mut storage, _) = setup_storage();
     StorageCtx::enter(&mut storage, |ctx| {
-        let mut token = TestToken::new(ctx);
+        let token = TestToken::new(ctx);
         let write_value = U256::from(42u64);
-        token.balances.at_mut(&alice).write(write_value).unwrap();
+        token.balances.at(&alice).write(write_value).unwrap();
 
         // Verify the raw storage slot matches the expected derivation.
         let raw = ctx.sload(TEST_ADDR, expected).unwrap();
@@ -124,8 +124,8 @@ fn test_contract_multiple_instances_independent() {
     let alice = Address::from([0xaa; 20]);
 
     StorageCtx::enter(&mut storage1, |ctx| {
-        let mut t1 = TestToken::new(ctx);
-        t1.balances.at_mut(&alice).write(U256::from(100u64)).unwrap();
+        let t1 = TestToken::new(ctx);
+        t1.balances.at(&alice).write(U256::from(100u64)).unwrap();
     });
 
     StorageCtx::enter(&mut storage2, |ctx| {
@@ -206,10 +206,10 @@ mod namespaced_layout {
             let mut layout = NamespacedStorage::new(ctx);
             layout.admin.write(owner).unwrap();
             layout.policy.label.write(long_label.clone()).unwrap();
-            layout.policy.balances.at_mut(&owner).write(U256::from(500)).unwrap();
+            layout.policy.balances.at(&owner).write(U256::from(500)).unwrap();
             layout.policy.checkpoints.write([U256::from(1), U256::from(2), U256::from(3)]).unwrap();
-            layout.policy.packed_flags.at_mut(0).unwrap().unwrap().write(0x1111).unwrap();
-            layout.policy.packed_flags.at_mut(16).unwrap().unwrap().write(0x2222).unwrap();
+            layout.policy.packed_flags.at(0).unwrap().unwrap().write(0x1111).unwrap();
+            layout.policy.packed_flags.at(16).unwrap().unwrap().write(0x2222).unwrap();
             layout.policy.amounts.write(amounts.clone()).unwrap();
             layout.total_supply.write(U256::from(1_000)).unwrap();
             layout.policy_owner.write(policy_owner).unwrap();
@@ -395,7 +395,7 @@ mod type_namespaced_layouts {
 
             layout.local_head.write(0x11).unwrap();
             layout.b20.total_supply.write(U256::from(100)).unwrap();
-            layout.b20.balances.at_mut(&holder).write(U256::from(25)).unwrap();
+            layout.b20.balances.at(&holder).write(U256::from(25)).unwrap();
             layout.asset.multiplier.write(U256::from(2)).unwrap();
             layout.redeem.minimum_redeemable.write(U256::from(10)).unwrap();
             layout.redeem.redeem_policy_ids.write(U256::from(3)).unwrap();
@@ -490,7 +490,7 @@ mod namespaced_fields {
         StorageCtx::enter(&mut storage, |ctx| {
             let mut layout = FieldNamespacedStorage::new(ctx);
             layout.policy_label.write(label.clone()).unwrap();
-            layout.policy_balances.at_mut(&owner).write(U256::from(700)).unwrap();
+            layout.policy_balances.at(&owner).write(U256::from(700)).unwrap();
             layout.total_supply.write(U256::from(2_000)).unwrap();
 
             assert_eq!(layout.policy_label.read().unwrap(), label);

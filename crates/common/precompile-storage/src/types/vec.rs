@@ -7,6 +7,7 @@
 //! - **Data slots**: Start at `keccak256(len_slot)`; elements packed where possible.
 
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 
 use alloy_primitives::{Address, U256, keccak256};
 
@@ -14,7 +15,7 @@ use crate::{
     error::{BasePrecompileError, Result},
     packing::{PackedSlot, Word, calc_element_loc, calc_packed_slot_count},
     provider::{Handler, Layout, LayoutCtx, Storable, StorableType, StorageOps},
-    types::{HandlerCache, Slot},
+    types::Slot,
 };
 
 impl<T> StorableType for Vec<T>
@@ -116,13 +117,22 @@ where
 }
 
 /// Type-safe handler for accessing `Vec<T>` in storage.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct VecHandler<'a, T: Storable> {
     len_slot: U256,
     address: Address,
     storage: crate::StorageCtx<'a>,
-    cache: HandlerCache<usize, T::Handler<'a>>,
+    _phantom: PhantomData<T>,
 }
+
+impl<T: Storable> Clone for VecHandler<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Storable> Copy for VecHandler<'_, T> {}
 
 impl<T> Handler<Vec<T>> for VecHandler<'_, T>
 where
@@ -161,7 +171,7 @@ where
     /// Creates a new handler for the vector at the given length slot and contract address.
     #[inline]
     pub const fn new(len_slot: U256, address: Address, storage: crate::StorageCtx<'a>) -> Self {
-        Self { len_slot, address, storage, cache: HandlerCache::new() }
+        Self { len_slot, address, storage, _phantom: PhantomData }
     }
 
     const fn max_index() -> usize {
@@ -225,14 +235,11 @@ where
     }
 
     /// Returns a handler for the element at the given index, or `None` if out of bounds.
-    pub fn at(&self, index: usize) -> Result<Option<&T::Handler<'a>>> {
+    pub fn at(&self, index: usize) -> Result<Option<T::Handler<'a>>> {
         if index >= self.len()? {
             return Ok(None);
         }
-        let (data_start, address, storage) = (self.data_slot(), self.address, self.storage);
-        Ok(Some(self.cache.get_or_try_insert(&index, || {
-            Self::try_compute_handler(data_start, address, storage, index)
-        })?))
+        Self::try_compute_handler(self.data_slot(), self.address, self.storage, index).map(Some)
     }
 
     /// Pushes a new element to the end of the vector.
