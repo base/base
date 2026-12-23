@@ -184,8 +184,7 @@ impl ProverService {
     /// # Errors
     ///
     /// Returns an error if `baseline` is unknown, `cancel` fires before or during migration,
-    /// connecting or migrating fails, or closing the database pool exceeds
-    /// [`Self::SHUTDOWN_FINALIZE_TIMEOUT`].
+    /// or connecting or migrating fails.
     pub async fn run_migrations(
         mut db_config: DatabaseConfig,
         baseline: Option<i64>,
@@ -256,9 +255,6 @@ impl ProverService {
 
         if tokio::time::timeout(close_timeout, close_pool(pool)).await.is_err() {
             warn!(timeout = ?close_timeout, "timed out closing database pool after migration");
-            return outcome.and(Err(eyre!(
-                "timed out after {close_timeout:?} closing database pool after migration"
-            )));
         }
 
         outcome
@@ -1389,7 +1385,9 @@ mod tests {
         assert!(migrate_dropped.load(Ordering::SeqCst));
         assert!(closed.load(Ordering::SeqCst));
 
-        let timeout_err = ProverService::run_migrations_with(
+        // A slow pool close after migrations have already committed must be bounded by
+        // `close_timeout` without turning a completed migration into a failure.
+        ProverService::run_migrations_with(
             CancellationToken::new(),
             TEST_TIMEOUT,
             async { Ok(()) },
@@ -1397,7 +1395,18 @@ mod tests {
             |()| std::future::pending::<()>(),
         )
         .await
-        .expect_err("hung pool close must time out");
-        assert!(timeout_err.to_string().contains("timed out"));
+        .expect("committed migration should succeed even if pool close times out");
+
+        // When migration fails and pool close also hangs, the migration error is preserved.
+        let err = ProverService::run_migrations_with(
+            CancellationToken::new(),
+            TEST_TIMEOUT,
+            async { Ok(()) },
+            |()| async { Err(eyre!("boom")) },
+            |()| std::future::pending::<()>(),
+        )
+        .await
+        .expect_err("failed migration should preserve its error when pool close times out");
+        assert!(err.to_string().contains("boom"));
     }
 }

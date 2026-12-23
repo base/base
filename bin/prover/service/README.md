@@ -74,3 +74,5 @@ Databases initialized outside `sqlx` (for example through `docker-entrypoint-ini
 ```sh
 base-prover-service migrate --baseline <VERSION>
 ```
+
+If `--baseline` is run with a version lower than the schema already applied, baseline rows up through `<VERSION>` commit before the next migration fails; recover by running `DROP TABLE _sqlx_migrations;` and re-running with the correct version.

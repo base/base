@@ -111,40 +111,7 @@ impl ProverServiceMigrator {
     ///
     /// Returns an error if the database requires baselining or any migration fails to apply.
     pub async fn run(pool: &PgPool) -> Result<(), MigrationError> {
-        let mut conn = pool.acquire().await.map_err(|source| MigrationError::Database {
-            context: "failed to acquire database connection for migrations",
-            source,
-        })?;
-
-        conn.lock().await.map_err(|source| MigrationError::Migrate {
-            context: "failed to acquire migration advisory lock",
-            source,
-        })?;
-        let guard_result = Self::ensure_safe_to_run(&mut conn).await;
-        let unlock_result = conn.unlock().await.map_err(|source| MigrationError::Migrate {
-            context: "failed to release migration advisory lock",
-            source,
-        });
-        if unlock_result.is_err() {
-            let _ = conn.close().await;
-            guard_result?;
-            return unlock_result;
-        }
-        guard_result?;
-
-        info!("running prover-service database migrations");
-        if let Err(source) = MIGRATOR.run(&mut *conn).await {
-            // `sqlx::migrate::Migrator::run` returns early without releasing the session advisory
-            // lock on error. Close the connection so Postgres releases the lock immediately
-            // rather than returning a locked connection to the pool.
-            let _ = conn.close().await;
-            return Err(MigrationError::Migrate {
-                context: "failed to run database migrations",
-                source,
-            });
-        }
-        info!("prover-service database migrations complete");
-        Ok(())
+        Self::execute_locked(pool, None).await
     }
 
     /// Records embedded migrations up to and including `through_version` as applied in
@@ -161,30 +128,60 @@ impl ProverServiceMigrator {
     /// subsequent migration fails.
     pub async fn baseline(pool: &PgPool, through_version: i64) -> Result<(), MigrationError> {
         Self::validate_baseline_version(through_version)?;
+        Self::execute_locked(pool, Some(through_version)).await
+    }
 
+    async fn execute_locked(pool: &PgPool, baseline: Option<i64>) -> Result<(), MigrationError> {
         let mut conn = pool.acquire().await.map_err(|source| MigrationError::Database {
-            context: "failed to acquire database connection for baseline",
+            context: "failed to acquire database connection for migrations",
             source,
         })?;
+        // Close on drop so cancelling the future mid-query or while holding the advisory lock
+        // sends Postgres `Terminate` and tears down the socket instead of running `sqlx`'s
+        // return-to-pool `ping()` (which blocks on an in-flight query and can return a locked
+        // session to a shared pool).
+        conn.close_on_drop();
 
         conn.lock().await.map_err(|source| MigrationError::Migrate {
             context: "failed to acquire migration advisory lock",
             source,
         })?;
-        let baseline_result = Self::baseline_locked(&mut conn, through_version).await;
+
+        // Hold the session advisory lock continuously across the preflight/baseline check and
+        // `MIGRATOR.run`. Postgres `pg_advisory_lock` is reentrant on the same session:
+        // `MIGRATOR.run` increments the hold count to 2 and decrements it back to 1 on success;
+        // our outer `unlock` releases it to 0. On any error we close the session, releasing all
+        // advisory locks immediately.
+        let result = Self::prepare_and_migrate_locked(&mut conn, baseline).await;
+        if result.is_err() {
+            let _ = conn.close().await;
+            return result;
+        }
+
         let unlock_result = conn.unlock().await.map_err(|source| MigrationError::Migrate {
             context: "failed to release migration advisory lock",
             source,
         });
-        if unlock_result.is_err() {
-            let _ = conn.close().await;
-            baseline_result?;
-            return unlock_result;
-        }
-        drop(conn);
+        let _ = conn.close().await;
+        unlock_result
+    }
 
-        baseline_result?;
-        Self::run(pool).await
+    async fn prepare_and_migrate_locked(
+        conn: &mut PgConnection,
+        baseline: Option<i64>,
+    ) -> Result<(), MigrationError> {
+        match baseline {
+            Some(through_version) => Self::baseline_locked(conn, through_version).await?,
+            None => Self::ensure_safe_to_run(conn).await?,
+        }
+
+        info!("running prover-service database migrations");
+        MIGRATOR.run(&mut *conn).await.map_err(|source| MigrationError::Migrate {
+            context: "failed to run database migrations",
+            source,
+        })?;
+        info!("prover-service database migrations complete");
+        Ok(())
     }
 
     async fn ensure_safe_to_run(conn: &mut PgConnection) -> Result<(), MigrationError> {

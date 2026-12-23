@@ -8,7 +8,7 @@ use base_prover_service::{
 };
 use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProverServiceMigrator};
 use base_prover_service_protocol::RpcBodyLimits;
-use clap::{Args, Parser};
+use clap::Parser;
 use eyre::eyre;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
@@ -43,15 +43,6 @@ pub(crate) struct Cli {
     traces: TraceArgs,
 }
 
-/// Arguments for `base-prover-service migrate`.
-#[derive(Args, Debug, Clone, Copy, PartialEq, Eq)]
-struct MigrateArgs {
-    /// Record embedded migrations up through this version in `_sqlx_migrations` for an
-    /// already-provisioned database, then apply any newer migrations.
-    #[arg(long, value_name = "VERSION")]
-    baseline: Option<i64>,
-}
-
 /// Isolated parser for `base-prover-service migrate`.
 #[derive(Parser, Debug)]
 #[command(
@@ -62,8 +53,10 @@ struct MigrateArgs {
     version
 )]
 pub(crate) struct MigrateCli {
-    #[command(flatten)]
-    migrate: MigrateArgs,
+    /// Record embedded migrations up through this version in `_sqlx_migrations` for an
+    /// already-provisioned database, then apply any newer migrations.
+    #[arg(long, value_name = "VERSION")]
+    baseline: Option<i64>,
 
     /// Logging arguments.
     #[command(flatten)]
@@ -107,6 +100,10 @@ impl ParsedCli {
             Some("help") if raw.len() == 3 && raw[2].to_str() == Some("migrate") => {
                 let help_args = [raw[0].clone(), OsString::from("--help")];
                 return Ok(Self::Migrate(Box::new(MigrateCli::try_parse_from(help_args)?)));
+            }
+            Some("help") if raw.len() == 2 => {
+                let help_args = [raw[0].clone(), OsString::from("--help")];
+                return Ok(Self::Serve(Box::new(Cli::try_parse_from(help_args)?)));
             }
             _ => {}
         }
@@ -272,13 +269,13 @@ impl Cli {
 impl MigrateCli {
     /// Applies embedded database migrations and exits.
     fn run(self) -> eyre::Result<()> {
-        if let Some(version) = self.migrate.baseline {
+        if let Some(version) = self.baseline {
             ProverServiceMigrator::validate_baseline_version(version)?;
         }
         let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
         RuntimeManager::new().run_until_shutdown(move |cancel| async move {
             LogConfig::from(self.logging).init_tracing_subscriber()?;
-            ProverService::run_migrations(db_config, self.migrate.baseline, cancel).await
+            ProverService::run_migrations(db_config, self.baseline, cancel).await
         })
     }
 }
@@ -511,11 +508,11 @@ mod tests {
 
         let plain = MigrateCli::try_parse_from(["base-prover-service"])
             .expect("bare migrate invocation should parse");
-        assert_eq!(plain.migrate.baseline, None);
+        assert_eq!(plain.baseline, None);
 
         let with_baseline = MigrateCli::try_parse_from(["base-prover-service", "--baseline", "19"])
             .expect("migrate --baseline should parse");
-        assert_eq!(with_baseline.migrate.baseline, Some(19));
+        assert_eq!(with_baseline.baseline, Some(19));
 
         assert!(
             MigrateCli::try_parse_from([
@@ -550,7 +547,7 @@ mod tests {
             ParsedCli::try_parse_dispatch(["base-prover-service", "migrate", "--baseline", "19"])
                 .expect("migrate dispatch should parse cleanly");
         match parsed {
-            ParsedCli::Migrate(cli) => assert_eq!(cli.migrate.baseline, Some(19)),
+            ParsedCli::Migrate(cli) => assert_eq!(cli.baseline, Some(19)),
             ParsedCli::Serve(_) => panic!("expected Migrate dispatch"),
         }
 
@@ -572,6 +569,15 @@ mod tests {
             help_text.contains("Apply embedded PostgreSQL migrations and exit"),
             "unexpected migrate help description: {help_text}"
         );
+
+        let top_help_err = ParsedCli::try_parse_dispatch(["base-prover-service", "help"])
+            .err()
+            .expect("bare help should exit with DisplayHelp");
+        assert_eq!(top_help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let dash_help_err = ParsedCli::try_parse_dispatch(["base-prover-service", "--help"])
+            .err()
+            .expect("--help should exit with DisplayHelp");
+        assert_eq!(top_help_err.to_string(), dash_help_err.to_string());
 
         assert!(
             ParsedCli::try_parse_dispatch([
