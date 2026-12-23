@@ -37,10 +37,6 @@ pub struct Cli {
     /// Health server configuration arguments.
     #[command(flatten)]
     pub health: HealthArgs,
-
-    /// Admin RPC configuration arguments.
-    #[command(flatten)]
-    pub admin: AdminArgs,
 }
 
 /// Core proposer configuration arguments.
@@ -154,31 +150,6 @@ pub struct ProposerArgs {
     pub tx_manager: TxManagerCli,
 }
 
-/// Admin RPC server configuration arguments.
-#[derive(Debug, Args)]
-#[command(next_help_heading = "Admin RPC")]
-pub struct AdminArgs {
-    /// Enable the admin RPC server.
-    #[arg(long = "rpc.enable-admin", env = cli_env!("RPC_ENABLE_ADMIN"))]
-    pub admin_enabled: bool,
-
-    /// Admin RPC server bind address.
-    #[arg(
-        long = "rpc.addr",
-        default_value = "127.0.0.1",
-        env = cli_env!("RPC_ADDR")
-    )]
-    pub admin_addr: std::net::IpAddr,
-
-    /// Admin RPC server port.
-    #[arg(
-        long = "rpc.port",
-        default_value_t = 8545,
-        env = cli_env!("RPC_PORT")
-    )]
-    pub admin_port: u16,
-}
-
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -208,10 +179,6 @@ mod tests {
 
         assert_eq!(cli.proposer.poll_interval, Duration::from_secs(12));
         assert_eq!(cli.proposer.rpc_timeout, Duration::from_secs(30));
-
-        assert!(!cli.admin.admin_enabled);
-        assert_eq!(cli.admin.admin_addr, std::net::Ipv4Addr::LOCALHOST);
-        assert_eq!(cli.admin.admin_port, 8545);
 
         assert_eq!(cli.proposer.rpc_max_retries, 5);
         assert_eq!(cli.proposer.rpc_retry_initial_delay, Duration::from_millis(100));
