@@ -10,7 +10,6 @@ use base_prover_service_db::{ClaimProofJob, DatabaseConfig};
 use base_prover_service_protocol::RpcBodyLimits;
 use clap::Parser;
 use eyre::eyre;
-use tokio_util::sync::CancellationToken;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
 base_cli_utils::define_metrics_args!("BASE_PROVER_SERVICE", 7302);
@@ -178,33 +177,31 @@ struct ServiceArgs {
 impl Cli {
     /// Run the prover service.
     pub(crate) fn run(self) -> eyre::Result<()> {
-        base_cli_utils::MetricsConfig::from(self.metrics).init_with(|| {
-            base_cli_utils::register_version_metrics!();
-            base_prover_service::ProverMetrics::init();
-        })?;
-        let health_listen_addr = self.health.socket_addr();
+        let service_config = self.args.service_config(self.health.socket_addr());
+        service_config.validate()?;
+
+        let metrics_config = base_cli_utils::MetricsConfig::from(self.metrics);
+        if metrics_config.enabled {
+            service_config.check_listen_addr_conflict(
+                "metrics_listen_addr",
+                SocketAddr::from((metrics_config.addr, metrics_config.port)),
+            )?;
+        }
+
+        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
+
         RuntimeManager::new().run_until_shutdown(move |cancel| async move {
             LogConfig::from(self.logging).init_with_trace_args(&self.traces, &[])?;
-            self.args.run(health_listen_addr, cancel).await
+            metrics_config.init_with(|| {
+                base_cli_utils::register_version_metrics!();
+                base_prover_service::ProverMetrics::init();
+            })?;
+            ProverService::new(service_config).run(db_config, cancel).await
         })
     }
 }
 
 impl ServiceArgs {
-    /// Runs the prover service until `cancel` is triggered or a component exits.
-    async fn run(
-        self,
-        health_listen_addr: SocketAddr,
-        cancel: CancellationToken,
-    ) -> eyre::Result<()> {
-        let service_config = self.service_config(health_listen_addr);
-        service_config.validate()?;
-
-        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
-
-        ProverService::new(service_config).run(db_config, cancel).await
-    }
-
     const fn service_config(&self, health_listen_addr: SocketAddr) -> ProverServiceConfig {
         ProverServiceConfig {
             requester_rpc_listen_addr: self.requester_rpc_listen_addr,
@@ -416,6 +413,24 @@ mod tests {
             .service_config(conflict.health.socket_addr())
             .validate()
             .expect_err("health port colliding with requester RPC port should be rejected");
+        assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
+
+        let metrics_conflict = Cli::try_parse_from([
+            "prover-service",
+            "--tracing-otlp-protocol",
+            "http",
+            "--metrics.enabled",
+            "--metrics.port",
+            "8080",
+        ])
+        .expect("conflicting metrics port flags should parse");
+        let cfg = metrics_conflict.args.service_config(metrics_conflict.health.socket_addr());
+        let err = cfg
+            .check_listen_addr_conflict(
+                "metrics_listen_addr",
+                SocketAddr::from((metrics_conflict.metrics.addr, metrics_conflict.metrics.port)),
+            )
+            .expect_err("metrics port colliding with health port should be rejected");
         assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
     }
 }

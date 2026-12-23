@@ -5882,8 +5882,6 @@ dependencies = [
  "clap",
  "eyre",
  "serde",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

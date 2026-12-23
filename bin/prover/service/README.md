@@ -46,7 +46,8 @@ The binary always runs an HTTP health server on `0.0.0.0:8080` by default
 On `SIGINT` or `SIGTERM`, the service flips `/readyz` to `503`, stops accepting new
 RPC connections immediately, drains in-flight RPCs and `StatusPoller` for up to 15
 seconds, and then stops the health server and closes the database pool for up to 5
-seconds.
+seconds. Exceeding either shutdown deadline logs the unfinished components, aborts
+remaining background tasks, and exits non-zero.
 
 In Kubernetes, configure a `preStop` sleep long enough for `EndpointSlice` removal to
 propagate to load balancers before `SIGTERM` closes the RPC listeners, and set
