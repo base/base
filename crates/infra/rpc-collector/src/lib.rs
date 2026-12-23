@@ -10,7 +10,7 @@ mod contracts;
 pub use contracts::{
     IAggregateVerifier, IBalanceTracker, IDisputeGameFactory, IFaultDisputeGame, IFeeDisburser,
     IGasPriceOracle, IL1Block, IL1StandardBridge, IL2OutputOracle, IL2StandardBridge,
-    IL2ToL1MessagePasser, IOptimismPortal, ISystemConfig,
+    IL2ToL1MessagePasser, IOptimismPortal,
 };
 
 mod metrics;
@@ -39,8 +39,8 @@ pub use collector::{Collector, Recorder};
 mod recorders;
 pub use recorders::{
     AggregateVerifierRecorder, BalanceRecorder, BatchRecorder, DaFootprintScalarRecorder,
-    EventCountRecorder, EventRule, EventTags, GasPriceOracleRecorder, GasTargetRecorder,
-    L1BlockRecorder, L2BlockRecorder, L2ReceiptsRecorder, OutputRecorder, ReorgRecorder,
+    EventCountRecorder, EventRule, EventTags, GasPriceOracleRecorder, L1BlockRecorder,
+    L2BlockRecorder, L2ReceiptsRecorder, OutputRecorder, ReorgRecorder,
 };
 
 mod node_health;

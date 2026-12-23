@@ -27,9 +27,6 @@ pub use l2_block::L2BlockRecorder;
 mod l2_receipts;
 pub use l2_receipts::L2ReceiptsRecorder;
 
-mod gas_target;
-pub use gas_target::GasTargetRecorder;
-
 mod da_footprint_scalar;
 pub use da_footprint_scalar::DaFootprintScalarRecorder;
 

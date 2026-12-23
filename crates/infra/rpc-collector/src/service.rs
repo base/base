@@ -7,11 +7,10 @@ use tracing::warn;
 
 use crate::{
     AggregateVerifierRecorder, BalanceRecorder, BatchRecorder, Collector,
-    DaFootprintScalarRecorder, EventCountRecorder, EventRule, GasPriceOracleRecorder,
-    GasTargetRecorder, HealthServer, L1BlockRecorder, L2BlockRecorder, L2ReceiptsRecorder,
-    MetricNames, Metrics, NodeHealthChecker, OutputRecorder, OutputSource, Poller, Recorder,
-    ReorgRecorder, Rpc, RpcCollectorArgs, ShadowBlockComposer, ShadowBuilderMonitor,
-    SnapshotsCollector, TaskGroup,
+    DaFootprintScalarRecorder, EventCountRecorder, EventRule, GasPriceOracleRecorder, HealthServer,
+    L1BlockRecorder, L2BlockRecorder, L2ReceiptsRecorder, MetricNames, Metrics, NodeHealthChecker,
+    OutputRecorder, OutputSource, Poller, Recorder, ReorgRecorder, Rpc, RpcCollectorArgs,
+    ShadowBlockComposer, ShadowBuilderMonitor, SnapshotsCollector, TaskGroup,
 };
 
 /// The collector process: wires configuration, recorders and services together.
@@ -29,7 +28,7 @@ impl RpcCollector {
         let l1 = Rpc::connect::<Ethereum>(&args.l1_rpc_url, Rpc::REQUEST_TIMEOUT)?;
         let l2 = Rpc::connect::<Base>(&args.l2_rpc_url, Rpc::REQUEST_TIMEOUT)?;
         let l1_recorders = Self::l1_recorders(&args, &l1)?;
-        let l2_recorders = Self::l2_recorders(&args, &l1, &l2);
+        let l2_recorders = Self::l2_recorders(&args, &l2);
         let health = HealthServer::bind(HealthServer::ADDRESS).await?;
 
         let l1_collector =
@@ -120,13 +119,11 @@ impl RpcCollector {
     /// Recorders run on every L2 block.
     pub fn l2_recorders(
         args: &RpcCollectorArgs,
-        l1: &RootProvider<Ethereum>,
         l2: &RootProvider<Base>,
     ) -> Vec<Box<dyn Recorder<Base>>> {
         let mut recorders: Vec<Box<dyn Recorder<Base>>> = vec![
             Box::new(L2BlockRecorder),
             Box::new(L2ReceiptsRecorder::new(l2.clone())),
-            Box::new(GasTargetRecorder::new(l1.clone(), args.l1_system_config_address)),
             Box::new(DaFootprintScalarRecorder::new(l2.clone())),
             Box::new(GasPriceOracleRecorder::new(l2.clone())),
             Box::new(ReorgRecorder::new(l2.clone())),

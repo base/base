@@ -201,7 +201,7 @@ pub struct TestArgs;
 
 impl TestArgs {
     /// Required arguments, all pointing at localhost or placeholder accounts.
-    pub const REQUIRED: [&str; 16] = [
+    pub const REQUIRED: [&str; 15] = [
         "--l1-rpc-url=http://localhost:1",
         "--l2-rpc-url=http://localhost:2",
         "--poll-l1-ms=1000",
@@ -212,7 +212,6 @@ impl TestArgs {
         "--ethereum-proposer-address=0xa000000000000000000000000000000000000003",
         "--ethereum-batcher-address=0xa000000000000000000000000000000000000004",
         "--ethereum-batch-inbox-address=0xa000000000000000000000000000000000000005",
-        "--l1-system-config-address=0xa000000000000000000000000000000000000006",
         "--l1-nodes=http://localhost:3",
         "--l2-nodes=http://localhost:4",
         "--l2-sequencer=http://localhost:5",

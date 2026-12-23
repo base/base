@@ -81,8 +81,14 @@ impl Recorder<Base> for L2BlockRecorder {
         metrics.histogram(MetricNames::BLOCK_GAS_USED, header.gas_used() as f64, &[]);
         metrics.count(MetricNames::TRANSACTION_COUNT, transactions.len() as i64, &[]);
         metrics.histogram(MetricNames::BLOCK_BASE_GAS_FEE, base_fee as f64, &[]);
-        if let Ok((_, _, min_base_fee)) = JovianExtraData::decode(header.extra_data()) {
+        if let Ok((elasticity, _, min_base_fee)) = JovianExtraData::decode(header.extra_data()) {
             metrics.gauge(MetricNames::MIN_BASE_FEE, min_base_fee as f64, &[]);
+            if elasticity > 0 {
+                let elasticity = f64::from(elasticity);
+                let target = header.gas_limit() as f64 / elasticity;
+                metrics.gauge(MetricNames::BLOCK_GAS_TARGET, target, &[]);
+                metrics.gauge(MetricNames::ELASTICITY, elasticity, &[]);
+            }
         }
         // The Jovian network upgrade repurposes this field for the data availability footprint.
         if let Some(footprint) = header.blob_gas_used() {
@@ -129,7 +135,7 @@ mod tests {
     async fn reports_header_fields() {
         let header = Header {
             number: 10,
-            gas_limit: 60_000_000,
+            gas_limit: 60_000_003,
             gas_used: 5,
             base_fee_per_gas: Some(4),
             blob_gas_used: Some(777),
@@ -141,15 +147,45 @@ mod tests {
         let block = TestBlock::l2_with(header, transactions);
 
         assert_eq!(
-            record(&block).await[..7],
+            record(&block).await[..9],
             [
                 "base.l2.collector.block:10|g",
-                "base.gas.limit:60000000|g",
+                "base.gas.limit:60000003|g",
                 "base.gas.used:5|h",
                 "base.transactions:2|c",
                 "base.gas.base.fee:4|h",
                 "base.gas.minbasefee:257|g",
+                "base.gas.target:10000000.5|g",
+                "base.elasticity:6|g",
                 "base.gas.dafootprint:777|g",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn omits_only_the_gas_target_and_elasticity_when_elasticity_is_zero() {
+        let header = Header {
+            number: 10,
+            gas_limit: 60_000_000,
+            gas_used: 5,
+            base_fee_per_gas: Some(4),
+            blob_gas_used: Some(777),
+            // Version 1, denominator 250, elasticity 0, minimum base fee 257.
+            extra_data: bytes!("01000000fa000000000000000000000101"),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            record(&TestBlock::l2_with(header, vec![])).await,
+            [
+                "base.l2.collector.block:10|g",
+                "base.gas.limit:60000000|g",
+                "base.gas.used:5|h",
+                "base.transactions:0|c",
+                "base.gas.base.fee:4|h",
+                "base.gas.minbasefee:257|g",
+                "base.gas.dafootprint:777|g",
+                "base.blocks.empty:1|c",
             ]
         );
     }
@@ -157,7 +193,12 @@ mod tests {
     #[tokio::test]
     async fn omits_fields_missing_before_jovian() {
         let lines = record(&block(4, vec![TestTransaction::legacy(12)])).await;
-        for metric in [MetricNames::MIN_BASE_FEE, MetricNames::DA_FOOTPRINT] {
+        for metric in [
+            MetricNames::MIN_BASE_FEE,
+            MetricNames::BLOCK_GAS_TARGET,
+            MetricNames::ELASTICITY,
+            MetricNames::DA_FOOTPRINT,
+        ] {
             assert!(!lines.iter().any(|line| line.starts_with(metric)), "{lines:?}");
         }
     }

@@ -297,10 +297,6 @@ pub struct RpcCollectorArgs {
     )]
     pub snapshots_v2_network: Optional<String>,
 
-    /// System config contract on L1.
-    #[arg(long, env = "RPC_COLLECTOR_L1_SYSTEM_CONFIG_ADDRESS")]
-    pub l1_system_config_address: Address,
-
     /// Comma-separated RPC URLs of third-party L2 nodes to health check.
     #[arg(
         long,

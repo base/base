@@ -1,5 +1,4 @@
-use alloy_consensus::BlockHeader;
-use alloy_network::{BlockResponse, Network};
+use alloy_network::{BlockResponse, Network, primitives::HeaderResponse};
 use alloy_primitives::{Address, B256, LogData};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::Filter;
@@ -127,7 +126,7 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
 
     async fn record(&mut self, block: &N::BlockResponse, metrics: &Metrics) -> anyhow::Result<()> {
         let filter = Filter::new()
-            .select(block.header().number())
+            .at_block_hash(block.header().hash())
             .address(self.rules.iter().map(|rule| rule.address).collect::<Vec<_>>())
             .event_signature(self.rules.iter().map(|rule| rule.topic).collect::<Vec<_>>());
         let logs = self.provider.get_logs(&filter).await.context("failed to fetch event logs")?;
@@ -279,17 +278,18 @@ mod tests {
         let asserter = Asserter::new();
         let capture = MetricsCapture::new();
         asserter.push_failure_msg("unavailable");
+        let mut block = TestBlock::l1(10);
+        block.header.hash = B256::repeat_byte(0xaa);
         let topic = IOptimismPortal::WithdrawalFinalized::SIGNATURE_HASH;
         let rule = EventRule::new::<IOptimismPortal::WithdrawalFinalized>(TRACKER, "test.count");
         EventCountRecorder::<Ethereum>::new(MockRpc::provider(&asserter), vec![rule])
-            .record(&TestBlock::l1(10), &capture.metrics)
+            .record(&block, &capture.metrics)
             .await
             .unwrap_err();
 
         assert!(capture.lines().is_empty());
         let filter = json!({
-            "fromBlock": "0xa",
-            "toBlock": "0xa",
+            "blockHash": block.header.hash,
             "address": TRACKER,
             "topics": [topic],
         });

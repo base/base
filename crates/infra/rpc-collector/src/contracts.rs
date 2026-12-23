@@ -17,13 +17,6 @@ sol! {
         function daFootprintGasScalar() external view returns (uint16);
     }
 
-    /// L1 system configuration.
-    #[sol(rpc)]
-    interface ISystemConfig {
-        /// EIP-1559 elasticity.
-        function eip1559Elasticity() external view returns (uint32);
-    }
-
     /// L1 side of the standard bridge.
     interface IL1StandardBridge {
         /// ETH deposit started.
