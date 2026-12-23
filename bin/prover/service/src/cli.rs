@@ -1,6 +1,6 @@
 //! CLI definition for the prover-service JSON-RPC binary.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
@@ -202,28 +202,10 @@ impl Cli {
         if !metrics.enabled {
             return Ok(());
         }
-        let metrics_addr = SocketAddr::new(metrics.addr, metrics.port);
-        for (name, addr) in [
-            ("health_listen_addr", service_config.health_listen_addr),
-            ("requester_rpc_listen_addr", service_config.requester_rpc_listen_addr),
-            ("worker_rpc_listen_addr", service_config.worker_rpc_listen_addr),
-        ] {
-            if Self::listen_addrs_conflict(metrics_addr, addr) {
-                eyre::bail!("metrics_listen_addr ({metrics_addr}) conflicts with {name} ({addr})");
-            }
-        }
-        Ok(())
-    }
-
-    fn listen_addrs_conflict(lhs: SocketAddr, rhs: SocketAddr) -> bool {
-        if lhs.port() == 0 || lhs.port() != rhs.port() {
-            return false;
-        }
-        match (lhs.ip(), rhs.ip()) {
-            (IpAddr::V4(a), IpAddr::V4(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
-            (IpAddr::V6(a), IpAddr::V6(b)) => a == b || a.is_unspecified() || b.is_unspecified(),
-            (IpAddr::V4(_), IpAddr::V6(_)) | (IpAddr::V6(_), IpAddr::V4(_)) => false,
-        }
+        service_config.validate_extra_listen_addr(
+            "metrics_listen_addr",
+            SocketAddr::new(metrics.addr, metrics.port),
+        )
     }
 }
 
@@ -403,14 +385,17 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_default_and_custom_health_args_without_flag_collisions() {
+    fn cli_parses_default_and_custom_health_args() {
         Cli::command().debug_assert();
 
         let cli = Cli::try_parse_from(["prover-service", "--tracing-otlp-protocol", "http"])
             .expect("default CLI flags should parse");
-        assert_eq!(cli.health.socket_addr(), "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
-        let default_cfg = cli.args.service_config(cli.health.socket_addr());
-        assert_eq!(default_cfg.health_listen_addr, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+        let expected_default: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert_eq!(cli.health.socket_addr(), expected_default);
+        assert_eq!(
+            cli.args.service_config(cli.health.socket_addr()).health_listen_addr,
+            expected_default
+        );
 
         let custom = Cli::try_parse_from([
             "prover-service",
@@ -422,10 +407,16 @@ mod tests {
             "18080",
         ])
         .expect("custom health flags should parse on Cli");
-        assert_eq!(custom.health.socket_addr(), "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
-        let custom_cfg = custom.args.service_config(custom.health.socket_addr());
-        assert_eq!(custom_cfg.health_listen_addr, "127.0.0.1:18080".parse::<SocketAddr>().unwrap());
+        let expected_custom: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        assert_eq!(custom.health.socket_addr(), expected_custom);
+        assert_eq!(
+            custom.args.service_config(custom.health.socket_addr()).health_listen_addr,
+            expected_custom
+        );
+    }
 
+    #[test]
+    fn cli_rejects_health_port_colliding_with_rpc_port() {
         let conflict = Cli::try_parse_from([
             "prover-service",
             "--tracing-otlp-protocol",
@@ -440,7 +431,10 @@ mod tests {
             .validate()
             .expect_err("health port colliding with requester RPC port should be rejected");
         assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
+    }
 
+    #[test]
+    fn cli_validates_metrics_port_conflicts_only_when_enabled() {
         let metrics_disabled = Cli::try_parse_from([
             "prover-service",
             "--tracing-otlp-protocol",
