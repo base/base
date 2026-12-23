@@ -5855,10 +5855,11 @@ name = "base-prover-service"
 version = "0.0.0"
 dependencies = [
  "alloy-primitives",
- "anyhow",
+ "base-health",
  "base-prover-service-db",
  "base-prover-service-protocol",
  "chrono",
+ "eyre",
  "jsonrpsee 0.26.0",
  "metrics",
  "metrics-util",
@@ -5866,6 +5867,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -5880,10 +5882,7 @@ dependencies = [
  "base-prover-service-protocol",
  "clap",
  "eyre",
- "jsonrpsee 0.26.0",
  "serde",
- "tokio",
- "tracing",
 ]
 
 [[package]]

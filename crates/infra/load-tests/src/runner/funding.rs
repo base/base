@@ -13,12 +13,12 @@ use alloy_rpc_types::{BlockNumberOrTag, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, sol};
 use futures::{StreamExt, stream};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use tracing::{debug, error, info, instrument, trace, warn};
 
 use super::{GasPricer, LoadRunner, TxType};
 use crate::{
-    BaselineError, Result,
+    BaselineError, Result, SetupProgress,
     rpc::{BaseFeeExt, QueryProvider, RpcResultExt, TxpoolAdminClient, create_wallet_provider},
     workload::{await_token_balances, encode_erc20_balance_of},
 };
@@ -1051,14 +1051,7 @@ impl LoadRunner {
         if let Some(display) = &self.display {
             return display.progress_bar(total, prefix);
         }
-        let pb = ProgressBar::new(total);
-        pb.set_style(
-            ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-                .expect("valid template")
-                .progress_chars("█▓░"),
-        );
-        pb.set_prefix(prefix.to_string());
-        pb
+        SetupProgress::styled(ProgressBar::new(total), prefix)
     }
 
     /// Waits for account balances to reach a target after funding transfers.
@@ -1067,45 +1060,26 @@ impl LoadRunner {
         pending_accounts: &mut Vec<Address>,
         target_balance: U256,
         pb: &ProgressBar,
-    ) -> Result<usize> {
-        let timeout = Duration::from_secs(60);
-        let poll_interval = Duration::from_millis(500);
-        let start = Instant::now();
-
-        let mut settled = 0usize;
-
-        while !pending_accounts.is_empty() && start.elapsed() < timeout {
-            tokio::time::sleep(poll_interval).await;
-
-            let mut still_pending = Vec::new();
-            for address in pending_accounts.drain(..) {
+    ) -> Result<()> {
+        SetupProgress::await_settled(
+            pending_accounts,
+            pb,
+            "accounts did not reach funding target",
+            |address| async move {
                 match client.get_balance(address).await.rpc("get balance") {
                     Ok(balance) if balance >= target_balance => {
                         trace!(address = %address, balance = %balance, "funding balance settled");
-                        settled += 1;
-                        pb.inc(1);
+                        true
                     }
-                    Ok(_) => {
-                        still_pending.push(address);
-                    }
+                    Ok(_) => false,
                     Err(e) => {
                         debug!(address = %address, error = %e, "failed to check funding balance");
-                        still_pending.push(address);
+                        false
                     }
                 }
-            }
-            *pending_accounts = still_pending;
-        }
-
-        if !pending_accounts.is_empty() {
-            let sample: Vec<_> = pending_accounts.iter().take(3).copied().collect();
-            return Err(BaselineError::Transaction(format!(
-                "{} accounts did not reach funding target within timeout; sample: {sample:?}",
-                pending_accounts.len(),
-            )));
-        }
-
-        Ok(settled)
+            },
+        )
+        .await
     }
 
     /// Waits for source account balances to drop to the post-drain dust threshold.
@@ -1114,43 +1088,25 @@ impl LoadRunner {
         pending_accounts: &mut Vec<Address>,
         max_remaining: U256,
         pb: &ProgressBar,
-    ) -> Result<usize> {
-        let timeout = Duration::from_secs(60);
-        let poll_interval = Duration::from_millis(500);
-        let start = Instant::now();
-        let mut settled = 0usize;
-
-        while !pending_accounts.is_empty() && start.elapsed() < timeout {
-            tokio::time::sleep(poll_interval).await;
-
-            let mut still_pending = Vec::new();
-            for address in pending_accounts.drain(..) {
+    ) -> Result<()> {
+        SetupProgress::await_settled(
+            pending_accounts,
+            pb,
+            "accounts did not drain",
+            |address| async move {
                 match client.get_balance(address).await.rpc("get balance") {
                     Ok(balance) if balance <= max_remaining => {
                         trace!(address = %address, balance = %balance, "drain balance settled");
-                        settled += 1;
-                        pb.inc(1);
+                        true
                     }
-                    Ok(_) => {
-                        still_pending.push(address);
-                    }
+                    Ok(_) => false,
                     Err(e) => {
                         debug!(address = %address, error = %e, "failed to check drain balance");
-                        still_pending.push(address);
+                        false
                     }
                 }
-            }
-            *pending_accounts = still_pending;
-        }
-
-        if !pending_accounts.is_empty() {
-            let sample: Vec<_> = pending_accounts.iter().take(3).copied().collect();
-            return Err(BaselineError::Transaction(format!(
-                "{} accounts did not drain within timeout; sample: {sample:?}",
-                pending_accounts.len(),
-            )));
-        }
-
-        Ok(settled)
+            },
+        )
+        .await
     }
 }

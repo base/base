@@ -1,6 +1,6 @@
 //! CLI argument parsing and execution for the load tester binary.
 
-use std::{num::NonZeroU64, path::PathBuf, time::Duration};
+use std::{num::NonZeroU64, path::PathBuf};
 
 use alloy_network::{EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, U256, utils::format_ether};
@@ -11,13 +11,13 @@ use base_cli_utils::RuntimeManager;
 use base_load_tests::{
     AccountPool, DEFAULT_MAX_GAS_PRICE, FundedAccount, LoadRunner, LoadTestDisplay,
     LoadTestDisplayConfig, LoadTestRunHooks, LoadTestRunOptions, MetricsSummary, QueryProvider,
-    ReceiptCoverage, Result as LoadResult, RpcProviders, RpcResultExt, TestConfig,
+    ReceiptCoverage, Result as LoadResult, RpcProviders, RpcResultExt, SetupProgress, TestConfig,
     create_wallet_provider,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use eyre::{Result, bail};
 use futures::stream::{self, StreamExt};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use tracing::{debug, info, warn};
 
 /// Accounts to derive and check per batch during rescue.
@@ -466,7 +466,7 @@ async fn run_rescue(args: RescueArgs) -> Result<()> {
     let mut batch_offset = args.offset;
     let mut remaining = args.scan_count;
 
-    let pb = rescue_progress_bar(args.scan_count as u64, "Scanning accounts");
+    let pb = SetupProgress::styled(ProgressBar::new(args.scan_count as u64), "Scanning accounts");
 
     while remaining > 0 {
         let batch_count = remaining.min(RESCUE_BATCH_SIZE);
@@ -605,61 +605,42 @@ async fn rescue_batch(
     }
 
     if !pending_accounts.is_empty() {
-        rescue_await_drained_balances(client, params.drain_gas_cost, &mut pending_accounts).await?;
+        rescue_await_drained_balances(client, params.drain_gas_cost, &mut pending_accounts).await;
     }
 
     Ok((total_drained, drain_count))
 }
 
+/// Waits for drained balances, warning instead of failing when some do not settle in time.
 async fn rescue_await_drained_balances(
     client: &QueryProvider,
     max_remaining: U256,
     pending_accounts: &mut Vec<Address>,
-) -> LoadResult<()> {
-    let timeout = Duration::from_secs(60);
-    let poll_interval = Duration::from_millis(500);
-    let start = std::time::Instant::now();
-
-    while !pending_accounts.is_empty() && start.elapsed() < timeout {
-        tokio::time::sleep(poll_interval).await;
-
-        let mut still_pending = Vec::new();
-        for address in pending_accounts.drain(..) {
+) {
+    let result = SetupProgress::await_settled(
+        pending_accounts,
+        &ProgressBar::hidden(),
+        "rescue balances did not settle",
+        |address| async move {
             match client.get_balance(address).await.rpc("get balance") {
                 Ok(balance) if balance <= max_remaining => {
                     debug!(address = %address, balance = %balance, "rescue drain balance settled");
+                    true
                 }
-                Ok(_) => {
-                    still_pending.push(address);
-                }
+                Ok(_) => false,
                 Err(e) => {
                     warn!(address = %address, error = %e, "failed to check rescue drain balance");
-                    still_pending.push(address);
+                    false
                 }
             }
-        }
-        *pending_accounts = still_pending;
-    }
-
-    if !pending_accounts.is_empty() {
-        let sample: Vec<_> = pending_accounts.iter().take(3).copied().collect();
+        },
+    )
+    .await;
+    if let Err(e) = result {
         warn!(
             pending_account_count = pending_accounts.len(),
-            pending_account_sample = ?sample,
+            error = %e,
             "some rescue balances did not settle within timeout"
         );
     }
-
-    Ok(())
-}
-
-fn rescue_progress_bar(total: u64, prefix: &str) -> ProgressBar {
-    let pb = ProgressBar::new(total);
-    pb.set_style(
-        ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-            .expect("valid template")
-            .progress_chars("█▓░"),
-    );
-    pb.set_prefix(prefix.to_string());
-    pb
 }

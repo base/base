@@ -10,11 +10,13 @@ repository.workspace = true
 [dependencies]
 base-prover-service-db.workspace = true
 base-prover-service-protocol.workspace = true
+base-health = { workspace = true, features = ["axum-server"], optional = true }
 
 # RPC
 jsonrpsee = { workspace = true, optional = true }
 
 # Async
+tokio-util.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 # Serialization
@@ -22,7 +24,7 @@ serde_json.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 
 # Error handling
-anyhow.workspace = true
+eyre = { workspace = true, optional = true }
 
 # Observability
 metrics.workspace = true
@@ -35,6 +37,7 @@ alloy-primitives.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
 jsonrpsee = { workspace = true, features = ["http-client"] }
 metrics-util = { workspace = true, features = ["debugging"] }
+tokio = { workspace = true, features = ["io-util", "net", "test-util"] }
 base-prover-service-protocol = { workspace = true, features = ["rpc-client"] }
 
 [lints]
@@ -44,6 +47,8 @@ workspace = true
 default = [ "rpc-server" ]
 rpc-server = [
 	"base-prover-service-protocol/rpc-server",
+	"dep:base-health",
+	"dep:eyre",
 	"dep:jsonrpsee",
 	"jsonrpsee/server",
 ]

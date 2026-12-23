@@ -113,6 +113,10 @@ harness = false
 name = "predicate_wake"
 harness = false
 
+[[bench]]
+name = "base_tx_admission"
+harness = false
+
 [features]
 default = [ "metrics" ]
 metrics = [
