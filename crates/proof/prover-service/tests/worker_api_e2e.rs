@@ -228,6 +228,7 @@ async fn worker_claim_heartbeat_submit_round_trip() {
             session_type: SessionType::Stark,
             backend_session_id: "backend-e2e".to_owned(),
             state: BackendSessionState::Running,
+            expected_journal_digest: None,
         })
         .await
         .expect("recording an active backend session should succeed");
