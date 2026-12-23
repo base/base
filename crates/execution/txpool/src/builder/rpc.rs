@@ -5,7 +5,7 @@ use std::{
 };
 
 use alloy_consensus::{BlockHeader, Transaction as _};
-use alloy_primitives::{Address, TxHash};
+use alloy_primitives::{Address, TxHash, keccak256};
 use base_bundles::MeterBundleResponse;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
@@ -259,6 +259,10 @@ where
 {
     async fn insert_validated_transaction(&self, tx: ValidatedTransaction<E>) -> RpcResult<()> {
         debug!(sender = %tx.sender, "rpc::insert_validated_transaction");
+        if let Some((tx_hash, result)) = self.pre_decode_already_pooled(&tx) {
+            let origin = Self::insert_origin(false);
+            return self.finish_insert(tx_hash, origin, None, tx.raw.len(), tx.metering, result);
+        }
         let (origin, pool_tx, metering) = self.prepare_insert(tx)?;
         let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
         if let Some(result) = self.already_pooled(tx_hash) {
@@ -286,6 +290,13 @@ where
         let mut batch = Vec::with_capacity(txs.len());
         let mut build_target: Option<Result<BuilderBuildTarget, ErrorObjectOwned>> = None;
         for (index, tx) in txs.into_iter().enumerate() {
+            if let Some((tx_hash, result)) = self.pre_decode_already_pooled(&tx) {
+                let origin = Self::insert_origin(false);
+                results[index] = self
+                    .finish_insert(tx_hash, origin, None, tx.raw.len(), tx.metering, result)
+                    .err();
+                continue;
+            }
             match self.prepare_insert(tx) {
                 Ok((origin, pool_tx, metering)) => {
                     let (tx_hash, encoded_len) = (*pool_tx.hash(), pool_tx.encoded_length());
@@ -326,6 +337,9 @@ where
                 }
                 Err(error) => results[index] = Some(error),
             }
+        }
+        if batch.is_empty() {
+            return Ok(results);
         }
         let start = Instant::now();
         let outcomes = self.pool.add_transactions_with_origins(batch).await;
@@ -401,6 +415,29 @@ where
     /// sidecar transaction, which replaces within its nonce channel or replay slot instead.
     fn protocol_slot(tx: &BasePooledTransaction) -> Option<(Address, u64)> {
         (!tx.is_base_tx_sidecar_transaction()).then(|| (tx.sender(), tx.nonce()))
+    }
+
+    /// Extension-bearing transactions are inserted as private so normal P2P gossip cannot
+    /// propagate the raw transaction without its extension metadata.
+    const fn insert_origin(has_extensions: bool) -> TransactionOrigin {
+        if has_extensions { TransactionOrigin::Private } else { TransactionOrigin::External }
+    }
+
+    /// Answers a duplicate that carries no extensions from its raw-bytes hash, with the hash it
+    /// is reported under, before decoding it. The hash does not cover extensions, so a request
+    /// carrying them is left for [`Self::prepare_insert`] to check first.
+    ///
+    /// Decoding tolerates trailing bytes, which the transaction hash does not cover either, so a
+    /// miss here still needs the post-decode [`Self::already_pooled`] check.
+    fn pre_decode_already_pooled(
+        &self,
+        tx: &ValidatedTransaction<E>,
+    ) -> Option<(TxHash, PoolResult<AddedTransactionOutcome>)> {
+        if tx.raw.is_empty() || !tx.extensions.is_empty() {
+            return None;
+        }
+        let tx_hash = keccak256(&tx.raw);
+        self.already_pooled(tx_hash).map(|result| (tx_hash, result))
     }
 
     /// Revalidates a forwarded transaction's validity block bounds against the builder's own
@@ -524,11 +561,7 @@ where
             .increment(1);
         }
 
-        // Extension-bearing transactions remain private so normal P2P gossip
-        // cannot propagate the raw transaction without its extension metadata.
-        let origin =
-            if has_extensions { TransactionOrigin::Private } else { TransactionOrigin::External };
-        Ok((origin, pool_tx, metering))
+        Ok((Self::insert_origin(has_extensions), pool_tx, metering))
     }
 
     /// Completes a real pool insert after a test has changed the sender's nonce slot.
