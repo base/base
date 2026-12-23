@@ -257,7 +257,8 @@ impl LookaheadExecutor {
         stuck > 0 && stuck >= self.max_stuck_workers
     }
 
-    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    /// Returns the message carried by a caught panic.
+    pub fn panic_message(payload: Box<dyn Any + Send>) -> String {
         payload.downcast_ref::<&str>().map_or_else(
             || {
                 payload

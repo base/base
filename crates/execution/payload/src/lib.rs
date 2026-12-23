@@ -52,8 +52,8 @@ pub use lookahead_build::{
 };
 mod lookahead_outcome;
 pub use lookahead_outcome::{
-    DormancyDisposer, LookaheadScoutResult, LookaheadVerdict, PendingScoutOutcome, ScoutDormancy,
-    ScoutPoll, ScoutPublisher, ScoutRun,
+    DormancyDisposer, DormancyHold, LookaheadScoutResult, LookaheadVerdict, ScoutDormancy,
+    ScoutPublisher, ScoutRun, ScoutRunSnapshot, ScoutRunState,
 };
 
 mod metrics;
