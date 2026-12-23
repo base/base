@@ -163,10 +163,13 @@ impl LookaheadBreaker {
 
     /// Records a worker failure against the current state, whenever its build was admitted.
     ///
-    /// Counts the failure when `Closed`, re-opens when `HalfOpen`, and changes nothing when `Open`.
+    /// Counts the failure when `Closed` and re-opens for a full cooloff when `HalfOpen`. When `Open`,
+    /// a running cooloff is left alone, but one that has run out starts again. Otherwise a scout
+    /// that fails after each early-sealed probe would be probed again by every build.
+    ///
     /// A failure has no admission epoch because builds overlap: another build can move the breaker
     /// to a new epoch before a failing scout returns, and that failure must still count. Returns
-    /// `true` if this call opened (or re-opened) the breaker.
+    /// `true` if this call started a cooloff.
     pub fn record_failure(&mut self, _kind: LookaheadFailureKind) -> bool {
         match self.state {
             BreakerState::HalfOpen => {
@@ -185,6 +188,10 @@ impl LookaheadBreaker {
                 } else {
                     false
                 }
+            }
+            BreakerState::Open { remaining_builds: 0 } if self.cooloff_builds > 0 => {
+                self.state = BreakerState::Open { remaining_builds: self.cooloff_builds };
+                true
             }
             BreakerState::Open { .. } => false,
         }
@@ -390,6 +397,26 @@ mod tests {
         assert!(breaker.record_failure(LookaheadFailureKind::Panic));
         breaker.record_success(probe.epoch);
         assert!(breaker.is_open(), "the probe ended before its success was recorded");
+    }
+
+    #[test]
+    fn late_failure_restarts_only_a_cooloff_that_ran_out() {
+        let mut breaker = LookaheadBreaker::new(1, 2);
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
+        breaker.acquire();
+        assert!(!breaker.record_failure(LookaheadFailureKind::Panic));
+        assert_eq!(breaker.remaining_cooloff_builds(), 1, "a running cooloff is not extended");
+        breaker.acquire();
+
+        let probe = breaker.acquire();
+        assert_eq!(probe.decision, LookaheadBreakerDecision::Probe);
+        breaker.cancel_probe(probe.epoch);
+        assert_eq!(breaker.remaining_cooloff_builds(), 0);
+        assert!(breaker.record_failure(LookaheadFailureKind::Panic));
+        for _ in 0..2 {
+            assert_eq!(breaker.acquire().decision, LookaheadBreakerDecision::SkipBreakerOpen);
+        }
+        assert_eq!(breaker.acquire().decision, LookaheadBreakerDecision::Probe);
     }
 
     #[test]
