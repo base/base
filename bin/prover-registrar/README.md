@@ -15,3 +15,11 @@ for `--instance-cache-ttl-cycles` cycles
 speed up cleanup for genuinely removed instances but increase exposure to
 transient AWS/ALB flakes; longer TTLs protect against flakes but delay real
 cleanup.
+
+## CRL Checks
+
+Fail-closed AWS Nitro CRL checks are enabled by default via `--crl-checks-enabled`
+(`BASE_REGISTRAR_CRL_CHECKS_ENABLED`, default `true`) and require outbound HTTPS access to
+`aws-nitro-enclaves-crl.s3.*.amazonaws.com`. Pass `--crl-checks-enabled=false` in air-gapped or
+devnet environments without egress. The older `--crl-nitro-verifier-address` flag is deprecated
+and ignored.
