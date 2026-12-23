@@ -101,7 +101,11 @@ pub struct TEEProverRegistryContractClient {
 impl TEEProverRegistryContractClient {
     /// Creates a new client for the given registry address and L1 RPC URL.
     pub fn new(address: Address, l1_rpc_url: url::Url) -> Self {
-        let provider = RootProvider::new_http(l1_rpc_url);
+        Self::from_provider(address, RootProvider::new_http(l1_rpc_url))
+    }
+
+    /// Creates a new client backed by an existing L1 provider.
+    pub const fn from_provider(address: Address, provider: RootProvider) -> Self {
         let contract = ITEEProverRegistry::ITEEProverRegistryInstance::new(address, provider);
         Self { contract }
     }
@@ -208,5 +212,27 @@ mod tests {
         assert_ne!(ITEEProverRegistry::isRegisteredSignerCall::SELECTOR, [0u8; 4]);
         assert_ne!(ITEEProverRegistry::signerImageHashCall::SELECTOR, [0u8; 4]);
         assert_ne!(ITEEProverRegistry::getRegisteredSignersCall::SELECTOR, [0u8; 4]);
+    }
+
+    #[tokio::test]
+    async fn from_provider_uses_supplied_provider() {
+        let server = httpmock::MockServer::start();
+        let expected = Address::repeat_byte(0x77);
+        let mock = server.mock(|when, then| {
+            when.method(httpmock::Method::POST);
+            then.status(200).header("content-type", "application/json").json_body(
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "result": format!("0x{:064x}", alloy_primitives::U256::from_be_slice(expected.as_slice())),
+                }),
+            );
+        });
+        let registry_address = Address::repeat_byte(0x42);
+        let provider = RootProvider::new_http(server.url("/").parse().unwrap());
+        let client = TEEProverRegistryContractClient::from_provider(registry_address, provider);
+        assert_eq!(client.address(), registry_address);
+        assert_eq!(client.nitro_validator().await.unwrap(), expected);
+        mock.assert_calls(1);
     }
 }
