@@ -6,10 +6,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
-    BalanceRecorder, Collector, DaFootprintScalarRecorder, GasPriceOracleRecorder,
+    AggregateVerifierRecorder, BalanceRecorder, BatchRecorder, Collector,
+    DaFootprintScalarRecorder, EventCountRecorder, EventRule, GasPriceOracleRecorder,
     GasTargetRecorder, HealthServer, L2BlockRecorder, L2ReceiptsRecorder, LatestBlockRecorder,
-    MetricNames, Metrics, NodeHealthChecker, Recorder, Rpc, RpcCollectorArgs, ShadowBlockComposer,
-    ShadowBuilderMonitor, SnapshotsCollector, TaskGroup,
+    MetricNames, Metrics, NodeHealthChecker, OutputRecorder, OutputSource, Recorder, ReorgRecorder,
+    Rpc, RpcCollectorArgs, ShadowBlockComposer, ShadowBuilderMonitor, SnapshotsCollector,
+    TaskGroup,
 };
 
 /// The collector process: wires configuration, recorders and services together.
@@ -93,7 +95,18 @@ impl RpcCollector {
                 MetricNames::BATCH_BALANCE,
                 args.ethereum_batcher_address,
             )),
+            Box::new(ReorgRecorder::new(l1.clone())),
+            Box::new(EventCountRecorder::new(l1.clone(), EventRule::l1(args))),
+            Box::new(BatchRecorder {
+                inbox: args.ethereum_batch_inbox_address,
+                batcher: args.ethereum_batcher_address,
+            }),
         ];
+        let source = args.output_source()?;
+        recorders.push(Box::new(OutputRecorder::new(l1.clone(), source)));
+        if let OutputSource::DisputeGameFactory(factory) = source {
+            recorders.push(Box::new(AggregateVerifierRecorder::new(l1.clone(), factory)));
+        }
         for call in &args.l1_contract_balance_calls.0 {
             recorders.push(Box::new(BalanceRecorder::from_call(l1.clone(), call.clone())));
         }
@@ -112,6 +125,8 @@ impl RpcCollector {
             Box::new(GasTargetRecorder::new(l1.clone(), args.l1_system_config_address)),
             Box::new(DaFootprintScalarRecorder::new(l2.clone())),
             Box::new(GasPriceOracleRecorder::new(l2.clone())),
+            Box::new(ReorgRecorder::new(l2.clone())),
+            Box::new(EventCountRecorder::new(l2.clone(), EventRule::l2(args))),
         ];
         for (metric, vault) in [
             (MetricNames::SEQUENCER_BALANCE, Predeploys::SEQUENCER_FEE_VAULT),

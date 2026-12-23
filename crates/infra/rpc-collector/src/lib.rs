@@ -32,8 +32,9 @@ pub use collector::{Collector, Recorder};
 
 mod recorders;
 pub use recorders::{
-    BalanceRecorder, DaFootprintScalarRecorder, GasPriceOracleRecorder, GasTargetRecorder,
-    L2BlockRecorder, L2ReceiptsRecorder, LatestBlockRecorder,
+    AggregateVerifierRecorder, BalanceRecorder, BatchRecorder, DaFootprintScalarRecorder,
+    EventCountRecorder, EventRule, EventTags, GasPriceOracleRecorder, GasTargetRecorder,
+    L2BlockRecorder, L2ReceiptsRecorder, LatestBlockRecorder, OutputRecorder, ReorgRecorder,
 };
 
 mod health;

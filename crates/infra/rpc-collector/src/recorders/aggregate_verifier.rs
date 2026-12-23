@@ -1,0 +1,272 @@
+use std::collections::{HashMap, hash_map::Entry};
+
+use alloy_contract::Error as ContractError;
+use alloy_network::Ethereum;
+use alloy_primitives::Address;
+use alloy_provider::{Provider, RootProvider};
+use alloy_rpc_types_eth::{Block, Filter, Log};
+use alloy_sol_types::SolEvent;
+use anyhow::Context;
+use async_trait::async_trait;
+use base_proof_primitives::{PROOF_TYPE_TEE, PROOF_TYPE_ZK};
+use tracing::error;
+
+use crate::{
+    IAggregateVerifier, IDisputeGameFactory, IFaultDisputeGame, MetricNames, Metrics, Recorder,
+};
+
+/// Counts proofs and challenges of the dispute games registered in a factory.
+#[derive(Debug, Clone)]
+pub struct AggregateVerifierRecorder {
+    provider: RootProvider<Ethereum>,
+    factory: Address,
+}
+
+impl AggregateVerifierRecorder {
+    /// Creates a recorder for the games of `factory`.
+    pub const fn new(provider: RootProvider<Ethereum>, factory: Address) -> Self {
+        Self { provider, factory }
+    }
+
+    /// Whether the factory lists `address` as a game as of L1 block `number`. Any contract can
+    /// emit the watched events, so failing to describe itself as a game means it is not one.
+    pub async fn is_registered(&self, number: u64, address: Address) -> anyhow::Result<bool> {
+        let game = IFaultDisputeGame::new(address, &self.provider);
+        let data = match game.gameData().block(number.into()).call().await {
+            Ok(data) => data,
+            Err(error) if Self::is_not_a_game(&error) => return Ok(false),
+            Err(error) => return Err(error).context("failed to call gameData"),
+        };
+        let registered = IDisputeGameFactory::new(self.factory, &self.provider)
+            .games(data.gameType, data.rootClaim, data.extraData)
+            .block(number.into())
+            .call()
+            .await
+            .context("failed to call games")?;
+        Ok(registered.proxy == address)
+    }
+
+    /// Whether a call failed because of the contract itself: it reverted, has no code, or
+    /// returned something else.
+    pub fn is_not_a_game(error: &ContractError) -> bool {
+        match error {
+            ContractError::ZeroData(..) | ContractError::AbiError(_) => true,
+            ContractError::TransportError(error) => error.as_error_resp().is_some_and(|response| {
+                response.message.to_lowercase().contains("execution reverted")
+            }),
+            _ => false,
+        }
+    }
+
+    /// Counts one event of a registered game.
+    pub fn count(log: &Log, metrics: &Metrics) -> anyhow::Result<()> {
+        if log.topic0() == Some(&IAggregateVerifier::Challenged::SIGNATURE_HASH) {
+            metrics.count(MetricNames::AGGREGATE_VERIFIER_CHALLENGED_COUNT, 1, &[]);
+            return Ok(());
+        }
+        let proof_type = match IAggregateVerifier::Proved::decode_log_data(log.data())?.proofType {
+            PROOF_TYPE_TEE => "tee",
+            PROOF_TYPE_ZK => "zk",
+            other => anyhow::bail!("unknown proof type {other}"),
+        };
+        let tags = [("proof_type", proof_type)];
+        metrics.count(MetricNames::AGGREGATE_VERIFIER_PROVED_COUNT, 1, &tags);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Recorder<Ethereum> for AggregateVerifierRecorder {
+    fn name(&self) -> &'static str {
+        "aggregate_verifier"
+    }
+
+    async fn record(&mut self, block: &Block, metrics: &Metrics) -> anyhow::Result<()> {
+        let filter = Filter::new().at_block_hash(block.header.hash).event_signature(vec![
+            IAggregateVerifier::Proved::SIGNATURE_HASH,
+            IAggregateVerifier::Challenged::SIGNATURE_HASH,
+        ]);
+        let logs = self.provider.get_logs(&filter).await.context("failed to fetch game logs")?;
+
+        let mut registrations = HashMap::new();
+        for log in &logs {
+            let address = log.address();
+            let registered = match registrations.entry(address) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let registered = self
+                        .is_registered(block.header.number, address)
+                        .await
+                        .unwrap_or_else(|error| {
+                            error!(
+                                address = %address,
+                                error = %format!("{error:#}"),
+                                "failed to validate game registration"
+                            );
+                            false
+                        });
+                    *entry.insert(registered)
+                }
+            };
+            if registered && let Err(error) = Self::count(log, metrics) {
+                error!(address = %address, error = %error, "failed to decode Proved event");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{B256, Bytes, LogData, U256};
+    use alloy_rpc_types_eth::Header;
+    use alloy_sol_types::{SolCall, SolValue};
+    use alloy_transport::mock::Asserter;
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::*;
+    use crate::test_utils::{MetricsCapture, MockRpc};
+
+    const FACTORY: Address = Address::repeat_byte(0x0f);
+    const GAME: Address = Address::repeat_byte(0x22);
+    const OTHER: Address = Address::repeat_byte(0x33);
+    const PROPOSER: Address = Address::repeat_byte(0x11);
+
+    fn log(address: Address, data: LogData) -> Log {
+        Log { inner: alloy_primitives::Log { address, data }, ..Default::default() }
+    }
+
+    fn proved(address: Address, proof_type: u8) -> Log {
+        let event = IAggregateVerifier::Proved { proposer: PROPOSER, proofType: proof_type };
+        log(address, event.encode_log_data())
+    }
+
+    fn challenged(address: Address) -> Log {
+        let event = IAggregateVerifier::Challenged {
+            challenger: PROPOSER,
+            intermediateRootIndex: U256::ZERO,
+        };
+        log(address, event.encode_log_data())
+    }
+
+    /// Queues the calls resolving a game whose claim the factory maps to `registered`.
+    fn push_registration(asserter: &Asserter, registered: Address) {
+        let data = IFaultDisputeGame::gameDataCall::abi_encode_returns(
+            &IFaultDisputeGame::gameDataReturn {
+                gameType: 1,
+                rootClaim: B256::repeat_byte(0xcc),
+                extraData: Bytes::from_static(b"extra"),
+            },
+        );
+        asserter.push_success(&Bytes::from(data));
+        asserter.push_success(&Bytes::from((registered, 0u64).abi_encode()));
+    }
+
+    async fn record(asserter: &Asserter) -> anyhow::Result<Vec<String>> {
+        let capture = MetricsCapture::new();
+        let mut header: Header = Header::default();
+        header.inner.number = 10;
+        header.hash = B256::repeat_byte(0xaa);
+        AggregateVerifierRecorder::new(MockRpc::provider(asserter), FACTORY)
+            .record(&Block::empty(header), &capture.metrics)
+            .await?;
+        Ok(capture.lines())
+    }
+
+    #[tokio::test]
+    async fn counts_events_of_registered_games_only() {
+        let asserter = Asserter::new();
+        asserter.push_success(&vec![
+            proved(GAME, 0),
+            proved(OTHER, 1),
+            proved(GAME, 1),
+            challenged(GAME),
+            challenged(OTHER),
+        ]);
+        push_registration(&asserter, GAME);
+        push_registration(&asserter, Address::ZERO);
+        assert_eq!(
+            record(&asserter).await.unwrap(),
+            [
+                "base.aggregate_verifier.proved.count:1|c|#proof_type:tee",
+                "base.aggregate_verifier.proved.count:1|c|#proof_type:zk",
+                "base.aggregate_verifier.challenged.count:1|c",
+            ]
+        );
+
+        let requests = asserter.take_requests();
+        assert_eq!(requests.len(), 5, "each game is resolved once");
+        let params: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|request| serde_json::from_str(request.params().unwrap().get()).unwrap())
+            .collect();
+        assert_eq!(params[0][0]["blockHash"], json!(B256::repeat_byte(0xaa)));
+        assert_eq!(params[0][0].get("address"), None);
+        let games = IDisputeGameFactory::gamesCall {
+            gameType: 1,
+            rootClaim: B256::repeat_byte(0xcc),
+            extraData: Bytes::from_static(b"extra"),
+        };
+        assert_eq!(params[2][0]["to"], json!(FACTORY));
+        assert_eq!(params[2][0]["input"], json!(Bytes::from(games.abi_encode())));
+        assert_eq!(params[2][1], "0xa");
+    }
+
+    #[tokio::test]
+    async fn a_failed_validation_skips_that_game_for_the_block() {
+        let asserter = Asserter::new();
+        asserter.push_success(&vec![proved(OTHER, 0), proved(OTHER, 0), proved(GAME, 0)]);
+        asserter.push_failure_msg("out of gas");
+        push_registration(&asserter, GAME);
+        assert_eq!(
+            record(&asserter).await.unwrap(),
+            ["base.aggregate_verifier.proved.count:1|c|#proof_type:tee"]
+        );
+    }
+
+    #[tokio::test]
+    async fn skips_malformed_proofs() {
+        let topics = vec![IAggregateVerifier::Proved::SIGNATURE_HASH, PROPOSER.into_word()];
+        let asserter = Asserter::new();
+        asserter.push_success(&vec![
+            log(GAME, LogData::new_unchecked(topics, Bytes::new())),
+            proved(GAME, 99),
+        ]);
+        push_registration(&asserter, GAME);
+        assert!(record(&asserter).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_log_query_is_an_error() {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg("unavailable");
+        record(&asserter).await.unwrap_err();
+    }
+
+    #[rstest]
+    #[case("execution reverted", Some(false))]
+    #[case("Execution reverted: not a game", Some(false))]
+    #[case("rpc down", None)]
+    #[tokio::test]
+    async fn only_reverts_prove_a_contract_is_not_a_game(
+        #[case] message: &'static str,
+        #[case] expected: Option<bool>,
+    ) {
+        let asserter = Asserter::new();
+        asserter.push_failure_msg(message);
+        let recorder = AggregateVerifierRecorder::new(MockRpc::provider(&asserter), FACTORY);
+        assert_eq!(recorder.is_registered(10, GAME).await.ok(), expected);
+    }
+
+    #[rstest]
+    #[case(Bytes::new())]
+    #[case(Bytes::from_static(&[1]))]
+    #[tokio::test]
+    async fn undecodable_game_data_means_not_a_game(#[case] output: Bytes) {
+        let asserter = Asserter::new();
+        asserter.push_success(&output);
+        let recorder = AggregateVerifierRecorder::new(MockRpc::provider(&asserter), FACTORY);
+        assert!(!recorder.is_registered(10, GAME).await.unwrap());
+    }
+}

@@ -6007,6 +6007,7 @@ dependencies = [
  "axum 0.8.9",
  "base-common-consensus",
  "base-common-network",
+ "base-proof-primitives",
  "cadence",
  "clap",
  "futures",

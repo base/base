@@ -20,3 +20,18 @@ pub use da_footprint_scalar::DaFootprintScalarRecorder;
 
 mod gas_price_oracle;
 pub use gas_price_oracle::GasPriceOracleRecorder;
+
+mod event_count;
+pub use event_count::{EventCountRecorder, EventRule, EventTags};
+
+mod batches;
+pub use batches::BatchRecorder;
+
+mod reorg;
+pub use reorg::ReorgRecorder;
+
+mod output;
+pub use output::OutputRecorder;
+
+mod aggregate_verifier;
+pub use aggregate_verifier::AggregateVerifierRecorder;
