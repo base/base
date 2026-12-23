@@ -51,6 +51,7 @@ group "rust-services" {
     "proposer",
     "audit-archiver",
     "sidecrush",
+    "rpc-collector",
     "prover-service",
     "zk-host",
   ]
@@ -189,6 +190,16 @@ target "sidecrush" {
     SCCACHE_CACHE_ID = "rust-services-sidecrush-sccache"
   }
   tags = ["sidecrush:local"]
+}
+
+target "rpc-collector" {
+  inherits = ["_rust-service-common"]
+  target = "rpc-collector"
+  args = {
+    CARGO_CHEF_ARGS = "--package base-rpc-collector-bin"
+    SCCACHE_CACHE_ID = "rust-services-rpc-collector-sccache"
+  }
+  tags = ["rpc-collector:local"]
 }
 
 target "prover-service" {

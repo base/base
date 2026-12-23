@@ -5988,6 +5988,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "base-rpc-collector"
+version = "0.0.0"
+dependencies = [
+ "alloy-consensus 2.8.0",
+ "alloy-contract",
+ "alloy-eips 2.8.0",
+ "alloy-json-rpc 2.8.0",
+ "alloy-network 2.8.0",
+ "alloy-primitives",
+ "alloy-provider",
+ "alloy-rpc-client",
+ "alloy-rpc-types-eth 2.8.0",
+ "alloy-sol-types",
+ "alloy-transport",
+ "anyhow",
+ "async-trait",
+ "axum 0.8.9",
+ "backon",
+ "base-common-consensus",
+ "base-common-network",
+ "base-proof-primitives",
+ "cadence",
+ "clap",
+ "futures",
+ "mockall",
+ "reqwest 0.13.4",
+ "rstest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tower 0.5.3",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "base-rpc-collector-bin"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base-cli-utils",
+ "base-rpc-collector",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "base-runtime"
 version = "0.0.0"
 dependencies = [
