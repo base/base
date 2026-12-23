@@ -104,8 +104,8 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 ENV REPO=https://github.com/aws/aws-nitro-enclaves-cli.git
-# v1.3.3
-ENV COMMIT=afb7264b477ad241922236dd61f1730154212034
+# v1.5.5
+ENV COMMIT=1dcf6f29ca3d5a143e1b532ac2f32ecc07fb02b7
 RUN git init && \
     git remote add origin $REPO && \
     git fetch --depth=1 origin $COMMIT && \
