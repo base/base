@@ -203,8 +203,6 @@ pub enum DropReason {
     RetriesExhausted {
         /// Proof failure count before retry handling or its transport failure.
         retry_count: u32,
-        /// TEE submission failure that triggered retry handling, if any.
-        submission_failure: Option<TeeSubmissionFailure>,
     },
     /// TEE failure cannot fall back to ZK.
     NoZkFallback {
@@ -663,10 +661,6 @@ impl DisputeAttempt {
 
     fn reprove(&mut self, submission_failure: Option<TeeSubmissionFailure>) -> Action {
         let retry_count = *self.retry_count_mut();
-        if retry_count > self.limits.max_proof_retries {
-            self.phase = AttemptPhase::Done;
-            return Action::Drop(DropReason::RetriesExhausted { retry_count, submission_failure });
-        }
         let fallback = matches!(self.source, AttemptSource::Tee(_));
         let request = match &self.source {
             AttemptSource::Tee(state) => {
@@ -681,7 +675,13 @@ impl DisputeAttempt {
                 });
                 fallback.request
             }
-            AttemptSource::Zk(state) => state.request.clone(),
+            AttemptSource::Zk(state) => {
+                if retry_count > self.limits.max_proof_retries {
+                    self.phase = AttemptPhase::Done;
+                    return Action::Drop(DropReason::RetriesExhausted { retry_count });
+                }
+                state.request.clone()
+            }
         };
         self.phase = AttemptPhase::Reproving { retry_count };
         Action::Reprove(AttemptReprove {
@@ -1239,6 +1239,48 @@ mod tests {
         attempt.apply(Event::ZkSessionReset, now);
         attempt.apply(Event::ReproveStarted(Ok("zk".into())), now);
         assert_eq!(retry_reprove(&mut attempt, now), SessionReset::Spent);
+    }
+
+    #[test]
+    fn zero_retry_probe_allows_tee_fallback_and_drops_zk_failure() {
+        let now = Instant::now();
+        let mut zero_limits = limits();
+        zero_limits.max_proof_retries = 0;
+
+        // Normal ZK failure drops immediately on a zero-retry probe.
+        let mut zk_attempt = DisputeAttempt::awaiting_zk(
+            "first".into(),
+            target(),
+            request(),
+            DisputeIntent::Challenge,
+            zero_limits,
+            now,
+        );
+        zk_attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(
+            zk_attempt.apply(chain(), now),
+            Action::Drop(DropReason::RetriesExhausted { retry_count: 1 })
+        ));
+
+        // TEE still falls back to ZK once on a zero-retry probe, then drops on ZK failure.
+        let mut tee_attempt = DisputeAttempt::awaiting_tee(
+            "tee".into(),
+            target(),
+            Some(ZkFallback { request: request(), intent: DisputeIntent::Challenge }),
+            zero_limits,
+            now,
+        );
+        tee_attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(
+            tee_attempt.apply(chain(), now),
+            Action::Reprove(AttemptReprove { fallback: true, .. })
+        ));
+        tee_attempt.apply(Event::ReproveStarted(Ok("zk".into())), now);
+        tee_attempt.apply(response(ProofStatus::Failed), now);
+        assert!(matches!(
+            tee_attempt.apply(chain(), now),
+            Action::Drop(DropReason::RetriesExhausted { retry_count: 1 })
+        ));
     }
 
     fn chain() -> Event {

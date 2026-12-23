@@ -23,3 +23,6 @@ _Avoid_: Proof kind, proof type
 **ZK fallback**:
 The switch of a dispute attempt from a TEE proof source to a ZK proof source after the TEE proof fails or its dispute transaction is rejected.
 _Avoid_: Retry
+
+**Retry backoff**:
+The per-game capped exponential cooldown recorded in `DisputeProofManager` after a dispute attempt drops on `RetriesExhausted`. While the cooldown is active, the driver skips the game without keeping an active attempt, so `BondManager` is not starved. After the cooldown expires, the driver revalidates the game and runs a single retry-free probe (retrying TEE-first when applicable); repeated exhaustions double the cooldown up to `MAX_RETRY_BACKOFF`.
