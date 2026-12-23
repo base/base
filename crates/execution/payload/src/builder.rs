@@ -5314,7 +5314,7 @@ mod tests {
     }
 
     fn block_hashes(payload: &crate::BaseBuiltPayload<BasePrimitives>) -> Vec<TxHash> {
-        payload.block().body().transactions.iter().map(|tx| *tx.tx_hash()).collect()
+        payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect()
     }
 
     /// Builds `txs` in direct mode, as the reference for a lookahead build.
