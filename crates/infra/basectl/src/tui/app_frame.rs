@@ -6,7 +6,7 @@ use ratatui::{
 use url::Url;
 
 use super::Keybinding;
-use crate::{config::MonitoringConfig, output::COLOR_BASE_BLUE};
+use crate::{RpcEndpoint, config::MonitoringConfig, output::COLOR_BASE_BLUE};
 
 const HELP_SIDEBAR_WIDTH: u16 = 30;
 
@@ -80,7 +80,7 @@ impl AppFrame {
 
     /// Returns a compact host-and-port label for an RPC URL.
     pub fn endpoint_label(url: &Url) -> String {
-        let origin = url.origin().ascii_serialization();
+        let origin = RpcEndpoint::origin(url);
         origin
             .strip_prefix("http://")
             .or_else(|| origin.strip_prefix("https://"))

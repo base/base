@@ -471,7 +471,7 @@ pub enum TxpoolCommandError {
     /// The txpool HTTP client could not be built.
     #[error("failed to build txpool HTTP client for {rpc}")]
     BuildHttpClient {
-        /// The execution-layer RPC URL selected for the command.
+        /// The execution-layer RPC URL origin, without credentials, path, or query.
         rpc: String,
         /// The underlying client construction error.
         #[source]
@@ -480,7 +480,7 @@ pub enum TxpoolCommandError {
     /// The txpool admin client could not be built.
     #[error("failed to build txpool admin client for {rpc}")]
     BuildAdminClient {
-        /// The execution-layer RPC URL selected for the command.
+        /// The execution-layer RPC URL origin, without credentials, path, or query.
         rpc: String,
         /// The underlying client construction error.
         #[source]
@@ -489,7 +489,7 @@ pub enum TxpoolCommandError {
     /// The selected RPC does not expose the requested txpool namespace method.
     #[error("txpool RPC method `{method}` is not exposed by {rpc}")]
     TxpoolMethodUnavailable {
-        /// The execution-layer RPC URL selected for the command.
+        /// The execution-layer RPC URL origin, without credentials, path, or query.
         rpc: String,
         /// The unavailable txpool RPC method.
         method: &'static str,
@@ -497,7 +497,7 @@ pub enum TxpoolCommandError {
     /// The selected RPC does not expose the requested admin namespace method.
     #[error("admin RPC method `{method}` is not exposed by {rpc}")]
     AdminMethodUnavailable {
-        /// The execution-layer RPC URL selected for the command.
+        /// The execution-layer RPC URL origin, without credentials, path, or query.
         rpc: String,
         /// The unavailable admin RPC method.
         method: &'static str,
@@ -505,7 +505,7 @@ pub enum TxpoolCommandError {
     /// A txpool namespace RPC call failed for a reason other than method availability.
     #[error("txpool RPC method `{method}` failed on {rpc}")]
     TxpoolRpc {
-        /// The execution-layer RPC URL selected for the command.
+        /// The execution-layer RPC URL origin, without credentials, path, or query.
         rpc: String,
         /// The txpool RPC method that failed.
         method: &'static str,
@@ -516,7 +516,7 @@ pub enum TxpoolCommandError {
     /// An admin namespace RPC call failed for a reason other than method availability.
     #[error("admin RPC method `{method}` failed on {rpc}")]
     AdminRpc {
-        /// The execution-layer RPC URL selected for the command.
+        /// The execution-layer RPC URL origin, without credentials, path, or query.
         rpc: String,
         /// The admin RPC method that failed.
         method: &'static str,

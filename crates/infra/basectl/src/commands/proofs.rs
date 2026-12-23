@@ -22,8 +22,8 @@ use url::Url;
 use crate::{
     CommandOutcome, Confirm, EXPECTED_RESOLUTION_NEVER, Format, GameDetails, GameListFilter,
     GameStatus, GameSummary, GamesClient, JsonOutput, KeyValueTable, MonitoringConfig,
-    ProofProposeRequest, ProofsClient, ProofsCommandError, ProposalProofSubmitter,
-    SnarkPlonkProofBytes, SubmitterKey,
+    ProofProposeRequest, ProofsClient, ProofsCommandError, ProposalProofSubmitter, RpcEndpoint,
+    SnarkPlonkProofBytes, SubmittedProof, SubmitterKey,
 };
 
 /// Request and inspect ZK proofs on the internal prover service.
@@ -410,110 +410,89 @@ fn resolve_prover_rpc(
         .ok_or_else(|| ProofsCommandError::MissingProverRpc { config_name: config.name.clone() })
 }
 
-/// Fetches the current state of a proof session, treating an unknown
-/// session as absent.
-async fn existing_proof_session(
-    client: &ProofsClient,
-    session_id: &str,
-) -> Result<Option<GetProofResponse>, ProofsCommandError> {
-    match client.proof_status(session_id).await {
-        Ok(response) => Ok(Some(response)),
-        Err(ProofsCommandError::Rpc { ref source, .. }) if source.is_not_found() => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 async fn run_status(config: MonitoringConfig, args: ProofsStatusArgs) -> Result<CommandOutcome> {
-    let ProofsStatusArgs { session_id, prover_rpc, json, raw } = args;
-    let endpoint = resolve_prover_rpc(&config, prover_rpc)?;
+    let endpoint = resolve_prover_rpc(&config, args.prover_rpc)?;
     info!(
         network = %config.name,
-        prover_rpc = %display_rpc_url(&endpoint),
-        session_id = %session_id,
-        json,
-        raw,
+        prover_rpc = %RpcEndpoint::origin(&endpoint),
+        session_id = %args.session_id,
+        json = args.json,
+        raw = args.raw,
         "fetching proof status"
     );
 
     let client = ProofsClient::connect(&endpoint)?;
-    let response = client.proof_status(&session_id).await?;
+    let response = client.proof_status(&args.session_id).await?;
 
-    if raw {
+    if args.raw {
         JsonOutput::print(&response)?;
         return Ok(CommandOutcome::Success);
     }
 
-    let status = ProofsStatusJson::from_response(&config.name, &endpoint, &session_id, &response);
-    if json {
-        JsonOutput::print(&status)?;
-    } else {
-        print_status_pretty_to(&mut io::stdout().lock(), &status)?;
-    }
+    let status =
+        ProofsStatusJson::from_response(&config.name, &endpoint, &args.session_id, &response);
+    print_outcome(&status, args.json, print_status_pretty_to)?;
     Ok(CommandOutcome::Success)
 }
 
 async fn run_list(config: MonitoringConfig, args: ProofsListArgs) -> Result<CommandOutcome> {
-    let ProofsListArgs { status, offset, limit, prover_rpc, json } = args;
-    let endpoint = resolve_prover_rpc(&config, prover_rpc)?;
-    let status_filter = status.map(ProofStatus::from);
+    let endpoint = resolve_prover_rpc(&config, args.prover_rpc)?;
+    let status_filter = args.status.map(ProofStatus::from);
     info!(
         network = %config.name,
-        prover_rpc = %display_rpc_url(&endpoint),
+        prover_rpc = %RpcEndpoint::origin(&endpoint),
         status_filter = ?status_filter,
-        offset,
-        limit,
-        json,
+        offset = args.offset,
+        limit = args.limit,
+        json = args.json,
         "listing proofs"
     );
 
     let client = ProofsClient::connect(&endpoint)?;
-    let response = client.list_proofs(ListProofsRequest { offset, limit, status_filter }).await?;
+    let response = client
+        .list_proofs(ListProofsRequest { offset: args.offset, limit: args.limit, status_filter })
+        .await?;
 
     let list = ProofsListJson::from_response(
         &config.name,
         &endpoint,
-        offset,
-        limit,
+        args.offset,
+        args.limit,
         status_filter,
         response.total_count,
         &response.proofs,
     );
-    if json {
-        JsonOutput::print(&list)?;
-    } else {
-        print_list_pretty_to(&mut io::stdout().lock(), &list)?;
-    }
+    print_outcome(&list, args.json, print_list_pretty_to)?;
     Ok(CommandOutcome::Success)
 }
 
 async fn run_games(config: MonitoringConfig, args: ProofsGamesArgs) -> Result<CommandOutcome> {
-    let ProofsGamesArgs { game, limit, game_type, missing_zk, factory, l1_rpc, json } = args;
-    let factory = resolve_factory(&config, factory)?;
-    let l1_rpc = l1_rpc.unwrap_or_else(|| config.l1_rpc.clone());
+    let factory = resolve_factory(&config, args.factory)?;
+    let l1_rpc = args.l1_rpc.unwrap_or_else(|| config.l1_rpc.clone());
     info!(
         network = %config.name,
-        l1_rpc = %display_rpc_url(&l1_rpc),
+        l1_rpc = %RpcEndpoint::origin(&l1_rpc),
         factory = %factory,
-        game = ?game,
-        limit,
-        game_type = ?game_type,
-        missing_zk,
+        game = ?args.game,
+        limit = args.limit,
+        game_type = ?args.game_type,
+        missing_zk = args.missing_zk,
         "running proofs games command"
     );
 
     let client = GamesClient::connect(factory, &l1_rpc);
-    if let Some(game_address) = game {
+    if let Some(game_address) = args.game {
         let details = client.game_details(game_address).await?;
         let details = GameDetailsJson::from_details(&config.name, &l1_rpc, factory, &details);
-        if json {
-            JsonOutput::print(&details)?;
-        } else {
-            print_game_details_pretty_to(&mut io::stdout().lock(), &details)?;
-        }
+        print_outcome(&details, args.json, print_game_details_pretty_to)?;
         return Ok(CommandOutcome::Success);
     }
 
-    let filter = GameListFilter { limit, game_type, missing_zk };
+    let filter = GameListFilter {
+        limit: args.limit,
+        game_type: args.game_type,
+        missing_zk: args.missing_zk,
+    };
     let (total_games, games, search_truncated) = client.list_recent(filter).await?;
     let list = GamesListJson::from_games(
         &config.name,
@@ -523,70 +502,40 @@ async fn run_games(config: MonitoringConfig, args: ProofsGamesArgs) -> Result<Co
         &games,
         search_truncated,
     );
-    if json {
-        JsonOutput::print(&list)?;
-    } else {
-        print_games_list_pretty_to(&mut io::stdout().lock(), &list)?;
-    }
+    print_outcome(&list, args.json, print_games_list_pretty_to)?;
     Ok(CommandOutcome::Success)
 }
 
 async fn run_propose(config: MonitoringConfig, args: ProofsProposeArgs) -> Result<CommandOutcome> {
-    let ProofsProposeArgs {
-        game,
-        prover_address,
-        zk_backend,
-        session_id,
-        retry_failed,
-        intermediate_root_interval,
-        wait,
-        prover_rpc,
-        factory,
-        l1_rpc,
-        yes,
-        json,
-    } = args;
-    let zk_backend = ZkBackend::from(zk_backend);
-    let endpoint = resolve_prover_rpc(&config, prover_rpc)?;
-    let factory = resolve_factory(&config, factory)?;
-    let l1_rpc = l1_rpc.unwrap_or_else(|| config.l1_rpc.clone());
+    let game = args.game;
+    let prover_address = args.prover_address;
+    let zk_backend = ZkBackend::from(args.zk_backend);
+    let (endpoint, l1_rpc, games_client) =
+        resolve_game_endpoints(&config, args.prover_rpc, args.factory, args.l1_rpc)?;
 
-    let games_client = GamesClient::connect(factory, &l1_rpc);
     let details = games_client.game_details(game).await?;
     let request = ProofProposeRequest::for_game(
         &details,
         prover_address,
         zk_backend,
-        session_id,
-        intermediate_root_interval,
+        args.session_id,
+        args.intermediate_root_interval,
     )?;
-    let prove_request = request.to_prove_request(&config.name, retry_failed);
-    let prover_rpc_display = display_rpc_url(&endpoint);
-    let session_id = prove_request.proof.session_id.clone();
-    let client = ProofsClient::connect(&endpoint)?;
-    let existing = existing_proof_session(&client, &session_id).await?;
-    let retrying_failed =
-        existing.as_ref().is_some_and(|response| response.status == ProofStatus::Failed);
-    if retrying_failed && !retry_failed {
-        return Err(ProofsCommandError::FailedSessionRetry {
-            session_id,
-            message: existing
-                .and_then(|response| response.error_message)
-                .unwrap_or_else(|| "unknown error".to_string()),
-        }
-        .into());
-    }
+    let prove_request = request.to_prove_request(&config.name, args.retry_failed);
+    let prover_rpc_display = RpcEndpoint::origin(&endpoint);
+    let (client, retrying_failed) =
+        connect_prover(&endpoint, &prove_request.proof.session_id, args.retry_failed).await?;
     info!(
         network = %config.name,
         prover_rpc = %prover_rpc_display,
-        l1_rpc = %display_rpc_url(&l1_rpc),
+        l1_rpc = %RpcEndpoint::origin(&l1_rpc),
         game = %game,
         prover_address = %prover_address,
         pre_state_block = request.pre_state_block,
         num_blocks = request.num_blocks,
         zk_backend = %zk_backend,
         session_id = %prove_request.proof.session_id,
-        wait,
+        wait = args.wait,
         "running proofs propose command"
     );
 
@@ -598,11 +547,7 @@ async fn run_propose(config: MonitoringConfig, args: ProofsProposeArgs) -> Resul
     } else {
         ""
     };
-    let retry_warning = if retrying_failed {
-        " This retries the failed proof session with a NEW proof request."
-    } else {
-        ""
-    };
+    let retry_warning = retry_warning(retrying_failed);
     let prompt = format!(
         "Submit PLONK proposal proof request for game {game} covering blocks \
          {first_block}..={end_block} ({num_blocks} block(s), pre-state block {}) \
@@ -610,7 +555,7 @@ async fn run_propose(config: MonitoringConfig, args: ProofsProposeArgs) -> Resul
          to {prover_rpc_display}?{paid_warning}{retry_warning} [y/N] ",
         request.pre_state_block
     );
-    if !Confirm::prompt_or_abort(&prompt, yes)? {
+    if !Confirm::prompt_or_abort(&prompt, args.yes)? {
         return Ok(CommandOutcome::Success);
     }
 
@@ -620,10 +565,10 @@ async fn run_propose(config: MonitoringConfig, args: ProofsProposeArgs) -> Resul
     games_client.ensure_accepts_zk_proof(game).await?;
     let accepted_session_id = client.submit(prove_request).await?;
 
-    if !wait {
+    if !args.wait {
         let outcome =
             ProofsProposeJson::submitted(&config.name, &endpoint, &accepted_session_id, &request);
-        print_propose_outcome(&outcome, json)?;
+        print_outcome(&outcome, args.json, print_propose_pretty_to)?;
         return Ok(CommandOutcome::Success);
     }
 
@@ -636,7 +581,7 @@ async fn run_propose(config: MonitoringConfig, args: ProofsProposeArgs) -> Resul
         &request,
         &response,
     );
-    print_propose_outcome(&outcome, json)?;
+    print_outcome(&outcome, args.json, print_propose_pretty_to)?;
     info!(
         network = %config.name,
         prover_rpc = %prover_rpc_display,
@@ -648,39 +593,25 @@ async fn run_propose(config: MonitoringConfig, args: ProofsProposeArgs) -> Resul
 }
 
 async fn run_submit(config: MonitoringConfig, args: ProofsSubmitArgs) -> Result<CommandOutcome> {
-    let ProofsSubmitArgs {
-        game,
-        private_key_file,
-        session_id,
-        zk_backend,
-        intermediate_root_interval,
-        wait,
-        prover_rpc,
-        factory,
-        l1_rpc,
-        yes,
-        json,
-    } = args;
-    let zk_backend = ZkBackend::from(zk_backend);
-    let endpoint = resolve_prover_rpc(&config, prover_rpc)?;
-    let factory = resolve_factory(&config, factory)?;
-    let l1_rpc = l1_rpc.unwrap_or_else(|| config.l1_rpc.clone());
-    let key = SubmitterKey::load(private_key_file.as_deref())?;
+    let game = args.game;
+    let zk_backend = ZkBackend::from(args.zk_backend);
+    let (endpoint, l1_rpc, games_client) =
+        resolve_game_endpoints(&config, args.prover_rpc, args.factory, args.l1_rpc)?;
+    let key = SubmitterKey::load(args.private_key_file.as_deref())?;
     let sender = key.address();
 
-    let games_client = GamesClient::connect(factory, &l1_rpc);
     let details = games_client.game_details(game).await?;
-    let derived_session = session_id.is_none();
+    let derived_session = args.session_id.is_none();
     let session_id = ProofProposeRequest::session_id_for_game(
         &config.name,
         &details,
         sender,
         zk_backend,
-        session_id,
-        intermediate_root_interval,
+        args.session_id,
+        args.intermediate_root_interval,
     )?;
-    let l1_rpc_display = display_rpc_url(&l1_rpc);
-    let prover_rpc_display = display_rpc_url(&endpoint);
+    let l1_rpc_display = RpcEndpoint::origin(&l1_rpc);
+    let prover_rpc_display = RpcEndpoint::origin(&endpoint);
     info!(
         network = %config.name,
         prover_rpc = %prover_rpc_display,
@@ -689,7 +620,7 @@ async fn run_submit(config: MonitoringConfig, args: ProofsSubmitArgs) -> Result<
         sender = %sender,
         session_id = %session_id,
         derived_session,
-        wait,
+        wait = args.wait,
         "running proofs submit command"
     );
 
@@ -701,33 +632,26 @@ async fn run_submit(config: MonitoringConfig, args: ProofsSubmitArgs) -> Result<
          The submission sends an L1 transaction that costs gas. [y/N] ",
         details.target_block, details.block_interval
     );
-    if !Confirm::prompt_or_abort(&prompt, yes)? {
+    if !Confirm::prompt_or_abort(&prompt, args.yes)? {
         return Ok(CommandOutcome::Success);
     }
 
     let client = ProofsClient::connect(&endpoint)?;
-    let response = if wait {
+    let response = if args.wait {
         client.wait_for_completion(&session_id).await?
     } else {
         client.proof_status(&session_id).await?
     };
-    let proof = SnarkPlonkProofBytes::from_response(&session_id, &response)?;
-
-    // The proof wait can span hours; re-read the game so we refuse to spend
-    // gas when it resolved or gained a ZK proof in the meantime.
-    games_client.ensure_accepts_zk_proof(game).await?;
-
-    let proof_bytes = proof.len();
-    let submitter = ProposalProofSubmitter::connect(&l1_rpc, key).await?;
-    let submitted = submitter.submit(game, proof).await?;
-    info!(
-        network = %config.name,
-        game = %game,
-        session_id = %session_id,
-        tx_hash = %submitted.tx_hash,
-        block_number = ?submitted.block_number,
-        "proposal proof verified on chain"
-    );
+    let (proof_bytes, submitted) = submit_proposal_proof(
+        &config.name,
+        &games_client,
+        &l1_rpc,
+        key,
+        game,
+        &session_id,
+        &response,
+    )
+    .await?;
 
     let outcome = ProofsSubmitJson {
         network: config.name.clone(),
@@ -746,11 +670,7 @@ async fn run_submit(config: MonitoringConfig, args: ProofsSubmitArgs) -> Result<
         gas_used: submitted.gas_used,
         status: "verified",
     };
-    if json {
-        JsonOutput::print(&outcome)?;
-    } else {
-        print_submit_pretty_to(&mut io::stdout().lock(), &outcome)?;
-    }
+    print_outcome(&outcome, args.json, print_submit_pretty_to)?;
     Ok(CommandOutcome::Success)
 }
 
@@ -758,34 +678,19 @@ async fn run_finalize(
     config: MonitoringConfig,
     args: ProofsFinalizeArgs,
 ) -> Result<CommandOutcome> {
-    let ProofsFinalizeArgs {
-        target,
-        private_key_file,
-        zk_backend,
-        session_id,
-        retry_failed,
-        intermediate_root_interval,
-        prover_rpc,
-        factory,
-        l1_rpc,
-        yes,
-        json,
-    } = args;
-    let zk_backend = ZkBackend::from(zk_backend);
+    let zk_backend = ZkBackend::from(args.zk_backend);
     // Reject dry-run before any network work: it produces no submittable
     // proof bytes, so finalization could only fail hours later, after the
     // proof session completes.
     if zk_backend == ZkBackend::DryRun {
         return Err(ProofsCommandError::DryRunCannotFinalize.into());
     }
-    let endpoint = resolve_prover_rpc(&config, prover_rpc)?;
-    let factory = resolve_factory(&config, factory)?;
-    let l1_rpc = l1_rpc.unwrap_or_else(|| config.l1_rpc.clone());
-    let key = SubmitterKey::load(private_key_file.as_deref())?;
+    let (endpoint, l1_rpc, games_client) =
+        resolve_game_endpoints(&config, args.prover_rpc, args.factory, args.l1_rpc)?;
+    let key = SubmitterKey::load(args.private_key_file.as_deref())?;
     let sender = key.address();
 
-    let games_client = GamesClient::connect(factory, &l1_rpc);
-    let (game, creation_tx) = match target {
+    let (game, creation_tx) = match args.target {
         FinalizeTarget::Game(game) => (game, None),
         FinalizeTarget::CreationTransaction(tx_hash) => {
             (games_client.game_from_creation_tx(tx_hash).await?, Some(tx_hash))
@@ -796,12 +701,12 @@ async fn run_finalize(
         &details,
         sender,
         zk_backend,
-        session_id,
-        intermediate_root_interval,
+        args.session_id,
+        args.intermediate_root_interval,
     )?;
-    let prove_request = request.to_prove_request(&config.name, retry_failed);
-    let l1_rpc_display = display_rpc_url(&l1_rpc);
-    let prover_rpc_display = display_rpc_url(&endpoint);
+    let prove_request = request.to_prove_request(&config.name, args.retry_failed);
+    let l1_rpc_display = RpcEndpoint::origin(&l1_rpc);
+    let prover_rpc_display = RpcEndpoint::origin(&endpoint);
     info!(
         network = %config.name,
         prover_rpc = %prover_rpc_display,
@@ -816,20 +721,8 @@ async fn run_finalize(
         "running proofs finalize command"
     );
 
-    let session_id = prove_request.proof.session_id.clone();
-    let client = ProofsClient::connect(&endpoint)?;
-    let existing = existing_proof_session(&client, &session_id).await?;
-    let retrying_failed =
-        existing.as_ref().is_some_and(|response| response.status == ProofStatus::Failed);
-    if retrying_failed && !retry_failed {
-        return Err(ProofsCommandError::FailedSessionRetry {
-            session_id: session_id.clone(),
-            message: existing
-                .and_then(|response| response.error_message)
-                .unwrap_or_else(|| "unknown error".to_string()),
-        }
-        .into());
-    }
+    let (client, retrying_failed) =
+        connect_prover(&endpoint, &prove_request.proof.session_id, args.retry_failed).await?;
 
     let first_block = request.pre_state_block.saturating_add(1);
     let end_block = details.target_block;
@@ -839,11 +732,7 @@ async fn run_finalize(
     } else {
         ""
     };
-    let retry_warning = if retrying_failed {
-        " This retries the failed proof session with a NEW proof request."
-    } else {
-        ""
-    };
+    let retry_warning = retry_warning(retrying_failed);
     let prompt = format!(
         "Finalize game {game} covering blocks {first_block}..={end_block} \
          ({num_blocks} block(s)): request a PLONK proposal \
@@ -851,7 +740,7 @@ async fn run_finalize(
          submit verifyProposalProof from wallet {sender} via {l1_rpc_display}?{paid_warning}{retry_warning} \
          The final step sends an L1 transaction that costs gas. [y/N] "
     );
-    if !Confirm::prompt_or_abort(&prompt, yes)? {
+    if !Confirm::prompt_or_abort(&prompt, args.yes)? {
         return Ok(CommandOutcome::Success);
     }
 
@@ -866,23 +755,16 @@ async fn run_finalize(
         "proof request accepted; waiting for completion (re-run finalize to resume on timeout)"
     );
     let response = client.wait_for_completion(&session_id).await?;
-    let proof = SnarkPlonkProofBytes::from_response(&session_id, &response)?;
-
-    // The proof wait can span hours; re-read the game so we refuse to spend
-    // gas when it resolved or gained a ZK proof in the meantime.
-    games_client.ensure_accepts_zk_proof(game).await?;
-
-    let proof_bytes = proof.len();
-    let submitter = ProposalProofSubmitter::connect(&l1_rpc, key).await?;
-    let submitted = submitter.submit(game, proof).await?;
-    info!(
-        network = %config.name,
-        game = %game,
-        session_id = %session_id,
-        tx_hash = %submitted.tx_hash,
-        block_number = ?submitted.block_number,
-        "proposal proof verified on chain"
-    );
+    let (proof_bytes, submitted) = submit_proposal_proof(
+        &config.name,
+        &games_client,
+        &l1_rpc,
+        key,
+        game,
+        &session_id,
+        &response,
+    )
+    .await?;
 
     let outcome = ProofsSubmitJson {
         network: config.name.clone(),
@@ -901,12 +783,101 @@ async fn run_finalize(
         gas_used: submitted.gas_used,
         status: "verified",
     };
-    if json {
-        JsonOutput::print(&outcome)?;
-    } else {
-        print_submit_pretty_to(&mut io::stdout().lock(), &outcome)?;
-    }
+    print_outcome(&outcome, args.json, print_submit_pretty_to)?;
     Ok(CommandOutcome::Success)
+}
+
+/// Resolves the prover-service endpoint, the L1 RPC, and the dispute game
+/// client for commands that prove an L1 dispute game.
+fn resolve_game_endpoints(
+    config: &MonitoringConfig,
+    prover_rpc: Option<Url>,
+    factory: Option<Address>,
+    l1_rpc: Option<Url>,
+) -> Result<(Url, Url, GamesClient), ProofsCommandError> {
+    let endpoint = resolve_prover_rpc(config, prover_rpc)?;
+    let factory = resolve_factory(config, factory)?;
+    let l1_rpc = l1_rpc.unwrap_or_else(|| config.l1_rpc.clone());
+    let games_client = GamesClient::connect(factory, &l1_rpc);
+    Ok((endpoint, l1_rpc, games_client))
+}
+
+/// Connects to the prover service and refuses to requeue an existing failed
+/// session unless `retry_failed` is set.
+///
+/// Returns the client and whether the request retries a failed session.
+async fn connect_prover(
+    endpoint: &Url,
+    session_id: &str,
+    retry_failed: bool,
+) -> Result<(ProofsClient, bool), ProofsCommandError> {
+    let client = ProofsClient::connect(endpoint)?;
+    let existing = match client.proof_status(session_id).await {
+        Ok(response) => Some(response),
+        Err(ProofsCommandError::Rpc { ref source, .. }) if source.is_not_found() => None,
+        Err(error) => return Err(error),
+    };
+    let retrying_failed =
+        existing.as_ref().is_some_and(|response| response.status == ProofStatus::Failed);
+    if retrying_failed && !retry_failed {
+        return Err(ProofsCommandError::FailedSessionRetry {
+            session_id: session_id.to_string(),
+            message: existing
+                .and_then(|response| response.error_message)
+                .unwrap_or_else(|| "unknown error".to_string()),
+        });
+    }
+    Ok((client, retrying_failed))
+}
+
+/// Prompt suffix warning that a failed proof session will be retried.
+const fn retry_warning(retrying_failed: bool) -> &'static str {
+    if retrying_failed {
+        " This retries the failed proof session with a NEW proof request."
+    } else {
+        ""
+    }
+}
+
+/// Decodes the completed proposal proof and submits `verifyProposalProof` to
+/// `game` from `key`'s wallet.
+///
+/// Returns the submitted proof size in bytes and the mined transaction.
+async fn submit_proposal_proof(
+    network: &str,
+    games_client: &GamesClient,
+    l1_rpc: &Url,
+    key: SubmitterKey,
+    game: Address,
+    session_id: &str,
+    response: &GetProofResponse,
+) -> Result<(usize, SubmittedProof), ProofsCommandError> {
+    let proof = SnarkPlonkProofBytes::from_response(session_id, response)?;
+
+    // The proof wait can span hours; re-read the game so we refuse to spend
+    // gas when it resolved or gained a ZK proof in the meantime.
+    games_client.ensure_accepts_zk_proof(game).await?;
+
+    let proof_bytes = proof.len();
+    let submitted = ProposalProofSubmitter::connect(l1_rpc, key).await?.submit(game, proof).await?;
+    info!(
+        network = %network,
+        game = %game,
+        session_id = %session_id,
+        tx_hash = %submitted.tx_hash,
+        block_number = ?submitted.block_number,
+        "proposal proof verified on chain"
+    );
+    Ok((proof_bytes, submitted))
+}
+
+/// Prints `outcome` as JSON when `json` is set, or as pretty text otherwise.
+fn print_outcome<T: Serialize>(
+    outcome: &T,
+    json: bool,
+    print_pretty: fn(&mut io::StdoutLock<'static>, &T) -> Result<()>,
+) -> Result<()> {
+    if json { JsonOutput::print(outcome) } else { print_pretty(&mut io::stdout().lock(), outcome) }
 }
 
 /// Resolves the `DisputeGameFactory` address from the CLI flag or config.
@@ -917,11 +888,6 @@ fn resolve_factory(
     flag.or_else(|| config.proofs.as_ref().map(|proofs| proofs.dispute_game_factory)).ok_or_else(
         || ProofsCommandError::MissingDisputeGameFactory { config_name: config.name.clone() },
     )
-}
-
-/// Origin-only URL for output and logs — API keys in the path or userinfo must not leak.
-fn display_rpc_url(url: &Url) -> String {
-    url.origin().ascii_serialization()
 }
 
 /// Proof request status reported by `basectl proofs` machine-readable and pretty output.
@@ -1020,7 +986,7 @@ impl ProofsProposeJson {
     ) -> Self {
         Self {
             network: network.to_string(),
-            prover_rpc: display_rpc_url(prover_rpc),
+            prover_rpc: RpcEndpoint::origin(prover_rpc),
             session_id: session_id.to_string(),
             game: request.game,
             prover_address: request.prover_address,
@@ -1119,7 +1085,7 @@ impl ProofsStatusJson {
     ) -> Self {
         Self {
             network: network.to_string(),
-            prover_rpc: display_rpc_url(prover_rpc),
+            prover_rpc: RpcEndpoint::origin(prover_rpc),
             session_id: session_id.to_string(),
             status: response.status.into(),
             error_message: response.error_message.clone(),
@@ -1260,7 +1226,7 @@ impl ProofsListJson {
     ) -> Self {
         Self {
             network: network.to_string(),
-            prover_rpc: display_rpc_url(prover_rpc),
+            prover_rpc: RpcEndpoint::origin(prover_rpc),
             offset,
             limit,
             status_filter: status_filter.map(ProofOutputStatus::from),
@@ -1338,6 +1304,16 @@ fn nonzero_address(address: Address) -> Option<Address> {
     (address != Address::ZERO).then_some(address)
 }
 
+/// Formats an optional prover address for pretty output.
+fn address_or_none(address: Option<Address>) -> String {
+    address.map_or_else(|| "<none>".to_string(), |address| address.to_string())
+}
+
+/// Formats an inclusive L2 block range for pretty output.
+fn block_range(first: u64, last: u64, count: u64) -> String {
+    format!("{first}..={last} ({count} block(s))")
+}
+
 /// Formats an `expectedResolution` timestamp, mapping the unproven sentinel to `None`.
 fn format_expected_resolution(timestamp: u64) -> Option<String> {
     (timestamp != EXPECTED_RESOLUTION_NEVER).then(|| Format::unix_timestamp(timestamp))
@@ -1373,7 +1349,7 @@ impl GamesListJson {
     ) -> Self {
         Self {
             network: network.to_string(),
-            l1_rpc: display_rpc_url(l1_rpc),
+            l1_rpc: RpcEndpoint::origin(l1_rpc),
             factory,
             total_games,
             search_truncated,
@@ -1481,7 +1457,7 @@ impl GameDetailsJson {
     fn from_details(network: &str, l1_rpc: &Url, factory: Address, details: &GameDetails) -> Self {
         Self {
             network: network.to_string(),
-            l1_rpc: display_rpc_url(l1_rpc),
+            l1_rpc: RpcEndpoint::origin(l1_rpc),
             factory,
             address: details.address,
             status: game_status_label(details.status),
@@ -1531,8 +1507,8 @@ fn print_games_list_pretty_to<W: Write>(writer: &mut W, list: &GamesListJson) ->
             start = game.starting_block.saturating_add(1),
             end = game.target_block,
             status = game.status,
-            tee = game.tee_prover.map_or_else(|| "<none>".to_string(), |a| a.to_string()),
-            zk = game.zk_prover.map_or_else(|| "<none>".to_string(), |a| a.to_string()),
+            tee = address_or_none(game.tee_prover),
+            zk = address_or_none(game.zk_prover),
             created = game.created_at,
         )?;
     }
@@ -1551,11 +1527,10 @@ fn print_game_details_pretty_to<W: Write>(writer: &mut W, details: &GameDetailsJ
         .row("root claim", &details.root_claim)
         .row(
             "blocks",
-            format!(
-                "{}..={} ({} block(s))",
+            block_range(
                 details.starting_block.saturating_add(1),
                 details.target_block,
-                details.block_interval
+                details.block_interval,
             ),
         )
         .row(
@@ -1569,11 +1544,8 @@ fn print_game_details_pretty_to<W: Write>(writer: &mut W, details: &GameDetailsJ
         )
         .row("l1 head", &details.l1_head)
         .row("parent game", details.parent_address.to_string())
-        .row(
-            "tee prover",
-            details.tee_prover.map_or_else(|| "<none>".to_string(), |a| a.to_string()),
-        )
-        .row("zk prover", details.zk_prover.map_or_else(|| "<none>".to_string(), |a| a.to_string()))
+        .row("tee prover", address_or_none(details.tee_prover))
+        .row("zk prover", address_or_none(details.zk_prover))
         .row("proof count", details.proof_count.to_string())
         .row("created", &details.created_at)
         .row(
@@ -1587,16 +1559,6 @@ fn print_game_details_pretty_to<W: Write>(writer: &mut W, details: &GameDetailsJ
     Ok(())
 }
 
-fn print_propose_outcome(outcome: &ProofsProposeJson, json: bool) -> Result<()> {
-    if json {
-        JsonOutput::print(outcome)?;
-    } else {
-        let mut stdout = io::stdout().lock();
-        print_propose_pretty_to(&mut stdout, outcome)?;
-    }
-    Ok(())
-}
-
 fn print_propose_pretty_to<W: Write>(writer: &mut W, outcome: &ProofsProposeJson) -> Result<()> {
     let mut table = KeyValueTable::new();
     table
@@ -1605,13 +1567,7 @@ fn print_propose_pretty_to<W: Write>(writer: &mut W, outcome: &ProofsProposeJson
         .row("session id", &outcome.session_id)
         .row("game", outcome.game.to_string())
         .row("prover address", outcome.prover_address.to_string())
-        .row(
-            "blocks",
-            format!(
-                "{}..={} ({} block(s))",
-                outcome.start_block, outcome.end_block, outcome.num_blocks
-            ),
-        )
+        .row("blocks", block_range(outcome.start_block, outcome.end_block, outcome.num_blocks))
         .row(
             "intermediate root interval",
             format!("every {} block(s)", outcome.intermediate_root_interval),
@@ -1643,13 +1599,7 @@ fn print_submit_pretty_to<W: Write>(writer: &mut W, outcome: &ProofsSubmitJson) 
     table
         .row("game", outcome.game.to_string())
         .row("sender", outcome.sender.to_string())
-        .row(
-            "blocks",
-            format!(
-                "{}..={} ({} block(s))",
-                outcome.start_block, outcome.end_block, outcome.num_blocks
-            ),
-        )
+        .row("blocks", block_range(outcome.start_block, outcome.end_block, outcome.num_blocks))
         .row("proof size", format!("{} byte(s)", outcome.proof_bytes))
         .row("tx hash", outcome.tx_hash.to_string())
         .row(
@@ -1751,9 +1701,9 @@ mod tests {
 
     use super::{
         FinalizeTarget, GameDetailsJson, GamesListJson, ProofResultJson, ProofsListJson,
-        ProofsProposeJson, ProofsStatusJson, ProofsSubmitJson, display_rpc_url,
-        print_game_details_pretty_to, print_games_list_pretty_to, print_list_pretty_to,
-        print_propose_pretty_to, print_status_pretty_to, print_submit_pretty_to,
+        ProofsProposeJson, ProofsStatusJson, ProofsSubmitJson, print_game_details_pretty_to,
+        print_games_list_pretty_to, print_list_pretty_to, print_propose_pretty_to,
+        print_status_pretty_to, print_submit_pretty_to,
     };
     use crate::{
         EXPECTED_RESOLUTION_NEVER, GameDetails, GameStatus, GameSummary, ProofProposeRequest,
@@ -1989,6 +1939,101 @@ mod tests {
         ],
         &[],
     )]
+    #[case::submit(
+        |output: &mut Vec<u8>| print_submit_pretty_to(
+            output,
+            &ProofsSubmitJson {
+                session_id: "submit-session".to_string(),
+                creation_tx: None,
+                ..sample_finalize_outcome()
+            },
+        ),
+        &[
+            "submit-session",
+            "4001..=5000 (1000 block(s))",
+            "1234 byte(s)",
+            "0x4242424242424242424242424242424242424242424242424242424242424242",
+            "19000001",
+            "verified",
+            "the game can now resolve",
+        ],
+        &["creation tx"],
+    )]
+    #[case::submit_pending_block(
+        |output: &mut Vec<u8>| print_submit_pretty_to(
+            output,
+            &ProofsSubmitJson { block_number: None, ..sample_finalize_outcome() },
+        ),
+        &["<pending>"],
+        &[],
+    )]
+    #[case::finalize(
+        |output: &mut Vec<u8>| print_submit_pretty_to(output, &sample_finalize_outcome()),
+        &[
+            "finalize-session",
+            "0x9999999999999999999999999999999999999999999999999999999999999999",
+            "4001..=5000 (1000 block(s))",
+            "1234 byte(s)",
+            "0x4242424242424242424242424242424242424242424242424242424242424242",
+            "verified",
+            "the game can now resolve",
+        ],
+        &[],
+    )]
+    #[case::list_empty(
+        |output: &mut Vec<u8>| print_list_pretty_to(
+            output,
+            &ProofsListJson::from_response("mainnet", &prover_rpc(), 0, 50, None, 0, &[]),
+        ),
+        &["no proofs"],
+        &[],
+    )]
+    #[case::games_list_empty(
+        |output: &mut Vec<u8>| print_games_list_pretty_to(
+            output,
+            &GamesListJson::from_games(
+                "mainnet",
+                &prover_rpc(),
+                Address::repeat_byte(0xFF),
+                0,
+                &[],
+                false,
+            ),
+        ),
+        &["no games"],
+        &[],
+    )]
+    #[case::games_list_truncated(
+        |output: &mut Vec<u8>| print_games_list_pretty_to(
+            output,
+            &GamesListJson::from_games(
+                "mainnet",
+                &prover_rpc(),
+                Address::repeat_byte(0xFF),
+                500,
+                &[sample_game_summary()],
+                true,
+            ),
+        ),
+        &["older matches may exist"],
+        &[],
+    )]
+    #[case::game_details_unproven_resolution(
+        |output: &mut Vec<u8>| print_game_details_pretty_to(
+            output,
+            &GameDetailsJson::from_details(
+                "mainnet",
+                &prover_rpc(),
+                Address::repeat_byte(0xFF),
+                &GameDetails {
+                    expected_resolution: EXPECTED_RESOLUTION_NEVER,
+                    ..sample_game_details()
+                },
+            ),
+        ),
+        &["never (no proofs verified)"],
+        &[],
+    )]
     fn pretty_output_contains_expected_rows(
         #[case] render: fn(&mut Vec<u8>) -> anyhow::Result<()>,
         #[case] expected: &[&str],
@@ -2004,68 +2049,6 @@ mod tests {
         for text in unexpected {
             assert!(!rendered.contains(text), "unexpected {text:?} in output:\n{rendered}");
         }
-    }
-
-    #[test]
-    fn submit_pretty_output_smoke() {
-        let outcome = ProofsSubmitJson {
-            network: "mainnet".to_string(),
-            l1_rpc: "http://127.0.0.1:8545/".to_string(),
-            prover_rpc: prover_rpc().to_string(),
-            session_id: "submit-session".to_string(),
-            creation_tx: None,
-            game: Address::repeat_byte(0xAA),
-            sender: Address::repeat_byte(0xDD),
-            start_block: 4001,
-            end_block: 5000,
-            num_blocks: 1000,
-            proof_bytes: 1234,
-            tx_hash: B256::repeat_byte(0x42),
-            block_number: Some(19_000_001),
-            gas_used: 321_000,
-            status: "verified",
-        };
-        let mut output = Vec::new();
-
-        print_submit_pretty_to(&mut output, &outcome).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("submit-session"));
-        assert!(rendered.contains("4001..=5000 (1000 block(s))"));
-        assert!(rendered.contains("1234 byte(s)"));
-        assert!(rendered.contains(&B256::repeat_byte(0x42).to_string()));
-        assert!(rendered.contains("19000001"));
-        assert!(rendered.contains("verified"));
-        assert!(rendered.contains("the game can now resolve"));
-    }
-
-    #[test]
-    fn submit_pretty_output_handles_pending_block() {
-        let outcome = ProofsSubmitJson {
-            network: "mainnet".to_string(),
-            l1_rpc: "http://127.0.0.1:8545/".to_string(),
-            prover_rpc: prover_rpc().to_string(),
-            session_id: "submit-session".to_string(),
-            creation_tx: None,
-            game: Address::repeat_byte(0xAA),
-            sender: Address::repeat_byte(0xDD),
-            start_block: 4001,
-            end_block: 5000,
-            num_blocks: 1000,
-            proof_bytes: 1234,
-            tx_hash: B256::repeat_byte(0x42),
-            block_number: None,
-            gas_used: 321_000,
-            status: "verified",
-        };
-        let mut output = Vec::new();
-
-        print_submit_pretty_to(&mut output, &outcome).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("<pending>"));
-        let json = serde_json::to_value(&outcome).unwrap();
-        assert!(json.get("blockNumber").is_none());
     }
 
     fn sample_finalize_outcome() -> ProofsSubmitJson {
@@ -2100,32 +2083,13 @@ mod tests {
     }
 
     #[test]
-    fn finalize_pretty_output_smoke() {
-        let mut output = Vec::new();
-
-        print_submit_pretty_to(&mut output, &sample_finalize_outcome()).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("finalize-session"));
-        assert!(rendered.contains(&B256::repeat_byte(0x99).to_string()));
-        assert!(rendered.contains("4001..=5000 (1000 block(s))"));
-        assert!(rendered.contains("1234 byte(s)"));
-        assert!(rendered.contains(&B256::repeat_byte(0x42).to_string()));
-        assert!(rendered.contains("verified"));
-        assert!(rendered.contains("the game can now resolve"));
-    }
-
-    #[test]
-    fn finalize_output_omits_unknown_creation_transaction() {
-        let mut outcome = sample_finalize_outcome();
-        outcome.creation_tx = None;
+    fn submit_json_omits_unknown_creation_transaction_and_block() {
+        let outcome =
+            ProofsSubmitJson { creation_tx: None, block_number: None, ..sample_finalize_outcome() };
         let value = serde_json::to_value(&outcome).unwrap();
-        let mut output = Vec::new();
-
-        print_submit_pretty_to(&mut output, &outcome).unwrap();
 
         assert!(value.get("creationTx").is_none());
-        assert!(!String::from_utf8(output).unwrap().contains("creation tx"));
+        assert!(value.get("blockNumber").is_none());
     }
 
     #[test]
@@ -2161,17 +2125,6 @@ mod tests {
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["result"]["executionStats"]["totalInstructionCycles"], 12_345);
         assert_eq!(value["result"]["executionStats"]["cycleTracker"]["execution"], 100);
-    }
-
-    #[test]
-    fn list_pretty_output_handles_empty() {
-        let list = ProofsListJson::from_response("mainnet", &prover_rpc(), 0, 50, None, 0, &[]);
-        let mut output = Vec::new();
-
-        print_list_pretty_to(&mut output, &list).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("no proofs"));
     }
 
     #[test]
@@ -2257,37 +2210,6 @@ mod tests {
     }
 
     #[test]
-    fn games_list_pretty_output_handles_empty() {
-        let factory = Address::repeat_byte(0xFF);
-        let list = GamesListJson::from_games("mainnet", &prover_rpc(), factory, 0, &[], false);
-        let mut output = Vec::new();
-
-        print_games_list_pretty_to(&mut output, &list).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("no games"));
-    }
-
-    #[test]
-    fn games_list_pretty_output_warns_when_truncated() {
-        let factory = Address::repeat_byte(0xFF);
-        let list = GamesListJson::from_games(
-            "mainnet",
-            &prover_rpc(),
-            factory,
-            500,
-            &[sample_game_summary()],
-            true,
-        );
-        let mut output = Vec::new();
-
-        print_games_list_pretty_to(&mut output, &list).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("older matches may exist"));
-    }
-
-    #[test]
     fn game_details_json_shape() {
         let factory = Address::repeat_byte(0xFF);
         let details = GameDetailsJson::from_details(
@@ -2303,27 +2225,6 @@ mod tests {
         assert!(value.get("zkProver").is_none());
         assert!(value.get("counteredIndex").is_none());
         assert!(value["expectedResolution"].is_string());
-    }
-
-    #[test]
-    fn game_details_pretty_output_unproven_resolution() {
-        let factory = Address::repeat_byte(0xFF);
-        let details =
-            GameDetails { expected_resolution: EXPECTED_RESOLUTION_NEVER, ..sample_game_details() };
-        let details = GameDetailsJson::from_details("mainnet", &prover_rpc(), factory, &details);
-        let mut output = Vec::new();
-
-        print_game_details_pretty_to(&mut output, &details).unwrap();
-        let rendered = String::from_utf8(output).unwrap();
-
-        assert!(rendered.contains("never (no proofs verified)"));
-    }
-
-    #[test]
-    fn display_rpc_url_strips_path_and_userinfo() {
-        let url = Url::parse("https://user:secret@l1.example/v1/api-key-123?q=1").unwrap();
-
-        assert_eq!(display_rpc_url(&url), "https://l1.example");
     }
 
     #[test]

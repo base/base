@@ -21,6 +21,9 @@ pub use conductor::{
 mod connection;
 pub use connection::ConnectionMode;
 
+mod endpoint;
+pub use endpoint::RpcEndpoint;
+
 mod el;
 pub use el::{
     BacklogFetchResult, BacklogProgress, BlockDaInfo, HeadCursor, InitialBacklog, L2HeadFeed,

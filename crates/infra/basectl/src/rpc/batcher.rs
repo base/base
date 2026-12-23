@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use jsonrpsee::{
     core::client::{ClientT, Error as JsonRpcClientError},
-    http_client::HttpClientBuilder,
     rpc_params,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::errors::BatcherCommandError;
 
 /// Runtime state returned by `admin_getBatcherStatus`.
@@ -51,30 +51,21 @@ impl BatcherClient {
         Self::call(rpc, "admin_flushBatcher").await
     }
 
-    /// Origin-only URL for output, logs and errors so credentials never leak.
-    pub fn display_url(rpc: &Url) -> String {
-        rpc.origin().ascii_serialization()
-    }
-
     async fn call<T: DeserializeOwned>(
         rpc: &Url,
         method: &'static str,
     ) -> Result<T, BatcherCommandError> {
-        let client = HttpClientBuilder::default()
-            .request_timeout(Self::RPC_TIMEOUT)
-            .build(rpc.as_str())
-            .map_err(|source| BatcherCommandError::BuildClient {
-                rpc: Self::display_url(rpc),
-                source,
-            })?;
+        let client = RpcEndpoint::http_client(rpc, Self::RPC_TIMEOUT).map_err(|source| {
+            BatcherCommandError::BuildClient { rpc: RpcEndpoint::origin(rpc), source }
+        })?;
 
         ClientT::request(&client, method, rpc_params![]).await.map_err(|source| match source {
             JsonRpcClientError::Call(rejection) => BatcherCommandError::Rejected {
-                rpc: Self::display_url(rpc),
+                rpc: RpcEndpoint::origin(rpc),
                 method,
                 message: rejection.message().to_string(),
             },
-            source => BatcherCommandError::Rpc { rpc: Self::display_url(rpc), method, source },
+            source => BatcherCommandError::Rpc { rpc: RpcEndpoint::origin(rpc), method, source },
         })
     }
 }
@@ -125,13 +116,5 @@ mod tests {
         );
 
         handle.stop().unwrap();
-    }
-
-    /// The URL shown to the operator keeps only the scheme, host and port.
-    #[test]
-    fn display_url_drops_credentials_path_and_query() {
-        let rpc = Url::parse("https://operator:secret@batcher.example:6545/admin?key=abc").unwrap();
-
-        assert_eq!(BatcherClient::display_url(&rpc), "https://batcher.example:6545");
     }
 }

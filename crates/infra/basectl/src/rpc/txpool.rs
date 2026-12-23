@@ -14,12 +14,13 @@ use alloy_transport_http::Http;
 use base_common_network::Base;
 use jsonrpsee::{
     core::client::{ClientT, Error as JsonRpcClientError},
-    http_client::HttpClientBuilder,
+    http_client::HttpClient,
     rpc_params,
 };
 use serde::Serialize;
 use url::Url;
 
+use super::RpcEndpoint;
 use crate::errors::TxpoolCommandError;
 
 /// Full txpool content shape for Base transaction responses.
@@ -374,7 +375,7 @@ impl TxpoolClient {
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|source| TxpoolCommandError::BuildHttpClient {
-                rpc: rpc.to_string(),
+                rpc: RpcEndpoint::origin(rpc),
                 source,
             })?;
         let transport = Http::with_client(http_client, rpc.clone());
@@ -384,13 +385,10 @@ impl TxpoolClient {
             .connect_client(RpcClient::new(transport, false)))
     }
 
-    fn connect_admin_client(
-        rpc: &Url,
-    ) -> Result<jsonrpsee::http_client::HttpClient, TxpoolCommandError> {
-        HttpClientBuilder::default()
-            .request_timeout(Duration::from_secs(30))
-            .build(rpc.as_str())
-            .map_err(|source| TxpoolCommandError::BuildAdminClient { rpc: rpc.to_string(), source })
+    fn connect_admin_client(rpc: &Url) -> Result<HttpClient, TxpoolCommandError> {
+        RpcEndpoint::http_client(rpc, Duration::from_secs(30)).map_err(|source| {
+            TxpoolCommandError::BuildAdminClient { rpc: RpcEndpoint::origin(rpc), source }
+        })
     }
 
     fn txpool_transport_error(
@@ -399,9 +397,9 @@ impl TxpoolClient {
         error: TransportError,
     ) -> TxpoolCommandError {
         if Self::is_transport_method_not_found(&error) {
-            TxpoolCommandError::TxpoolMethodUnavailable { rpc: rpc.to_string(), method }
+            TxpoolCommandError::TxpoolMethodUnavailable { rpc: RpcEndpoint::origin(rpc), method }
         } else {
-            TxpoolCommandError::TxpoolRpc { rpc: rpc.to_string(), method, source: error }
+            TxpoolCommandError::TxpoolRpc { rpc: RpcEndpoint::origin(rpc), method, source: error }
         }
     }
 
@@ -410,19 +408,15 @@ impl TxpoolClient {
         method: &'static str,
         error: JsonRpcClientError,
     ) -> TxpoolCommandError {
-        if Self::is_jsonrpc_method_not_found(&error) {
-            TxpoolCommandError::AdminMethodUnavailable { rpc: rpc.to_string(), method }
+        if RpcEndpoint::is_method_not_found(&error) {
+            TxpoolCommandError::AdminMethodUnavailable { rpc: RpcEndpoint::origin(rpc), method }
         } else {
-            TxpoolCommandError::AdminRpc { rpc: rpc.to_string(), method, source: error }
+            TxpoolCommandError::AdminRpc { rpc: RpcEndpoint::origin(rpc), method, source: error }
         }
     }
 
     const fn is_transport_method_not_found(error: &TransportError) -> bool {
         matches!(error, TransportError::ErrorResp(payload) if payload.code == -32601)
-    }
-
-    fn is_jsonrpc_method_not_found(error: &JsonRpcClientError) -> bool {
-        matches!(error, JsonRpcClientError::Call(payload) if payload.code() == -32601)
     }
 
     fn rows_from_sender_maps<T>(
@@ -487,9 +481,11 @@ mod tests {
     use alloy_provider::Network;
     use alloy_rpc_types_txpool::{TxpoolContent, TxpoolContentFrom};
     use base_common_network::Base;
+    use jsonrpsee::server::{RpcModule, Server};
     use serde_json::json;
+    use url::Url;
 
-    use super::{TxpoolReport, TxpoolScope, TxpoolTransactionPool};
+    use super::{TxpoolClient, TxpoolReport, TxpoolScope, TxpoolTransactionPool};
 
     type TestTx = <Base as Network>::TransactionResponse;
 
@@ -584,5 +580,32 @@ mod tests {
         assert_eq!(report.senders.len(), 1);
         assert_eq!(report.senders[0].sender, sender);
         assert_eq!(report.senders[0].total, 0);
+    }
+
+    /// Txpool error messages name only the endpoint origin, without the credentials, path, or
+    /// query of the operator's URL.
+    #[tokio::test]
+    async fn errors_redact_rpc_credentials() {
+        let server = Server::builder().build("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let handle = server.start(RpcModule::new(()));
+        let rpc = Url::parse(&format!("http://operator:secret@{address}/el?key=token")).unwrap();
+
+        let admin = TxpoolClient::clear_txpool(&rpc).await.unwrap_err().to_string();
+        let txpool = TxpoolClient::fetch_txpool_report(&rpc, TxpoolScope::All, None)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            admin,
+            format!("admin RPC method `admin_clearTxpool` is not exposed by http://{address}")
+        );
+        assert_eq!(
+            txpool,
+            format!("txpool RPC method `txpool_content` is not exposed by http://{address}")
+        );
+
+        handle.stop().unwrap();
     }
 }
