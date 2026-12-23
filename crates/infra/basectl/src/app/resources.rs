@@ -123,7 +123,7 @@ impl ConductorState {
 
     /// Returns the safe L2 block number reported by the current Raft leader, if known.
     pub fn leader_safe_l2_block(&self) -> Option<u64> {
-        self.nodes.iter().find(|n| n.is_leader == Some(true)).and_then(|n| n.safe_l2_block)
+        self.nodes.iter().find(|n| n.is_leader == Some(true)).and_then(|n| n.chain.safe_l2_block)
     }
 }
 

@@ -3,14 +3,13 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use base_consensus_rpc_types::{ClusterMembership, ConductorApiClient, ServerSuffrage};
 use futures::{StreamExt, stream, stream::FuturesUnordered};
 use jsonrpsee::{
-    core::client::{ClientT, Error as JsonRpcClientError},
+    core::client::Error as JsonRpcClientError,
     http_client::{HttpClient, HttpClientBuilder},
-    rpc_params,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use super::ConsensusClient;
+use super::{ConsensusClient, NodeChainStatus};
 use crate::{
     ClusterResponse, ConductorFeed,
     config::{ConductorNodeConfig, ConductorSource},
@@ -43,32 +42,8 @@ pub struct ConductorNodeStatus {
     /// unreachable.
     pub sequencer_active: Option<bool>,
 
-    // ── CL (consensus layer) ─────────────────────────────────────────────
-    /// Unsafe L2 block number from `optimism_syncStatus`.
-    pub unsafe_l2_block: Option<u64>,
-    /// Unsafe L2 block hash from `optimism_syncStatus`.
-    pub unsafe_l2_hash: Option<alloy_primitives::B256>,
-    /// Safe L2 block number from `optimism_syncStatus`.
-    pub safe_l2_block: Option<u64>,
-    /// Safe L2 block hash from `optimism_syncStatus`.
-    pub safe_l2_hash: Option<alloy_primitives::B256>,
-    /// Finalized L2 block number from `optimism_syncStatus`.
-    pub finalized_l2_block: Option<u64>,
-    /// L1 derivation cursor block number (`current_l1`).
-    pub current_l1_block: Option<u64>,
-    /// L1 chain head block number (`head_l1`). Compared with `current_l1_block` to show lag.
-    pub head_l1_block: Option<u64>,
-    /// Number of connected CL libp2p peers from `opp2p_peerStats`.
-    pub cl_peer_count: Option<u32>,
-
-    // ── EL (execution layer) ─────────────────────────────────────────────
-    /// Latest block number from `eth_blockNumber`. `None` if `el_rpc` not configured.
-    pub el_block: Option<u64>,
-    /// Whether the EL is snap-syncing (`eth_syncing` returns non-false). `None` if not
-    /// configured.
-    pub el_syncing: Option<bool>,
-    /// Number of connected EL devp2p peers from `net_peerCount`. `None` if not configured.
-    pub el_peer_count: Option<u32>,
+    /// CL + EL chain metrics.
+    pub chain: NodeChainStatus,
 
     // ── Cluster membership ───────────────────────────────────────────────
     /// Raft suffrage (Voter/Nonvoter) reported for this node by the most recent
@@ -669,74 +644,6 @@ fn is_stale_leader_message(message: &str) -> bool {
         })
 }
 
-/// Finds the current Raft leader and transfers leadership.
-///
-/// If `target_name` is `None`, leadership is transferred to any available peer
-/// (`conductor_transferLeader`). If `target_name` is `Some(name)`, leadership
-/// is transferred to the named node via `conductor_transferLeaderToServer`.
-///
-/// The result — `Ok(description)` or `Err(message)` — is sent to `result_tx`.
-pub async fn transfer_conductor_leader(
-    nodes: Vec<ConductorNodeConfig>,
-    target_name: Option<String>,
-    result_tx: mpsc::Sender<Result<String, String>>,
-) {
-    let outcome = ConductorControl::transfer_leader(&nodes, target_name.as_deref()).await;
-
-    let _ = result_tx.send(outcome.map_err(|e| e.to_string())).await;
-}
-
-/// Pauses op-conductor's control loop on a single node via `conductor_pause`.
-///
-/// While paused, the conductor stops driving leader election and sequencer
-/// health checks, but the underlying Raft membership is preserved. Paired with
-/// [`conductor_resume_node`].
-pub async fn conductor_pause_node(
-    node: ConductorNodeConfig,
-    result_tx: mpsc::Sender<Result<String, String>>,
-) {
-    let outcome = ConductorControl::pause_node(&node).await;
-
-    let _ = result_tx.send(outcome.map_err(|e| e.to_string())).await;
-}
-
-/// Resumes op-conductor's control loop on a single node via `conductor_resume`.
-pub async fn conductor_resume_node(
-    node: ConductorNodeConfig,
-    result_tx: mpsc::Sender<Result<String, String>>,
-) {
-    let outcome = ConductorControl::resume_node(&node).await;
-
-    let _ = result_tx.send(outcome.map_err(|e| e.to_string())).await;
-}
-
-/// Pauses op-conductor's control loop on every node in `nodes` in parallel.
-///
-/// Returns a single summary string suitable for a toast. Per-node errors are
-/// collated into the summary so an operator sees both the success count and
-/// the names of any nodes that failed. Returns `Ok` only when every node
-/// succeeded; otherwise returns `Err` with the same summary text so the TUI
-/// surfaces it as a warning.
-pub async fn conductor_pause_all_nodes(
-    nodes: Vec<ConductorNodeConfig>,
-    result_tx: mpsc::Sender<Result<String, String>>,
-) {
-    let summary = ConductorControl::pause_all(nodes).await.to_result(ConductorFanoutAction::Pause);
-    let _ = result_tx.send(summary).await;
-}
-
-/// Resumes op-conductor's control loop on every node in `nodes` in parallel.
-///
-/// Mirrors [`conductor_pause_all_nodes`] in error handling and summary format.
-pub async fn conductor_resume_all_nodes(
-    nodes: Vec<ConductorNodeConfig>,
-    result_tx: mpsc::Sender<Result<String, String>>,
-) {
-    let summary =
-        ConductorControl::resume_all(nodes).await.to_result(ConductorFanoutAction::Resume);
-    let _ = result_tx.send(summary).await;
-}
-
 /// Runs a per-node conductor control RPC against every node concurrently.
 async fn fan_out_conductor_control<F, Fut>(
     nodes: Vec<ConductorNodeConfig>,
@@ -950,11 +857,7 @@ async fn fetch_conductor_statuses(
                 conductor_stopped,
                 sequencer_healthy,
                 sequencer_active,
-                sync,
-                cl_peer_stats,
-                el_block_r,
-                el_syncing_r,
-                el_peers_r,
+                chain,
             ) = tokio::join!(
                 ConductorApiClient::conductor_leader(conductor_client),
                 ConductorApiClient::conductor_active(conductor_client),
@@ -962,38 +865,9 @@ async fn fetch_conductor_statuses(
                 ConductorApiClient::conductor_stopped(conductor_client),
                 ConductorApiClient::conductor_sequencer_healthy(conductor_client),
                 cl_client.sequencer_active(),
-                cl_client.sync_status(),
-                cl_client.peer_stats(),
-                async {
-                    if let Some(el) = el_client {
-                        let r: Result<alloy_primitives::U64, _> =
-                            ClientT::request(el, "eth_blockNumber", rpc_params![]).await;
-                        r.ok().map(|v| v.to::<u64>())
-                    } else {
-                        None
-                    }
-                },
-                async {
-                    if let Some(el) = el_client {
-                        let r: Result<serde_json::Value, _> =
-                            ClientT::request(el, "eth_syncing", rpc_params![]).await;
-                        r.ok().map(|v| !matches!(v, serde_json::Value::Bool(false)))
-                    } else {
-                        None
-                    }
-                },
-                async {
-                    if let Some(el) = el_client {
-                        let r: Result<alloy_primitives::U64, _> =
-                            ClientT::request(el, "net_peerCount", rpc_params![]).await;
-                        r.ok().map(|v| v.to::<u32>())
-                    } else {
-                        None
-                    }
-                },
+                NodeChainStatus::fetch(cl_client, el_client.as_ref()),
             );
 
-            let sync = sync.ok();
             let suffrage = membership_for_lookup
                 .and_then(|m| m.servers.iter().find(|s| s.id == *server_id))
                 .map(|s| s.suffrage);
@@ -1005,17 +879,7 @@ async fn fetch_conductor_statuses(
                 conductor_stopped: conductor_stopped.ok(),
                 sequencer_healthy: sequencer_healthy.ok(),
                 sequencer_active: sequencer_active.ok(),
-                unsafe_l2_block: sync.as_ref().map(|s| s.unsafe_l2.block_info.number),
-                unsafe_l2_hash: sync.as_ref().map(|s| s.unsafe_l2.block_info.hash),
-                safe_l2_block: sync.as_ref().map(|s| s.safe_l2.block_info.number),
-                safe_l2_hash: sync.as_ref().map(|s| s.safe_l2.block_info.hash),
-                finalized_l2_block: sync.as_ref().map(|s| s.finalized_l2.block_info.number),
-                current_l1_block: sync.as_ref().map(|s| s.current_l1.number),
-                head_l1_block: sync.as_ref().map(|s| s.head_l1.number),
-                cl_peer_count: cl_peer_stats.ok().map(|s| s.connected),
-                el_block: el_block_r,
-                el_syncing: el_syncing_r,
-                el_peer_count: el_peers_r,
+                chain,
                 suffrage,
                 discovered,
             }
