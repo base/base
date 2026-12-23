@@ -10,7 +10,7 @@ use base_builder_core::{
     DEFAULT_MAX_STUCK_WORKERS, DEFAULT_MAX_VALIDITY_PREDICATES,
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
     DEFAULT_QUEUE_CAPACITY as DEFAULT_LOOKAHEAD_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
-    LookaheadConfig, LookaheadConfigError, LookaheadMode, RejectionCache, ResourceMeteringConfig,
+    LookaheadConfig, LookaheadMode, RejectionCache, ResourceMeteringConfig,
     SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
@@ -441,7 +441,7 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{B256, TxHash, U256};
-    use base_builder_core::{MeteringProvider, NoopMeteringProvider};
+    use base_builder_core::{LookaheadConfigError, MeteringProvider, NoopMeteringProvider};
     use base_bundles::MeterBundleResponse;
     use clap::{CommandFactory, Parser};
     use rstest::rstest;
