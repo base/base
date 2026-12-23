@@ -132,8 +132,8 @@ impl TipChecker for MockTipChecker {
 
 /// Builds a `SnapshotterConfig` for orchestrator tests. `source_datadir` is set
 /// to a nonexistent path so `generate_and_upload` fails deterministically.
-fn test_config(bucket: &str, tmp: &Path) -> base_snapshotter::SnapshotterConfig {
-    base_snapshotter::SnapshotterConfig {
+fn test_config(bucket: &str, tmp: &Path) -> SnapshotterConfig {
+    SnapshotterConfig {
         container_name: "fake-el".to_string(),
         consensus_container_name: Some("fake-cl".to_string()),
         el_rpc_url: "http://127.0.0.1:8545".parse().expect("valid test URL"),
@@ -148,7 +148,7 @@ fn test_config(bucket: &str, tmp: &Path) -> base_snapshotter::SnapshotterConfig 
         // Matches the CLI default.
         max_streaming_archives: NonZeroUsize::new(4)
             .expect("default streaming archive count should be non-zero"),
-        max_streaming_part_uploads: std::num::NonZeroUsize::new(
+        max_streaming_part_uploads: NonZeroUsize::new(
             base_snapshotter::DEFAULT_MAX_STREAMING_PART_UPLOADS,
         )
         .expect("default streaming part upload count should be non-zero"),
@@ -1095,7 +1095,7 @@ async fn orchestrator_always_restarts_on_failure() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = test_config(&harness.bucket_name, tmp.path());
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(true),
         uploader,
@@ -1131,7 +1131,7 @@ async fn orchestrator_skips_when_not_at_tip() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = test_config(&harness.bucket_name, tmp.path());
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(false),
         uploader,
@@ -1163,7 +1163,7 @@ async fn orchestrator_proceeds_when_at_tip() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = test_config(&harness.bucket_name, tmp.path());
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(true),
         uploader,
@@ -1199,7 +1199,7 @@ async fn orchestrator_skips_cl_when_consensus_container_name_is_none() -> Result
     let mut config = test_config(&harness.bucket_name, tmp.path());
     config.consensus_container_name = None;
 
-    let snapshotter = base_snapshotter::Snapshotter::new(
+    let snapshotter = Snapshotter::new(
         std::sync::Arc::clone(&manager),
         MockTipChecker::new(true),
         uploader,
@@ -1230,7 +1230,13 @@ async fn orchestrator_skips_cl_when_consensus_container_name_is_none() -> Result
 async fn e2e_stop_upload_restart_real_container() -> Result<()> {
     let harness = TestHarness::new().await?;
 
-    let docker = Docker::connect_with_socket_defaults()
+    // The test client and the snapshotter's container manager must share one daemon. Resolve the
+    // socket like bollard's default: a `unix://` `DOCKER_HOST` when set, else the platform socket.
+    let socket = std::env::var("DOCKER_HOST")
+        .ok()
+        .and_then(|host| host.strip_prefix("unix://").map(str::to_owned))
+        .unwrap_or_else(|| "/var/run/docker.sock".to_string());
+    let docker = Docker::connect_with_socket(&socket, 120, bollard::API_DEFAULT_VERSION)
         .expect("failed to connect to Docker — is Docker running?");
 
     let pull_opts = CreateImageOptionsBuilder::new().from_image("alpine").tag("latest").build();
@@ -1248,11 +1254,6 @@ async fn e2e_stop_upload_restart_real_container() -> Result<()> {
 
     docker.start_container(&container_name, None::<StartContainerOptions>).await?;
 
-    // Matches bollard's socket default: `DOCKER_HOST` when set, else the platform socket.
-    let socket = std::env::var("DOCKER_HOST")
-        .ok()
-        .and_then(|host| host.strip_prefix("unix://").map(str::to_owned))
-        .unwrap_or_else(|| "/var/run/docker.sock".to_string());
     let container_manager = DockerContainerManager::new(&socket)?;
     assert!(
         container_manager.is_running(&container_name).await?,
