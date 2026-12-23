@@ -1,8 +1,9 @@
 //! CLI definition for the ZK prover host worker binary.
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
+use base_health::HealthServer;
 use base_proof_worker::{
     DEFAULT_JOB_DISCOVERY_LOCK_DURATION_SECONDS, DEFAULT_JOB_DISCOVERY_MAX_CONCURRENT_JOBS,
 };
@@ -10,18 +11,21 @@ use base_proof_zk_backend::SuccinctZkProversConfig;
 use base_proof_zk_host::{
     DEFAULT_PROOF_GENERATOR_HEARTBEAT_LOCK_DURATION_SECONDS,
     DEFAULT_PROOF_GENERATOR_MAX_CONSECUTIVE_HEARTBEAT_FAILURES, ProofGeneratorHeartbeatConfig,
-    ZkBackend, ZkHost, ZkHostConfig,
+    ZkBackend, ZkHost, ZkHostConfig, ZkHostMetrics, ZkHostReadiness,
 };
 use base_prover_service_client::{ProverServiceClientConfig, ProverWorkerClient};
 use clap::Parser;
-use eyre::WrapErr;
+use eyre::{WrapErr, eyre};
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
 
 base_cli_utils::define_log_args!("BASE_PROVER_ZK_HOST");
 base_cli_utils::define_metrics_args!("BASE_PROVER_ZK_HOST", 7303);
+base_cli_utils::define_health_args!("BASE_PROVER_ZK_HOST", 8080);
+
+const HEALTH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// ZK prover host worker binary.
 #[derive(Parser)]
@@ -37,6 +41,10 @@ pub(crate) struct Cli {
     /// Metrics arguments.
     #[command(flatten)]
     metrics: MetricsArgs,
+
+    /// Health server arguments.
+    #[command(flatten)]
+    health: HealthArgs,
 
     /// `OpenTelemetry` tracing export configuration.
     #[command(flatten)]
@@ -192,22 +200,63 @@ impl WorkerArgs {
 impl Cli {
     /// Run the worker.
     pub(crate) fn run(self) -> eyre::Result<()> {
-        let Self { worker, logging, metrics, traces } = self;
-        base_cli_utils::MetricsConfig::from(metrics).init_with(|| {
+        let health_listen_addr = self.health.socket_addr();
+        base_cli_utils::MetricsConfig::from(self.metrics).init_with(|| {
             base_cli_utils::register_version_metrics!();
+            ZkHostMetrics::init();
         })?;
+
+        let worker = self.worker;
+        let logging = self.logging;
+        let traces = self.traces;
 
         RuntimeManager::new().with_thread_stack_size(8 * 1024 * 1024).run_until_shutdown(
             |cancel| async move {
                 LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
-                worker.run(cancel).await
+                worker.run(health_listen_addr, cancel).await
             },
         )
     }
 }
 
 impl WorkerArgs {
-    async fn run(self, cancel: CancellationToken) -> eyre::Result<()> {
+    async fn run(
+        self,
+        health_listen_addr: SocketAddr,
+        cancel: CancellationToken,
+    ) -> eyre::Result<()> {
+        let health_server = HealthServer::bind(health_listen_addr).await?;
+        let readiness = ZkHostReadiness::new();
+        let health_cancel = CancellationToken::new();
+        let mut health_handle =
+            tokio::spawn(health_server.serve(readiness.flag(), health_cancel.clone()));
+
+        let result = self.run_worker(readiness.clone(), cancel, &mut health_handle).await;
+        readiness.mark_not_ready();
+        health_cancel.cancel();
+        if !health_handle.is_finished() {
+            match tokio::time::timeout(HEALTH_SHUTDOWN_TIMEOUT, &mut health_handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => warn!(error = %error, "health server exited with error"),
+                Ok(Err(error)) => warn!(error = %error, "health server task panicked"),
+                Err(_) => {
+                    warn!(
+                        timeout_secs = HEALTH_SHUTDOWN_TIMEOUT.as_secs(),
+                        "timed out waiting for health server shutdown; aborting"
+                    );
+                    health_handle.abort();
+                }
+            }
+        }
+        result
+    }
+
+    async fn run_worker(
+        self,
+        readiness: ZkHostReadiness,
+        cancel: CancellationToken,
+        health_handle: &mut tokio::task::JoinHandle<eyre::Result<()>>,
+    ) -> eyre::Result<()> {
         let args = &self;
         info!(
             prover_service_endpoint = %args.prover_service_endpoint,
@@ -250,7 +299,7 @@ impl WorkerArgs {
             .with_job_discovery_lock_duration_seconds(args.job_discovery_lock_duration_seconds)
             .with_job_discovery_max_concurrent_jobs(args.job_discovery_max_concurrent_jobs)
             .with_proof_generator_heartbeat(heartbeat);
-        let host = ZkHost::new(client, provers, host_config);
+        let host = ZkHost::new(client, provers, host_config).with_readiness(readiness);
 
         info!(
             worker_id = %worker_id,
@@ -258,7 +307,52 @@ impl WorkerArgs {
             ?backends,
             "starting zk prover host worker"
         );
-        host.run_until_cancelled(cancel).await;
-        Ok(())
+        let host_cancel = cancel.child_token();
+        let host_future = host.run_until_cancelled(host_cancel.clone());
+        tokio::pin!(host_future);
+
+        tokio::select! {
+            biased;
+            () = &mut host_future => Ok(()),
+            res = health_handle => {
+                host_cancel.cancel();
+                host_future.await;
+                if cancel.is_cancelled() {
+                    Ok(())
+                } else {
+                    match res {
+                        Ok(Ok(())) => Err(eyre!("health HTTP server exited unexpectedly")),
+                        Ok(Err(error)) => Err(error.wrap_err("health HTTP server exited with error")),
+                        Err(error) => Err(eyre!("health HTTP server panicked: {error}")),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use clap::Parser;
+
+    use super::HealthArgs;
+
+    #[test]
+    fn health_args_default_to_wildcard_port_8080() {
+        let args = HealthArgs::try_parse_from(["base-prover-zk-host"])
+            .expect("default health flags should parse");
+        assert_eq!(args.socket_addr(), "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
+
+        let custom = HealthArgs::try_parse_from([
+            "base-prover-zk-host",
+            "--health.addr",
+            "127.0.0.1",
+            "--health.port",
+            "9091",
+        ])
+        .expect("custom health flags should parse");
+        assert_eq!(custom.socket_addr(), "127.0.0.1:9091".parse::<SocketAddr>().unwrap());
     }
 }

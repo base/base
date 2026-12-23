@@ -17,9 +17,10 @@ workspace = true
 [dependencies]
 # Workspace – Prover
 base-proof-worker.workspace = true
-base-proof-zk-host.workspace = true
+base-proof-zk-host = { workspace = true, features = ["metrics"] }
 base-prover-service-client.workspace = true
 base-proof-zk-backend = { workspace = true, features = ["metrics"] }
+base-health = { workspace = true, features = ["axum-server"] }
 
 # CLI / errors
 eyre.workspace = true
@@ -29,6 +30,7 @@ base-cli-utils = { workspace = true, features = ["otlp"] }
 
 # Async
 tokio-util.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
 
 # URL / identifiers
 url.workspace = true

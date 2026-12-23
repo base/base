@@ -233,6 +233,8 @@ impl OpSuccinctWitnessProvider {
         range_vk: &SP1VerifyingKey,
         prover_address: Address,
     ) -> Result<SP1Stdin, WitnessError> {
+        let timer =
+            base_metrics::timed!(Metrics::witness_build_duration_seconds(Metrics::PROVER_SP1));
         let boot_info: BootInfoStruct = range_proof.public_values.read();
         let boot_infos = vec![boot_info];
         let proofs = vec![range_proof.proof];
@@ -254,10 +256,22 @@ impl OpSuccinctWitnessProvider {
             "fetched L1 headers for aggregation proof"
         );
 
-        get_agg_proof_stdin(proofs, boot_infos, headers, range_vk, l1_head_hash, prover_address)
-            .map_err(|source| WitnessError::AggregationStdin {
-                source: source.into_boxed_dyn_error(),
-            })
+        let stdin = get_agg_proof_stdin(
+            proofs,
+            boot_infos,
+            headers,
+            range_vk,
+            l1_head_hash,
+            prover_address,
+        )
+        .map_err(|source| WitnessError::AggregationStdin {
+            source: source.into_boxed_dyn_error(),
+        })?;
+        drop(timer);
+        #[cfg(feature = "metrics")]
+        Metrics::witness_size_bytes(Metrics::PROVER_SP1)
+            .record(stdin.buffer.iter().map(Vec::len).sum::<usize>() as f64);
+        Ok(stdin)
     }
 
     async fn generate_witness_inner(

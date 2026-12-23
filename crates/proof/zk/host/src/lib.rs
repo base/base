@@ -2,6 +2,12 @@
 
 pub use base_prover_service_protocol::{ZkBackend, ZkVm};
 
+mod health;
+pub use health::{ZkHostReadiness, ZkHostReadinessGuard};
+
+mod metrics;
+pub use metrics::ZkHostMetrics;
+
 mod prover;
 pub use prover::{ZkProofRequestKind, ZkProver, ZkProverError, ZkSessionState};
 

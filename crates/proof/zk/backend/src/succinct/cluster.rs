@@ -10,10 +10,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use base_proof_zk_host::{ZkProver, ZkProverError, ZkSessionState};
+use base_proof_zk_host::{ZkHostMetrics, ZkProver, ZkProverError, ZkSessionState};
 use base_prover_service_protocol::{
-    ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkProofRequest,
-    ZkProofResult, ZkVm,
+    ProofResult, SessionType, SnarkPlonkProofRequest, SnarkPlonkProofResult, ZkBackend,
+    ZkProofRequest, ZkProofResult, ZkVm,
 };
 use serde::{Deserialize, Serialize};
 use sp1_cluster_common::{
@@ -394,7 +394,11 @@ impl ClusterZkProver {
                         return Ok(None);
                     }
 
-                    Err(sp1_cluster_common::util::status_to_backoff_error(status))
+                    let backoff_error = sp1_cluster_common::util::status_to_backoff_error(status);
+                    if matches!(backoff_error, backoff::Error::Transient { .. }) {
+                        ZkHostMetrics::record_backend_poll_retry(ZkBackend::Cluster);
+                    }
+                    Err(backoff_error)
                 }
             }
         })

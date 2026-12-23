@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 # base
 base-proof-worker.workspace = true
+base-metrics.workspace = true
 base-prover-service-client.workspace = true
 base-prover-service-protocol.workspace = true
 
@@ -25,8 +26,16 @@ tokio = { workspace = true, features = ["rt", "time"] }
 chrono.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 alloy-primitives.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+reqwest = { workspace = true, default-features = true }
+metrics-util = { workspace = true, features = ["debugging"] }
+base-health = { workspace = true, features = ["axum-server"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 base-proof-primitives = { workspace = true, features = ["std", "serde"] }
+
+[features]
+default = [ "metrics" ]
+metrics = [ "base-metrics/metrics", "dep:metrics" ]

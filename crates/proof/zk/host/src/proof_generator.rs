@@ -1,6 +1,11 @@
 //! Proof generation orchestration for claimed ZK worker jobs.
 
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use base_proof_worker::{
@@ -25,8 +30,8 @@ use tokio::time::{sleep, timeout};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::{
-    ProofSessionHandle, ProofSubmitterRequest, ZkProofRequestKind, ZkProver, ZkProverError,
-    ZkSessionState,
+    ProofSessionHandle, ProofSubmitterRequest, ZkHostMetrics, ZkProofRequestKind, ZkProver,
+    ZkProverError, ZkSessionState,
 };
 
 /// Minimum delay between backend session polls.
@@ -240,7 +245,7 @@ where
         request: &ProofGeneratorRequest,
         error: &ProofGeneratorError,
     ) {
-        if let Err(abandon_error) = self
+        let result = self
             .submitter
             .client()
             .abandon_proof(AbandonProofRequest {
@@ -249,8 +254,9 @@ where
                 worker_id: request.claim.worker_id.clone(),
                 error_message: error.to_string(),
             })
-            .await
-        {
+            .await;
+        ZkHostMetrics::record_abandoned_claim(request.request.zk_backend(), result.is_ok());
+        if let Err(abandon_error) = result {
             warn!(
                 session_id = %request.claim.session_id,
                 lock_id = %request.claim.lock_id,
@@ -307,10 +313,22 @@ where
                         ),
                     )
                     .await?;
-                prover.download(SessionType::Snark, &snark_session_id).await
+                let result = prover.download(SessionType::Snark, &snark_session_id).await;
+                ZkHostMetrics::record_backend_download(
+                    SessionType::Snark,
+                    request.request.zk_backend(),
+                    result.is_ok(),
+                );
+                result
             }
             ZkProofRequestKind::Compressed(_) => {
-                prover.download(SessionType::Stark, &range_session_id).await
+                let result = prover.download(SessionType::Stark, &range_session_id).await;
+                ZkHostMetrics::record_backend_download(
+                    SessionType::Stark,
+                    request.request.zk_backend(),
+                    result.is_ok(),
+                );
+                result
             }
         }
     }
@@ -328,6 +346,8 @@ where
         prover: &Arc<dyn ZkProver>,
         submit: impl Future<Output = Result<String, ZkProverError>>,
     ) -> Result<String, ZkProverError> {
+        let backend = request.request.zk_backend();
+        let stage_started = Instant::now();
         let backend_session_id = match handle
             .get(session_type)
             .await
@@ -350,7 +370,9 @@ where
                 state: BackendSessionState::Submitting | BackendSessionState::Failed,
                 ..
             }) => {
-                let backend_session_id = submit.await?;
+                let submit_result = submit.await;
+                ZkHostMetrics::record_backend_submit(session_type, backend, submit_result.is_ok());
+                let backend_session_id = submit_result?;
                 if let Err(error) = handle
                     .record(session_type, backend_session_id.clone(), BackendSessionState::Running)
                     .await
@@ -385,9 +407,12 @@ where
             zk_backend = %request.request.zk_backend(),
             backend_session_id = %backend_session_id,
         );
-        self.poll_to_completion(request, handle, session_type, prover, backend_session_id)
+        let result = self
+            .poll_to_completion(request, handle, session_type, prover, backend_session_id)
             .instrument(span)
-            .await
+            .await;
+        ZkHostMetrics::record_stage_duration(session_type, backend, stage_started.elapsed());
+        result
     }
 
     /// Poll a running backend session until it reaches a terminal state.
@@ -399,9 +424,15 @@ where
         prover: &Arc<dyn ZkProver>,
         backend_session_id: String,
     ) -> Result<String, ZkProverError> {
+        let backend = request.request.zk_backend();
         loop {
-            match prover.poll(&backend_session_id).await? {
-                ZkSessionState::Running => {
+            match prover.poll(&backend_session_id).await {
+                Ok(ZkSessionState::Running) => {
+                    ZkHostMetrics::record_stage_poll(
+                        session_type,
+                        backend,
+                        ZkHostMetrics::POLL_OUTCOME_RUNNING,
+                    );
                     debug!(
                         session_id = %request.claim.session_id,
                         backend_session_id = %backend_session_id,
@@ -410,7 +441,12 @@ where
                     );
                     sleep(self.normalized_poll_interval()).await;
                 }
-                ZkSessionState::Completed => {
+                Ok(ZkSessionState::Completed) => {
+                    ZkHostMetrics::record_stage_poll(
+                        session_type,
+                        backend,
+                        ZkHostMetrics::POLL_OUTCOME_COMPLETED,
+                    );
                     // The worker API rejects terminal session states, so completion is not
                     // recorded; the stage resolves by returning its backend session id.
                     debug!(
@@ -421,7 +457,12 @@ where
                     );
                     return Ok(backend_session_id);
                 }
-                ZkSessionState::Failed(reason) => {
+                Ok(ZkSessionState::Failed(reason)) => {
+                    ZkHostMetrics::record_stage_poll(
+                        session_type,
+                        backend,
+                        ZkHostMetrics::POLL_OUTCOME_FAILED,
+                    );
                     warn!(
                         session_id = %request.claim.session_id,
                         backend_session_id = %backend_session_id,
@@ -438,7 +479,12 @@ where
                     .await;
                     return Err(ZkProverError::BackendSessionFailed { backend_session_id, reason });
                 }
-                ZkSessionState::NotFound => {
+                Ok(ZkSessionState::NotFound) => {
+                    ZkHostMetrics::record_stage_poll(
+                        session_type,
+                        backend,
+                        ZkHostMetrics::POLL_OUTCOME_NOT_FOUND,
+                    );
                     warn!(
                         session_id = %request.claim.session_id,
                         backend_session_id = %backend_session_id,
@@ -453,6 +499,15 @@ where
                     )
                     .await;
                     return Err(ZkProverError::BackendSessionNotFound { backend_session_id });
+                }
+                Err(error) => {
+                    ZkHostMetrics::record_stage_poll(
+                        session_type,
+                        backend,
+                        ZkHostMetrics::POLL_OUTCOME_ERROR,
+                    );
+                    ZkHostMetrics::record_poll_error(session_type, backend);
+                    return Err(error);
                 }
             }
         }
@@ -522,19 +577,33 @@ where
         backend_session_id: &str,
     ) {
         match prover.cancel(backend_session_id).await {
-            Ok(()) => info!(
-                session_id = %request.claim.session_id,
-                backend_session_id = %backend_session_id,
-                ?session_type,
-                "requested backend proof cancellation"
-            ),
-            Err(error) => warn!(
-                session_id = %request.claim.session_id,
-                backend_session_id = %backend_session_id,
-                ?session_type,
-                error = %error,
-                "failed to cancel backend proof session"
-            ),
+            Ok(()) => {
+                ZkHostMetrics::record_backend_cancellation(
+                    session_type,
+                    request.request.zk_backend(),
+                    true,
+                );
+                info!(
+                    session_id = %request.claim.session_id,
+                    backend_session_id = %backend_session_id,
+                    ?session_type,
+                    "requested backend proof cancellation"
+                );
+            }
+            Err(error) => {
+                ZkHostMetrics::record_backend_cancellation(
+                    session_type,
+                    request.request.zk_backend(),
+                    false,
+                );
+                warn!(
+                    session_id = %request.claim.session_id,
+                    backend_session_id = %backend_session_id,
+                    ?session_type,
+                    error = %error,
+                    "failed to cancel backend proof session"
+                );
+            }
         }
     }
 
@@ -569,6 +638,9 @@ where
                     .await
                     .is_err()
                     {
+                        ZkHostMetrics::record_backend_cancellation_timeout(
+                            request.request.zk_backend(),
+                        );
                         warn!(
                             session_id = %request.claim.session_id,
                             timeout = ?DEFAULT_PROOF_GENERATOR_HEARTBEAT_FAILURE_DRAIN_TIMEOUT,
@@ -685,4 +757,383 @@ pub enum ProofGeneratorError {
         #[source]
         source: ProofSubmitterError,
     },
+}
+
+#[cfg(all(test, feature = "metrics"))]
+mod tests {
+    use std::{
+        collections::{HashMap, VecDeque},
+        num::NonZeroU64,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use async_trait::async_trait;
+    use base_proof_worker::ProofSubmitter;
+    use base_prover_service_client::{ProverServiceClientError, ProverWorkerProvider};
+    use base_prover_service_protocol::{
+        AbandonProofRequest, AbandonProofResponse, BackendSession, GetNextProofRequest,
+        GetNextProofResponse, GetProofSessionRequest, GetProofSessionResponse, HeartbeatRequest,
+        HeartbeatResponse, ProofJob, ProofJobStatus, ProofRequest, ProofRequestKind, ProofResult,
+        RecordProofSessionRequest, RecordProofSessionResponse, SessionType,
+        WorkerSubmitProofRequest, WorkerSubmitProofResponse, ZkBackend, ZkProofRequest,
+        ZkProofResult, ZkVm,
+    };
+    use chrono::Utc;
+    use metrics_util::{
+        CompositeKey, MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
+
+    use super::{ProofGenerator, ProofGeneratorHeartbeatConfig};
+    use crate::{ZkProver, ZkProverError, ZkSessionState};
+
+    #[derive(Clone, Debug, Default)]
+    struct MockWorkerClient {
+        session: Arc<Mutex<Option<BackendSession>>>,
+        fail_heartbeat_cancelled: bool,
+    }
+
+    #[async_trait]
+    impl ProverWorkerProvider for MockWorkerClient {
+        async fn get_next_proof(
+            &self,
+            _: GetNextProofRequest,
+        ) -> Result<GetNextProofResponse, ProverServiceClientError> {
+            Ok(GetNextProofResponse { job: None })
+        }
+
+        async fn submit_proof(
+            &self,
+            _: WorkerSubmitProofRequest,
+        ) -> Result<WorkerSubmitProofResponse, ProverServiceClientError> {
+            Ok(WorkerSubmitProofResponse { job: compressed_job(ZkBackend::Cluster) })
+        }
+
+        async fn heartbeat(
+            &self,
+            _: HeartbeatRequest,
+        ) -> Result<HeartbeatResponse, ProverServiceClientError> {
+            if self.fail_heartbeat_cancelled {
+                return Err(ProverServiceClientError::ProofCancelled);
+            }
+            Ok(HeartbeatResponse { job: compressed_job(ZkBackend::Cluster) })
+        }
+
+        async fn abandon_proof(
+            &self,
+            _: AbandonProofRequest,
+        ) -> Result<AbandonProofResponse, ProverServiceClientError> {
+            Ok(AbandonProofResponse { job: compressed_job(ZkBackend::Cluster) })
+        }
+
+        async fn get_proof_session(
+            &self,
+            _: GetProofSessionRequest,
+        ) -> Result<GetProofSessionResponse, ProverServiceClientError> {
+            Ok(GetProofSessionResponse { session: self.session.lock().unwrap().clone() })
+        }
+
+        async fn record_proof_session(
+            &self,
+            req: RecordProofSessionRequest,
+        ) -> Result<RecordProofSessionResponse, ProverServiceClientError> {
+            let session =
+                BackendSession { backend_session_id: req.backend_session_id, state: req.state };
+            *self.session.lock().unwrap() = Some(session.clone());
+            Ok(RecordProofSessionResponse { session })
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedProver {
+        polls: Mutex<VecDeque<Result<ZkSessionState, ZkProverError>>>,
+        download_ok: bool,
+    }
+
+    #[async_trait]
+    impl ZkProver for ScriptedProver {
+        async fn submit(&self, _: &ZkProofRequest, _: &str) -> Result<String, ZkProverError> {
+            Ok("backend-session-1".to_owned())
+        }
+
+        async fn poll(&self, _: &str) -> Result<ZkSessionState, ZkProverError> {
+            self.polls.lock().unwrap().pop_front().unwrap_or(Ok(ZkSessionState::Completed))
+        }
+
+        async fn cancel(&self, _: &str) -> Result<(), ZkProverError> {
+            Ok(())
+        }
+
+        async fn download(&self, _: SessionType, _: &str) -> Result<ProofResult, ZkProverError> {
+            if self.download_ok {
+                Ok(ProofResult::Compressed(ZkProofResult {
+                    zk_vm: ZkVm::Sp1,
+                    proof: alloy_primitives::Bytes::from_static(b"ok"),
+                    execution_stats: None,
+                }))
+            } else {
+                Err(ZkProverError::Backend(std::io::Error::other("download failed").into()))
+            }
+        }
+    }
+
+    fn compressed_job(backend: ZkBackend) -> ProofJob {
+        let now = Utc::now();
+        ProofJob {
+            session_id: "session-1".to_owned(),
+            status: ProofJobStatus::Claimed,
+            request: ProofRequest {
+                session_id: "session-1".to_owned(),
+                request: ProofRequestKind::Compressed(ZkProofRequest {
+                    start_block_number: 1,
+                    number_of_blocks_to_prove: 1,
+                    sequence_window: None,
+                    l1_head: None,
+                    schedule_l2_block_number: None,
+                    intermediate_block_interval: NonZeroU64::new(1).unwrap(),
+                    zk_vm: ZkVm::Sp1,
+                    zk_backend: backend,
+                }),
+            },
+            attempt: 1,
+            lock_id: Some("lock-1".to_owned()),
+            worker_id: Some("worker-1".to_owned()),
+            lock_expires_at: Some(now + chrono::Duration::seconds(60)),
+            created_at: now,
+            updated_at: now,
+            completed_at: None,
+            error_message: None,
+        }
+    }
+
+    type SnapshotEntry =
+        (CompositeKey, Option<metrics::Unit>, Option<metrics::SharedString>, DebugValue);
+
+    fn counter_value(
+        snapshot: &[SnapshotEntry],
+        name: &str,
+        labels: &[(&str, &str)],
+    ) -> Option<u64> {
+        snapshot.iter().find_map(|(ck, _, _, value)| {
+            if ck.kind() != MetricKind::Counter || ck.key().name() != name {
+                return None;
+            }
+            if !labels.iter().all(|(k, v)| {
+                ck.key().labels().any(|label| label.key() == *k && label.value() == *v)
+            }) {
+                return None;
+            }
+            match value {
+                DebugValue::Counter(v) => Some(*v),
+                _ => None,
+            }
+        })
+    }
+
+    fn has_histogram(snapshot: &[SnapshotEntry], name: &str, labels: &[(&str, &str)]) -> bool {
+        snapshot.iter().any(|(ck, _, _, value)| {
+            ck.kind() == MetricKind::Histogram
+                && ck.key().name() == name
+                && labels.iter().all(|(k, v)| {
+                    ck.key().labels().any(|label| label.key() == *k && label.value() == *v)
+                })
+                && matches!(value, DebugValue::Histogram(samples) if !samples.is_empty())
+        })
+    }
+
+    #[test]
+    fn generate_and_submit_records_stage_submit_poll_and_download_metrics() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let client = MockWorkerClient::default();
+                let prover = Arc::new(ScriptedProver {
+                    polls: Mutex::new(VecDeque::from([
+                        Ok(ZkSessionState::Running),
+                        Ok(ZkSessionState::Completed),
+                    ])),
+                    download_ok: true,
+                });
+                let provers = HashMap::from([(ZkBackend::Cluster, prover as Arc<dyn ZkProver>)]);
+                let generator = ProofGenerator::new(
+                    provers,
+                    ProofSubmitter::new(client),
+                    ProofGeneratorHeartbeatConfig::default(),
+                )
+                .with_poll_interval(Duration::from_millis(1));
+
+                generator.generate_and_submit(compressed_job(ZkBackend::Cluster)).await.unwrap();
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert!(has_histogram(
+            &snapshot,
+            "base_zk_host.stage_duration_seconds",
+            &[("stage", "stark"), ("backend", "cluster")],
+        ));
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.backend_submit_total",
+                &[("stage", "stark"), ("backend", "cluster"), ("outcome", "succeeded")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.stage_polls_total",
+                &[("stage", "stark"), ("backend", "cluster"), ("outcome", "running")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.stage_polls_total",
+                &[("stage", "stark"), ("backend", "cluster"), ("outcome", "completed")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.backend_download_total",
+                &[("stage", "stark"), ("backend", "cluster"), ("outcome", "succeeded")],
+            ),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn poll_error_and_abandoned_claim_metrics_are_recorded() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                // 1. Transient poll error increments poll_errors_total and stage_polls_total(error).
+                let prover = Arc::new(ScriptedProver {
+                    polls: Mutex::new(VecDeque::from([Err(ZkProverError::Backend(
+                        std::io::Error::other("transient rpc blip").into(),
+                    ))])),
+                    download_ok: true,
+                });
+                let generator = ProofGenerator::new(
+                    HashMap::from([(ZkBackend::Network, prover as Arc<dyn ZkProver>)]),
+                    ProofSubmitter::new(MockWorkerClient::default()),
+                    ProofGeneratorHeartbeatConfig::default(),
+                )
+                .with_poll_interval(Duration::from_millis(1));
+                assert!(
+                    generator
+                        .generate_and_submit(compressed_job(ZkBackend::Network))
+                        .await
+                        .is_err()
+                );
+
+                // 2. Terminal backend failure increments abandoned_claims_total.
+                let failing_prover = Arc::new(ScriptedProver {
+                    polls: Mutex::new(VecDeque::from([Ok(ZkSessionState::Failed(
+                        "proof failed".to_owned(),
+                    ))])),
+                    download_ok: false,
+                });
+                let generator = ProofGenerator::new(
+                    HashMap::from([(ZkBackend::Cluster, failing_prover as Arc<dyn ZkProver>)]),
+                    ProofSubmitter::new(MockWorkerClient::default()),
+                    ProofGeneratorHeartbeatConfig::default(),
+                )
+                .with_poll_interval(Duration::from_millis(1));
+                assert!(
+                    generator
+                        .generate_and_submit(compressed_job(ZkBackend::Cluster))
+                        .await
+                        .is_err()
+                );
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.poll_errors_total",
+                &[("stage", "stark"), ("backend", "network")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.stage_polls_total",
+                &[("stage", "stark"), ("backend", "network"), ("outcome", "error")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.abandoned_claims_total",
+                &[("backend", "cluster"), ("outcome", "succeeded")],
+            ),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn cancellation_records_backend_cancellation_metric() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let client = MockWorkerClient {
+                    session: Arc::new(Mutex::new(None)),
+                    fail_heartbeat_cancelled: true,
+                };
+                let prover = Arc::new(ScriptedProver {
+                    polls: Mutex::new(VecDeque::from([
+                        Ok(ZkSessionState::Running),
+                        Ok(ZkSessionState::Running),
+                        Ok(ZkSessionState::Running),
+                    ])),
+                    download_ok: true,
+                });
+                let generator = ProofGenerator::new(
+                    HashMap::from([(ZkBackend::Cluster, prover as Arc<dyn ZkProver>)]),
+                    ProofSubmitter::new(client),
+                    ProofGeneratorHeartbeatConfig {
+                        interval: Duration::from_millis(10),
+                        ..Default::default()
+                    },
+                )
+                .with_poll_interval(Duration::from_millis(50));
+
+                assert!(
+                    generator
+                        .generate_and_submit(compressed_job(ZkBackend::Cluster))
+                        .await
+                        .is_err()
+                );
+            });
+        });
+
+        let snapshot = snapshotter.snapshot().into_vec();
+        assert_eq!(
+            counter_value(
+                &snapshot,
+                "base_zk_host.backend_cancellations_total",
+                &[("stage", "stark"), ("backend", "cluster"), ("outcome", "succeeded")],
+            ),
+            Some(1),
+        );
+    }
 }

@@ -62,4 +62,4 @@ tracing-subscriber = { workspace = true, features = ["json"] }
 [features]
 default = [ "metrics" ]
 # Declared so `base_metrics::timed!`/`time!` enable real timers in this crate.
-metrics = [ "base-metrics/metrics", "base-proof-host/metrics" ]
+metrics = [ "base-metrics/metrics", "base-proof-host/metrics", "base-proof-zk-host/metrics" ]

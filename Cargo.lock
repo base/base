@@ -5667,11 +5667,16 @@ version = "0.0.0"
 dependencies = [
  "alloy-primitives",
  "async-trait",
+ "base-health",
+ "base-metrics",
  "base-proof-primitives",
  "base-proof-worker",
  "base-prover-service-client",
  "base-prover-service-protocol",
  "chrono",
+ "metrics",
+ "metrics-util",
+ "reqwest 0.13.4",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -5979,6 +5984,7 @@ name = "base-prover-zk-host"
 version = "0.0.0"
 dependencies = [
  "base-cli-utils",
+ "base-health",
  "base-proof-worker",
  "base-proof-zk-backend",
  "base-proof-zk-host",
@@ -5986,6 +5992,7 @@ dependencies = [
  "clap",
  "eyre",
  "serde",
+ "tokio",
  "tokio-util",
  "tracing",
  "url",
