@@ -34,22 +34,35 @@ type FlightMap = HashMap<CrlCacheKey, (u64, Weak<FlightRx>)>;
 /// and rollback watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CrlCacheKey {
-    /// Canonical HTTPS distribution point URL for this CRL stream.
-    pub crl_url: Url,
-    /// Raw DER encoding of the CRL issuer's `X509Name`.
-    pub issuer_der: Vec<u8>,
-    /// Uncompressed SEC1 P-384 public key bytes of the issuing parent CA.
-    pub issuer_public_key: Vec<u8>,
+    crl_url: Url,
+    issuer_der: Vec<u8>,
+    issuer_public_key: Vec<u8>,
 }
 
 impl CrlCacheKey {
+    /// Builds a cache key, canonicalizing plaintext `http://` distribution point URLs to `https://`.
+    pub fn new(crl_url: &Url, issuer_der: Vec<u8>, issuer_public_key: Vec<u8>) -> Self {
+        Self { crl_url: CrlClient::canonical_https_url(crl_url), issuer_der, issuer_public_key }
+    }
+
     /// Builds a cache key for one `(crl_url, info)` pair, canonicalizing `http://` to `https://`.
     pub fn from_info(crl_url: &Url, info: &CertCrlInfo) -> Self {
-        Self {
-            crl_url: CrlClient::canonical_https_url(crl_url),
-            issuer_der: info.issuer_der.clone(),
-            issuer_public_key: info.issuer_public_key.clone(),
-        }
+        Self::new(crl_url, info.issuer_der.clone(), info.issuer_public_key.clone())
+    }
+
+    /// Returns the canonical HTTPS distribution point URL for this cache key.
+    pub const fn crl_url(&self) -> &Url {
+        &self.crl_url
+    }
+
+    /// Returns the raw DER encoding of the CRL issuer's `X509Name`.
+    pub fn issuer_der(&self) -> &[u8] {
+        &self.issuer_der
+    }
+
+    /// Returns the uncompressed SEC1 P-384 public key bytes of the issuing parent CA.
+    pub fn issuer_public_key(&self) -> &[u8] {
+        &self.issuer_public_key
     }
 }
 
@@ -119,14 +132,14 @@ impl CrlCache {
         let refresh_at_secs = verified.next_update_secs().min(now_secs.saturating_add(ttl_secs));
 
         let mut entries = self.entries.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = entries.get_mut(key) {
+        let shared = if let Some(entry) = entries.get_mut(key) {
             entry.watermark.check_and_advance(&key.crl_url, &verified)?;
             let shared = Arc::new(verified);
             entry.verified = Arc::clone(&shared);
             entry.fetched_at_secs = now_secs;
             entry.refresh_at_secs = refresh_at_secs;
             entry.touch(now_secs);
-            Ok(shared)
+            shared
         } else {
             let watermark = CrlWatermark::from_crl(&verified);
             let shared = Arc::new(verified);
@@ -140,8 +153,11 @@ impl CrlCache {
                     watermark,
                 },
             );
-            Ok(shared)
-        }
+            shared
+        };
+        entries.retain(|_, entry| entry.should_retain(now_secs));
+        Self::record_min_next_update(&entries);
+        Ok(shared)
     }
 
     fn remove_in_flight(&self, key: &CrlCacheKey, flight_id: u64) {
@@ -152,25 +168,27 @@ impl CrlCache {
     }
 
     /// Prunes entries whose watermark `max_next_update_secs` has passed and that have not been
-    /// checked within [`CRL_CACHE_TTL`], and updates `crl_min_next_update_timestamp_secs` with the
-    /// earliest cached `nextUpdate` timestamp.
+    /// checked within [`CRL_CACHE_TTL`], updating `crl_min_next_update_timestamp_secs` under the
+    /// write lock whenever pruning runs.
     ///
     /// Steady-state calls only acquire a shared read lock; the write lock is taken only when at
     /// least one entry needs pruning.
-    pub fn prune_and_record_min_next_update(&self, now_secs: i64) {
-        let min_next_update = {
-            let entries = self.entries.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if entries.values().all(|entry| entry.should_retain(now_secs)) {
-                entries.values().map(|entry| entry.verified.next_update_secs()).min()
-            } else {
-                drop(entries);
-                let mut entries =
-                    self.entries.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-                entries.retain(|_, entry| entry.should_retain(now_secs));
-                entries.values().map(|entry| entry.verified.next_update_secs()).min()
-            }
-        };
-        if let Some(min_next_update) = min_next_update {
+    pub fn prune_expired(&self, now_secs: i64) {
+        let entries = self.entries.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.values().all(|entry| entry.should_retain(now_secs)) {
+            return;
+        }
+        drop(entries);
+
+        let mut entries = self.entries.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, entry| entry.should_retain(now_secs));
+        Self::record_min_next_update(&entries);
+    }
+
+    fn record_min_next_update(entries: &HashMap<CrlCacheKey, CrlCacheEntry>) {
+        if let Some(min_next_update) =
+            entries.values().map(|entry| entry.verified.next_update_secs()).min()
+        {
             RegistrarMetrics::crl_min_next_update_timestamp_secs().set(min_next_update as f64);
         }
     }
@@ -221,13 +239,17 @@ impl CrlCache {
                 let cache = self.clone();
                 let worker_key = key.clone();
                 tokio::spawn(async move {
-                    let fetch_result = tokio::select! {
+                    let outcome = tokio::select! {
                         biased;
                         () = tx.closed() => {
                             cache.remove_in_flight(&worker_key, flight_id);
                             return;
                         }
-                        res = AssertUnwindSafe(async move { fetch().await }).catch_unwind() => {
+                        res = AssertUnwindSafe(async {
+                            let (verified, verify_now) = fetch().await?;
+                            cache.insert_checked(&worker_key, verified, verify_now)
+                        })
+                        .catch_unwind() => {
                             res.unwrap_or_else(|_| {
                                 Err(CrlError::new(
                                     CrlErrorKind::Internal,
@@ -239,9 +261,6 @@ impl CrlCache {
                             })
                         }
                     };
-                    let outcome = fetch_result.and_then(|(verified, verify_now)| {
-                        cache.insert_checked(&worker_key, verified, verify_now)
-                    });
                     // Remove before waking waiters so subsequent arrivals either hit the fresh
                     // cache entry or start a fresh fetch instead of joining a completed flight.
                     cache.remove_in_flight(&worker_key, flight_id);
@@ -853,7 +872,7 @@ mod tests {
                  -> u64 {
                     snap.iter()
                         .filter(|(key, _, _, _)| {
-                            key.key().name() == "base_registrar.crl_cache_lookups_total"
+                            key.key().name() == "base_registrar.crl_cache_lookup_total"
                                 && key
                                     .key()
                                     .labels()
@@ -882,7 +901,7 @@ mod tests {
 
                 // Once the expired entry is no longer checked past CRL_CACHE_TTL, pruning removes it
                 // and the gauge retains its last observed timestamp.
-                client.cache.prune_and_record_min_next_update(recovered_next_update + 301);
+                client.cache.prune_expired(recovered_next_update + 301);
                 assert_eq!(client.cache.entry_count(), 0);
             });
         });
@@ -940,7 +959,7 @@ mod tests {
 
                 let zonal_expired = client.check_chain_at(&infos[1..2], TEST_NOW + 1001).await;
                 assert_eq!(zonal_expired.errors.len(), 1);
-                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1000) as f64));
+                assert_eq!(client.cache.entry_count(), 2);
 
                 let regional_healthy = client.check_chain_at(&infos[..1], TEST_NOW + 1005).await;
                 assert!(regional_healthy.is_clean(), "{regional_healthy:?}");
@@ -985,5 +1004,59 @@ mod tests {
             .await
             .unwrap();
         assert!(!recovered.is_revoked(&infos[0].serial_number));
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn standalone_cache_canonicalizes_key_and_updates_gauge_on_insert() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let server = CrlTestServer::new(vec![Vec::new(), Vec::new()]);
+                let (pki, infos) = test_pki_and_infos(&server);
+                let http_url =
+                    Url::parse("http://aws-nitro-enclaves-crl.s3.amazonaws.com/0").unwrap();
+                let https_url =
+                    Url::parse("https://aws-nitro-enclaves-crl.s3.amazonaws.com/0").unwrap();
+                let key_http = CrlCacheKey::new(
+                    &http_url,
+                    infos[0].issuer_der.clone(),
+                    infos[0].issuer_public_key.clone(),
+                );
+                let key_https = CrlCacheKey::new(
+                    &https_url,
+                    infos[0].issuer_der.clone(),
+                    infos[0].issuer_public_key.clone(),
+                );
+                assert_eq!(key_http, key_https);
+                assert_eq!(key_http.crl_url(), &https_url);
+                assert_eq!(key_http.issuer_der(), infos[0].issuer_der.as_slice());
+                assert_eq!(key_http.issuer_public_key(), infos[0].issuer_public_key.as_slice());
+
+                let cache = CrlCache::new();
+                let mut opts = TestCrlOptions::valid_at(TEST_NOW);
+                opts.next_update = Some(TEST_NOW + 1_200);
+                let verified = VerifiedCrl::from_der(
+                    &http_url,
+                    &pki.sign_regional_crl(&opts),
+                    &infos[0].issuer_der,
+                    &infos[0].issuer_public_key,
+                    TEST_NOW,
+                )
+                .unwrap();
+                cache
+                    .get_or_fetch(
+                        key_http,
+                        || TEST_NOW,
+                        move || async move { Ok((verified, TEST_NOW)) },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1_200) as f64));
+            });
+        });
     }
 }

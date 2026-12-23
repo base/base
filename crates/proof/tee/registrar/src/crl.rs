@@ -113,7 +113,7 @@ impl CrlClient {
         }
 
         if !cert_infos.is_empty() {
-            self.cache.prune_and_record_min_next_update(now());
+            self.cache.prune_expired(now());
         }
 
         result

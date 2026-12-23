@@ -37,7 +37,7 @@ base_metrics::define_metrics! {
 
     #[describe("In-memory CRL cache lookups by outcome")]
     #[label(name = "outcome", default = ["hit", "miss"])]
-    crl_cache_lookups_total: counter,
+    crl_cache_lookup_total: counter,
 
     #[describe("Earliest nextUpdate Unix timestamp in seconds across cached verified CRLs")]
     #[no_zero]
@@ -170,9 +170,9 @@ impl RegistrarMetrics {
     /// Bounded label for the attestation signature hint stream.
     pub const HINT_KIND_ATTESTATION: &'static str = "attestation";
 
-    /// Cache lookup found a usable cached certificate.
+    /// Cache lookup found a usable cached entry.
     pub const CACHE_LOOKUP_HIT: &'static str = "hit";
-    /// Cache lookup found no usable cached certificate.
+    /// Cache lookup found no usable cached entry.
     pub const CACHE_LOOKUP_MISS: &'static str = "miss";
 
     /// Cache transaction was submitted.
@@ -224,7 +224,7 @@ impl RegistrarMetrics {
 
     /// Records an in-memory CRL cache lookup.
     pub fn record_crl_cache_lookup(hit: bool) {
-        Self::crl_cache_lookups_total(if hit {
+        Self::crl_cache_lookup_total(if hit {
             Self::CACHE_LOOKUP_HIT
         } else {
             Self::CACHE_LOOKUP_MISS
