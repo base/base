@@ -31,6 +31,7 @@ jobs:
         run: |
           echo "source=https://github.com/${{ github.repository }}" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "describe=$(git describe --always --tags)" >> "$GITHUB_OUTPUT"
           echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
       - name: Extract metadata for the Docker image
         id: meta
@@ -52,6 +53,9 @@ jobs:
         env:
           PROFILE: release
           TARGET: base
+          VERGEN_GIT_SHA: ${{ steps.image-labels.outputs.revision }}
+          VERGEN_GIT_DESCRIBE: ${{ steps.image-labels.outputs.describe }}
+          VERGEN_GIT_DIRTY: "false"
         run: |
           tag_args=()
           while IFS= read -r tag; do
