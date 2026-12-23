@@ -26,9 +26,29 @@ use tracing::{info, warn};
 
 use crate::{
     Action, AttemptLimits, AttemptReporter, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
-    ChallengerProofAdapter, DisputeAttempt, DisputeIntent, DisputeTarget, Event, Need,
+    ChallengerProofAdapter, DisputeAttempt, DisputeIntent, DisputeTarget, DropReason, Event, Need,
     OutputValidator, SessionReset, ZkFallback,
 };
+
+/// Per-game retry cooldown after exhausting proof retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryBackoff {
+    /// Monotonic instant when the game may be probed again.
+    pub retry_at: Instant,
+    /// Number of consecutive retry exhaustions for this game.
+    pub backoff_count: u32,
+    /// Consecutive scans that omitted this game while no probe was active.
+    pub missed_scans: u32,
+}
+
+impl RetryBackoff {
+    /// Computes the capped exponential backoff duration for `backoff_count` (1-indexed).
+    pub fn next_duration(backoff_count: u32, initial: Duration, max: Duration) -> Duration {
+        let shift = backoff_count.saturating_sub(1).min(31);
+        let multiplier = 1u32 << shift;
+        initial.saturating_mul(multiplier).min(max)
+    }
+}
 
 /// Manages dispute attempts for invalid games.
 pub struct DisputeProofManager<L2: L2Provider, P: ProofRequesterProvider> {
@@ -45,6 +65,7 @@ pub struct DisputeProofManager<L2: L2Provider, P: ProofRequesterProvider> {
     ignored_game_order: VecDeque<Address>,
     max_proof_duration: Duration,
     tee_submit_retry_limit: u32,
+    backed_off_games: HashMap<Address, RetryBackoff>,
 }
 
 impl<L2: L2Provider, P: ProofRequesterProvider> std::fmt::Debug for DisputeProofManager<L2, P> {
@@ -59,6 +80,21 @@ impl<L2: L2Provider, P: ProofRequesterProvider> std::fmt::Debug for DisputeProof
 impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// Maximum number of times a failed proof job will be retried before being dropped.
     pub const MAX_PROOF_RETRIES: u32 = 3;
+
+    /// Initial cooldown after exhausting proof retries before probing a game again.
+    pub const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+
+    /// Maximum cooldown between retry probes after repeated exhaustion.
+    pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
+
+    /// Maximum number of per-game retry backoff entries retained in memory.
+    pub const MAX_BACKED_OFF_GAMES: usize = 10_000;
+
+    /// Consecutive scans a backed-off game must be absent from before its entry is pruned.
+    ///
+    /// Absorbs transient single-tick RPC omissions in [`GameScanner::scan`](crate::GameScanner::scan)
+    /// without keeping already-resolved games in the backoff map and gauge for the full cooldown.
+    pub const BACKOFF_PRUNE_MISSED_SCANS: u32 = 3;
 
     /// Maximum number of terminally ignored games retained to avoid rediscovery churn.
     ///
@@ -85,6 +121,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             ignored_game_order: VecDeque::new(),
             max_proof_duration,
             tee_submit_retry_limit,
+            backed_off_games: HashMap::new(),
         }
     }
 
@@ -106,6 +143,51 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     /// Returns the number of terminally ignored games retained in memory.
     pub fn ignored_games_len(&self) -> usize {
         self.ignored_games.len()
+    }
+
+    /// Returns whether a game is currently waiting in a retry backoff window.
+    pub fn is_backed_off(&self, game_address: Address) -> bool {
+        self.backed_off_games
+            .get(&game_address)
+            .is_some_and(|backoff| Instant::now() < backoff.retry_at)
+    }
+
+    /// Returns the number of games currently waiting in an active retry backoff window.
+    pub fn backed_off_games_len(&self) -> usize {
+        let now = Instant::now();
+        self.backed_off_games.values().filter(|backoff| now < backoff.retry_at).count()
+    }
+
+    /// Removes backoff entries for games absent from the active scan for at least
+    /// [`Self::BACKOFF_PRUNE_MISSED_SCANS`] consecutive scans while no probe is in flight.
+    pub fn prune_backed_off_games(&mut self, active_games: &HashSet<Address>) {
+        self.backed_off_games.retain(|game, backoff| {
+            if active_games.contains(game) || self.attempts.contains_key(game) {
+                backoff.missed_scans = 0;
+                return true;
+            }
+            backoff.missed_scans = backoff.missed_scans.saturating_add(1);
+            backoff.missed_scans < Self::BACKOFF_PRUNE_MISSED_SCANS
+        });
+    }
+
+    /// Returns the recorded retry backoff entry for `game_address`, if any.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn retry_backoff(&self, game_address: Address) -> Option<RetryBackoff> {
+        self.backed_off_games.get(&game_address).copied()
+    }
+
+    /// Expires `game_address`'s active backoff window immediately for deterministic testing.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn expire_backoff(&mut self, game_address: Address) {
+        if let Some(entry) = self.backed_off_games.get_mut(&game_address) {
+            entry.retry_at = Instant::now();
+        }
+    }
+
+    /// Clears any retry backoff state for a game.
+    pub fn clear_backoff(&mut self, game_address: Address) {
+        self.backed_off_games.remove(&game_address);
     }
 
     /// Polls all active dispute attempts for completion or retries submission.
@@ -200,7 +282,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                                     DisputeTarget { invalid_index, expected_root },
                                     zk_fallback
                                         .map(|(request, intent)| ZkFallback { request, intent }),
-                                    self.attempt_limits(),
+                                    self.attempt_limits_for(game_address),
                                     Instant::now(),
                                 ),
                             );
@@ -250,7 +332,17 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
 
         let mut zk_reset = SessionReset::Available;
         let prove_response =
-            Self::prove_block_range(self.proof_requester.as_ref(), request, &mut zk_reset).await?;
+            match Self::prove_block_range(self.proof_requester.as_ref(), request, &mut zk_reset)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    if self.backed_off_games.contains_key(&game_address) {
+                        self.record_retry_backoff(game_address);
+                    }
+                    return Err(error.into());
+                }
+            };
 
         info!(
             game = %game_address,
@@ -264,7 +356,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
             DisputeTarget { invalid_index, expected_root },
             proof_request,
             intent,
-            self.attempt_limits(),
+            self.attempt_limits_for(game_address),
             now,
         );
         if zk_reset == SessionReset::Spent {
@@ -423,12 +515,45 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         })
     }
 
-    const fn attempt_limits(&self) -> AttemptLimits {
+    fn attempt_limits_for(&self, game_address: Address) -> AttemptLimits {
+        let max_proof_retries = if self.backed_off_games.contains_key(&game_address) {
+            0
+        } else {
+            Self::MAX_PROOF_RETRIES
+        };
         AttemptLimits {
             max_proof_duration: self.max_proof_duration,
             tee_submit_retry_limit: self.tee_submit_retry_limit,
-            max_proof_retries: Self::MAX_PROOF_RETRIES,
+            max_proof_retries,
         }
+    }
+
+    fn record_retry_backoff(&mut self, game_address: Address) {
+        let backoff_count = self
+            .backed_off_games
+            .get(&game_address)
+            .map_or(1, |entry| entry.backoff_count.saturating_add(1));
+        let backoff = RetryBackoff::next_duration(
+            backoff_count,
+            Self::INITIAL_RETRY_BACKOFF,
+            Self::MAX_RETRY_BACKOFF,
+        );
+        let retry_at = Instant::now() + backoff;
+        if !self.backed_off_games.contains_key(&game_address)
+            && self.backed_off_games.len() >= Self::MAX_BACKED_OFF_GAMES
+            && let Some((&evict_game, _)) =
+                self.backed_off_games.iter().min_by_key(|(_, entry)| entry.retry_at)
+        {
+            self.backed_off_games.remove(&evict_game);
+        }
+        self.backed_off_games
+            .insert(game_address, RetryBackoff { retry_at, backoff_count, missed_scans: 0 });
+        warn!(
+            game = %game_address,
+            backoff_count,
+            backoff_secs = backoff.as_secs(),
+            "dispute attempt entering retry backoff"
+        );
     }
 
     #[tracing::instrument(
@@ -498,11 +623,17 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             result.map(|response| response.session_id).map_err(Into::into),
                         )
                     }
-                    Action::Drop(_) => {
+                    Action::Drop(reason) => {
                         self.attempts.remove(&game_address);
+                        if matches!(reason, DropReason::RetriesExhausted { .. }) {
+                            self.record_retry_backoff(game_address);
+                        } else {
+                            self.backed_off_games.remove(&game_address);
+                        }
                         return Ok(());
                     }
                     Action::Ignore(_) => {
+                        self.backed_off_games.remove(&game_address);
                         self.ignore_game(game_address);
                         return Ok(());
                     }
@@ -555,6 +686,72 @@ mod tests {
         assert_eq!(manager.ignored_games_len(), TestManager::MAX_IGNORED_GAMES);
         assert!(!manager.is_ignored(addr(0)));
         assert!(manager.is_ignored(addr(TestManager::MAX_IGNORED_GAMES as u64)));
+    }
+
+    #[test]
+    fn retry_backoff_doubles_caps_and_saturates() {
+        let initial = Duration::from_secs(30);
+        let max = Duration::from_secs(900);
+        for (count, expected_secs) in
+            [(1, 30), (2, 60), (3, 120), (4, 240), (5, 480), (6, 900), (7, 900), (u32::MAX, 900)]
+        {
+            assert_eq!(
+                RetryBackoff::next_duration(count, initial, max),
+                Duration::from_secs(expected_secs),
+                "count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn backed_off_games_are_bounded() {
+        let mut manager = TestManager::new(
+            OutputValidator::new(Arc::new(MockL2Provider::default())),
+            Arc::new(MockZkProofProvider::default()),
+            Arc::new(MockL1::failure("unused")),
+            Arc::new(MockAggregateVerifier::new(HashMap::new())),
+            Duration::from_secs(60),
+            3,
+        );
+
+        for i in 0..=TestManager::MAX_BACKED_OFF_GAMES {
+            manager.record_retry_backoff(addr(i as u64));
+        }
+
+        assert_eq!(manager.backed_off_games_len(), TestManager::MAX_BACKED_OFF_GAMES);
+        assert!(manager.is_backed_off(addr(TestManager::MAX_BACKED_OFF_GAMES as u64)));
+    }
+
+    #[test]
+    fn prune_backed_off_games_tolerates_transient_omissions_and_prunes_resolved_games() {
+        let mut manager = TestManager::new(
+            OutputValidator::new(Arc::new(MockL2Provider::default())),
+            Arc::new(MockZkProofProvider::default()),
+            Arc::new(MockL1::failure("unused")),
+            Arc::new(MockAggregateVerifier::new(HashMap::new())),
+            Duration::from_secs(60),
+            3,
+        );
+        let game = addr(1);
+        manager.record_retry_backoff(game);
+        let empty = HashSet::new();
+        let present = HashSet::from([game]);
+
+        // Transient absences below BACKOFF_PRUNE_MISSED_SCANS keep the entry and reset on reappearance.
+        for expected_misses in 1..TestManager::BACKOFF_PRUNE_MISSED_SCANS {
+            manager.prune_backed_off_games(&empty);
+            assert_eq!(manager.retry_backoff(game).unwrap().missed_scans, expected_misses);
+            assert_eq!(manager.backed_off_games_len(), 1);
+        }
+        manager.prune_backed_off_games(&present);
+        assert_eq!(manager.retry_backoff(game).unwrap().missed_scans, 0);
+
+        // Sustained absence (e.g. resolved onchain) prunes the entry and clears the gauge even before retry_at.
+        for _ in 0..TestManager::BACKOFF_PRUNE_MISSED_SCANS {
+            manager.prune_backed_off_games(&empty);
+        }
+        assert!(manager.retry_backoff(game).is_none());
+        assert_eq!(manager.backed_off_games_len(), 0);
     }
 
     #[cfg(feature = "metrics")]
@@ -628,7 +825,7 @@ mod tests {
                                 prover_address: Address::ZERO,
                             },
                             DisputeIntent::Challenge,
-                            manager.attempt_limits(),
+                            manager.attempt_limits_for(game),
                             Instant::now(),
                         ),
                     );
@@ -742,7 +939,7 @@ mod tests {
                                 "session".to_owned(),
                                 DisputeTarget { invalid_index: 0, expected_root },
                                 None,
-                                manager.attempt_limits(),
+                                manager.attempt_limits_for(addr(0)),
                                 Instant::now() - Duration::from_secs(1),
                             ),
                         );

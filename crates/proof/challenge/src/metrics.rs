@@ -67,7 +67,7 @@ base_metrics::define_metrics! {
     proof_retries_total: counter,
 
     #[describe(
-        "Total number of dispute attempts dropped after exceeding the maximum retry count"
+        "Total number of dispute attempts that exhausted their proof retries"
     )]
     proof_retries_exhausted_total: counter,
 
@@ -80,6 +80,9 @@ base_metrics::define_metrics! {
 
     #[describe("Number of active dispute attempts")]
     pending_proofs: gauge,
+
+    #[describe("Number of invalid dispute games waiting in retry backoff")]
+    backed_off_games: gauge,
 
     #[describe(
         "Total number of ZK dispute proofs the onchain verifier rejected with InvalidProof; \

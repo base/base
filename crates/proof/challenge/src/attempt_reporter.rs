@@ -128,8 +128,7 @@ impl AttemptReporter {
                         "dispute already resolved, dropping pending proof"
                     );
                 }
-                DropReason::RetriesExhausted { retry_count, submission_failure } => {
-                    Self::submission_failure(game, submission_failure.as_ref());
+                DropReason::RetriesExhausted { retry_count } => {
                     warn!(
                         target: "base_challenger::proof_manager",
                         game = %game,
@@ -275,10 +274,7 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             AttemptReporter::action(
                 Address::ZERO,
-                &Action::Drop(DropReason::RetriesExhausted {
-                    retry_count: 4,
-                    submission_failure: None,
-                }),
+                &Action::Drop(DropReason::RetriesExhausted { retry_count: 4 }),
             );
         });
         let count = snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
