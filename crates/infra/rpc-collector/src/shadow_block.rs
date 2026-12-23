@@ -4,12 +4,11 @@ use alloy_consensus::{BlockHeader, Transaction};
 use alloy_network::Network;
 use alloy_provider::{Provider, RootProvider};
 use anyhow::Context;
+use async_trait::async_trait;
 use base_common_network::Base;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::{MetricNames, Metrics, Rpc, UnixTime};
+use crate::{CanaryBuilder, ErrorChain, MetricNames, Metrics, Poller, Rpc, UnixTime};
 
 /// Measures the blocks that a shadow builder composed, read from its own RPC.
 ///
@@ -32,54 +31,14 @@ impl ShadowBlockComposer {
     /// Most blocks read in one poll. After a stall, older ones are past [`Self::MAX_AGE`] anyway.
     pub const MAX_CATCH_UP: u64 = 16;
 
-    /// Creates a composer for the builder that `provider` connects to, tagged `canary`.
-    pub const fn new(
-        canary: String,
+    /// Creates a composer reading the blocks of `builder`, which `provider` connects to.
+    pub fn new(
+        builder: &CanaryBuilder,
         provider: RootProvider<Base>,
         poll_interval: Duration,
         metrics: Metrics,
     ) -> Self {
-        Self { canary, provider, poll_interval, metrics, last_block: None }
-    }
-
-    /// Polls until cancelled.
-    pub async fn run(mut self, cancel: CancellationToken) -> anyhow::Result<()> {
-        let mut ticker = tokio::time::interval(self.poll_interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let polls = async {
-            loop {
-                ticker.tick().await;
-                self.poll().await;
-            }
-        };
-        cancel.run_until_cancelled(polls).await;
-        Ok(())
-    }
-
-    /// Inspects the blocks sealed since the last poll. The first poll only finds the head.
-    pub async fn poll(&mut self) {
-        let head = match self.provider.get_block_number().await {
-            Ok(head) => head,
-            Err(error) => {
-                self.metrics.count(MetricNames::SHADOW_BLOCK_ERROR, 1, &[("canary", &self.canary)]);
-                error!(canary = %self.canary, error = %error, "failed to fetch shadow builder head");
-                return;
-            }
-        };
-        let Some(sealed) = head.checked_sub(1) else { return };
-        let last = *self.last_block.get_or_insert(sealed);
-        for number in (last + 1).max(head.saturating_sub(Self::MAX_CATCH_UP))..=sealed {
-            if let Err(error) = self.inspect(number).await {
-                self.metrics.count(MetricNames::SHADOW_BLOCK_ERROR, 1, &[("canary", &self.canary)]);
-                error!(
-                    canary = %self.canary,
-                    block = number,
-                    error = %format!("{error:#}"),
-                    "failed to read shadow block"
-                );
-            }
-        }
-        self.last_block = Some(last.max(sealed));
+        Self { canary: builder.name.clone(), provider, poll_interval, metrics, last_block: None }
     }
 
     /// Reads and measures one block. A block that cannot be read is not retried.
@@ -91,7 +50,12 @@ impl ShadowBlockComposer {
         let age = UnixTime::age_seconds(block.header.timestamp());
         if age > Self::MAX_AGE.as_secs_f64() {
             self.metrics.count(MetricNames::SHADOW_BLOCK_STALE, 1, &tags);
-            warn!(canary = %self.canary, block = number, age_seconds = age, "skipped stale shadow block");
+            warn!(
+                canary = %self.canary,
+                block = number,
+                age_seconds = age,
+                "skipped stale shadow block"
+            );
             return Ok(());
         }
 
@@ -128,13 +92,55 @@ impl ShadowBlockComposer {
     }
 }
 
+#[async_trait]
+impl Poller for ShadowBlockComposer {
+    fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Inspects the blocks sealed since the last poll. The first poll only finds the head.
+    async fn poll(&mut self) {
+        let head = match self.provider.get_block_number().await {
+            Ok(head) => head,
+            Err(error) => {
+                self.metrics.count(MetricNames::SHADOW_BLOCK_ERROR, 1, &[("canary", &self.canary)]);
+                error!(
+                    canary = %self.canary,
+                    error = %error,
+                    "failed to fetch shadow builder head"
+                );
+                return;
+            }
+        };
+        let Some(sealed) = head.checked_sub(1) else { return };
+        let last = *self.last_block.get_or_insert(sealed);
+        for number in (last + 1).max(head.saturating_sub(Self::MAX_CATCH_UP))..=sealed {
+            if let Err(error) = self.inspect(number).await {
+                self.metrics.count(MetricNames::SHADOW_BLOCK_ERROR, 1, &[("canary", &self.canary)]);
+                error!(
+                    canary = %self.canary,
+                    block = number,
+                    error = %ErrorChain(error.as_ref()),
+                    "failed to inspect shadow block"
+                );
+            }
+        }
+        self.last_block = Some(last.max(sealed));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::Header;
+    use alloy_primitives::{Address, Bytes, U64};
     use alloy_transport::mock::Asserter;
+    use base_common_consensus::BaseTxEnvelope;
     use rstest::rstest;
 
     use super::*;
-    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock, TestTransaction};
+
+    const BASE_FEE: u64 = 1_000_000_000;
 
     /// A composer that has inspected blocks up to `last_block`.
     fn composer(
@@ -143,7 +149,7 @@ mod tests {
         last_block: Option<u64>,
     ) -> ShadowBlockComposer {
         let mut composer = ShadowBlockComposer::new(
-            "rc".to_string(),
+            &"rc|http://builder.example.com:8545".parse().unwrap(),
             MockRpc::provider(asserter),
             Duration::from_secs(1),
             capture.metrics.clone(),
@@ -153,13 +159,19 @@ mod tests {
     }
 
     /// Drains the numbers of the requested blocks.
-    fn reads(asserter: &Asserter) -> Vec<String> {
-        asserter
-            .take_requests()
-            .iter()
-            .filter(|request| request.method() == "eth_getBlockByNumber")
-            .map(|request| request.params().unwrap().get().to_string())
+    fn reads(asserter: &Asserter) -> Vec<u64> {
+        MockRpc::requests(asserter)
+            .into_iter()
+            .filter(|(method, _)| method == "eth_getBlockByNumber")
+            .map(|(_, params)| serde_json::from_value::<U64>(params[0].clone()).unwrap().to())
             .collect()
+    }
+
+    /// Creates transactions paying the given priority fees, or a deposit for `None`.
+    fn transactions(tips: &[Option<u128>]) -> Vec<BaseTxEnvelope> {
+        let deposit = || TestTransaction::deposit(Address::ZERO, Bytes::new());
+        let paying = |tip| TestTransaction::dynamic_fee(u128::from(BASE_FEE) + tip, tip);
+        tips.iter().map(|tip| tip.map_or_else(deposit, paying)).collect()
     }
 
     #[tokio::test]
@@ -171,12 +183,17 @@ mod tests {
         assert!(reads(&asserter).is_empty());
 
         asserter.push_success(&"0x64");
-        let mut block =
-            TestBlock::with_tips(99, UnixTime::now().as_secs(), &[None, Some(500), Some(400)]);
-        block.header.inner.inner.gas_used = 17_785_090;
-        asserter.push_success(&block);
+        let header = Header {
+            number: 99,
+            timestamp: UnixTime::now().as_secs(),
+            gas_used: 17_785_090,
+            base_fee_per_gas: Some(BASE_FEE),
+            ..Default::default()
+        };
+        let transactions = transactions(&[None, Some(500), Some(400)]);
+        asserter.push_success(&TestBlock::l2_with(header, transactions));
         composer.poll().await;
-        assert_eq!(reads(&asserter), [r#"["0x63",true]"#]);
+        assert_eq!(reads(&asserter), [99]);
         assert_eq!(
             capture.lines(),
             [
@@ -199,13 +216,11 @@ mod tests {
         asserter.push_success(&"0xc8");
         let timestamp = UnixTime::now().as_secs() - 15;
         for number in 184..200 {
-            asserter.push_success(&TestBlock::empty(number, timestamp));
+            asserter.push_success(&TestBlock::l2(number, timestamp));
         }
         composer(&asserter, &capture, Some(1)).poll().await;
 
-        let expected: Vec<_> =
-            (184..200).map(|number| format!(r#"["{number:#x}",true]"#)).collect();
-        assert_eq!(reads(&asserter), expected);
+        assert_eq!(reads(&asserter), (184..200).collect::<Vec<_>>());
         assert_eq!(capture.lines(), ["base.shadow.block.stale:1|c|#canary:rc"; 16]);
     }
 
@@ -219,7 +234,7 @@ mod tests {
 
         asserter.push_success(&"0x64");
         asserter.push_success(&None::<()>);
-        asserter.push_success(&TestBlock::empty(99, UnixTime::now().as_secs()));
+        asserter.push_success(&TestBlock::l2(99, UnixTime::now().as_secs()));
         composer.poll().await;
         let lines = capture.lines();
         assert_eq!(lines[0], "base.shadow.block.error:1|c|#canary:rc");
@@ -250,14 +265,15 @@ mod tests {
     #[case::empty(&[], 0)]
     #[case::only_deposits(&[None, None], 0)]
     fn counts_priority_fee_descents(#[case] tips: &[Option<u128>], #[case] expected: usize) {
-        let block = TestBlock::with_tips(1, 0, tips);
+        let header = Header { base_fee_per_gas: Some(BASE_FEE), ..Default::default() };
+        let block = TestBlock::l2_with(header, transactions(tips));
         assert_eq!(ShadowBlockComposer::priority_fee_descents(&block), expected);
     }
 
     #[test]
     fn descents_ignore_fee_caps_below_the_base_fee() {
-        let mut block = TestBlock::with_tips(1, 0, &[Some(500), Some(1), Some(400)]);
-        block.header.inner.inner.base_fee_per_gas = Some(TestBlock::BASE_FEE + 2);
+        let header = Header { base_fee_per_gas: Some(BASE_FEE + 2), ..Default::default() };
+        let block = TestBlock::l2_with(header, transactions(&[Some(500), Some(1), Some(400)]));
         assert_eq!(ShadowBlockComposer::priority_fee_descents(&block), 1);
     }
 }

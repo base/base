@@ -1,23 +1,23 @@
-//! Shared helpers for unit tests: captured metrics, mocked providers and parsed arguments.
+//! Shared helpers for unit tests: captured metrics, mocked endpoints, chain data and arguments.
 
 use std::{
     io,
     sync::{Arc, Mutex},
 };
 
-use alloy_consensus::{
-    Header, SignableTransaction, Signed, TxEip1559, TxLegacy, transaction::Recovered,
-};
+use alloy_consensus::{Header, SignableTransaction, TxEip1559, TxLegacy, transaction::Recovered};
 use alloy_network::Network;
-use alloy_primitives::{Address, Bytes, Signature};
+use alloy_primitives::{Address, Bytes, LogData, Signature};
 use alloy_provider::RootProvider;
 use alloy_rpc_client::RpcClient;
-use alloy_rpc_types_eth::{Block, BlockTransactions};
+use alloy_rpc_types_eth::{Block, BlockTransactions, Header as RpcHeader, Log};
+use alloy_sol_types::SolValue;
 use alloy_transport::mock::Asserter;
 use axum::{Router, http::StatusCode};
 use base_common_consensus::{BaseTransactionInfo, BaseTxEnvelope, TxDeposit};
 use base_common_network::Base;
 use cadence::MetricSink;
+use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::{DefaultTags, Metrics, Rpc, RpcCollectorArgs};
@@ -78,14 +78,35 @@ impl MockRpc {
         Rpc::connect(&url.parse().unwrap(), Rpc::PROBE_TIMEOUT).unwrap()
     }
 
-    /// Takes the oldest request, which must be an `eth_call`, and returns its target and block.
-    pub fn pop_call(asserter: &Asserter) -> (Address, String) {
-        let request = asserter.pop_request().unwrap();
-        assert_eq!(request.method(), "eth_call");
-        let params: serde_json::Value =
-            serde_json::from_str(request.params().unwrap().get()).unwrap();
-        let field = |value: &serde_json::Value| value.as_str().unwrap().to_string();
-        (field(&params[0]["to"]).parse().unwrap(), field(&params[1]))
+    /// Queues the ABI-encoded result of a contract call.
+    pub fn push_output(asserter: &Asserter, output: impl SolValue) {
+        asserter.push_success(&Bytes::from(output.abi_encode()));
+    }
+
+    /// Drains the method and parameters of each request made.
+    pub fn requests(asserter: &Asserter) -> Vec<(String, Value)> {
+        asserter
+            .take_requests()
+            .iter()
+            .map(|request| {
+                let params = request.params().map_or("null", |params| params.get());
+                (request.method().to_string(), serde_json::from_str(params).unwrap())
+            })
+            .collect()
+    }
+
+    /// Like [`Self::requests`] for contract calls, returning their target, input and block.
+    pub fn calls(asserter: &Asserter) -> Vec<(Address, Bytes, String)> {
+        let calls = Self::requests(asserter).into_iter().map(|(method, params)| {
+            assert_eq!(method, "eth_call");
+            let field = |value: &Value| value.as_str().unwrap().to_string();
+            (
+                field(&params[0]["to"]).parse().unwrap(),
+                field(&params[0]["input"]).parse().unwrap(),
+                field(&params[1]),
+            )
+        });
+        calls.collect()
     }
 }
 
@@ -103,61 +124,24 @@ impl TestServer {
     }
 }
 
-/// L2 blocks as returned by an RPC node.
+/// Blocks as returned by an RPC node.
 #[derive(Debug)]
 pub struct TestBlock;
 
 impl TestBlock {
-    /// Base fee of the blocks in wei.
-    pub const BASE_FEE: u64 = 1_000_000_000;
-
-    /// Creates a block without transactions.
-    pub fn empty(number: u64, timestamp: u64) -> <Base as Network>::BlockResponse {
-        Self::with_tips(number, timestamp, &[])
+    /// Creates an L1 block without transactions.
+    pub fn l1(number: u64) -> Block {
+        Block::empty(RpcHeader::new(Header { number, ..Default::default() }))
     }
 
-    /// Creates a block with one transaction per priority fee, or a deposit for `None`.
-    pub fn with_tips(
-        number: u64,
-        timestamp: u64,
-        tips: &[Option<u128>],
-    ) -> <Base as Network>::BlockResponse {
-        let transaction = |tip: &Option<u128>| {
-            let envelope: BaseTxEnvelope = tip.map_or_else(
-                || TxDeposit::default().into(),
-                |tip| {
-                    let transaction = TxEip1559 {
-                        max_priority_fee_per_gas: tip,
-                        max_fee_per_gas: tip + u128::from(Self::BASE_FEE),
-                        ..Default::default()
-                    };
-                    transaction.into_signed(Signature::test_signature()).into()
-                },
-            );
-            <Base as Network>::TransactionResponse::from_transaction(
-                Recovered::new_unchecked(envelope, Address::ZERO),
-                BaseTransactionInfo::default(),
-            )
-        };
-        let header = Header {
-            number,
-            timestamp,
-            base_fee_per_gas: Some(Self::BASE_FEE),
-            ..Default::default()
-        };
-        Block::empty(alloy_rpc_types_eth::Header::new(header).into())
-            .with_transactions(BlockTransactions::Full(tips.iter().map(transaction).collect()))
+    /// Creates an L2 block without transactions.
+    pub fn l2(number: u64, timestamp: u64) -> <Base as Network>::BlockResponse {
+        Self::l2_with(Header { number, timestamp, ..Default::default() }, vec![])
     }
-}
 
-/// L2 blocks and transactions.
-#[derive(Debug)]
-pub struct L2Fixtures;
-
-impl L2Fixtures {
-    /// Creates a block with full transactions.
-    pub fn block(
-        base_fee: u64,
+    /// Creates an L2 block with full transactions.
+    pub fn l2_with(
+        header: Header,
         transactions: Vec<BaseTxEnvelope>,
     ) -> <Base as Network>::BlockResponse {
         let transactions = transactions.into_iter().map(|transaction| {
@@ -166,28 +150,48 @@ impl L2Fixtures {
                 BaseTransactionInfo::default(),
             )
         });
-        let mut header = <Base as Network>::HeaderResponse::default();
-        header.inner.inner.base_fee_per_gas = Some(base_fee);
-        <Base as Network>::BlockResponse::new(header, transactions.collect::<Vec<_>>().into())
+        <Base as Network>::BlockResponse::new(
+            RpcHeader::new(header).into(),
+            BlockTransactions::Full(transactions.collect()),
+        )
     }
+}
 
+/// L2 transactions with a placeholder signature.
+#[derive(Debug)]
+pub struct TestTransaction;
+
+impl TestTransaction {
     /// Creates a legacy transaction.
     pub fn legacy(gas_price: u128) -> BaseTxEnvelope {
-        Self::signed(TxLegacy { gas_price, ..Default::default() })
+        let transaction = TxLegacy { gas_price, ..Default::default() };
+        transaction.into_signed(Signature::test_signature()).into()
     }
 
-    /// Wraps a transaction with a placeholder signature.
-    pub fn signed<T>(transaction: T) -> BaseTxEnvelope
-    where
-        T: SignableTransaction<Signature>,
-        BaseTxEnvelope: From<Signed<T>>,
-    {
+    /// Creates an EIP-1559 transaction.
+    pub fn dynamic_fee(max_fee: u128, priority_fee: u128) -> BaseTxEnvelope {
+        let transaction = TxEip1559 {
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: priority_fee,
+            ..Default::default()
+        };
         transaction.into_signed(Signature::test_signature()).into()
     }
 
     /// Creates a deposit transaction.
     pub fn deposit(to: Address, input: Bytes) -> BaseTxEnvelope {
         TxDeposit { to: to.into(), input, ..Default::default() }.into()
+    }
+}
+
+/// Event logs as returned by an RPC node.
+#[derive(Debug)]
+pub struct TestLog;
+
+impl TestLog {
+    /// Creates a log emitted by `address`.
+    pub fn emitted_by(address: Address, data: LogData) -> Log {
+        Log { inner: alloy_primitives::Log { address, data }, ..Default::default() }
     }
 }
 

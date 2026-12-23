@@ -19,7 +19,7 @@ pub struct BatchRecorder {
 #[async_trait]
 impl Recorder<Ethereum> for BatchRecorder {
     fn name(&self) -> &'static str {
-        "batches"
+        "batch"
     }
 
     async fn record(&mut self, block: &Block, metrics: &Metrics) -> anyhow::Result<()> {

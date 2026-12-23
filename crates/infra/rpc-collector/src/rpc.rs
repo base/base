@@ -1,5 +1,4 @@
 use std::{
-    error::Error,
     fmt,
     str::FromStr,
     task::{Context, Poll},
@@ -15,6 +14,8 @@ use alloy_transport::{TransportError, TransportErrorKind, TransportFut, utils::g
 use anyhow::{Context as _, ensure};
 use tower::Service;
 use url::Url;
+
+use crate::ErrorChain;
 
 /// An HTTP(S) endpoint. Its `Debug` output shows the host only, because the path, query and user
 /// info can carry credentials.
@@ -87,14 +88,25 @@ impl HttpTransport {
     /// silently.
     pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+    /// Sent with every request, because web application firewalls commonly reject requests
+    /// without a user agent.
+    pub const USER_AGENT: &str = env!("CARGO_PKG_NAME");
+    /// Stands in for response bodies in errors.
+    pub const OMITTED: &str = "[omitted]";
+
     /// Creates a transport whose requests, including the response body, take at most `timeout`.
     pub fn new(url: &RpcUrl, timeout: Duration) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
+        Ok(Self { client: Self::client(timeout)?, url: url.url().clone() })
+    }
+
+    /// Creates the HTTP client used for all outgoing requests.
+    pub fn client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
+        reqwest::Client::builder()
             .timeout(timeout)
             .pool_idle_timeout(Self::POOL_IDLE_TIMEOUT)
+            .user_agent(Self::USER_AGENT)
             .build()
-            .context("failed to create HTTP client")?;
-        Ok(Self { client, url: url.url().clone() })
+            .context("failed to create HTTP client")
     }
 
     /// Sends one request packet.
@@ -109,23 +121,16 @@ impl HttpTransport {
             .map_err(Self::redact)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(TransportErrorKind::http_error(status.as_u16(), "[omitted]".to_string()));
+            return Err(TransportErrorKind::http_error(status.as_u16(), Self::OMITTED.to_string()));
         }
         let body = response.bytes().await.map_err(Self::redact)?;
         serde_json::from_slice(&body)
-            .map_err(|err| TransportError::DeserError { err, text: "[omitted]".to_string() })
+            .map_err(|err| TransportError::DeserError { err, text: Self::OMITTED.to_string() })
     }
 
     /// Flattens an error and its causes into one message without the URL.
     pub fn redact(error: reqwest::Error) -> TransportError {
-        let error = error.without_url();
-        let mut message = error.to_string();
-        let mut source = error.source();
-        while let Some(cause) = source {
-            message.push_str(&format!(": {cause}"));
-            source = cause.source();
-        }
-        TransportErrorKind::custom_str(&message)
+        TransportErrorKind::custom_str(&ErrorChain(&error.without_url()).to_string())
     }
 }
 
@@ -170,20 +175,12 @@ impl Rpc {
         )
     }
 
-    /// Fetches the header of the latest block.
-    pub async fn latest_header<N: Network>(
+    /// Fetches the header of a block.
+    pub async fn header<N: Network>(
         provider: &RootProvider<N>,
+        block: BlockNumberOrTag,
     ) -> Result<N::HeaderResponse, TransportError> {
-        let block =
-            provider.get_block_by_number(BlockNumberOrTag::Latest).await.map_err(|error| {
-                match error {
-                    // The default message repeats the whole block.
-                    RpcError::DeserError { err, .. } => {
-                        RpcError::DeserError { err, text: "[omitted]".to_string() }
-                    }
-                    error => error,
-                }
-            })?;
+        let block = provider.get_block_by_number(block).await.map_err(Self::omit_body)?;
         block.map(|block| block.header().clone()).ok_or(RpcError::NullResp)
     }
 
@@ -191,33 +188,39 @@ impl Rpc {
     pub async fn block_by_number<N: Network>(
         provider: &RootProvider<N>,
         number: u64,
-    ) -> anyhow::Result<Option<N::BlockResponse>> {
-        provider.get_block_by_number(number.into()).full().await.map_err(|error| match error {
-            // The default message repeats the whole block.
+    ) -> Result<Option<N::BlockResponse>, TransportError> {
+        provider.get_block_by_number(number.into()).full().await.map_err(Self::omit_body)
+    }
+
+    /// Removes the response from a decode error, which otherwise repeats it in full.
+    pub fn omit_body(error: TransportError) -> TransportError {
+        match error {
             RpcError::DeserError { err, .. } => {
-                anyhow::Error::new(err).context("failed to decode block")
+                RpcError::DeserError { err, text: HttpTransport::OMITTED.to_string() }
             }
-            error => error.into(),
-        })
+            error => error,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_network::Ethereum;
-    use axum::{Router, http::StatusCode, routing::post};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode, header::USER_AGENT},
+        routing::post,
+    };
     use rstest::rstest;
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::test_utils::TestServer;
 
     /// Serves one fixed response and returns a credential-bearing URL for it.
     async fn serve(status: StatusCode, body: &'static str) -> RpcUrl {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let app = Router::new().route("/secret-key", post(move || async move { (status, body) }));
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{address}/secret-key").parse().unwrap()
+        let app = Router::new().route("/secret-key", post(async move || (status, body)));
+        format!("{}/secret-key", TestServer::serve(app).await).parse().unwrap()
     }
 
     async fn block_number_error(url: &RpcUrl, timeout: Duration) -> TransportError {
@@ -261,6 +264,31 @@ mod tests {
         let url = serve(StatusCode::OK, r#"{"jsonrpc":"2.0","id":0,"result":"0x10"}"#).await;
         let provider = Rpc::connect::<Ethereum>(&url, Rpc::PROBE_TIMEOUT).unwrap();
         assert_eq!(provider.get_block_number().await.unwrap(), 16);
+    }
+
+    #[tokio::test]
+    async fn sends_a_user_agent() {
+        let app = Router::new().fallback(async |headers: HeaderMap| {
+            assert_eq!(headers[USER_AGENT], "base-rpc-collector");
+            r#"{"jsonrpc":"2.0","id":0,"result":"0x10"}"#
+        });
+        let url = TestServer::serve(app).await.parse().unwrap();
+        let provider = Rpc::connect::<Ethereum>(&url, Rpc::PROBE_TIMEOUT).unwrap();
+        provider.get_block_number().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn decode_errors_omit_the_response() {
+        let body = r#"{"jsonrpc":"2.0","id":0,"result":{"secret-key":1}}"#;
+        let url = serve(StatusCode::OK, body).await;
+        let provider = Rpc::connect::<Ethereum>(&url, Rpc::PROBE_TIMEOUT).unwrap();
+        for error in [
+            Rpc::header(&provider, BlockNumberOrTag::Latest).await.unwrap_err(),
+            Rpc::block_by_number(&provider, 1).await.unwrap_err(),
+        ] {
+            assert!(error.is_deser_error(), "{error}");
+            assert!(!format!("{error} {error:?}").contains("secret-key"), "{error}");
+        }
     }
 
     #[rstest]

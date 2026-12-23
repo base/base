@@ -11,7 +11,7 @@ use tracing::error;
 
 use crate::{
     IBalanceTracker, IFeeDisburser, IL1StandardBridge, IL2StandardBridge, IL2ToL1MessagePasser,
-    IOptimismPortal, MetricNames, Metrics, Recorder, RpcCollectorArgs,
+    IOptimismPortal, MetricNames, Metrics, Recorder, Rpc, RpcCollectorArgs,
 };
 
 /// Derives metric tags from an event log.
@@ -130,7 +130,12 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
             .select(block.header().number())
             .address(self.rules.iter().map(|rule| rule.address).collect::<Vec<_>>())
             .event_signature(self.rules.iter().map(|rule| rule.topic).collect::<Vec<_>>());
-        let logs = self.provider.get_logs(&filter).await.context("failed to fetch event logs")?;
+        let logs = self
+            .provider
+            .get_logs(&filter)
+            .await
+            .map_err(Rpc::omit_body)
+            .context("failed to fetch event logs")?;
 
         for log in &logs {
             // The query also returns a watched topic emitted by a contract watched for another one.
@@ -147,9 +152,9 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
                     }
                     Err(error) => {
                         error!(
-                            error = %error,
                             metric = rule.metric,
                             address = %rule.address,
+                            error = %error,
                             "failed to decode event"
                         );
                     }
@@ -164,28 +169,18 @@ impl<N: Network> Recorder<N> for EventCountRecorder<N> {
 mod tests {
     use alloy_network::Ethereum;
     use alloy_primitives::{Bytes, U256, address};
-    use alloy_rpc_types_eth::{Block, Header, Log};
+    use alloy_rpc_types_eth::Log;
     use alloy_transport::mock::Asserter;
     use serde_json::json;
 
     use super::*;
-    use crate::test_utils::{MetricsCapture, MockRpc, TestArgs};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestArgs, TestBlock, TestLog};
 
     const TRACKER: Address = Address::repeat_byte(0xb1);
     const WALLET: Address = address!("5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed");
 
-    fn block() -> Block {
-        let mut header: Header = Header::default();
-        header.inner.number = 10;
-        Block::empty(header)
-    }
-
-    fn log(address: Address, data: LogData) -> Log {
-        Log { inner: alloy_primitives::Log { address, data }, ..Default::default() }
-    }
-
     fn bare(address: Address, topic: B256) -> Log {
-        log(address, LogData::new_unchecked(vec![topic], Bytes::new()))
+        TestLog::emitted_by(address, LogData::new_unchecked(vec![topic], Bytes::new()))
     }
 
     async fn count(rules: Vec<EventRule>, logs: Vec<Log>) -> Vec<String> {
@@ -193,7 +188,7 @@ mod tests {
         let capture = MetricsCapture::new();
         asserter.push_success(&logs);
         EventCountRecorder::<Ethereum>::new(MockRpc::provider(&asserter), rules)
-            .record(&block(), &capture.metrics)
+            .record(&TestBlock::l1(10), &capture.metrics)
             .await
             .unwrap();
         capture.lines()
@@ -272,8 +267,8 @@ mod tests {
         };
         let logs = vec![
             bare(TRACKER, IBalanceTracker::ReceivedFunds::SIGNATURE_HASH),
-            log(TRACKER, received.encode_log_data()),
-            log(TRACKER, sent.encode_log_data()),
+            TestLog::emitted_by(TRACKER, received.encode_log_data()),
+            TestLog::emitted_by(TRACKER, sent.encode_log_data()),
         ];
         assert_eq!(
             count(EventRule::l1(&args), logs).await,
@@ -292,24 +287,18 @@ mod tests {
         let topic = IOptimismPortal::WithdrawalFinalized::SIGNATURE_HASH;
         let rule = EventRule::new::<IOptimismPortal::WithdrawalFinalized>(TRACKER, "test.count");
         EventCountRecorder::<Ethereum>::new(MockRpc::provider(&asserter), vec![rule])
-            .record(&block(), &capture.metrics)
+            .record(&TestBlock::l1(10), &capture.metrics)
             .await
             .unwrap_err();
 
         assert!(capture.lines().is_empty());
-        let requests = asserter.take_requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method(), "eth_getLogs");
-        let params: serde_json::Value =
-            serde_json::from_str(requests[0].params().unwrap().get()).unwrap();
-        assert_eq!(
-            params,
-            json!([{
-                "fromBlock": "0xa",
-                "toBlock": "0xa",
-                "address": format!("{TRACKER:#x}"),
-                "topics": [topic],
-            }])
-        );
+        let filter = json!({
+            "fromBlock": "0xa",
+            "toBlock": "0xa",
+            "address": TRACKER,
+            "topics": [topic],
+        });
+        let expected = ("eth_getLogs".to_string(), json!([filter]));
+        assert_eq!(MockRpc::requests(&asserter), [expected]);
     }
 }

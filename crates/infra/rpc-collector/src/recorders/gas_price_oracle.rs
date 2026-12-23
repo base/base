@@ -49,12 +49,13 @@ impl Recorder<Base> for GasPriceOracleRecorder {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{B256, U256};
+    use alloy_primitives::U256;
+    use alloy_sol_types::SolCall;
     use alloy_transport::mock::Asserter;
     use rstest::rstest;
 
     use super::*;
-    use crate::test_utils::{L2Fixtures, MetricsCapture, MockRpc};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock};
 
     #[rstest]
     #[case(Some(100), Some(200), &["base.l1.base.fee:100|g", "base.l1.blob.base.fee:200|g"])]
@@ -71,23 +72,24 @@ mod tests {
         let capture = MetricsCapture::new();
         for fee in [base_fee, blob_base_fee] {
             match fee {
-                Some(fee) => asserter.push_success(&B256::from(U256::from(fee))),
+                Some(fee) => MockRpc::push_output(&asserter, U256::from(fee)),
                 None => asserter.push_failure_msg("unavailable"),
             }
         }
-        let mut block = L2Fixtures::block(4, vec![]);
-        block.header.inner.inner.number = 10;
 
         let result = GasPriceOracleRecorder::new(MockRpc::provider(&asserter))
-            .record(&block, &capture.metrics)
+            .record(&TestBlock::l2(10, 0), &capture.metrics)
             .await;
 
         assert_eq!(result.is_ok(), base_fee.is_some() && blob_base_fee.is_some());
         assert_eq!(capture.lines(), expected);
-        for _ in 0..2 {
-            let (to, block) = MockRpc::pop_call(&asserter);
-            assert_eq!(to, Predeploys::GAS_PRICE_ORACLE);
-            assert_eq!(block, "0xa");
-        }
+        let inputs = [
+            IGasPriceOracle::l1BaseFeeCall {}.abi_encode(),
+            IGasPriceOracle::blobBaseFeeCall {}.abi_encode(),
+        ];
+        assert_eq!(
+            MockRpc::calls(&asserter),
+            inputs.map(|input| (Predeploys::GAS_PRICE_ORACLE, input.into(), "0xa".to_string()))
+        );
     }
 }

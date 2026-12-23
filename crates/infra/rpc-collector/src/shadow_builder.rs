@@ -1,13 +1,13 @@
 use std::time::Duration;
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumberOrTag;
 use alloy_provider::RootProvider;
+use async_trait::async_trait;
 use base_common_network::Base;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::{CanaryBuilder, MetricNames, Metrics, Rpc, UnixTime};
+use crate::{CanaryBuilder, MetricNames, Metrics, Poller, Rpc, UnixTime};
 
 /// Reports whether a shadow builder, a node that builds its own blocks while following the
 /// canonical chain, is alive.
@@ -41,26 +41,19 @@ impl ShadowBuilderMonitor {
             metrics,
         }
     }
+}
 
-    /// Polls until cancelled.
-    pub async fn run(self, cancel: CancellationToken) -> anyhow::Result<()> {
-        let mut ticker = tokio::time::interval(self.poll_interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let polls = async {
-            loop {
-                ticker.tick().await;
-                self.poll().await;
-            }
-        };
-        cancel.run_until_cancelled(polls).await;
-        Ok(())
+#[async_trait]
+impl Poller for ShadowBuilderMonitor {
+    fn poll_interval(&self) -> Duration {
+        self.poll_interval
     }
 
     /// Samples the head of the builder once.
-    pub async fn poll(&self) {
+    async fn poll(&mut self) {
         let tags =
             [("canary", self.canary.as_str()), ("url", self.url_tag.as_str()), ("node", "shadow")];
-        let header = match Rpc::latest_header(&self.provider).await {
+        let header = match Rpc::header(&self.provider, BlockNumberOrTag::Latest).await {
             Ok(header) => header,
             Err(error) => {
                 let metric = if Rpc::is_rate_limited(&error) {
@@ -69,7 +62,11 @@ impl ShadowBuilderMonitor {
                     MetricNames::SHADOW_BUILDER_ERROR
                 };
                 self.metrics.count(metric, 1, &tags);
-                error!(canary = %self.canary, error = %error, "failed to fetch shadow builder head");
+                error!(
+                    canary = %self.canary,
+                    error = %error,
+                    "failed to fetch shadow builder head"
+                );
                 return;
             }
         };
@@ -86,10 +83,20 @@ impl ShadowBuilderMonitor {
 
         if lag > self.grace_period.as_secs_f64() {
             self.metrics.count(MetricNames::SHADOW_BUILDER_STALL, 1, &tags);
-            warn!(canary = %self.canary, block = number, lag_seconds = lag, "shadow builder is stalled");
+            warn!(
+                canary = %self.canary,
+                block = number,
+                lag_seconds = lag,
+                "shadow builder is stalled"
+            );
         } else {
             self.metrics.gauge(MetricNames::SHADOW_BUILDER_HEALTHY, number as f64, &tags);
-            debug!(canary = %self.canary, block = number, lag_seconds = lag, "sampled shadow builder");
+            debug!(
+                canary = %self.canary,
+                block = number,
+                lag_seconds = lag,
+                "shadow builder is healthy"
+            );
         }
     }
 }
@@ -125,7 +132,7 @@ mod tests {
     async fn reports_the_head_and_its_state(#[case] age: u64, #[case] state: &str) {
         let asserter = Asserter::new();
         let timestamp = UnixTime::now().as_secs() - age;
-        asserter.push_success(&TestBlock::empty(100, timestamp));
+        asserter.push_success(&TestBlock::l2(100, timestamp));
 
         let lines = poll(MockRpc::provider(&asserter)).await;
         let [number, time, lag, last] = &lines[..] else { panic!("{lines:?}") };

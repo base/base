@@ -1,5 +1,4 @@
 use alloy_consensus::{BlockHeader, Transaction};
-use alloy_json_rpc::RpcError;
 use alloy_network::{Network, ReceiptResponse};
 use alloy_primitives::U256;
 use alloy_provider::{Provider, RootProvider};
@@ -7,7 +6,7 @@ use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use base_common_network::Base;
 
-use crate::{MetricNames, Metrics, Recorder, Wei};
+use crate::{MetricNames, Metrics, Recorder, Rpc, Wei};
 
 /// Reports the status and paid fees of the transactions in each L2 block.
 #[derive(Debug, Clone)]
@@ -52,11 +51,7 @@ impl Recorder<Base> for L2ReceiptsRecorder {
             .provider
             .get_block_receipts(block.header.hash.into())
             .await
-            .map_err(|error| match error {
-                // The default message repeats all receipts.
-                RpcError::DeserError { err, .. } => anyhow::Error::new(err),
-                error => error.into(),
-            })
+            .map_err(Rpc::omit_body)
             .context("failed to fetch receipts")?
             .context("receipts not found")?;
         ensure!(
@@ -92,13 +87,15 @@ impl Recorder<Base> for L2ReceiptsRecorder {
 
 #[cfg(test)]
 mod tests {
+    use alloy_consensus::Header;
     use alloy_primitives::{Address, B256, Bloom, Bytes};
     use alloy_transport::mock::Asserter;
+    use base_common_consensus::BaseTxEnvelope;
     use rstest::rstest;
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::test_utils::{L2Fixtures, MetricsCapture, MockRpc};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock, TestTransaction};
 
     const GWEI: u128 = 1_000_000_000;
 
@@ -123,19 +120,21 @@ mod tests {
         receipt
     }
 
+    fn block(transactions: Vec<BaseTxEnvelope>) -> <Base as Network>::BlockResponse {
+        let header = Header { base_fee_per_gas: Some(GWEI as u64), ..Default::default() };
+        TestBlock::l2_with(header, transactions)
+    }
+
     #[tokio::test]
     async fn reports_status_and_fees_from_one_request() {
         let asserter = Asserter::new();
         let capture = MetricsCapture::new();
-        let mut block = L2Fixtures::block(
-            GWEI as u64,
-            vec![
-                L2Fixtures::deposit(Address::ZERO, Bytes::new()),
-                L2Fixtures::legacy(3 * GWEI),
-                L2Fixtures::legacy(4 * GWEI),
-                L2Fixtures::legacy(GWEI - 1),
-            ],
-        );
+        let mut block = block(vec![
+            TestTransaction::deposit(Address::ZERO, Bytes::new()),
+            TestTransaction::legacy(3 * GWEI),
+            TestTransaction::legacy(4 * GWEI),
+            TestTransaction::legacy(GWEI - 1),
+        ]);
         block.header.inner.hash = B256::repeat_byte(0xab);
         let l1 = json!({ "l1Fee": "0xee6b2800", "l1GasUsed": "0x640" });
         asserter.push_success(&json!([
@@ -171,11 +170,8 @@ mod tests {
                 "base.txn.gas.totalpriorityfee:105000|g",
             ]
         );
-        let requests = asserter.take_requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method(), "eth_getBlockReceipts");
-        let params: Value = serde_json::from_str(requests[0].params().unwrap().get()).unwrap();
-        assert_eq!(params, json!([B256::repeat_byte(0xab)]));
+        let expected = ("eth_getBlockReceipts".to_string(), json!([B256::repeat_byte(0xab)]));
+        assert_eq!(MockRpc::requests(&asserter), [expected]);
     }
 
     #[rstest]
@@ -188,7 +184,7 @@ mod tests {
         let capture = MetricsCapture::new();
         asserter.push_success(&response);
         L2ReceiptsRecorder::new(MockRpc::provider(&asserter))
-            .record(&L2Fixtures::block(4, vec![L2Fixtures::legacy(12)]), &capture.metrics)
+            .record(&block(vec![TestTransaction::legacy(3 * GWEI)]), &capture.metrics)
             .await
             .unwrap_err();
         assert!(capture.lines().is_empty());
@@ -200,7 +196,7 @@ mod tests {
         let capture = MetricsCapture::new();
         asserter.push_failure_msg("unavailable");
         L2ReceiptsRecorder::new(MockRpc::provider(&asserter))
-            .record(&L2Fixtures::block(4, vec![L2Fixtures::legacy(12)]), &capture.metrics)
+            .record(&block(vec![TestTransaction::legacy(3 * GWEI)]), &capture.metrics)
             .await
             .unwrap_err();
         assert!(capture.lines().is_empty());

@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 url.workspace = true
-serde.workspace = true
 tower.workspace = true
 anyhow.workspace = true
 cadence.workspace = true
@@ -32,6 +31,7 @@ base-proof-primitives.workspace = true
 base-common-consensus.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = ["derive", "env"] }
+serde = { workspace = true, features = ["derive", "std"] }
 alloy-consensus = { workspace = true, features = ["std"] }
 alloy-sol-types = { workspace = true, features = ["std"] }
 axum = { workspace = true, features = ["http1", "tokio"] }

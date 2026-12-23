@@ -49,18 +49,19 @@ impl Recorder<Base> for GasTargetRecorder {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{B256, U256};
+    use alloy_consensus::Header;
+    use alloy_primitives::U256;
+    use alloy_sol_types::SolCall;
     use alloy_transport::mock::Asserter;
 
     use super::*;
-    use crate::test_utils::{L2Fixtures, MetricsCapture, MockRpc};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock};
 
     const SYSTEM_CONFIG: Address = Address::repeat_byte(0x12);
 
     async fn record(asserter: &Asserter) -> (anyhow::Result<()>, Vec<String>) {
         let capture = MetricsCapture::new();
-        let mut block = L2Fixtures::block(4, vec![]);
-        block.header.inner.inner.gas_limit = 15;
+        let block = TestBlock::l2_with(Header { gas_limit: 15, ..Default::default() }, vec![]);
         let result = GasTargetRecorder::new(MockRpc::provider(asserter), SYSTEM_CONFIG)
             .record(&block, &capture.metrics)
             .await;
@@ -70,19 +71,18 @@ mod tests {
     #[tokio::test]
     async fn divides_the_gas_limit_by_the_latest_elasticity() {
         let asserter = Asserter::new();
-        asserter.push_success(&B256::from(U256::from(2)));
+        MockRpc::push_output(&asserter, U256::from(2));
         let (result, lines) = record(&asserter).await;
         result.unwrap();
         assert_eq!(lines, ["base.gas.target:7.5|g", "base.elasticity:2|g"]);
-        let (to, block) = MockRpc::pop_call(&asserter);
-        assert_eq!(to, SYSTEM_CONFIG);
-        assert_eq!(block, "latest");
+        let input = ISystemConfig::eip1559ElasticityCall {}.abi_encode().into();
+        assert_eq!(MockRpc::calls(&asserter), [(SYSTEM_CONFIG, input, "latest".to_string())]);
     }
 
     #[tokio::test]
     async fn emits_nothing_without_an_elasticity() {
         let asserter = Asserter::new();
-        asserter.push_success(&B256::ZERO);
+        MockRpc::push_output(&asserter, U256::ZERO);
         asserter.push_failure_msg("unavailable");
         for expected in ["EIP-1559 elasticity is zero", "failed to read EIP-1559 elasticity"] {
             let (result, lines) = record(&asserter).await;

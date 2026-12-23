@@ -60,20 +60,14 @@ impl<N: Network> Recorder<N> for BalanceRecorder<N> {
 mod tests {
     use alloy_network::Ethereum;
     use alloy_primitives::bytes;
-    use alloy_rpc_types_eth::{Block, Header};
     use alloy_transport::mock::Asserter;
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
-    use crate::test_utils::{MetricsCapture, MockRpc};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock};
 
     const ADDRESS: Address = Address::repeat_byte(0x12);
-
-    fn block() -> Block {
-        let mut header: Header = Header::default();
-        header.inner.number = 10;
-        Block::empty(header)
-    }
 
     fn contract(asserter: &Asserter) -> BalanceRecorder<Ethereum> {
         BalanceRecorder::from_call(
@@ -93,17 +87,13 @@ mod tests {
         asserter.push_success(&U256::from(1_500_000_000_000_000_000u64));
 
         BalanceRecorder::<Ethereum>::native(MockRpc::provider(&asserter), "test.native", ADDRESS)
-            .record(&block(), &capture.metrics)
+            .record(&TestBlock::l1(10), &capture.metrics)
             .await
             .unwrap();
 
         assert_eq!(capture.lines(), ["test.native:1.5|g"]);
-        let request = asserter.pop_request().unwrap();
-        assert_eq!(request.method(), "eth_getBalance");
-        assert_eq!(
-            request.params().unwrap().get(),
-            r#"["0x1212121212121212121212121212121212121212","0xa"]"#
-        );
+        let expected = ("eth_getBalance".to_string(), json!([ADDRESS, "0xa"]));
+        assert_eq!(MockRpc::requests(&asserter), [expected]);
     }
 
     #[rstest]
@@ -115,16 +105,10 @@ mod tests {
         let capture = MetricsCapture::new();
         asserter.push_success(&output);
 
-        contract(&asserter).record(&block(), &capture.metrics).await.unwrap();
+        contract(&asserter).record(&TestBlock::l1(10), &capture.metrics).await.unwrap();
 
         assert_eq!(capture.lines(), [line]);
-        let request = asserter.pop_request().unwrap();
-        assert_eq!(request.method(), "eth_call");
-        let params: serde_json::Value =
-            serde_json::from_str(request.params().unwrap().get()).unwrap();
-        assert_eq!(params[0]["to"], "0x1212121212121212121212121212121212121212");
-        assert_eq!(params[0]["input"], "0x1234");
-        assert_eq!(params[1], "0xa");
+        assert_eq!(MockRpc::calls(&asserter), [(ADDRESS, bytes!("1234"), "0xa".to_string())]);
     }
 
     #[tokio::test]
@@ -132,7 +116,7 @@ mod tests {
         let asserter = Asserter::new();
         let capture = MetricsCapture::new();
         asserter.push_failure_msg("unavailable");
-        contract(&asserter).record(&block(), &capture.metrics).await.unwrap_err();
+        contract(&asserter).record(&TestBlock::l1(10), &capture.metrics).await.unwrap_err();
         assert!(capture.lines().is_empty());
     }
 }

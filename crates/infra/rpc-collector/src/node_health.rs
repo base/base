@@ -1,15 +1,15 @@
 use std::time::Duration;
 
 use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumberOrTag;
 use alloy_network::{Ethereum, Network};
 use alloy_provider::RootProvider;
+use async_trait::async_trait;
 use base_common_network::Base;
 use futures::future::join_all;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
 
-use crate::{MetricNames, Metrics, Rpc, RpcCollectorArgs, RpcUrl, UnixTime};
+use crate::{MetricNames, Metrics, Poller, Rpc, RpcCollectorArgs, RpcUrl, UnixTime};
 
 /// An RPC node to health check.
 #[derive(Debug, Clone)]
@@ -81,38 +81,6 @@ impl NodeHealthChecker<Base> {
 }
 
 impl<N: Network> NodeHealthChecker<N> {
-    /// Polls until cancelled.
-    pub async fn run(self, cancel: CancellationToken) -> anyhow::Result<()> {
-        let mut ticker = tokio::time::interval(self.poll_interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let polls = async {
-            loop {
-                ticker.tick().await;
-                self.poll().await;
-            }
-        };
-        cancel.run_until_cancelled(polls).await;
-        Ok(())
-    }
-
-    /// Checks all nodes concurrently. A failure to read the sequencer skips them.
-    pub async fn poll(&self) {
-        let mut sequencer_head = None;
-        if let Some(sequencer) = &self.sequencer {
-            let Some(header) = self.latest_header(sequencer).await else { return };
-            let tags = [("url", sequencer.url_tag.as_str()), ("layer", self.layer)];
-            let number = header.number();
-            self.metrics.gauge(MetricNames::SEQUENCER_LATEST_BLOCK, number as f64, &tags);
-            self.metrics.gauge(
-                MetricNames::SEQUENCER_LATEST_TIME,
-                header.timestamp() as f64,
-                &tags,
-            );
-            sequencer_head = Some((&sequencer.rpc_url, number));
-        }
-        join_all(self.nodes.iter().map(|node| self.check(node, sequencer_head))).await;
-    }
-
     /// Checks one node, given the URL and latest block of the sequencer if there is one.
     pub async fn check(&self, node: &Node<N>, sequencer_head: Option<(&RpcUrl, u64)>) {
         let Some(header) = self.latest_header(node).await else { return };
@@ -134,7 +102,13 @@ impl<N: Network> NodeHealthChecker<N> {
         let age = UnixTime::age_seconds(header.timestamp());
         if age > self.grace_period.as_secs_f64() {
             self.metrics.count(MetricNames::NODE_STALL, 1, &tags);
-            warn!(layer = self.layer, node = %node.url_tag, block = number, age_seconds = age, "node is stalled");
+            warn!(
+                layer = self.layer,
+                node = %node.url_tag,
+                block = number,
+                age_seconds = age,
+                "node is stalled"
+            );
         } else {
             self.metrics.gauge(MetricNames::NODE_HEALTHY, number as f64, &tags);
             debug!(layer = self.layer, node = %node.url_tag, block = number, "node is healthy");
@@ -143,11 +117,16 @@ impl<N: Network> NodeHealthChecker<N> {
 
     /// Reads the head of a node, reporting a failure.
     pub async fn latest_header(&self, node: &Node<N>) -> Option<N::HeaderResponse> {
-        let error = match Rpc::latest_header(&node.provider).await {
+        let error = match Rpc::header(&node.provider, BlockNumberOrTag::Latest).await {
             Ok(header) => return Some(header),
             Err(error) => error,
         };
-        error!(layer = self.layer, node = %node.url_tag, error = %error, "failed to fetch latest block");
+        error!(
+            layer = self.layer,
+            node = %node.url_tag,
+            error = %error,
+            "failed to fetch latest block"
+        );
         let metric = if Rpc::is_rate_limited(&error) {
             MetricNames::NODE_RATE_LIMITED
         } else {
@@ -158,10 +137,36 @@ impl<N: Network> NodeHealthChecker<N> {
     }
 }
 
+#[async_trait]
+impl<N: Network> Poller for NodeHealthChecker<N> {
+    fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Checks all nodes concurrently. A failure to read the sequencer skips them.
+    async fn poll(&mut self) {
+        let mut sequencer_head = None;
+        if let Some(sequencer) = &self.sequencer {
+            let Some(header) = self.latest_header(sequencer).await else { return };
+            let tags = [("url", sequencer.url_tag.as_str()), ("layer", self.layer)];
+            let number = header.number();
+            self.metrics.gauge(MetricNames::SEQUENCER_LATEST_BLOCK, number as f64, &tags);
+            self.metrics.gauge(
+                MetricNames::SEQUENCER_LATEST_TIME,
+                header.timestamp() as f64,
+                &tags,
+            );
+            sequencer_head = Some((&sequencer.rpc_url, number));
+        }
+        join_all(self.nodes.iter().map(|node| self.check(node, sequencer_head))).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use alloy_transport::mock::Asserter;
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::test_utils::{MetricsCapture, MockRpc, TestArgs, TestBlock};
@@ -181,7 +186,7 @@ mod tests {
 
     /// Checker of one node behind a sequencer at block 8, which is polled first.
     fn checker(node_url: &str, asserter: &Asserter, metrics: Metrics) -> NodeHealthChecker<Base> {
-        asserter.push_success(&TestBlock::empty(8, 1_700_000_000));
+        asserter.push_success(&TestBlock::l2(8, 1_700_000_000));
         NodeHealthChecker {
             layer: "L2",
             nodes: vec![node(node_url, Some("internal"), asserter)],
@@ -205,9 +210,10 @@ mod tests {
     #[tokio::test]
     async fn reports_healthy_nodes_and_their_signed_delta(#[case] number: u64, #[case] delta: i64) {
         let (asserter, capture) = (Asserter::new(), MetricsCapture::new());
-        let checker = checker("https://node.example.com/key", &asserter, capture.metrics.clone());
+        let mut checker =
+            checker("https://node.example.com/key", &asserter, capture.metrics.clone());
         let now = UnixTime::now().as_secs();
-        asserter.push_success(&TestBlock::empty(number, now));
+        asserter.push_success(&TestBlock::l2(number, now));
         checker.poll().await;
 
         let lines = capture.lines();
@@ -221,17 +227,16 @@ mod tests {
                 format!("base.node.healthy:{number}|g|#{NODE}"),
             ]
         );
-        for request in asserter.take_requests() {
-            assert_eq!(request.method(), "eth_getBlockByNumber");
-            assert_eq!(request.params().unwrap().get(), r#"["latest",false]"#);
+        for request in MockRpc::requests(&asserter) {
+            assert_eq!(request, ("eth_getBlockByNumber".to_string(), json!(["latest", false])));
         }
     }
 
     #[tokio::test]
     async fn counts_stalled_nodes() {
         let (asserter, capture) = (Asserter::new(), MetricsCapture::new());
-        let checker = checker("https://node.example.com", &asserter, capture.metrics.clone());
-        asserter.push_success(&TestBlock::empty(7, UnixTime::now().as_secs() - 120));
+        let mut checker = checker("https://node.example.com", &asserter, capture.metrics.clone());
+        asserter.push_success(&TestBlock::l2(7, UnixTime::now().as_secs() - 120));
         checker.poll().await;
 
         let lines = capture.lines();
@@ -242,9 +247,9 @@ mod tests {
     #[tokio::test]
     async fn omits_the_delta_of_the_sequencer_itself() {
         let (asserter, capture) = (Asserter::new(), MetricsCapture::new());
-        let checker =
+        let mut checker =
             checker("https://sequencer.example.com/key", &asserter, capture.metrics.clone());
-        asserter.push_success(&TestBlock::empty(8, UnixTime::now().as_secs()));
+        asserter.push_success(&TestBlock::l2(8, UnixTime::now().as_secs()));
         checker.poll().await;
 
         let lines = capture.lines();
@@ -273,7 +278,7 @@ mod tests {
         checker.sequencer = Some(node("https://sequencer.example.com", None, &unavailable));
         checker.poll().await;
         assert_eq!(capture.lines(), [format!("base.node.error:1|c|#{SEQUENCER}")]);
-        assert!(asserter.take_requests().is_empty());
+        assert!(MockRpc::requests(&asserter).is_empty());
     }
 
     #[tokio::test]
@@ -283,7 +288,7 @@ mod tests {
         let mut checker = NodeHealthChecker::l1(&args, capture.metrics.clone()).unwrap();
         checker.nodes[0].provider = MockRpc::provider(&asserter);
         let now = UnixTime::now().as_secs();
-        asserter.push_success(&TestBlock::empty(7, now));
+        asserter.push_success(&TestBlock::l2(7, now));
         checker.poll().await;
 
         let tags = "url:https://node.example.com:8545,layer:L1";

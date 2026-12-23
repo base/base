@@ -44,24 +44,25 @@ impl Recorder<Base> for DaFootprintScalarRecorder {
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::{B256, U256};
+    use alloy_primitives::U256;
+    use alloy_sol_types::SolCall;
     use alloy_transport::mock::Asserter;
 
     use super::*;
-    use crate::test_utils::{L2Fixtures, MetricsCapture, MockRpc};
+    use crate::test_utils::{MetricsCapture, MockRpc, TestBlock};
 
     #[tokio::test]
     async fn reports_the_latest_scalar() {
         let asserter = Asserter::new();
         let capture = MetricsCapture::new();
-        asserter.push_success(&B256::from(U256::from(400)));
+        MockRpc::push_output(&asserter, U256::from(400));
         DaFootprintScalarRecorder::new(MockRpc::provider(&asserter))
-            .record(&L2Fixtures::block(4, vec![]), &capture.metrics)
+            .record(&TestBlock::l2(10, 0), &capture.metrics)
             .await
             .unwrap();
         assert_eq!(capture.lines(), ["base.gas.dafootprintscalar:400|g"]);
-        let (to, block) = MockRpc::pop_call(&asserter);
-        assert_eq!(to, Predeploys::L1_BLOCK_INFO);
-        assert_eq!(block, "latest");
+        let input = IL1Block::daFootprintGasScalarCall {}.abi_encode().into();
+        let expected = (Predeploys::L1_BLOCK_INFO, input, "latest".to_string());
+        assert_eq!(MockRpc::calls(&asserter), [expected]);
     }
 }

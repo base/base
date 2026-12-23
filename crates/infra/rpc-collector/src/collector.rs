@@ -4,11 +4,9 @@ use alloy_network::Network;
 use alloy_provider::{Provider, RootProvider};
 use async_trait::async_trait;
 use futures::future::join_all;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::{Metrics, Rpc};
+use crate::{ErrorChain, Metrics, Poller, Rpc};
 
 /// Derives metrics from each block of a chain.
 #[cfg_attr(test, mockall::automock)]
@@ -45,25 +43,9 @@ impl<N: Network> Collector<N> {
         Self { chain, provider, poll_interval, recorders, metrics, next_block: None }
     }
 
-    /// Polls until cancelled. Failed fetches are retried on the next poll.
-    pub async fn run(mut self, cancel: CancellationToken) -> anyhow::Result<()> {
-        let mut ticker = tokio::time::interval(self.poll_interval);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let poll = async {
-            loop {
-                ticker.tick().await;
-                if let Err(error) = self.poll().await {
-                    warn!(chain = self.chain, error = %format!("{error:#}"), "failed to poll chain");
-                }
-            }
-        };
-        cancel.run_until_cancelled(poll).await;
-        Ok(())
-    }
-
     /// Processes every block available since the last poll. The first successful poll starts at
     /// the chain head.
-    pub async fn poll(&mut self) -> anyhow::Result<()> {
+    pub async fn catch_up(&mut self) -> anyhow::Result<()> {
         let mut number = match self.next_block {
             Some(number) => number,
             None => {
@@ -91,7 +73,7 @@ impl<N: Network> Collector<N> {
                     chain = self.chain,
                     block = number,
                     recorder = recorder.name(),
-                    error = %format!("{error:#}"),
+                    error = %ErrorChain(error.as_ref()),
                     "failed to record metrics"
                 );
             }
@@ -100,28 +82,42 @@ impl<N: Network> Collector<N> {
     }
 }
 
+#[async_trait]
+impl<N: Network> Poller for Collector<N> {
+    fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Processes the available blocks. Failed fetches are retried on the next poll.
+    async fn poll(&mut self) {
+        if let Err(error) = self.catch_up().await {
+            warn!(
+                chain = self.chain,
+                error = %ErrorChain(error.as_ref()),
+                "failed to poll chain"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
     use alloy_network::Ethereum;
-    use alloy_rpc_types_eth::{Block, Header};
+    use alloy_rpc_types_eth::Block;
     use alloy_transport::mock::Asserter;
+    use serde_json::json;
     use tokio::sync::Barrier;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
         MockRecorder,
-        test_utils::{MetricsCapture, MockRpc},
+        test_utils::{MetricsCapture, MockRpc, TestBlock},
     };
 
     const POLL_INTERVAL: Duration = Duration::from_secs(1);
-
-    fn block(number: u64) -> Block {
-        let mut header: Header = Header::default();
-        header.inner.number = number;
-        Block::empty(header)
-    }
 
     fn collector(
         asserter: &Asserter,
@@ -151,26 +147,23 @@ mod tests {
 
         asserter.push_success(&"0x64");
         for number in 100..103 {
-            asserter.push_success(&block(number));
+            asserter.push_success(&TestBlock::l1(number));
         }
         asserter.push_success(&None::<Block>);
-        collector.poll().await.unwrap();
+        collector.catch_up().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [100, 101, 102]);
 
-        asserter.take_requests();
+        MockRpc::requests(&asserter);
         asserter.push_failure_msg("unavailable");
-        collector.poll().await.unwrap_err();
-        asserter.push_success(&block(103));
+        collector.catch_up().await.unwrap_err();
+        asserter.push_success(&TestBlock::l1(103));
         asserter.push_success(&None::<Block>);
-        collector.poll().await.unwrap();
+        collector.catch_up().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [100, 101, 102, 103]);
 
-        let params: Vec<_> = asserter
-            .take_requests()
-            .iter()
-            .map(|request| request.params().unwrap().get().to_string())
-            .collect();
-        assert_eq!(params, [r#"["0x67",true]"#, r#"["0x67",true]"#, r#"["0x68",true]"#]);
+        let expected = ["0x67", "0x67", "0x68"]
+            .map(|number| ("eth_getBlockByNumber".to_string(), json!([number, true])));
+        assert_eq!(MockRpc::requests(&asserter), expected);
     }
 
     #[tokio::test(start_paused = true)]
@@ -178,7 +171,7 @@ mod tests {
         let asserter = Asserter::new();
         asserter.push_failure_msg("unavailable");
         asserter.push_success(&"0x64");
-        asserter.push_success(&block(100));
+        asserter.push_success(&TestBlock::l1(100));
 
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
@@ -201,10 +194,10 @@ mod tests {
         let mut collector = collector(&asserter, vec![Box::new(failing), recorder]);
 
         asserter.push_success(&"0x1");
-        asserter.push_success(&block(1));
-        asserter.push_success(&block(2));
+        asserter.push_success(&TestBlock::l1(1));
+        asserter.push_success(&TestBlock::l1(2));
         asserter.push_success(&None::<Block>);
-        collector.poll().await.unwrap();
+        collector.catch_up().await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [1, 2]);
     }
 
@@ -230,6 +223,6 @@ mod tests {
         let recorders: Vec<Box<dyn Recorder<Ethereum>>> =
             vec![Box::new(Rendezvous(Arc::clone(&barrier))), Box::new(Rendezvous(barrier))];
         let mut collector = collector(&Asserter::new(), recorders);
-        tokio::time::timeout(POLL_INTERVAL, collector.record(1, &block(1))).await.unwrap();
+        tokio::time::timeout(POLL_INTERVAL, collector.record(1, &TestBlock::l1(1))).await.unwrap();
     }
 }

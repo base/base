@@ -19,11 +19,17 @@ pub use metrics::{DefaultTags, Metrics, StatsdArgs};
 mod names;
 pub use names::MetricNames;
 
+mod errors;
+pub use errors::ErrorChain;
+
 mod rpc;
 pub use rpc::{HttpTransport, Rpc, RpcUrl};
 
 mod units;
 pub use units::{UnixTime, Wei};
+
+mod tasks;
+pub use tasks::{Poller, TaskGroup};
 
 mod collector;
 #[cfg(test)]
@@ -34,14 +40,8 @@ mod recorders;
 pub use recorders::{
     AggregateVerifierRecorder, BalanceRecorder, BatchRecorder, DaFootprintScalarRecorder,
     EventCountRecorder, EventRule, EventTags, GasPriceOracleRecorder, GasTargetRecorder,
-    L2BlockRecorder, L2ReceiptsRecorder, LatestBlockRecorder, OutputRecorder, ReorgRecorder,
+    L1BlockRecorder, L2BlockRecorder, L2ReceiptsRecorder, OutputRecorder, ReorgRecorder,
 };
-
-mod health;
-pub use health::HealthServer;
-
-mod tasks;
-pub use tasks::TaskGroup;
 
 mod node_health;
 pub use node_health::{Node, NodeHealthChecker};
@@ -54,6 +54,9 @@ pub use shadow_block::ShadowBlockComposer;
 
 mod snapshots;
 pub use snapshots::{ProfileSizes, SnapshotsCollector, V2Component, V2Snapshot};
+
+mod health;
+pub use health::HealthServer;
 
 mod service;
 pub use service::RpcCollector;

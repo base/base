@@ -1,9 +1,15 @@
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{Context, anyhow};
-use tokio::task::{Id, JoinError, JoinSet};
+use async_trait::async_trait;
+use tokio::{
+    task::{Id, JoinError, JoinSet},
+    time::MissedTickBehavior,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
+
+use crate::ErrorChain;
 
 /// Supervises long-running tasks that are expected to run until cancellation.
 #[derive(Debug)]
@@ -53,7 +59,11 @@ impl TaskGroup {
             while let Some(outcome) = self.tasks.join_next_with_id().await {
                 let (name, result) = self.identify(outcome);
                 if let Err(error) = result {
-                    error!(task = %name, error = %format!("{error:#}"), "task failed during shutdown");
+                    error!(
+                        task = %name,
+                        error = %ErrorChain(error.as_ref()),
+                        "task failed during shutdown"
+                    );
                 }
             }
         };
@@ -75,6 +85,31 @@ impl TaskGroup {
             Err(error) => (error.id(), Err(error).context("task panicked")),
         };
         (self.names.get(&id).cloned().unwrap_or_default(), result)
+    }
+}
+
+/// A service that repeats an operation until shutdown.
+#[async_trait]
+pub trait Poller: Send + Sized + 'static {
+    /// Time between polls.
+    fn poll_interval(&self) -> Duration;
+
+    /// Performs the operation once. It reports its own failures.
+    async fn poll(&mut self);
+
+    /// Polls right away and then every interval until cancelled, which also interrupts a poll in
+    /// progress. A poll that takes longer than the interval delays the following ones.
+    async fn run(mut self, cancel: CancellationToken) -> anyhow::Result<()> {
+        let mut ticker = tokio::time::interval(self.poll_interval());
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let polls = async {
+            loop {
+                ticker.tick().await;
+                self.poll().await;
+            }
+        };
+        cancel.run_until_cancelled(polls).await;
+        Ok(())
     }
 }
 

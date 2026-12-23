@@ -9,6 +9,8 @@ endpoints and reports chain and node metrics to Datadog over `DogStatsD`.
   [`Recorder`] of that chain runs concurrently on each block. When the collector is behind, it
   processes all available blocks without waiting for the next poll. Blocks produced while the
   service is down are not replayed.
+- Chain recorders cover block contents, fees and receipts, contract events, balances, batches,
+  output proposals, dispute game proofs and reorgs.
 - A recorder that fails is logged and skipped for that block. A failed block fetch, including the
   first one, is retried on the next poll.
 - [`NodeHealthChecker`] compares the head of each configured node with its grace period and, on L2,
@@ -29,7 +31,9 @@ Every option of [`RpcCollectorArgs`] is a flag and an environment variable; run
 quotes and empty entries are ignored. An empty string leaves an optional value unset.
 
 RPC endpoints must use HTTP or HTTPS. Endpoint URLs can carry credentials, so [`RpcUrl`] hides them
-in debug output, and errors from [`Rpc`] providers never include them.
+in debug output, errors from [`Rpc`] providers never include them, and metrics are tagged with the
+scheme and host at most. Snapshot bucket URLs must not carry credentials, because they are logged
+and used as tags exactly as configured.
 
 Metrics go to `STATSD_ADDRESS` (`host:port` or `unix:///path/to/socket`), or else to port 8125 of
 `DD_AGENT_HOST`, or else to `127.0.0.1:8125`. An empty `STATSD_ADDRESS` disables them.
@@ -43,4 +47,5 @@ names, types and tags.
 ## Adding a recorder or service
 
 Implement [`Recorder`] and add it to `RpcCollector::l1_recorders` or `RpcCollector::l2_recorders`.
-Services that do not follow a chain block by block are spawned in `RpcCollector::run`.
+Services that do not follow a chain block by block implement [`Poller`] and are spawned in
+`RpcCollector::run`.

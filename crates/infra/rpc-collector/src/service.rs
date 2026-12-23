@@ -8,10 +8,10 @@ use tracing::warn;
 use crate::{
     AggregateVerifierRecorder, BalanceRecorder, BatchRecorder, Collector,
     DaFootprintScalarRecorder, EventCountRecorder, EventRule, GasPriceOracleRecorder,
-    GasTargetRecorder, HealthServer, L2BlockRecorder, L2ReceiptsRecorder, LatestBlockRecorder,
-    MetricNames, Metrics, NodeHealthChecker, OutputRecorder, OutputSource, Recorder, ReorgRecorder,
-    Rpc, RpcCollectorArgs, ShadowBlockComposer, ShadowBuilderMonitor, SnapshotsCollector,
-    TaskGroup,
+    GasTargetRecorder, HealthServer, L1BlockRecorder, L2BlockRecorder, L2ReceiptsRecorder,
+    MetricNames, Metrics, NodeHealthChecker, OutputRecorder, OutputSource, Poller, Recorder,
+    ReorgRecorder, Rpc, RpcCollectorArgs, ShadowBlockComposer, ShadowBuilderMonitor,
+    SnapshotsCollector, TaskGroup,
 };
 
 /// The collector process: wires configuration, recorders and services together.
@@ -29,7 +29,7 @@ impl RpcCollector {
         let l1 = Rpc::connect::<Ethereum>(&args.l1_rpc_url, Rpc::REQUEST_TIMEOUT)?;
         let l2 = Rpc::connect::<Base>(&args.l2_rpc_url, Rpc::REQUEST_TIMEOUT)?;
         let l1_recorders = Self::l1_recorders(&args, &l1)?;
-        let l2_recorders = Self::l2_recorders(&args, &l1, &l2)?;
+        let l2_recorders = Self::l2_recorders(&args, &l1, &l2);
         let health = HealthServer::bind(HealthServer::ADDRESS).await?;
 
         let l1_collector =
@@ -56,7 +56,7 @@ impl RpcCollector {
                 metrics.clone(),
             );
             let composer = ShadowBlockComposer::new(
-                builder.name.clone(),
+                builder,
                 provider,
                 args.poll_shadow_builder_interval,
                 metrics.clone(),
@@ -84,17 +84,7 @@ impl RpcCollector {
         l1: &RootProvider<Ethereum>,
     ) -> anyhow::Result<Vec<Box<dyn Recorder<Ethereum>>>> {
         let mut recorders: Vec<Box<dyn Recorder<Ethereum>>> = vec![
-            Box::new(LatestBlockRecorder),
-            Box::new(BalanceRecorder::native(
-                l1.clone(),
-                MetricNames::PROPOSER_BALANCE,
-                args.ethereum_proposer_address,
-            )),
-            Box::new(BalanceRecorder::native(
-                l1.clone(),
-                MetricNames::BATCH_BALANCE,
-                args.ethereum_batcher_address,
-            )),
+            Box::new(L1BlockRecorder),
             Box::new(ReorgRecorder::new(l1.clone())),
             Box::new(EventCountRecorder::new(l1.clone(), EventRule::l1(args))),
             Box::new(BatchRecorder {
@@ -107,6 +97,12 @@ impl RpcCollector {
         if let OutputSource::DisputeGameFactory(factory) = source {
             recorders.push(Box::new(AggregateVerifierRecorder::new(l1.clone(), factory)));
         }
+        for (metric, account) in [
+            (MetricNames::PROPOSER_BALANCE, args.ethereum_proposer_address),
+            (MetricNames::BATCH_BALANCE, args.ethereum_batcher_address),
+        ] {
+            recorders.push(Box::new(BalanceRecorder::native(l1.clone(), metric, account)));
+        }
         for call in &args.l1_contract_balance_calls.0 {
             recorders.push(Box::new(BalanceRecorder::from_call(l1.clone(), call.clone())));
         }
@@ -118,7 +114,7 @@ impl RpcCollector {
         args: &RpcCollectorArgs,
         l1: &RootProvider<Ethereum>,
         l2: &RootProvider<Base>,
-    ) -> anyhow::Result<Vec<Box<dyn Recorder<Base>>>> {
+    ) -> Vec<Box<dyn Recorder<Base>>> {
         let mut recorders: Vec<Box<dyn Recorder<Base>>> = vec![
             Box::new(L2BlockRecorder),
             Box::new(L2ReceiptsRecorder::new(l2.clone())),
@@ -138,6 +134,35 @@ impl RpcCollector {
         for call in &args.l2_contract_balance_calls.0 {
             recorders.push(Box::new(BalanceRecorder::from_call(l2.clone(), call.clone())));
         }
-        Ok(recorders)
+        recorders
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_transport::mock::Asserter;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::test_utils::{MockRpc, TestArgs};
+
+    const FACTORY: &str =
+        "--dispute-game-factory-address=0x1111111111111111111111111111111111111111";
+    const ORACLE: &str = "--output-oracle-address=0x2222222222222222222222222222222222222222";
+
+    #[rstest]
+    #[case::dispute_games(&[FACTORY, ORACLE], Some(true))]
+    #[case::output_oracle(&[ORACLE], Some(false))]
+    #[case::neither(&[], None)]
+    fn aggregate_verifiers_need_a_dispute_game_factory(
+        #[case] args: &[&str],
+        #[case] expected: Option<bool>,
+    ) {
+        let l1 = MockRpc::provider(&Asserter::new());
+        let recorders = RpcCollector::l1_recorders(&TestArgs::parse(args), &l1).ok();
+        let watched = recorders.map(|recorders| {
+            recorders.iter().any(|recorder| recorder.name() == "aggregate_verifier")
+        });
+        assert_eq!(watched, expected);
     }
 }

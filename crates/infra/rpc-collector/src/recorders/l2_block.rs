@@ -106,13 +106,13 @@ impl Recorder<Base> for L2BlockRecorder {
 
 #[cfg(test)]
 mod tests {
-    use alloy_consensus::TxEip1559;
+    use alloy_consensus::Header;
     use alloy_primitives::{Address, Bytes, bytes};
     use base_common_consensus::BaseTxEnvelope;
     use rstest::rstest;
 
     use super::*;
-    use crate::test_utils::{L2Fixtures, MetricsCapture};
+    use crate::test_utils::{MetricsCapture, TestBlock, TestTransaction};
 
     async fn record(block: &<Base as Network>::BlockResponse) -> Vec<String> {
         let capture = MetricsCapture::new();
@@ -120,16 +120,25 @@ mod tests {
         capture.lines()
     }
 
+    fn block(base_fee: u64, transactions: Vec<BaseTxEnvelope>) -> <Base as Network>::BlockResponse {
+        let header = Header { base_fee_per_gas: Some(base_fee), ..Default::default() };
+        TestBlock::l2_with(header, transactions)
+    }
+
     #[tokio::test]
     async fn reports_header_fields() {
-        let mut block = L2Fixtures::block(4, vec![L2Fixtures::legacy(12), L2Fixtures::legacy(16)]);
-        let header = &mut block.header.inner.inner;
-        header.number = 10;
-        header.gas_limit = 60_000_000;
-        header.gas_used = 5;
-        header.blob_gas_used = Some(777);
-        // Version 1, denominator 250, elasticity 6, minimum base fee 257.
-        header.extra_data = bytes!("01000000fa000000060000000000000101");
+        let header = Header {
+            number: 10,
+            gas_limit: 60_000_000,
+            gas_used: 5,
+            base_fee_per_gas: Some(4),
+            blob_gas_used: Some(777),
+            // Version 1, denominator 250, elasticity 6, minimum base fee 257.
+            extra_data: bytes!("01000000fa000000060000000000000101"),
+            ..Default::default()
+        };
+        let transactions = vec![TestTransaction::legacy(12), TestTransaction::legacy(16)];
+        let block = TestBlock::l2_with(header, transactions);
 
         assert_eq!(
             record(&block).await[..7],
@@ -147,47 +156,38 @@ mod tests {
 
     #[tokio::test]
     async fn omits_fields_missing_before_jovian() {
-        let block = L2Fixtures::block(4, vec![L2Fixtures::legacy(12), L2Fixtures::legacy(16)]);
-        let lines = record(&block).await;
+        let lines = record(&block(4, vec![TestTransaction::legacy(12)])).await;
         for metric in [MetricNames::MIN_BASE_FEE, MetricNames::DA_FOOTPRINT] {
             assert!(!lines.iter().any(|line| line.starts_with(metric)), "{lines:?}");
         }
     }
 
-    fn dynamic_fee(max_fee: u128, priority_fee: u128) -> BaseTxEnvelope {
-        L2Fixtures::signed(TxEip1559 {
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: priority_fee,
-            ..Default::default()
-        })
-    }
-
     #[rstest]
-    #[case::legacy(L2Fixtures::legacy(12_000_000_000), &[
+    #[case::legacy(TestTransaction::legacy(12_000_000_000), &[
         "base.txn.type:0|c|#txnType:0",
         "base.txn.gas.maximum:12|h|#txnType:0",
         "base.txn.gas.priorityfee:12|h|#txnType:0",
         "base.txn.gas.price:12|h|#txnType:0",
     ])]
-    #[case::full_priority_fee(dynamic_fee(9_000_000_000, 3_000_000_000), &[
+    #[case::full_priority_fee(TestTransaction::dynamic_fee(9_000_000_000, 3_000_000_000), &[
         "base.txn.type:2|c|#txnType:2",
         "base.txn.gas.maximum:9|h|#txnType:2",
         "base.txn.gas.priorityfee:3|h|#txnType:2",
         "base.txn.gas.price:7|h|#txnType:2",
     ])]
-    #[case::capped_priority_fee(dynamic_fee(6_000_000_000, 3_000_000_000), &[
+    #[case::capped_priority_fee(TestTransaction::dynamic_fee(6_000_000_000, 3_000_000_000), &[
         "base.txn.type:2|c|#txnType:2",
         "base.txn.gas.maximum:6|h|#txnType:2",
         "base.txn.gas.priorityfee:3|h|#txnType:2",
         "base.txn.gas.price:6|h|#txnType:2",
     ])]
-    #[case::deposit(L2Fixtures::deposit(Address::ZERO, Bytes::new()), &[
+    #[case::deposit(TestTransaction::deposit(Address::ZERO, Bytes::new()), &[
         "base.txn.type:126|c|#txnType:126",
         "base.txn.gas.maximum:0|h|#txnType:126",
         "base.txn.gas.priorityfee:0|h|#txnType:126",
         "base.txn.gas.price:4|h|#txnType:126",
     ])]
-    #[case::fee_cap_below_base_fee(dynamic_fee(3_000_000_000, 0), &[
+    #[case::fee_cap_below_base_fee(TestTransaction::dynamic_fee(3_000_000_000, 0), &[
         "base.txn.type:2|c|#txnType:2",
     ])]
     #[tokio::test]
@@ -195,33 +195,32 @@ mod tests {
         #[case] transaction: BaseTxEnvelope,
         #[case] expected: &[&str],
     ) {
-        let block = L2Fixtures::block(4_000_000_000, vec![transaction]);
-        let lines = record(&block).await;
+        let lines = record(&block(4_000_000_000, vec![transaction])).await;
         let tagged: Vec<_> = lines.iter().filter(|line| line.contains("txnType")).collect();
         assert_eq!(tagged, expected);
     }
 
     fn l1_info() -> BaseTxEnvelope {
-        L2Fixtures::deposit(Predeploys::L1_BLOCK_INFO, Bytes::new())
+        TestTransaction::deposit(Predeploys::L1_BLOCK_INFO, Bytes::new())
     }
 
     fn base_time() -> BaseTxEnvelope {
         let update = BaseTimeUpdateTx::new(200).unwrap();
-        L2Fixtures::deposit(Predeploys::BASE_TIME, update.encode_calldata())
+        TestTransaction::deposit(Predeploys::BASE_TIME, update.encode_calldata())
     }
 
     #[rstest]
     #[case::no_transactions(vec![], true)]
     #[case::l1_info(vec![l1_info()], true)]
     #[case::l1_info_and_base_time(vec![l1_info(), base_time()], true)]
-    #[case::user_transaction(vec![l1_info(), L2Fixtures::legacy(12)], false)]
+    #[case::user_transaction(vec![l1_info(), TestTransaction::legacy(12)], false)]
     #[case::user_transaction_after_base_time(
-        vec![l1_info(), base_time(), L2Fixtures::legacy(12)],
+        vec![l1_info(), base_time(), TestTransaction::legacy(12)],
         false
     )]
-    #[case::user_deposit(vec![l1_info(), L2Fixtures::deposit(Address::ZERO, Bytes::new())], false)]
+    #[case::user_deposit(vec![l1_info(), TestTransaction::deposit(Address::ZERO, Bytes::new())], false)]
     #[case::other_base_time_call(
-        vec![l1_info(), L2Fixtures::deposit(Predeploys::BASE_TIME, Bytes::from([1, 2, 3, 4]))],
+        vec![l1_info(), TestTransaction::deposit(Predeploys::BASE_TIME, Bytes::from([1, 2, 3, 4]))],
         false
     )]
     #[tokio::test]
@@ -229,7 +228,7 @@ mod tests {
         #[case] transactions: Vec<BaseTxEnvelope>,
         #[case] empty: bool,
     ) {
-        let lines = record(&L2Fixtures::block(4, transactions)).await;
+        let lines = record(&block(4, transactions)).await;
         assert_eq!(lines.contains(&"base.blocks.empty:1|c".to_string()), empty, "{lines:?}");
     }
 }

@@ -1,15 +1,14 @@
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
+use async_trait::async_trait;
 use futures::future::{join, join_all};
 use reqwest::{Client, Response, StatusCode, header::CONTENT_LENGTH};
 use serde::Deserialize;
-use tokio::time::MissedTickBehavior;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, error};
 use url::Url;
 
-use crate::{HttpTransport, MetricNames, Metrics, RpcCollectorArgs, UnixTime};
+use crate::{ErrorChain, HttpTransport, MetricNames, Metrics, Poller, RpcCollectorArgs, UnixTime};
 
 /// Snapshot listed by the v2 API.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -112,46 +111,8 @@ impl SnapshotsCollector {
         if buckets.is_empty() && v2.is_none() {
             return Ok(None);
         }
-        let client = Client::builder()
-            .timeout(Self::REQUEST_TIMEOUT)
-            // Web application firewalls commonly reject requests without a user agent.
-            .user_agent(env!("CARGO_PKG_NAME"))
-            .build()
-            .context("failed to create HTTP client")?;
+        let client = HttpTransport::client(Self::REQUEST_TIMEOUT)?;
         Ok(Some(Self { client, buckets, v2, metrics }))
-    }
-
-    /// Polls until cancelled.
-    pub async fn run(self, cancel: CancellationToken) -> anyhow::Result<()> {
-        let mut ticker = tokio::time::interval(Self::POLL_INTERVAL);
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let polls = async {
-            loop {
-                ticker.tick().await;
-                self.poll().await;
-            }
-        };
-        cancel.run_until_cancelled(polls).await;
-        Ok(())
-    }
-
-    /// Checks all sources concurrently.
-    pub async fn poll(&self) {
-        let buckets = join_all(self.buckets.iter().map(async |bucket| {
-            if let Err(error) = self.check_bucket(bucket).await {
-                self.metrics.count(MetricNames::SNAPSHOT_ERROR, 1, &[("bucket", bucket)]);
-                error!(bucket = %bucket, error = %format!("{error:#}"), "failed to check snapshot bucket");
-            }
-        }));
-        let v2 = async {
-            let Some((url, network)) = &self.v2 else { return };
-            if let Err(error) = self.check_v2(url, network).await {
-                let tags = [("version", "v2"), ("network", network.as_str())];
-                self.metrics.count(MetricNames::SNAPSHOT_ERROR, 1, &tags);
-                error!(network = %network, error = %format!("{error:#}"), "failed to check v2 snapshots");
-            }
-        };
-        join(buckets, v2).await;
     }
 
     /// Reports the snapshot that the `latest` file of a bucket names.
@@ -212,11 +173,46 @@ impl SnapshotsCollector {
         Ok(response)
     }
 
-    /// Reads the timestamp from a file name ending in `<timestamp>.tar.gz` or `<timestamp>.tar.zst`.
+    /// Reads the timestamp from a file name ending in `<timestamp>.tar.gz` or
+    /// `<timestamp>.tar.zst`.
     pub fn file_timestamp(file: &str) -> Option<u64> {
         let stem = file.strip_suffix(".tar.gz").or_else(|| file.strip_suffix(".tar.zst"))?;
         let digits = stem.get(stem.len().checked_sub(Self::TIMESTAMP_DIGITS)?..)?;
         digits.bytes().all(|byte| byte.is_ascii_digit()).then(|| digits.parse().ok())?
+    }
+}
+
+#[async_trait]
+impl Poller for SnapshotsCollector {
+    fn poll_interval(&self) -> Duration {
+        Self::POLL_INTERVAL
+    }
+
+    /// Checks all sources concurrently.
+    async fn poll(&mut self) {
+        let buckets = join_all(self.buckets.iter().map(async |bucket| {
+            if let Err(error) = self.check_bucket(bucket).await {
+                self.metrics.count(MetricNames::SNAPSHOT_ERROR, 1, &[("bucket", bucket)]);
+                error!(
+                    bucket = %bucket,
+                    error = %ErrorChain(error.as_ref()),
+                    "failed to check snapshot bucket"
+                );
+            }
+        }));
+        let v2 = async {
+            let Some((url, network)) = &self.v2 else { return };
+            if let Err(error) = self.check_v2(url, network).await {
+                let tags = [("version", "v2"), ("network", network.as_str())];
+                self.metrics.count(MetricNames::SNAPSHOT_ERROR, 1, &tags);
+                error!(
+                    network = %network,
+                    error = %ErrorChain(error.as_ref()),
+                    "failed to check v2 snapshots"
+                );
+            }
+        };
+        join(buckets, v2).await;
     }
 }
 
