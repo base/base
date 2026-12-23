@@ -48,7 +48,7 @@ use std::{
 
 use alloy_consensus::TxEnvelope;
 use alloy_eips::{
-    BlockNumberOrTag, Decodable2718, Encodable2718, eip7594::BlobTransactionSidecarEip7594,
+    BlockId, BlockNumberOrTag, Decodable2718, Encodable2718, eip7594::BlobTransactionSidecarEip7594,
 };
 use alloy_network::{
     Ethereum, EthereumWallet, Network, NetworkTransactionBuilder, NetworkWallet,
@@ -762,6 +762,22 @@ where
         .map_err(|e| self.classify_and_record_rpc(&e))
     }
 
+    /// Estimates the gas of `tx_request` on the state after `block`.
+    async fn estimate_gas(
+        &self,
+        tx_request: &TransactionRequest,
+        block: BlockId,
+    ) -> TxManagerResult<u64> {
+        RuntimeTimeout::run(
+            &self.runtime,
+            self.config.network_timeout,
+            self.provider.estimate_gas(tx_request.clone()).block(block),
+        )
+        .await
+        .map_err(|_| self.rpc_error("estimate_gas timed out"))?
+        .map_err(|e| self.classify_and_record_rpc(&e))
+    }
+
     /// Returns the base fee of the latest block.
     fn base_fee(&self, latest_block: Option<Block>) -> TxManagerResult<u128> {
         latest_block
@@ -829,8 +845,9 @@ where
     ///    current base fee and blob base fee instead, with the fee overrides
     ///    as a floor up to the policy's upper bound.
     /// 4. Build a [`TransactionRequest`] with all fields set manually
-    /// 5. Estimate gas via the provider, add the candidate's margin, and use
-    ///    `max(estimate, candidate.gas_limit)` as floor
+    /// 5. Estimate gas on the pending block, add the candidate's margin, and use
+    ///    `max(estimate, candidate.gas_limit)` as floor. A replacement whose
+    ///    estimate reverts there is estimated on the latest block instead
     /// 6. Assign nonce via [`NonceManager::next_nonce`]
     /// 7. Sign and RLP-encode to raw transaction bytes
     ///
@@ -1005,20 +1022,21 @@ where
         let gas_limit = match gas_limit {
             Some(gas_limit) => gas_limit,
             None => {
+                let gas_floor = fee_overrides.as_ref().map_or(0, |fo| fo.gas_limit_floor);
                 let sidecar_stash = tx_request.sidecar.take();
-                let estimated = RuntimeTimeout::run(
-                    &self.runtime,
-                    self.config.network_timeout,
-                    self.provider.estimate_gas(tx_request.clone()),
-                )
-                .await
-                .map_err(|_| self.rpc_error("estimate_gas timed out"))?
-                .map_err(|e| self.classify_and_record_rpc(&e))?;
+                let estimated = match self.estimate_gas(&tx_request, BlockId::pending()).await {
+                    // Only a replacement has a gas limit floor. The pending block can hold the
+                    // version it replaces, and a call that can succeed only once reverts after
+                    // that version. On the latest block it reverts only if it was mined.
+                    Err(TxManagerError::ExecutionReverted { .. }) if gas_floor > 0 => {
+                        self.estimate_gas(&tx_request, BlockId::latest()).await?
+                    }
+                    estimated => estimated?,
+                };
                 tx_request.sidecar = sidecar_stash;
                 let estimated = estimated.saturating_add(
                     estimated.saturating_mul(candidate.gas_estimate_margin_percent) / 100,
                 );
-                let gas_floor = fee_overrides.as_ref().map_or(0, |fo| fo.gas_limit_floor);
                 candidate.gas_limit.max(gas_floor).max(estimated)
             }
         };
@@ -4465,6 +4483,8 @@ mod tests {
                     asserter.push_success(&Option::<TransactionReceipt>::None);
                     asserter.push_success(&1_000_000_000u128);
                     asserter.push_success(&Some(&latest));
+                    // On the pending and on the latest block.
+                    asserter.push_failure_msg("execution reverted");
                     asserter.push_failure_msg("execution reverted");
                     // It sees the transaction mined on its next poll at 15 s.
                     asserter.push_success(&10u64);
@@ -5607,9 +5627,11 @@ mod tests {
             // receipt poll sees nothing mined yet.
             asserter.push_success(&1u64);
             asserter.push_success(&Option::<TransactionReceipt>::None);
-            // Fee bump at 10 s: tip cap, latest block, reverting estimate_gas. No resend follows.
+            // Fee bump at 10 s: tip cap, latest block, estimate_gas that reverts on the pending
+            // and on the latest block. No resend follows.
             asserter.push_success(&1_000_000_000u128);
             asserter.push_success(&Some(&latest_block));
+            asserter.push_failure_msg("execution reverted");
             asserter.push_failure_msg("execution reverted");
             let resubmission_timeout = Duration::from_secs(10);
             let receipt_query_interval = Duration::from_secs(60);
