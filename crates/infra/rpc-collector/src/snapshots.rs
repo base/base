@@ -118,8 +118,9 @@ impl SnapshotsCollector {
     /// Reports the snapshot that the `latest` file of a bucket names.
     pub async fn check_bucket(&self, bucket: &str) -> anyhow::Result<()> {
         let latest = Self::ensure_ok(self.client.get(format!("{bucket}/latest")).send().await)?;
-        let file = latest.text().await.map_err(HttpTransport::redact)?;
-        let timestamp = Self::file_timestamp(&file)
+        let body = latest.text().await.map_err(HttpTransport::redact)?;
+        let file = body.trim();
+        let timestamp = Self::file_timestamp(file)
             .with_context(|| format!("invalid snapshot file name {file:?}"))?;
         let head = Self::ensure_ok(self.client.head(format!("{bucket}/{file}")).send().await)?;
         // `Response::content_length` is the length of the received body, which is empty here.
@@ -257,10 +258,13 @@ mod tests {
         lines
     }
 
+    #[rstest]
+    #[case::exact("base-1700000000.tar.zst")]
+    #[case::surrounding_whitespace(" base-1700000000.tar.zst\r\n")]
     #[tokio::test]
-    async fn reports_the_latest_snapshot_of_a_bucket() {
+    async fn reports_the_latest_snapshot_of_a_bucket(#[case] latest: &'static str) {
         let app = Router::new()
-            .route("/data/latest", get(async || "base-1700000000.tar.zst"))
+            .route("/data/latest", get(async move || latest))
             .route("/data/base-1700000000.tar.zst", get(async || "snapshot"));
         let bucket = format!("{}/data", TestServer::serve(app).await);
         assert_eq!(
