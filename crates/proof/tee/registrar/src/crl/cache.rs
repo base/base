@@ -3,18 +3,20 @@
 use std::{
     collections::HashMap,
     future::Future,
+    panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, RwLock, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use futures::FutureExt;
 use tokio::sync::watch;
 use tracing::debug;
 use url::Url;
 
-use super::{CertCrlInfo, CrlError, CrlErrorKind, CrlWatermark, VerifiedCrl};
+use super::{CertCrlInfo, CrlClient, CrlError, CrlErrorKind, CrlWatermark, VerifiedCrl};
 use crate::RegistrarMetrics;
 
 /// Maximum duration a verified CRL remains cached before refreshing (5 minutes).
@@ -43,12 +45,8 @@ pub struct CrlCacheKey {
 impl CrlCacheKey {
     /// Builds a cache key for one `(crl_url, info)` pair, canonicalizing `http://` to `https://`.
     pub fn from_info(crl_url: &Url, info: &CertCrlInfo) -> Self {
-        let mut canonical_url = crl_url.clone();
-        if canonical_url.scheme() == "http" {
-            let _ = canonical_url.set_scheme("https");
-        }
         Self {
-            crl_url: canonical_url,
+            crl_url: CrlClient::canonical_https_url(crl_url),
             issuer_der: info.issuer_der.clone(),
             issuer_public_key: info.issuer_public_key.clone(),
         }
@@ -61,12 +59,24 @@ pub struct CrlCacheEntry {
     verified: Arc<VerifiedCrl>,
     fetched_at_secs: i64,
     refresh_at_secs: i64,
+    last_checked_at_secs: AtomicI64,
     watermark: CrlWatermark,
 }
 
 impl CrlCacheEntry {
     const fn is_fresh_at(&self, now_secs: i64) -> bool {
         now_secs >= self.fetched_at_secs && now_secs < self.refresh_at_secs
+    }
+
+    fn touch(&self, now_secs: i64) {
+        self.last_checked_at_secs.fetch_max(now_secs, Ordering::Relaxed);
+    }
+
+    fn should_retain(&self, now_secs: i64) -> bool {
+        let ttl_secs = i64::try_from(CRL_CACHE_TTL.as_secs()).unwrap_or(i64::MAX);
+        self.watermark.max_next_update_secs() > now_secs
+            || now_secs.saturating_sub(self.last_checked_at_secs.load(Ordering::Relaxed))
+                <= ttl_secs
     }
 }
 
@@ -75,9 +85,10 @@ impl CrlCacheEntry {
 ///
 /// Refresh failures (including [`CrlErrorKind::Rollback`]) intentionally fail closed once
 /// [`CRL_CACHE_TTL`] (or `nextUpdate`) elapses so a replayed older CRL cannot freeze revocation
-/// freshness until `nextUpdate`. Stale unexpired entries remain stored until their watermark's
-/// `max_next_update_secs` passes so rollback protection holds across cache expiry and
-/// `crl_min_next_update_timestamp_secs` continues reporting the earliest cached `nextUpdate`.
+/// freshness until `nextUpdate`. Stale entries remain stored until their watermark's
+/// `max_next_update_secs` passes and the key has not been checked for [`CRL_CACHE_TTL`], so
+/// rollback protection holds across cache expiry and an actively failing expired key continues to
+/// pin `crl_min_next_update_timestamp_secs` even while sibling keys stay healthy.
 #[derive(Debug, Clone, Default)]
 pub struct CrlCache {
     entries: Arc<RwLock<HashMap<CrlCacheKey, CrlCacheEntry>>>,
@@ -94,6 +105,7 @@ impl CrlCache {
     fn get_fresh(&self, key: &CrlCacheKey, now_secs: i64) -> Option<Arc<VerifiedCrl>> {
         let entries = self.entries.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = entries.get(key)?;
+        entry.touch(now_secs);
         entry.is_fresh_at(now_secs).then(|| Arc::clone(&entry.verified))
     }
 
@@ -113,6 +125,7 @@ impl CrlCache {
             entry.verified = Arc::clone(&shared);
             entry.fetched_at_secs = now_secs;
             entry.refresh_at_secs = refresh_at_secs;
+            entry.touch(now_secs);
             Ok(shared)
         } else {
             let watermark = CrlWatermark::from_crl(&verified);
@@ -123,6 +136,7 @@ impl CrlCache {
                     verified: Arc::clone(&shared),
                     fetched_at_secs: now_secs,
                     refresh_at_secs,
+                    last_checked_at_secs: AtomicI64::new(now_secs),
                     watermark,
                 },
             );
@@ -137,14 +151,26 @@ impl CrlCache {
         }
     }
 
-    /// Prunes entries whose watermark `max_next_update_secs` has passed and updates
-    /// `crl_min_next_update_timestamp_secs` with the earliest cached `nextUpdate` timestamp.
+    /// Prunes entries whose watermark `max_next_update_secs` has passed and that have not been
+    /// checked within [`CRL_CACHE_TTL`], and updates `crl_min_next_update_timestamp_secs` with the
+    /// earliest cached `nextUpdate` timestamp.
+    ///
+    /// Steady-state calls only acquire a shared read lock; the write lock is taken only when at
+    /// least one entry needs pruning.
     pub fn prune_and_record_min_next_update(&self, now_secs: i64) {
-        let mut entries = self.entries.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.retain(|_, entry| entry.watermark.max_next_update_secs() > now_secs);
-        if let Some(min_next_update) =
-            entries.values().map(|entry| entry.verified.next_update_secs()).min()
-        {
+        let min_next_update = {
+            let entries = self.entries.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if entries.values().all(|entry| entry.should_retain(now_secs)) {
+                entries.values().map(|entry| entry.verified.next_update_secs()).min()
+            } else {
+                drop(entries);
+                let mut entries =
+                    self.entries.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+                entries.retain(|_, entry| entry.should_retain(now_secs));
+                entries.values().map(|entry| entry.verified.next_update_secs()).min()
+            }
+        };
+        if let Some(min_next_update) = min_next_update {
             RegistrarMetrics::crl_min_next_update_timestamp_secs().set(min_next_update as f64);
         }
     }
@@ -158,17 +184,16 @@ impl CrlCache {
     pub async fn get_or_fetch<F, Fut>(
         &self,
         key: CrlCacheKey,
-        cert_index: usize,
-        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+        now: impl Fn() -> i64,
         fetch: F,
     ) -> Result<Arc<VerifiedCrl>, CrlError>
     where
-        F: FnOnce(Arc<dyn Fn() -> i64 + Send + Sync>) -> Fut + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = Result<(VerifiedCrl, i64), CrlError>> + Send + 'static,
     {
         if let Some(cached) = self.get_fresh(&key, now()) {
             RegistrarMetrics::record_crl_cache_lookup(true);
-            debug!(cert_index, url = %key.crl_url, "CRL cache hit");
+            debug!(url = %key.crl_url, "CRL cache hit");
             return Ok(cached);
         }
 
@@ -178,16 +203,16 @@ impl CrlCache {
             flights.retain(|_, (_, weak)| weak.strong_count() > 0);
             if let Some(existing) = flights.get(&key).and_then(|(_, weak)| weak.upgrade()) {
                 RegistrarMetrics::record_crl_cache_lookup(false);
-                debug!(cert_index, url = %key.crl_url, "joining in-flight CRL fetch");
+                debug!(url = %key.crl_url, "joining in-flight CRL fetch");
                 existing
             } else {
                 if let Some(cached) = self.get_fresh(&key, now()) {
                     RegistrarMetrics::record_crl_cache_lookup(true);
-                    debug!(cert_index, url = %key.crl_url, "CRL cache hit after coalesced fetch");
+                    debug!(url = %key.crl_url, "CRL cache hit after coalesced fetch");
                     return Ok(cached);
                 }
                 RegistrarMetrics::record_crl_cache_lookup(false);
-                debug!(cert_index, url = %key.crl_url, "fetching CRL");
+                debug!(url = %key.crl_url, "fetching CRL");
                 let (tx, rx) = watch::channel(None);
                 let shared_rx = Arc::new(rx);
                 let flight_id = self.next_flight_id.fetch_add(1, Ordering::Relaxed);
@@ -202,7 +227,17 @@ impl CrlCache {
                             cache.remove_in_flight(&worker_key, flight_id);
                             return;
                         }
-                        res = fetch(now) => res,
+                        res = AssertUnwindSafe(async move { fetch().await }).catch_unwind() => {
+                            res.unwrap_or_else(|_| {
+                                Err(CrlError::new(
+                                    CrlErrorKind::Internal,
+                                    format!(
+                                        "CRL fetch error: {}: in-flight fetch task panicked",
+                                        worker_key.crl_url
+                                    ),
+                                ))
+                            })
+                        }
                     };
                     let outcome = fetch_result.and_then(|(verified, verify_now)| {
                         cache.insert_checked(&worker_key, verified, verify_now)
@@ -306,11 +341,15 @@ mod tests {
     }
 
     #[cfg(feature = "metrics")]
-    fn min_next_update_gauge(snapshotter: &metrics_util::debugging::Snapshotter) -> Option<f64> {
-        snapshotter
-            .snapshot()
-            .into_vec()
-            .iter()
+    fn gauge_in_snapshot(
+        snap: &[(
+            metrics_util::CompositeKey,
+            Option<metrics::Unit>,
+            Option<metrics::SharedString>,
+            DebugValue,
+        )],
+    ) -> Option<f64> {
+        snap.iter()
             .find(|(key, _, _, _)| {
                 key.kind() == MetricKind::Gauge
                     && key.key().name() == "base_registrar.crl_min_next_update_timestamp_secs"
@@ -319,6 +358,11 @@ mod tests {
                 DebugValue::Gauge(v) => v.into_inner(),
                 other => panic!("expected gauge, got {other:?}"),
             })
+    }
+
+    #[cfg(feature = "metrics")]
+    fn min_next_update_gauge(snapshotter: &metrics_util::debugging::Snapshotter) -> Option<f64> {
+        gauge_in_snapshot(&snapshotter.snapshot().into_vec())
     }
 
     async fn wait_until(mut predicate: impl FnMut() -> bool) {
@@ -789,13 +833,13 @@ mod tests {
                 let second = client.check_chain_at(&infos, TEST_NOW + 100).await;
                 assert_eq!(second.errors.len(), 1);
 
-                // Third pass past nextUpdate with 503 on index 0: expired entry is pruned from
-                // memory, and the gauge retains the expired nextUpdate timestamp so
-                // `metric - time() <= 0` alerts accurately even when checks fail or stop.
+                // Third pass past nextUpdate with 503 on index 0: actively checked expired entry is
+                // retained for CRL_CACHE_TTL and keeps publishing the expired nextUpdate timestamp
+                // so `metric - time() <= 0` alerts accurately even when checks fail.
                 server.set_response(0, resp_503());
                 let third = client.check_chain_at(&infos, TEST_NOW + 650).await;
                 assert_eq!(third.errors.len(), 2);
-                assert_eq!(client.cache.entry_count(), 0);
+                assert_eq!(client.cache.entry_count(), 1);
                 // Snapshot once after the expired 503 pass (DebuggingRecorder resets values on
                 // snapshot): verify lookup counts and that the gauge kept the expired nextUpdate.
                 let pre_recovery = snapshotter.snapshot().into_vec();
@@ -821,27 +865,9 @@ mod tests {
                         })
                         .sum()
                 };
-                let gauge_in = |snap: &[(
-                    metrics_util::CompositeKey,
-                    Option<metrics::Unit>,
-                    Option<metrics::SharedString>,
-                    DebugValue,
-                )]|
-                 -> Option<f64> {
-                    snap.iter()
-                        .find(|(key, _, _, _)| {
-                            key.kind() == MetricKind::Gauge
-                                && key.key().name()
-                                    == "base_registrar.crl_min_next_update_timestamp_secs"
-                        })
-                        .map(|(_, _, _, value)| match value {
-                            DebugValue::Gauge(v) => v.into_inner(),
-                            other => panic!("expected gauge, got {other:?}"),
-                        })
-                };
                 assert_eq!(count_lookups(&pre_recovery, RegistrarMetrics::CACHE_LOOKUP_MISS), 5);
                 assert_eq!(count_lookups(&pre_recovery, RegistrarMetrics::CACHE_LOOKUP_HIT), 1);
-                assert_eq!(gauge_in(&pre_recovery), Some(first_next_update as f64));
+                assert_eq!(gauge_in_snapshot(&pre_recovery), Some(first_next_update as f64));
 
                 // Recovery publishes the new nextUpdate timestamp and counts 1 more miss.
                 let recovered_next_update = TEST_NOW + 4650;
@@ -852,7 +878,12 @@ mod tests {
                 assert!(fourth.is_clean(), "{fourth:?}");
                 let post_recovery = snapshotter.snapshot().into_vec();
                 assert_eq!(count_lookups(&post_recovery, RegistrarMetrics::CACHE_LOOKUP_MISS), 1);
-                assert_eq!(gauge_in(&post_recovery), Some(recovered_next_update as f64));
+                assert_eq!(gauge_in_snapshot(&post_recovery), Some(recovered_next_update as f64));
+
+                // Once the expired entry is no longer checked past CRL_CACHE_TTL, pruning removes it
+                // and the gauge retains its last observed timestamp.
+                client.cache.prune_and_record_min_next_update(recovered_next_update + 301);
+                assert_eq!(client.cache.entry_count(), 0);
             });
         });
     }
@@ -900,17 +931,59 @@ mod tests {
                 assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1000) as f64));
                 assert_eq!(client.cache.entry_count(), 2);
 
-                // Once Zonal's max_next_update_secs passes (+1001s), Zonal is pruned and only
-                // Regional remains in the cache and gauge.
+                // At +1001s (past Zonal's nextUpdate), Zonal is still actively checked and failing
+                // while Regional stays healthy across alternating single-key checks. Zonal must stay
+                // retained so Regional's healthy check does not mask the expired Zonal CRL.
                 let mut reg_refreshed2 = TestCrlOptions::valid_at(TEST_NOW + 1001);
                 reg_refreshed2.next_update = Some(TEST_NOW + 5001);
                 set_ok(&server, 0, &pki.sign_regional_crl(&reg_refreshed2));
 
-                let after_prune = client.check_chain_at(&infos[..1], TEST_NOW + 1001).await;
+                let zonal_expired = client.check_chain_at(&infos[1..2], TEST_NOW + 1001).await;
+                assert_eq!(zonal_expired.errors.len(), 1);
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1000) as f64));
+
+                let regional_healthy = client.check_chain_at(&infos[..1], TEST_NOW + 1005).await;
+                assert!(regional_healthy.is_clean(), "{regional_healthy:?}");
+                assert_eq!(client.cache.entry_count(), 2);
+                assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 1000) as f64));
+
+                // Once Zonal is no longer checked for more than CRL_CACHE_TTL (+1302s), it ages out
+                // and only Regional's cached entry remains in the cache and gauge.
+                let after_prune = client.check_chain_at(&infos[..1], TEST_NOW + 1302).await;
                 assert!(after_prune.is_clean(), "{after_prune:?}");
                 assert_eq!(client.cache.entry_count(), 1);
                 assert_eq!(min_next_update_gauge(&snapshotter), Some((TEST_NOW + 5001) as f64));
             });
         });
+    }
+
+    #[tokio::test]
+    async fn panicking_fetch_cleans_up_in_flight_slot_and_allows_retry() {
+        let server = CrlTestServer::new(vec![Vec::new()]);
+        let (pki, infos) = test_pki_and_infos(&server);
+        let key = CrlCacheKey::from_info(&infos[0].crl_urls[0], &infos[0]);
+        let cache = CrlCache::new();
+
+        let err = cache
+            .get_or_fetch(key.clone(), || TEST_NOW, || async { panic!("boom") })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), CrlErrorKind::Internal);
+        assert_eq!(cache.in_flight_len(), 0);
+
+        let opts = TestCrlOptions::valid_at(TEST_NOW);
+        let verified = VerifiedCrl::from_der(
+            &infos[0].crl_urls[0],
+            &pki.sign_regional_crl(&opts),
+            &infos[0].issuer_der,
+            &infos[0].issuer_public_key,
+            TEST_NOW,
+        )
+        .unwrap();
+        let recovered = cache
+            .get_or_fetch(key, || TEST_NOW, move || async move { Ok((verified, TEST_NOW)) })
+            .await
+            .unwrap();
+        assert!(!recovered.is_revoked(&infos[0].serial_number));
     }
 }

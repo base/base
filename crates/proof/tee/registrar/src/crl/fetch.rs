@@ -127,11 +127,15 @@ impl CrlClient {
         if !Self::is_allowed_url(crl_url) {
             return Err(Self::host_not_allowed_err(crl_url));
         }
+        Ok(Self::canonical_https_url(crl_url))
+    }
+
+    pub(super) fn canonical_https_url(crl_url: &Url) -> Url {
         let mut url = crl_url.clone();
         if url.scheme() == "http" {
             let _ = url.set_scheme("https");
         }
-        Ok(url)
+        url
     }
 
     fn host_not_allowed_err(crl_url: &Url) -> CrlError {

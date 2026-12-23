@@ -426,7 +426,10 @@ impl VerifiedCrl {
                     return Err(malformed());
                 }
                 let uri = std::str::from_utf8(gn.data).map_err(|_| malformed())?;
-                if CrlClient::parse_strict_http_url(uri).as_ref() == Some(crl_url) {
+                if CrlClient::parse_strict_http_url(uri).is_some_and(|parsed| {
+                    CrlClient::canonical_https_url(&parsed)
+                        == CrlClient::canonical_https_url(crl_url)
+                }) {
                     matched = true;
                 }
             }
@@ -914,6 +917,16 @@ mod tests {
         ));
         verify_for(&pki.sign_regional_crl(&upper_idp), &infos[0], TEST_NOW)
             .expect("IDP scheme/host casing should match per RFC 3986");
+
+        let mut https_idp = TestCrlOptions::valid_at(TEST_NOW);
+        https_idp.extensions_der.push(TestNitroPki::issuing_distribution_point_der(
+            Some("https://aws-nitro-enclaves-crl.s3.amazonaws.com/crl/0.crl"),
+            false,
+            false,
+            false,
+        ));
+        verify_for(&pki.sign_regional_crl(&https_idp), &infos[0], TEST_NOW)
+            .expect("IDP http/https scheme canonicalization should match CrlCacheKey");
 
         let mut wrong_path_case = TestCrlOptions::valid_at(TEST_NOW);
         wrong_path_case.extensions_der.push(TestNitroPki::issuing_distribution_point_der(

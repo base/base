@@ -10,10 +10,7 @@
 //! rollback, or expiry errors while retaining confirmed revocations from other certificates in a
 //! checked slice.
 
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
 use tracing::{debug, warn};
@@ -67,22 +64,22 @@ impl CrlClient {
         self.check_chain_with(cert_infos, move || now_secs, VerifiedCrl::from_der).await
     }
 
-    async fn check_chain_with<'a, V>(
+    async fn check_chain_with<'a, N, V>(
         &self,
         cert_infos: &'a [CertCrlInfo],
-        now: impl Fn() -> i64 + Send + Sync + 'static,
+        now: N,
         verify: V,
     ) -> CrlCheckResult<'a>
     where
+        N: Fn() -> i64 + Send + Sync + Clone + 'static,
         V: Fn(&Url, &[u8], &[u8], &[u8], i64) -> Result<VerifiedCrl, CrlError>
             + Send
             + Sync
             + Clone
             + 'static,
     {
-        let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(now);
         let outcomes = join_all(cert_infos.iter().map(|info| {
-            let now = Arc::clone(&now);
+            let now = now.clone();
             let verify = verify.clone();
             async move { (info, self.check_cert_with(info, now, verify).await) }
         }))
@@ -122,13 +119,14 @@ impl CrlClient {
         result
     }
 
-    async fn check_cert_with<V>(
+    async fn check_cert_with<N, V>(
         &self,
         info: &CertCrlInfo,
-        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+        now: N,
         verify: V,
     ) -> Result<bool, CrlError>
     where
+        N: Fn() -> i64 + Send + Sync + Clone + 'static,
         V: Fn(&Url, &[u8], &[u8], &[u8], i64) -> Result<VerifiedCrl, CrlError>
             + Send
             + Sync
@@ -139,26 +137,34 @@ impl CrlClient {
         let client = self.clone();
         let issuer_der = info.issuer_der.clone();
         let issuer_public_key = info.issuer_public_key.clone();
+        let fetch_now = now.clone();
         let verified = self
             .cache
-            .get_or_fetch(key, info.index, now, move |now| async move {
+            .get_or_fetch(key, now, move || async move {
                 client
-                    .fetch_and_verify_crl(&crl_url, issuer_der, issuer_public_key, &now, verify)
+                    .fetch_and_verify_crl(
+                        &crl_url,
+                        issuer_der,
+                        issuer_public_key,
+                        &fetch_now,
+                        verify,
+                    )
                     .await
             })
             .await?;
         Ok(verified.is_revoked(&info.serial_number))
     }
 
-    async fn fetch_and_verify_crl<V>(
+    async fn fetch_and_verify_crl<N, V>(
         &self,
         crl_url: &Url,
         issuer_der: Vec<u8>,
         issuer_public_key: Vec<u8>,
-        now: &Arc<dyn Fn() -> i64 + Send + Sync>,
+        now: &N,
         verify: V,
     ) -> Result<(VerifiedCrl, i64), CrlError>
     where
+        N: Fn() -> i64,
         V: Fn(&Url, &[u8], &[u8], &[u8], i64) -> Result<VerifiedCrl, CrlError> + Send + 'static,
     {
         let permit = self.acquire_permit().await?;
