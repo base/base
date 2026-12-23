@@ -177,8 +177,10 @@ where
             self.gas_params.get(GasId::CodeDepositCost).saturating_mul(code_len as u64),
         )?;
 
-        // Charge CREATE-equivalent costs whenever code lands on an account without code, even a
-        // prefunded one (see `EvmPrecompileStorageProvider::set_code`).
+        // Charge CREATE equivalent costs whenever code is written to an account that had no code,
+        // regardless of its balance. A prefunded account (balance > 0, no code) passes the
+        // factory's collision check (which only rejects accounts that already have code), but
+        // must still pay G_create and the keccak hash cost.
         let account = self.load_account(address, false, false)?;
         if Self::code_hash(&account) == KECCAK256_EMPTY {
             self.deduct_gas(self.gas_params.get(GasId::Create))?;
@@ -275,7 +277,11 @@ where
         if self.is_static {
             return Err(BasePrecompileError::StaticCallViolation);
         }
-        // EIP-2200 stipend sentry: see `EvmPrecompileStorageProvider::sstore`.
+        // EIP-2200: if remaining gas is at or below the call stipend (2300), halt with
+        // out-of-gas. This is the reentrancy sentry that Solidity's `.transfer()` relies on:
+        // forwarding only 2300 gas guarantees the recipient cannot perform state-changing
+        // SSTOREs. Without this guard, a warm-dirty rewrite (~200 gas) would succeed where
+        // the EVM SSTORE opcode would have halted, breaking the 2300-gas invariant.
         if self.gas.remaining() <= self.gas_params.get(GasId::CallStipend) {
             return Err(BasePrecompileError::OutOfGas);
         }
