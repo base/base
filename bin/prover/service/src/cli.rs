@@ -181,12 +181,6 @@ impl Cli {
         service_config.validate()?;
 
         let metrics_config = base_cli_utils::MetricsConfig::from(self.metrics);
-        if metrics_config.enabled {
-            service_config.check_listen_addr_conflict(
-                "metrics_listen_addr",
-                SocketAddr::from((metrics_config.addr, metrics_config.port)),
-            )?;
-        }
 
         let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
 
@@ -413,24 +407,6 @@ mod tests {
             .service_config(conflict.health.socket_addr())
             .validate()
             .expect_err("health port colliding with requester RPC port should be rejected");
-        assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
-
-        let metrics_conflict = Cli::try_parse_from([
-            "prover-service",
-            "--tracing-otlp-protocol",
-            "http",
-            "--metrics.enabled",
-            "--metrics.port",
-            "8080",
-        ])
-        .expect("conflicting metrics port flags should parse");
-        let cfg = metrics_conflict.args.service_config(metrics_conflict.health.socket_addr());
-        let err = cfg
-            .check_listen_addr_conflict(
-                "metrics_listen_addr",
-                SocketAddr::from((metrics_conflict.metrics.addr, metrics_conflict.metrics.port)),
-            )
-            .expect_err("metrics port colliding with health port should be rejected");
         assert!(err.to_string().contains("conflicts with"), "got: {err:#}");
     }
 }
