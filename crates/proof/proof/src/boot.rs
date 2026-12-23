@@ -265,12 +265,13 @@ impl BootInfo {
     /// Validates rollup timing and block bounds, enforces the non-contract Zenith gate, and pins
     /// the activated upgrade schedule on `rollup_config`.
     ///
-    /// Missing or zero `schedule_l2_block_number` defaults to `claimed_l2_block_number`.
+    /// Returns `(schedule_id, l2_claim_timestamp)`. Missing or zero `schedule_l2_block_number`
+    /// defaults to `claimed_l2_block_number`.
     fn pin_schedule(
         rollup_config: &mut RollupConfig,
         claimed_l2_block_number: u64,
         schedule_l2_block_number: Option<u64>,
-    ) -> Result<B256, OracleProviderError> {
+    ) -> Result<(B256, u64), OracleProviderError> {
         if rollup_config.block_time == 0 {
             return Err(OracleProviderError::InvalidL2BlockTime);
         }
@@ -309,23 +310,27 @@ impl BootInfo {
             None => {}
         }
 
-        Ok(ScheduleId::pin(rollup_config, l2_schedule_timestamp))
+        Ok((ScheduleId::pin(rollup_config, l2_schedule_timestamp), l2_claim_timestamp))
     }
 
-    /// Computes the [`ScheduleId`] that [`BootInfo::load`] pins for an effective `rollup_config`
-    /// and the given claim and schedule block numbers.
+    /// Computes the [`ScheduleId`] that [`BootInfo::load`] pins for `rollup_config` and the given
+    /// claim and schedule block numbers.
     ///
-    /// Callers must pass an effective config resolved via [`BootInfo::effective_rollup_config`].
-    /// Missing or zero `schedule_l2_block_number` defaults to `claimed_l2_block_number`. This runs
-    /// the same timing, block-bound, and non-contract Zenith checks as [`BootInfo::load`], without
+    /// Resolves the effective config via [`BootInfo::effective_rollup_config`] first, so both raw
+    /// node-served configs and already-resolved configs match [`BootInfo::load`] (built-in chains
+    /// keep compiled static parameters and strip non-contract upgrades; unknown chain IDs fail).
+    /// Missing or zero `schedule_l2_block_number` defaults to `claimed_l2_block_number`. Runs the
+    /// same timing, block-bound, and non-contract Zenith checks as [`BootInfo::load`], without
     /// build-specific Everest execution or activation-admin checks.
     pub fn expected_schedule_id(
         rollup_config: &RollupConfig,
         claimed_l2_block_number: u64,
         schedule_l2_block_number: Option<u64>,
     ) -> Result<B256, OracleProviderError> {
-        let mut pinned = rollup_config.clone();
+        let mut pinned =
+            Self::effective_rollup_config(rollup_config.l2_chain_id.id(), rollup_config.clone())?;
         Self::pin_schedule(&mut pinned, claimed_l2_block_number, schedule_l2_block_number)
+            .map(|(schedule_id, _)| schedule_id)
     }
 
     /// Load the boot information from the preimage oracle.
@@ -500,13 +505,12 @@ impl BootInfo {
             }
         };
 
-        let schedule_id =
+        let (schedule_id, l2_claim_timestamp) =
             Self::pin_schedule(&mut rollup_config, l2_claim_block, schedule_l2_block_number)?;
 
         // Without `base-common-evm/std` the EVM cannot execute Base transactions, and the
         // resulting validation error would make the driver re-execute the block as deposits only,
         // diverging from the node. Refuse to prove any range in which Everest is active.
-        let l2_claim_timestamp = rollup_config.l2_block_timestamp(l2_claim_block);
         if !Self::EXECUTES_BASE_TX
             && rollup_config.upgrades.base.everest.is_some_and(|time| time <= l2_claim_timestamp)
         {
@@ -969,6 +973,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn everest_gate_uses_claim_timestamp_not_schedule_horizon() {
+        const CLAIM_BLOCK: u64 = 100;
+        const SCHEDULE_BLOCK: u64 = 200;
+
+        let mut rollup_config = BaseChainConfig::MAINNET.rollup_config();
+        let claim_timestamp = rollup_config.l2_block_timestamp(CLAIM_BLOCK);
+        let schedule_timestamp = rollup_config.l2_block_timestamp(SCHEDULE_BLOCK);
+        let everest_time = claim_timestamp + 1;
+        assert!(everest_time <= schedule_timestamp, "premise: Everest active only at pin horizon");
+        rollup_config.upgrades.base.everest = Some(everest_time);
+
+        let mut oracle = MockOracle::new();
+        oracle.insert(L1_HEAD_KEY, B256::repeat_byte(0x11).to_vec());
+        oracle.insert(L2_OUTPUT_ROOT_KEY, B256::repeat_byte(0x22).to_vec());
+        oracle.insert(L2_CLAIM_KEY, B256::repeat_byte(0x33).to_vec());
+        oracle.insert(L2_CLAIM_BLOCK_NUMBER_KEY, CLAIM_BLOCK.to_be_bytes().to_vec());
+        oracle.insert(L2_SCHEDULE_BLOCK_NUMBER_KEY, SCHEDULE_BLOCK.to_be_bytes().to_vec());
+        oracle.insert_rollup_config(DEVNET_CHAIN_ID, &rollup_config);
+
+        let boot_info = BootInfo::load(&oracle)
+            .await
+            .expect("pre-Everest subrange should load even when pinned past Everest");
+        assert_eq!(boot_info.rollup_config.upgrades.base.everest, Some(everest_time));
+    }
+
+    #[tokio::test]
     async fn clears_future_zenith_upgrade() {
         const CLAIM_BLOCK: u64 = 100;
 
@@ -1386,62 +1416,70 @@ mod tests {
     }
 
     #[test]
-    fn expected_schedule_id_validates_timing_bounds_and_zenith() {
-        let mut rollup_config = BaseChainConfig::MAINNET.rollup_config();
-        let end_ts = rollup_config.l2_block_timestamp(120);
-        rollup_config.upgrades.base.beryl = Some(end_ts + 10);
+    fn expected_schedule_id_validates_timing_bounds_zenith_and_chain() {
+        let mut devnet_config = BaseChainConfig::DEVNET.rollup_config();
+        devnet_config.genesis.l2_time = 1_000;
+        let end_ts = devnet_config.l2_block_timestamp(120);
+        devnet_config.upgrades.base.beryl = Some(end_ts + 10);
 
-        let default_id = BootInfo::expected_schedule_id(&rollup_config, 120, None)
+        let default_id = BootInfo::expected_schedule_id(&devnet_config, 120, None)
             .expect("missing schedule block should default to claim block");
-        let zero_id = BootInfo::expected_schedule_id(&rollup_config, 120, Some(0))
+        let zero_id = BootInfo::expected_schedule_id(&devnet_config, 120, Some(0))
             .expect("zero schedule block should default to claim block");
-        let horizon_id = BootInfo::expected_schedule_id(&rollup_config, 120, Some(200))
+        let horizon_id = BootInfo::expected_schedule_id(&devnet_config, 120, Some(200))
             .expect("later schedule block should pin future upgrade");
         assert_eq!(default_id, zero_id);
         assert_ne!(default_id, horizon_id);
 
-        let err = BootInfo::expected_schedule_id(&rollup_config, 120, Some(119))
+        let err = BootInfo::expected_schedule_id(&devnet_config, 120, Some(119))
             .expect_err("schedule block before claim block must be rejected");
         assert!(matches!(
             err,
             OracleProviderError::ScheduleBlockBeforeClaim { schedule_block: 119, claim_block: 120 }
         ));
 
-        let mut zero_block_time = rollup_config.clone();
+        let mut zero_block_time = devnet_config.clone();
         zero_block_time.block_time = 0;
         assert!(matches!(
             BootInfo::expected_schedule_id(&zero_block_time, 120, None),
             Err(OracleProviderError::InvalidL2BlockTime)
         ));
 
-        let mut zero_genesis_time = rollup_config.clone();
+        let mut zero_genesis_time = devnet_config.clone();
         zero_genesis_time.genesis.l2_time = 0;
         assert!(matches!(
             BootInfo::expected_schedule_id(&zero_genesis_time, 120, None),
             Err(OracleProviderError::InvalidL2GenesisTimestamp)
         ));
 
-        let mut later_genesis = rollup_config.clone();
+        let mut later_genesis = devnet_config.clone();
         later_genesis.genesis.l2.number = 121;
         assert!(matches!(
             BootInfo::expected_schedule_id(&later_genesis, 120, None),
             Err(OracleProviderError::L2ClaimBeforeGenesis { claim_block: 120, genesis_block: 121 })
         ));
 
-        let mut active_zenith = rollup_config.clone();
+        let mut active_zenith = devnet_config.clone();
         active_zenith.upgrades.base.zenith = Some(end_ts);
         assert!(matches!(
             BootInfo::expected_schedule_id(&active_zenith, 120, Some(200)),
             Err(OracleProviderError::UncommittedZenithUpgrade)
         ));
 
-        let mut future_zenith = rollup_config;
+        let mut future_zenith = devnet_config.clone();
         future_zenith.upgrades.base.zenith = Some(end_ts + 1);
         assert_eq!(
             BootInfo::expected_schedule_id(&future_zenith, 120, Some(200))
                 .expect("future zenith after claim block should be allowed"),
             horizon_id,
         );
+
+        let mut unknown_chain = devnet_config;
+        unknown_chain.l2_chain_id = UNSUPPORTED_CHAIN_ID.into();
+        assert!(matches!(
+            BootInfo::expected_schedule_id(&unknown_chain, 120, None),
+            Err(OracleProviderError::UnknownChainId(UNSUPPORTED_CHAIN_ID))
+        ));
     }
 
     #[tokio::test]
@@ -1449,6 +1487,7 @@ mod tests {
         let mut oracle_rollup_config = BaseChainConfig::MAINNET.rollup_config();
         let end_ts = oracle_rollup_config.l2_block_timestamp(120);
         oracle_rollup_config.genesis.l2_time = oracle_rollup_config.genesis.l2_time.wrapping_add(5);
+        oracle_rollup_config.block_time = 0;
         oracle_rollup_config.upgrades.base.beryl = Some(end_ts + 10);
         oracle_rollup_config.upgrades.base.zenith = Some(1);
 
@@ -1461,13 +1500,17 @@ mod tests {
         oracle.insert_rollup_config(BaseChainConfig::MAINNET.chain_id, &oracle_rollup_config);
 
         let boot_info = BootInfo::load(&oracle).await.expect("boot info should load");
+        let expected_from_raw =
+            BootInfo::expected_schedule_id(&oracle_rollup_config, 120, Some(200))
+                .expect("expected schedule id should resolve raw built-in config");
         let effective = BootInfo::effective_rollup_config(
             BaseChainConfig::MAINNET.chain_id,
             oracle_rollup_config,
         )
         .expect("effective rollup config should resolve");
-        let expected = BootInfo::expected_schedule_id(&effective, 120, Some(200))
-            .expect("expected schedule id should compute");
-        assert_eq!(boot_info.schedule_id, expected);
+        let expected_from_effective = BootInfo::expected_schedule_id(&effective, 120, Some(200))
+            .expect("expected schedule id should be idempotent on effective config");
+        assert_eq!(boot_info.schedule_id, expected_from_raw);
+        assert_eq!(expected_from_raw, expected_from_effective);
     }
 }
