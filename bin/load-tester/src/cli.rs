@@ -11,13 +11,13 @@ use base_cli_utils::RuntimeManager;
 use base_load_tests::{
     AccountPool, DEFAULT_MAX_GAS_PRICE, FundedAccount, LoadRunner, LoadTestDisplay,
     LoadTestDisplayConfig, LoadTestRunHooks, LoadTestRunOptions, MetricsSummary, QueryProvider,
-    ReceiptCoverage, Result as LoadResult, RpcProviders, RpcResultExt, TestConfig,
+    ReceiptCoverage, Result as LoadResult, RpcProviders, RpcResultExt, SetupProgress, TestConfig,
     create_wallet_provider,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use eyre::{Result, bail};
 use futures::stream::{self, StreamExt};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use tracing::{debug, info, warn};
 
 /// Accounts to derive and check per batch during rescue.
@@ -466,7 +466,7 @@ async fn run_rescue(args: RescueArgs) -> Result<()> {
     let mut batch_offset = args.offset;
     let mut remaining = args.scan_count;
 
-    let pb = rescue_progress_bar(args.scan_count as u64, "Scanning accounts");
+    let pb = SetupProgress::styled(ProgressBar::new(args.scan_count as u64), "Scanning accounts");
 
     while remaining > 0 {
         let batch_count = remaining.min(RESCUE_BATCH_SIZE);
@@ -651,15 +651,4 @@ async fn rescue_await_drained_balances(
     }
 
     Ok(())
-}
-
-fn rescue_progress_bar(total: u64, prefix: &str) -> ProgressBar {
-    let pb = ProgressBar::new(total);
-    pb.set_style(
-        ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-            .expect("valid template")
-            .progress_chars("█▓░"),
-    );
-    pb.set_prefix(prefix.to_string());
-    pb
 }

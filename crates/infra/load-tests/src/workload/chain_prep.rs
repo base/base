@@ -1,23 +1,19 @@
 //! Chain preparation context and shared helpers for payload `prepare` / `teardown`.
 
-use std::{
-    fmt::Debug,
-    future::Future,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 
 use alloy_network::{EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use alloy_provider::Provider;
-use alloy_rpc_types::{TransactionReceipt, TransactionRequest};
+use alloy_rpc_types::TransactionRequest;
 use alloy_sol_types::{SolCall, sol};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use tracing::{trace, warn};
 use url::Url;
 
 use crate::{
-    BaselineError, Result,
-    rpc::{BaseFeeExt, QueryProvider, RpcResultExt, WalletProvider, create_wallet_provider},
+    BaselineError, Result, SetupProgress,
+    rpc::{BaseFeeExt, QueryProvider, RpcResultExt, create_wallet_provider},
     workload::AccountPool,
 };
 
@@ -26,12 +22,6 @@ pub(crate) const PREP_CONCURRENCY: usize = 32;
 
 /// Multiplier applied to base fee when deriving prep/submission max fees.
 const PREP_MAX_FEE_BASE_FEE_MULTIPLIER: u128 = 4;
-
-/// How long [`ChainPrepContext::await_settled`] polls before giving up.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Delay before each [`ChainPrepContext::await_settled`] polling pass.
-const SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Nick's deterministic-deployment proxy, deployed at the same address on every
 /// EVM chain.
@@ -166,84 +156,8 @@ pub struct ChainPrepContext<'a> {
 impl ChainPrepContext<'_> {
     /// Creates a progress bar for prep phases.
     pub fn progress_bar(&self, total: u64, prefix: &str) -> ProgressBar {
-        Self::new_progress_bar(total, prefix)
+        SetupProgress::styled(ProgressBar::new(total), prefix)
     }
-
-    /// Creates a standalone setup progress bar, for prep and funding phases that run without a
-    /// live display.
-    pub(crate) fn new_progress_bar(total: u64, prefix: &str) -> ProgressBar {
-        let pb = ProgressBar::new(total);
-        pb.set_style(
-            ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-                .expect("valid template")
-                .progress_chars("█▓░"),
-        );
-        pb.set_prefix(prefix.to_string());
-        pb
-    }
-
-    /// Polls `pending` until `is_settled` holds for every item, for up to 60 seconds.
-    ///
-    /// Each pass sleeps 500ms, then checks the remaining items in order, removing settled ones
-    /// and advancing `pb` for each. `is_settled` logs its own successes and check failures.
-    /// Items still pending at the timeout stay in `pending`, and the error reads
-    /// `"{count} {unsettled} within timeout; sample: [..]"`. Returns the number settled.
-    pub(crate) async fn await_settled<T, F, Fut>(
-        pending: &mut Vec<T>,
-        pb: &ProgressBar,
-        unsettled: &str,
-        is_settled: F,
-    ) -> Result<usize>
-    where
-        T: Copy + Debug,
-        F: FnMut(T) -> Fut,
-        Fut: Future<Output = bool>,
-    {
-        poll_settled(pending, pb, unsettled, SETTLE_TIMEOUT, SETTLE_POLL_INTERVAL, is_settled).await
-    }
-}
-
-/// [`ChainPrepContext::await_settled`] with an explicit timeout and poll interval.
-async fn poll_settled<T, F, Fut>(
-    pending: &mut Vec<T>,
-    pb: &ProgressBar,
-    unsettled: &str,
-    timeout: Duration,
-    poll_interval: Duration,
-    mut is_settled: F,
-) -> Result<usize>
-where
-    T: Copy + Debug,
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let start = Instant::now();
-    let mut settled = 0usize;
-
-    while !pending.is_empty() && start.elapsed() < timeout {
-        tokio::time::sleep(poll_interval).await;
-
-        let mut still_pending = Vec::new();
-        for item in pending.drain(..) {
-            if is_settled(item).await {
-                settled += 1;
-                pb.inc(1);
-            } else {
-                still_pending.push(item);
-            }
-        }
-        *pending = still_pending;
-    }
-
-    if !pending.is_empty() {
-        let sample: Vec<_> = pending.iter().take(3).copied().collect();
-        return Err(BaselineError::Transaction(format!(
-            "{} {unsettled} within timeout; sample: {sample:?}",
-            pending.len(),
-        )));
-    }
-
-    Ok(settled)
 }
 
 /// Derives a prep/submission max fee from base fee, tip, and cap.
@@ -307,32 +221,6 @@ pub(crate) async fn deploy_create2(ctx: &ChainPrepContext<'_>, init_code: &[u8])
     Ok(())
 }
 
-/// Sends a prep transaction from `sender` and waits for a successful receipt.
-///
-/// RPC failures read `"send {action}: .."` or `"confirm {action}: .."`; a reverted receipt fails
-/// with `"{reverted} reverted for sender {sender}"`.
-pub(crate) async fn send_and_confirm(
-    provider: &WalletProvider,
-    tx: TransactionRequest,
-    sender: Address,
-    action: &str,
-    reverted: &str,
-) -> Result<TransactionReceipt> {
-    let pending = provider
-        .send_transaction(tx)
-        .await
-        .map_err(|e| BaselineError::Rpc(format!("send {action}: {e}")))?;
-    trace!(sender = %sender, tx_hash = %pending.tx_hash(), action, "prep transaction sent");
-    let receipt = pending
-        .get_receipt()
-        .await
-        .map_err(|e| BaselineError::Rpc(format!("confirm {action}: {e}")))?;
-    if !receipt.status() {
-        return Err(BaselineError::Transaction(format!("{reverted} reverted for sender {sender}")));
-    }
-    Ok(receipt)
-}
-
 /// Encodes an ERC-20 `balanceOf(address)` call.
 pub(crate) fn encode_erc20_balance_of(account: Address) -> Bytes {
     sol! {
@@ -347,8 +235,8 @@ pub(crate) async fn await_token_balances(
     pending_accounts: &mut Vec<(Address, Address)>,
     target_balance: U256,
     pb: &ProgressBar,
-) -> Result<usize> {
-    ChainPrepContext::await_settled(
+) -> Result<()> {
+    SetupProgress::await_settled(
         pending_accounts,
         pb,
         "token balances did not reach target",
@@ -365,12 +253,7 @@ pub(crate) async fn await_token_balances(
                 }
                 Ok(_) => false,
                 Err(e) => {
-                    warn!(
-                        token = %token,
-                        sender = %sender,
-                        error = %e,
-                        "failed to check token balance"
-                    );
+                    warn!(token = %token, sender = %sender, error = %e, "failed to check token balance");
                     false
                 }
             }
@@ -398,71 +281,5 @@ mod tests {
         let outputs = ChainPrepOutputs::default();
         assert!(outputs.b20_run_salt.is_none());
         assert!(!outputs.real_tokens_prepared);
-    }
-
-    const TEST_TIMEOUT: Duration = Duration::from_millis(200);
-    const TEST_POLL_INTERVAL: Duration = Duration::from_millis(1);
-
-    #[tokio::test]
-    async fn poll_settled_returns_after_first_pass_when_all_settle() {
-        let pb = ProgressBar::hidden();
-        let mut pending = vec![1u32, 2, 3];
-        let mut checks = 0;
-        let settled =
-            poll_settled(&mut pending, &pb, "items", TEST_TIMEOUT, TEST_POLL_INTERVAL, |_| {
-                checks += 1;
-                async { true }
-            })
-            .await
-            .unwrap();
-        assert_eq!(settled, 3);
-        assert_eq!(checks, 3);
-        assert!(pending.is_empty());
-        assert_eq!(pb.position(), 3);
-    }
-
-    #[tokio::test]
-    async fn poll_settled_rechecks_only_unsettled_items() {
-        let pb = ProgressBar::hidden();
-        let mut pending = vec![1u32, 2, 3];
-        let mut checked = Vec::new();
-        let settled =
-            poll_settled(&mut pending, &pb, "items", TEST_TIMEOUT, TEST_POLL_INTERVAL, |item| {
-                // Item 2 settles on its second check; the others settle on their first.
-                let settled = item != 2 || checked.contains(&2);
-                checked.push(item);
-                async move { settled }
-            })
-            .await
-            .unwrap();
-        assert_eq!(settled, 3);
-        assert_eq!(checked, vec![1, 2, 3, 2]);
-        assert!(pending.is_empty());
-        assert_eq!(pb.position(), 3);
-    }
-
-    #[tokio::test]
-    async fn poll_settled_times_out_with_count_and_sample() {
-        let pb = ProgressBar::hidden();
-        let mut pending = vec![1u32, 2, 3, 4, 5];
-        let err = poll_settled(
-            &mut pending,
-            &pb,
-            "accounts did not drain",
-            TEST_TIMEOUT,
-            TEST_POLL_INTERVAL,
-            |item| async move { item == 1 },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            BaselineError::Transaction(
-                "4 accounts did not drain within timeout; sample: [2, 3, 4]".into()
-            )
-            .to_string()
-        );
-        assert_eq!(pending, vec![2, 3, 4, 5]);
-        assert_eq!(pb.position(), 1);
     }
 }

@@ -13,14 +13,13 @@ use tracing::{info, instrument, trace};
 use url::Url;
 
 use crate::{
-    BaselineError, Result,
+    BaselineError, Result, SetupProgress,
     rpc::{BaseFeeExt, QueryProvider, RpcResultExt, create_wallet_provider},
     workload::{
         AccountPool,
         chain_prep::{
             ChainPrepContext, RealTokenAcquisition, RealTokenRecoverySummary, RealTokenSetup,
             await_token_balances, encode_erc20_balance_of, prep_submission_max_fee,
-            send_and_confirm,
         },
     },
 };
@@ -213,7 +212,19 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
                         .with_input(encode_weth_deposit())
                         .with_nonce(nonce)
                         .with_gas_limit(WETH_DEPOSIT_GAS_LIMIT);
-                    send_and_confirm(&provider, tx, sender, "WETH deposit", "WETH deposit").await?;
+                    let pending = provider.send_transaction(tx).await.rpc("send WETH deposit")?;
+                    trace!(
+                        sender = %sender,
+                        tx_hash = %pending.tx_hash(),
+                        amount = %deposit_deficit,
+                        "WETH deposit sent"
+                    );
+                    let receipt = pending.get_receipt().await.rpc("confirm WETH deposit")?;
+                    if !receipt.status() {
+                        return Err(BaselineError::Transaction(format!(
+                            "WETH deposit reverted for sender {sender}"
+                        )));
+                    }
                     nonce += 1;
                     sent += 1;
                 }
@@ -225,8 +236,20 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
                         .with_input(encode_erc20_approve(router, setup.approval_amount))
                         .with_nonce(nonce)
                         .with_gas_limit(ERC20_APPROVE_GAS_LIMIT);
-                    send_and_confirm(&provider, tx, sender, "ERC20 approval", "ERC20 approval")
-                        .await?;
+                    let pending = provider.send_transaction(tx).await.rpc("send ERC20 approval")?;
+                    trace!(
+                        sender = %sender,
+                        token = %token,
+                        router = %router,
+                        tx_hash = %pending.tx_hash(),
+                        "router approval sent"
+                    );
+                    let receipt = pending.get_receipt().await.rpc("confirm ERC20 approval")?;
+                    if !receipt.status() {
+                        return Err(BaselineError::Transaction(format!(
+                            "ERC20 approval reverted for sender {sender}"
+                        )));
+                    }
                     nonce += 1;
                     sent += 1;
                 }
@@ -240,18 +263,24 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
                         setup.pair_token.acquisition.min_amount_out(),
                     )?;
                     let tx = base_tx
+                        .clone()
                         .with_to(router)
                         .with_input(data)
                         .with_nonce(nonce)
                         .with_gas_limit(SETUP_SWAP_GAS_LIMIT);
-                    send_and_confirm(
-                        &provider,
-                        tx,
-                        sender,
-                        "setup swap",
-                        "pair-token acquisition swap",
-                    )
-                    .await?;
+                    let pending = provider.send_transaction(tx).await.rpc("send setup swap")?;
+                    trace!(
+                        sender = %sender,
+                        router = %router,
+                        tx_hash = %pending.tx_hash(),
+                        "pair-token acquisition swap sent"
+                    );
+                    let receipt = pending.get_receipt().await.rpc("confirm setup swap")?;
+                    if !receipt.status() {
+                        return Err(BaselineError::Transaction(format!(
+                            "pair-token acquisition swap reverted for sender {sender}"
+                        )));
+                    }
                     sent += 1;
                 }
 
@@ -337,7 +366,7 @@ pub async fn recover_real_tokens(
         accounts.accounts().iter().map(|a| (a.address, a.signer.clone())).collect();
     let total_accounts = account_data.len();
     let pb_recover =
-        ChainPrepContext::new_progress_bar(total_accounts as u64, "Recovering real tokens");
+        SetupProgress::styled(ProgressBar::new(total_accounts as u64), "Recovering real tokens");
     let base_tx = TransactionRequest::default()
         .with_chain_id(chain_id)
         .with_max_fee_per_gas(max_fee)
@@ -380,14 +409,21 @@ pub async fn recover_real_tokens(
                             .with_input(encode_erc20_approve(recovery_router, approval_amount))
                             .with_nonce(nonce)
                             .with_gas_limit(ERC20_APPROVE_GAS_LIMIT);
-                        send_and_confirm(
-                            &provider,
-                            tx,
-                            sender,
-                            "pair approval",
-                            "pair-token approval",
-                        )
-                        .await?;
+                        let pending =
+                            provider.send_transaction(tx).await.rpc("send pair approval")?;
+                        trace!(
+                            sender = %sender,
+                            token = %setup.pair_token.token,
+                            router = %recovery_router,
+                            tx_hash = %pending.tx_hash(),
+                            "recovery pair-token approval sent"
+                        );
+                        let receipt = pending.get_receipt().await.rpc("confirm pair approval")?;
+                        if !receipt.status() {
+                            return Err(BaselineError::Transaction(format!(
+                                "pair-token approval reverted for sender {sender}"
+                            )));
+                        }
                         nonce += 1;
                     }
 
@@ -404,14 +440,22 @@ pub async fn recover_real_tokens(
                         .with_input(data)
                         .with_nonce(nonce)
                         .with_gas_limit(SETUP_SWAP_GAS_LIMIT);
-                    send_and_confirm(
-                        &provider,
-                        tx,
-                        sender,
-                        "pair-token recovery swap",
-                        "pair-token recovery swap",
-                    )
-                    .await?;
+                    let pending =
+                        provider.send_transaction(tx).await.rpc("send pair-token recovery swap")?;
+                    trace!(
+                        sender = %sender,
+                        router = %router,
+                        amount = %pair_balance,
+                        tx_hash = %pending.tx_hash(),
+                        "pair-token recovery swap sent"
+                    );
+                    let receipt =
+                        pending.get_receipt().await.rpc("confirm pair-token recovery swap")?;
+                    if !receipt.status() {
+                        return Err(BaselineError::Transaction(format!(
+                            "pair-token recovery swap reverted for sender {sender}"
+                        )));
+                    }
                     nonce += 1;
                     summary.pair_token_swapped =
                         summary.pair_token_swapped.saturating_add(pair_balance);
@@ -420,12 +464,24 @@ pub async fn recover_real_tokens(
                 let weth_balance = read_erc20_balance(&client, setup.weth, sender).await?;
                 if weth_balance > U256::ZERO {
                     let tx = base_tx
+                        .clone()
                         .with_to(setup.weth)
                         .with_input(encode_weth_withdraw(weth_balance))
                         .with_nonce(nonce)
                         .with_gas_limit(WETH_WITHDRAW_GAS_LIMIT);
-                    send_and_confirm(&provider, tx, sender, "WETH withdraw", "WETH withdraw")
-                        .await?;
+                    let pending = provider.send_transaction(tx).await.rpc("send WETH withdraw")?;
+                    trace!(
+                        sender = %sender,
+                        amount = %weth_balance,
+                        tx_hash = %pending.tx_hash(),
+                        "recovery WETH withdraw sent"
+                    );
+                    let receipt = pending.get_receipt().await.rpc("confirm WETH withdraw")?;
+                    if !receipt.status() {
+                        return Err(BaselineError::Transaction(format!(
+                            "WETH withdraw reverted for sender {sender}"
+                        )));
+                    }
                     summary.weth_unwrapped = summary.weth_unwrapped.saturating_add(weth_balance);
                 }
 
@@ -572,8 +628,8 @@ async fn await_erc20_allowances(
     pending_allowances: &mut Vec<(Address, Address, Address)>,
     target_allowance: U256,
     pb: &ProgressBar,
-) -> Result<usize> {
-    ChainPrepContext::await_settled(
+) -> Result<()> {
+    SetupProgress::await_settled(
         pending_allowances,
         pb,
         "allowances did not reach target",

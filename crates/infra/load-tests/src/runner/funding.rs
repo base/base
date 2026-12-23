@@ -18,9 +18,9 @@ use tracing::{debug, error, info, instrument, trace, warn};
 
 use super::{GasPricer, LoadRunner, TxType};
 use crate::{
-    BaselineError, Result,
+    BaselineError, Result, SetupProgress,
     rpc::{BaseFeeExt, QueryProvider, RpcResultExt, TxpoolAdminClient, create_wallet_provider},
-    workload::{ChainPrepContext, await_token_balances, encode_erc20_balance_of},
+    workload::{await_token_balances, encode_erc20_balance_of},
 };
 
 /// Maximum number of concurrent RPC requests during funding/draining operations.
@@ -1051,7 +1051,7 @@ impl LoadRunner {
         if let Some(display) = &self.display {
             return display.progress_bar(total, prefix);
         }
-        ChainPrepContext::new_progress_bar(total, prefix)
+        SetupProgress::styled(ProgressBar::new(total), prefix)
     }
 
     /// Waits for account balances to reach a target after funding transfers.
@@ -1060,8 +1060,8 @@ impl LoadRunner {
         pending_accounts: &mut Vec<Address>,
         target_balance: U256,
         pb: &ProgressBar,
-    ) -> Result<usize> {
-        ChainPrepContext::await_settled(
+    ) -> Result<()> {
+        SetupProgress::await_settled(
             pending_accounts,
             pb,
             "accounts did not reach funding target",
@@ -1088,8 +1088,8 @@ impl LoadRunner {
         pending_accounts: &mut Vec<Address>,
         max_remaining: U256,
         pb: &ProgressBar,
-    ) -> Result<usize> {
-        ChainPrepContext::await_settled(
+    ) -> Result<()> {
+        SetupProgress::await_settled(
             pending_accounts,
             pb,
             "accounts did not drain",
