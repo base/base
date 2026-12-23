@@ -129,22 +129,25 @@ impl ScheduledTicker {
         }
     }
 
-    /// Awaits the next tick.
+    /// Awaits the next tick and returns its wakeup delay: how long after its scheduled deadline
+    /// the tick was observed. A target already in the past when scheduled is due at scheduling
+    /// time, so only the time since scheduling counts, never lateness inherited from the target.
     ///
     /// On fire, records [`Metrics::sequencer_ticker_drift_seconds`] using the
     /// target from the last [`Self::reset_at`] / [`Self::reset_immediately`]
     /// call. Early fires (target in the future) are clamped to
     /// [`Duration::ZERO`]. Ticks with no prior target (e.g. the very first
-    /// tick after construction) record nothing.
-    pub async fn tick(&mut self) -> Instant {
+    /// tick after construction) record nothing and report no wakeup delay.
+    pub async fn tick(&mut self) -> Duration {
         if !self.coarse_fired {
-            let instant = self.interval.tick().await;
+            let due = self.interval.tick().await;
             if self.deadline.is_none() {
-                if let Some(target) = self.target.take() {
-                    let drift = SystemTime::now().duration_since(target).unwrap_or(Duration::ZERO);
-                    Metrics::sequencer_ticker_drift_seconds().record(drift);
-                }
-                return instant;
+                let Some(target) = self.target.take() else {
+                    return Duration::ZERO;
+                };
+                let drift = SystemTime::now().duration_since(target).unwrap_or(Duration::ZERO);
+                Metrics::sequencer_ticker_drift_seconds().record(drift);
+                return due.elapsed();
             }
             self.coarse_fired = true;
         }
@@ -178,15 +181,14 @@ impl ScheduledTicker {
             }
         }
 
+        let wake_delay = self.deadline.take().map_or(Duration::ZERO, |deadline| deadline.elapsed());
         self.coarse_fired = false;
-        self.deadline = None;
         self.interval.reset();
-        let now = Instant::now();
         if let Some(target) = self.target.take() {
             let drift = SystemTime::now().duration_since(target).unwrap_or(Duration::ZERO);
             Metrics::sequencer_ticker_drift_seconds().record(drift);
         }
-        now
+        wake_delay
     }
 
     /// Returns the wall-clock target for the next tick.
@@ -235,6 +237,32 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(1), ticker.tick())
             .await
             .expect("past target must fire immediately");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tick_reports_lateness_past_a_future_target() {
+        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
+        ticker.tick().await;
+
+        ticker.reset_at(SystemTime::now() + Duration::from_secs(1));
+        tokio::time::advance(Duration::from_millis(1_500)).await;
+
+        let wake_delay = ticker.tick().await;
+        // The real clock runs on until `reset_at` reads it, which only brings the deadline closer.
+        assert!(
+            (Duration::from_millis(500)..Duration::from_secs(1)).contains(&wake_delay),
+            "wake delay {wake_delay:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tick_does_not_inherit_lateness_from_a_past_target() {
+        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
+        ticker.tick().await;
+
+        ticker.reset_at(SystemTime::now() - Duration::from_secs(5));
+
+        assert_eq!(ticker.tick().await, Duration::ZERO);
     }
 
     #[tokio::test]

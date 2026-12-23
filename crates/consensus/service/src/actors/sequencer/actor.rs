@@ -36,7 +36,7 @@ use crate::{
             error::SequencerActorError,
             l1_origin::OriginSelector,
             recovery::RecoveryModeGuard,
-            seal::{PayloadSealer, SealState, SealStepError, SealStepOutcome, SealTrigger},
+            seal::{PayloadSealer, SealState, SealStepError, SealStepOutcome},
             shadow_funding::ShadowFunding,
         },
     },
@@ -148,11 +148,12 @@ where
             .get_sealed_payload(handle.payload_id, handle.attributes_with_parent.clone())
             .await?;
 
-        Metrics::sequencer_block_building_seal_task_duration().record(seal_request_start.elapsed());
+        let get_payload_duration = seal_request_start.elapsed();
+        Metrics::sequencer_block_building_seal_task_duration().record(get_payload_duration);
         Metrics::sequencer_total_transactions_sequenced()
             .increment(handle.attributes_with_parent.count_transactions());
 
-        Ok(match self.mode {
+        let mut sealer = match self.mode {
             NodeOperatingMode::ShadowSequencer { .. } => {
                 PayloadSealer::new_private(envelope, "shadow")
             }
@@ -162,7 +163,10 @@ where
             NodeOperatingMode::Validator | NodeOperatingMode::Sequencer => {
                 PayloadSealer::new(envelope)
             }
-        })
+        };
+        sealer.block_overhead =
+            Some((handle.seal_trigger(), handle.overhead + get_payload_duration));
+        Ok(sealer)
     }
 
     /// Attempts to seal a pre-built payload, first checking whether it is still fresh.
@@ -567,7 +571,16 @@ where
                 }
 
                 if let Some(sealer) = self.sealer.take() {
-                    Metrics::sequencer_seal_pipeline_duration().record(sealer.started_at.elapsed());
+                    let seal_pipeline_dur = sealer.started_at.elapsed();
+                    Metrics::sequencer_seal_pipeline_duration().record(seal_pipeline_dur);
+                    // The engine acknowledges a superseded payload with the existing head
+                    // without inserting it, so only this exact payload completes its sample.
+                    if sealer.matches_inserted_head(inserted_head)
+                        && let Some((trigger, pre_seal_overhead)) = sealer.block_overhead
+                    {
+                        Metrics::sequencer_block_overhead_seconds(trigger.as_str())
+                            .record(pre_seal_overhead + seal_pipeline_dur);
+                    }
                 }
 
                 if reconcile {
@@ -662,15 +675,18 @@ where
         }
     }
 
-    /// Stores and schedules the result of a ticker-driven build attempt.
+    /// Stores and schedules the result of a ticker-driven build attempt. `wake_delay` is how late
+    /// the tick that started this build fired, charged to the build's overhead.
     fn schedule_build_outcome(
         &self,
         outcome: BuildOutcome<UnsealedPayloadHandle>,
+        wake_delay: Duration,
         pipeline: &mut BuildPipelineState,
         build_ticker: &mut ScheduledTicker,
     ) {
         match outcome {
-            BuildOutcome::Ready(payload) => {
+            BuildOutcome::Ready(mut payload) => {
+                payload.overhead += wake_delay;
                 self.record_build_start(&payload);
                 let target =
                     self.block_seal_target(payload.block_number(), pipeline.last_seal_duration);
@@ -698,11 +714,12 @@ where
         &mut self,
         pipeline: &mut BuildPipelineState,
         build_ticker: &mut ScheduledTicker,
+        wake_delay: Duration,
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<(), SequencerActorError> {
         let parent = pipeline.pending_build_parent.take().expect("caller checked Some");
         let outcome = self.builder.build_on(parent, shadow_funding).await?;
-        self.schedule_build_outcome(outcome, pipeline, build_ticker);
+        self.schedule_build_outcome(outcome, wake_delay, pipeline, build_ticker);
         Ok(())
     }
 
@@ -712,12 +729,14 @@ where
         &mut self,
         pipeline: &mut BuildPipelineState,
         build_ticker: &mut ScheduledTicker,
+        wake_delay: Duration,
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<(), SequencerActorError> {
-        let handle = pipeline.next_payload_to_seal.take().expect("caller checked Some");
+        let mut handle = pipeline.next_payload_to_seal.take().expect("caller checked Some");
+        handle.overhead += wake_delay.min(handle.built_at.elapsed());
         let handle_block_number = handle.block_number();
         let payload_id = handle.payload_id;
-        let trigger = if handle.frozen { SealTrigger::ReadyHint } else { SealTrigger::Deadline };
+        let trigger = handle.seal_trigger();
         let request_offset =
             SystemTime::now().duration_since(self.slot_start(&handle)).unwrap_or(Duration::ZERO);
         match self.try_seal_handle(handle).await? {
@@ -738,9 +757,9 @@ where
             }
             None => {
                 // Stale build or non-fatal seal error: rebuild immediately on the current unsafe
-                // head.
+                // head. The tick was late for the discarded seal, not for this rebuild.
                 let outcome = self.builder.build(shadow_funding).await?;
-                self.schedule_build_outcome(outcome, pipeline, build_ticker);
+                self.schedule_build_outcome(outcome, Duration::ZERO, pipeline, build_ticker);
             }
         }
         Ok(())
@@ -751,10 +770,11 @@ where
         &mut self,
         pipeline: &mut BuildPipelineState,
         build_ticker: &mut ScheduledTicker,
+        wake_delay: Duration,
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<(), SequencerActorError> {
         let outcome = self.builder.build(shadow_funding).await?;
-        self.schedule_build_outcome(outcome, pipeline, build_ticker);
+        self.schedule_build_outcome(outcome, wake_delay, pipeline, build_ticker);
         Ok(())
     }
 
@@ -821,18 +841,20 @@ where
     /// Dispatches one build-ticker tick to whichever of the three build states is active:
     /// a queued child build gated on its parent's timestamp, an in-flight payload ready to seal,
     /// or neither, in which case a fresh build is started on the current unsafe head.
+    /// `wake_delay` is how late the tick fired past its scheduled deadline.
     async fn handle_build_tick(
         &mut self,
         pipeline: &mut BuildPipelineState,
         build_ticker: &mut ScheduledTicker,
+        wake_delay: Duration,
         shadow_funding: Option<ShadowFunding>,
     ) -> Result<(), SequencerActorError> {
         if pipeline.pending_build_parent.is_some() {
-            self.start_pending_child_build(pipeline, build_ticker, shadow_funding).await
+            self.start_pending_child_build(pipeline, build_ticker, wake_delay, shadow_funding).await
         } else if pipeline.next_payload_to_seal.is_some() {
-            self.advance_seal_or_rebuild(pipeline, build_ticker, shadow_funding).await
+            self.advance_seal_or_rebuild(pipeline, build_ticker, wake_delay, shadow_funding).await
         } else {
-            self.build_fresh(pipeline, build_ticker, shadow_funding).await
+            self.build_fresh(pipeline, build_ticker, wake_delay, shadow_funding).await
         }
     }
 }
@@ -1027,12 +1049,12 @@ where
                 }
                 // Do not start another seal while one is in flight or its gossip send is still
                 // pending. This bounds memory and preserves FIFO without delaying insertion.
-                _ = build_ticker.tick(), if self.is_active && self.sealer.is_none() && !gossip_in_flight && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) => {
+                wake_delay = build_ticker.tick(), if self.is_active && self.sealer.is_none() && !gossip_in_flight && shadow.as_ref().is_none_or(|s| !s.is_awaiting_reconciliation()) => {
                     let shadow_funding = shadow
                         .as_ref()
                         .filter(|state| state.cycle.is_at_start())
                         .and(self.shadow_funding);
-                    self.handle_build_tick(&mut pipeline, &mut build_ticker, shadow_funding).await?;
+                    self.handle_build_tick(&mut pipeline, &mut build_ticker, wake_delay, shadow_funding).await?;
                 }
             }
         }
@@ -1520,7 +1542,7 @@ mod tests {
         if hinted {
             actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
         }
-        actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
+        actor.handle_build_tick(&mut pipeline, &mut ticker, Duration::ZERO, None).await.unwrap();
         let at_request = at_request_rx.try_recv().unwrap();
 
         let metrics = snapshotter.snapshot().into_vec();
@@ -1539,6 +1561,151 @@ mod tests {
         for name in ["sequencer_seals_total", "sequencer_get_payload_offset_seconds"] {
             assert_eq!(recorded(&metrics, name, ("trigger", other)), None);
         }
+    }
+
+    /// How the engine acknowledges the block sealed by the block overhead test.
+    #[cfg(feature = "metrics")]
+    #[derive(Debug, Clone, Copy)]
+    enum Acknowledgement {
+        Inserted,
+        /// The engine skipped the payload as superseded and returned its existing head.
+        Superseded,
+        /// The sequencer was stopped and restarted while the seal was in flight.
+        InsertedAfterRestart,
+    }
+
+    /// Builds and seals block 1 on a parent whose timestamp passed five seconds ago, as after a
+    /// late previous block, then acknowledges its insertion.
+    #[cfg(feature = "metrics")]
+    #[rstest]
+    #[case::inserted(Acknowledgement::Inserted, true)]
+    #[case::superseded(Acknowledgement::Superseded, false)]
+    #[case::restarted_while_sealing(Acknowledgement::InsertedAfterRestart, true)]
+    #[tokio::test(start_paused = true)]
+    async fn block_overhead_is_recorded_once_per_inserted_block(
+        #[case] acknowledgement: Acknowledgement,
+        #[case] recorded_sample: bool,
+    ) {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics_guard = metrics::set_default_local_recorder(&recorder);
+
+        let mut actor = test_actor();
+        let parent_lateness = Duration::from_secs(5);
+        let config = Arc::make_mut(&mut actor.rollup_config);
+        config.block_time = 2;
+        config.genesis.l2_time =
+            (SystemTime::now() - parent_lateness).duration_since(UNIX_EPOCH).unwrap().as_secs();
+        config.upgrades.base.denim = Some(0);
+        actor.builder.rollup_config = Arc::clone(&actor.rollup_config);
+        actor.builder.attributes_builder.attributes = vec![Ok(BasePayloadAttributes::default())];
+        actor
+            .builder
+            .origin_selector
+            .expect_next_l1_origin()
+            .times(1)
+            .return_once(|_| Ok(BlockInfo::default()));
+        let parent = L2BlockInfo::default();
+        let (sealer, head, _) = valid_sealer();
+        let mut engine = MockSequencerEngineClient::new();
+        engine.expect_start_build_block().times(1).return_once(|_| Ok(PayloadId::new([7; 8])));
+        engine.expect_get_unsafe_head().returning(move || Ok(parent));
+        engine.expect_get_sealed_payload().times(1).return_once(move |_, _| Ok(sealer.envelope));
+        engine.expect_prepare_sequencer_start().returning(|_| Ok(()));
+        let engine = Arc::new(engine);
+        actor.engine_client = Arc::clone(&engine);
+        actor.builder.engine_client = engine;
+        let mut pipeline = BuildPipelineState::default();
+        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
+        let mut reconciliation = tokio::time::interval(Duration::from_secs(2));
+
+        // Inserting the late parent makes its child's build immediately due.
+        pipeline.pending_build_parent = Some(parent);
+        ticker.reset_at(actor.block_deadline(parent.block_info.number));
+        let wake_delay = ticker.tick().await;
+        actor.handle_build_tick(&mut pipeline, &mut ticker, wake_delay, None).await.unwrap();
+        let wake_delay = ticker.tick().await;
+        actor.handle_build_tick(&mut pipeline, &mut ticker, wake_delay, None).await.unwrap();
+        assert!(actor.sealer.is_some());
+
+        let inserted_head = match acknowledgement {
+            Acknowledgement::Inserted => head,
+            Acknowledgement::Superseded => parent,
+            Acknowledgement::InsertedAfterRestart => {
+                let (stop_tx, _stop_rx) = oneshot::channel();
+                let (start_tx, start_rx) = oneshot::channel();
+                for query in [
+                    SequencerAdminQuery::StopSequencer(stop_tx),
+                    SequencerAdminQuery::StartSequencer(parent.block_info.hash, start_tx),
+                ] {
+                    actor
+                        .handle_admin_query_tick(&mut pipeline, &mut None, &mut ticker, query)
+                        .await
+                        .unwrap();
+                }
+                start_rx.await.unwrap().unwrap();
+                head
+            }
+        };
+        actor
+            .handle_seal_step_result(
+                &mut pipeline,
+                &mut None,
+                &mut reconciliation,
+                &mut ticker,
+                Ok(SealStepOutcome::Inserted(inserted_head)),
+            )
+            .await
+            .unwrap();
+
+        assert!(actor.sealer.is_none());
+        let metrics = snapshotter.snapshot().into_vec();
+        let samples =
+            recorded(&metrics, "sequencer_block_overhead_seconds", ("trigger", "deadline"));
+        if !recorded_sample {
+            assert_eq!(samples, None);
+            return;
+        }
+        let Some(DebugValue::Histogram(samples)) = samples else {
+            panic!("expected one block overhead sample, got {samples:?}");
+        };
+        assert_eq!(samples.len(), 1);
+        // The parent's lateness belongs to the parent, not to this block's overhead.
+        assert!(
+            samples[0].into_inner() < parent_lateness.as_secs_f64() / 2.0,
+            "block overhead {samples:?}"
+        );
+    }
+
+    /// Shadow reconciliation holds the seal tick back past its deadline, then stores an eagerly
+    /// built payload without rescheduling it. Only the wait since that payload was built is its own.
+    #[tokio::test(start_paused = true)]
+    async fn eager_build_is_not_charged_for_a_tick_held_back_before_it() {
+        let mut actor = test_actor();
+        let (_, mut pipeline) = ready_build();
+        let mut payload = pipeline.next_payload_to_seal.take().unwrap();
+        let parent = *payload.attributes_with_parent.parent();
+        let (sealer, _, _) = valid_sealer();
+        let mut engine = MockSequencerEngineClient::new();
+        engine.expect_get_unsafe_head().returning(move || Ok(parent));
+        engine.expect_get_sealed_payload().times(1).return_once(move |_, _| Ok(sealer.envelope));
+        actor.engine_client = Arc::new(engine);
+        let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
+        ticker.reset_immediately();
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        payload.built_at = tokio::time::Instant::now();
+        actor.apply_eager_build_outcome(BuildOutcome::Ready(payload), &mut pipeline, &mut ticker);
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let wake_delay = ticker.tick().await;
+        assert!(wake_delay >= Duration::from_secs(10));
+        actor.handle_build_tick(&mut pipeline, &mut ticker, wake_delay, None).await.unwrap();
+
+        let (_, overhead) = actor.sealer.unwrap().block_overhead.unwrap();
+        assert!(
+            (Duration::from_millis(100)..Duration::from_secs(5)).contains(&overhead),
+            "block overhead {overhead:?}"
+        );
     }
 
     /// Returns every recorded build start offset, in seconds.
@@ -1597,7 +1764,7 @@ mod tests {
         let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
 
         let before = since_slot_start();
-        actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
+        actor.handle_build_tick(&mut pipeline, &mut ticker, Duration::ZERO, None).await.unwrap();
 
         assert!(pipeline.next_payload_to_seal.is_some());
         let offsets = build_start_offsets(&snapshotter.snapshot().into_vec());
@@ -1628,6 +1795,7 @@ mod tests {
         } else {
             actor.schedule_build_outcome(
                 BuildOutcome::RetryL1OriginReset,
+                Duration::ZERO,
                 &mut pipeline,
                 &mut ticker,
             );
@@ -1692,7 +1860,7 @@ mod tests {
         };
         let mut ticker = ScheduledTicker::new(Duration::from_secs(2));
 
-        actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
+        actor.handle_build_tick(&mut pipeline, &mut ticker, Duration::ZERO, None).await.unwrap();
 
         assert!(pipeline.next_payload_to_seal.is_none());
         assert_eq!(build_start_offsets(&snapshotter.snapshot().into_vec()), Vec::<f64>::new());
@@ -1722,7 +1890,7 @@ mod tests {
         engine.expect_get_sealed_payload().times(1).return_once(move |_, _| Ok(sealer.envelope));
         actor.engine_client = Arc::new(engine);
 
-        actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
+        actor.handle_build_tick(&mut pipeline, &mut ticker, Duration::ZERO, None).await.unwrap();
 
         let metrics = snapshotter.snapshot().into_vec();
         assert_eq!(
@@ -1749,6 +1917,8 @@ mod tests {
             ),
             frozen: false,
             build_requested_at: SystemTime::now(),
+            overhead: Duration::ZERO,
+            built_at: tokio::time::Instant::now(),
         };
         (ready, BuildPipelineState { next_payload_to_seal: Some(handle), ..Default::default() })
     }
@@ -1774,7 +1944,7 @@ mod tests {
         assert!(ticker.tick().now_or_never().is_none());
         actor.handle_payload_ready(ready, &mut pipeline, &mut ticker);
         assert!(ticker.tick().now_or_never().is_some());
-        actor.handle_build_tick(&mut pipeline, &mut ticker, None).await.unwrap();
+        actor.handle_build_tick(&mut pipeline, &mut ticker, Duration::ZERO, None).await.unwrap();
         assert!(actor.sealer.is_some());
         assert!(pipeline.next_payload_to_seal.is_none());
         // A duplicate cannot wake the ticker while the payload is already sealing.
