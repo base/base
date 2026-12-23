@@ -9,10 +9,7 @@ use alloy_transport_http::Http;
 use anyhow::{Context, Result};
 use base_common_genesis::UpgradeConfig;
 use base_common_network::Base;
-use base_proof_contracts::{
-    AggregateVerifierClient, AggregateVerifierContractClient, IAnchorStateRegistry,
-    IDisputeGameFactory,
-};
+use base_proof_contracts::{IAnchorStateRegistry, IDisputeGameFactory};
 use base_protocol::SyncStatus;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder, rpc_params};
 use tokio::sync::mpsc;
@@ -252,6 +249,14 @@ sol! {
     interface IRespectedGameType {
         function respectedGameType() external view returns (uint32);
     }
+
+    /// Dispute game reads the poller needs from any respected game type.
+    #[sol(rpc)]
+    interface IDisputeGame {
+        function rootClaim() external pure returns (bytes32);
+        function l2SequenceNumber() external pure returns (uint256);
+        function status() external view returns (uint8);
+    }
 }
 
 /// Snapshot of proof system state, fetched periodically.
@@ -435,17 +440,19 @@ async fn find_latest_proposal<P: Provider + Clone>(
         }
 
         // Found a matching game — query its details.
-        let verifier = AggregateVerifierContractClient::new(l1_provider.root().clone());
+        let dispute_game = IDisputeGame::new(game.proxy, l1_provider);
 
-        let (info, status) =
-            tokio::join!(verifier.game_info(game.proxy), verifier.status(game.proxy));
-        let info = info.ok();
+        let (root_claim, l2_seq, status) = tokio::join!(
+            async { dispute_game.rootClaim().call().await.ok() },
+            async { dispute_game.l2SequenceNumber().call().await.ok() },
+            async { dispute_game.status().call().await.ok() },
+        );
 
         return Some(LatestProposal {
             game_address: game.proxy,
-            l2_block: info.map_or(0, |info| info.l2_block_number),
-            root_claim: info.map(|info| info.root_claim).unwrap_or_default(),
-            status: status.map_or(0, |status| status as u8),
+            l2_block: l2_seq.and_then(|s| s.try_into().ok()).unwrap_or(0),
+            root_claim: root_claim.unwrap_or_default(),
+            status: status.unwrap_or(0),
             created_at: game.timestamp,
         });
     }
