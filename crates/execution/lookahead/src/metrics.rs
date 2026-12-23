@@ -175,7 +175,7 @@ impl LookaheadMetrics {
         metrics::counter!("base_builder_lookahead_dormancy_discards_total").increment(1);
     }
 
-    /// Records a build admitted while an earlier scout still held the dormancy index.
+    /// Records a build that ran without the dormancy index because an earlier scout still held it.
     pub fn record_dormancy_held(&self) {
         metrics::counter!("base_builder_lookahead_dormancy_held_builds_total").increment(1);
     }
