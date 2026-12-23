@@ -6,7 +6,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _, se
 use url::Url;
 
 use crate::{
-    config::{TxTypeConfig, ValiditySigningMode, WeightedTxType},
+    config::{
+        TxTypeConfig, ValidityConfig, ValiditySigningMode, WeightedTxType, ensure_nonzero,
+        ensure_nonzero_when_set, ensure_ratio, validate_rpc_urls, validate_timing,
+    },
     utils::{BaselineError, Result},
 };
 
@@ -15,7 +18,7 @@ use crate::{
 ///
 /// Written in YAML as a bare string: the keywords `sender` or `recipient`, or
 /// an explicit `0x` address literal.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum PredicateAddress {
     /// The transaction's sender (`from`).
     #[default]
@@ -50,7 +53,7 @@ impl<'de> Deserialize<'de> for PredicateAddress {
 }
 
 /// Source for a validity predicate's storage slot, resolved per transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SlotTemplate {
     /// A static slot index.
@@ -176,7 +179,7 @@ impl<'de> Deserialize<'de> for BlockNumberBound {
 /// radix-prefixed forms. Addresses and slots may remain symbolic
 /// ([`PredicateAddress::Sender`], [`SlotTemplate::Mapping`]) and are resolved into
 /// concrete `ValidityPredicate` values against each transaction at prepare time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ValidityPredicateTemplate {
     /// Balance comparison template.
@@ -362,12 +365,15 @@ impl LoadConfig {
             .expect("LoadConfig::validate guarantees at least one submission RPC")
     }
 
-    /// Validates runtime invariants that the YAML-level [`TestConfig::validate`] cannot check:
-    /// every transaction type with its swap addresses resolved, native EIP-8430 conflicts, and
-    /// settings applied after lowering.
+    /// Validates every runtime invariant, so a `LoadConfig` built without [`TestConfig`] is
+    /// checked too. Settings shared with [`TestConfig::validate`] use the same helpers.
     ///
+    /// [`TestConfig`]: crate::TestConfig
     /// [`TestConfig::validate`]: crate::TestConfig::validate
     pub fn validate(&self) -> Result<()> {
+        if self.transactions.is_empty() {
+            return Err(BaselineError::Config("transactions must not be empty".into()));
+        }
         for tx in &self.transactions {
             tx.tx_type.validate()?;
         }
@@ -412,9 +418,37 @@ impl LoadConfig {
                 }
             }
         }
-        if self.block_gas_limit == Some(0) {
-            return Err(BaselineError::Config("block_gas_limit must be > 0 when set".into()));
-        }
+        ensure_nonzero(self.account_count, "account_count")?;
+        ensure_nonzero(self.max_in_flight_per_sender, "max_in_flight_per_sender")?;
+        ensure_nonzero_when_set(self.max_total_in_flight, "max_total_in_flight")?;
+        ensure_nonzero_when_set(
+            self.max_concurrent_submit_requests,
+            "max_concurrent_submit_requests",
+        )?;
+        ensure_nonzero(self.batch_size, "batch_size")?;
+        ensure_nonzero_when_set(self.target_gps, "target_gps")?;
+        ensure_nonzero_when_set(self.block_gas_limit, "block_gas_limit")?;
+        ensure_nonzero_when_set(self.measurement_blocks, "measurement_blocks")?;
+        validate_timing(
+            self.block_time,
+            self.steady_submission_interval,
+            self.target_gps,
+            self.duration,
+        )?;
+        ensure_ratio(self.fresh_recipient_ratio, "fresh_recipient_ratio")?;
+        ValidityConfig::check(
+            self.validity_ratio,
+            self.validity_priority_lead_ratio,
+            self.validity_priority_lead_multiplier,
+            self.validity_priority_fee_divisor,
+            self.validity_priority_lead_payload.as_ref(),
+            self.validity_predicates.len(),
+        )?;
+        validate_rpc_urls(
+            &self.transaction_submission_rpcs,
+            Some(&self.query_rpc),
+            &self.txpool_nodes,
+        )?;
         if self.canonical_heads_ws.as_ref().is_some_and(|url| !matches!(url.scheme(), "ws" | "wss"))
         {
             return Err(BaselineError::Config(
@@ -460,6 +494,73 @@ mod tests {
         };
         assert_eq!(config.effective_in_flight_capacity(10), 500, "clamped below per-sender total");
         assert_eq!(config.effective_in_flight_capacity(2), 256, "per-sender total stays below cap");
+    }
+
+    #[test]
+    fn devnet_config_is_valid() {
+        LoadConfig::devnet().validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_invalid_runtime_settings() {
+        let devnet = LoadConfig::devnet;
+        let cases = [
+            (
+                "transaction_submission_rpcs must not be empty",
+                LoadConfig { transaction_submission_rpcs: Vec::new(), ..devnet() },
+            ),
+            (
+                "max_total_in_flight must be > 0 when set",
+                LoadConfig { max_total_in_flight: Some(0), ..devnet() },
+            ),
+            (
+                "max_concurrent_submit_requests must be > 0 when set",
+                LoadConfig { max_concurrent_submit_requests: Some(0), ..devnet() },
+            ),
+            (
+                "validity.priority_fee_divisor must be >= 1",
+                LoadConfig { validity_priority_fee_divisor: 0, ..devnet() },
+            ),
+            (
+                "steady_submission_interval must be > 0",
+                LoadConfig { steady_submission_interval: Some(Duration::ZERO), ..devnet() },
+            ),
+            (
+                "measurement_blocks must be > 0 when set",
+                LoadConfig { measurement_blocks: Some(0), ..devnet() },
+            ),
+            (
+                "query_rpc uses 'ws://'",
+                LoadConfig { query_rpc: "ws://localhost:8546".parse().unwrap(), ..devnet() },
+            ),
+        ];
+        for (expected, config) in cases {
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(expected), "expected {expected:?}, got {error:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_lead_payload_without_lead_cohort_or_with_native_envelope() {
+        let mut config = LoadConfig::devnet();
+        config.validity_priority_lead_payload = Some(TxTypeConfig::RevertArb {
+            contract: Address::repeat_byte(0x11),
+            gas_limit: 2_000_000,
+        });
+        assert!(config.validate().is_err(), "no validity senders means no lead cohort");
+
+        config.validity_ratio = 1.0;
+        config.validity_predicates = vec![ValidityPredicateTemplate::BlockNumber {
+            op: ValidityOperator::GreaterThanOrEqual,
+            bound: BlockNumberBound::Absolute(U256::ZERO),
+        }];
+        assert!(config.validate().is_err(), "lead ratio of zero still has no lead cohort");
+
+        config.validity_priority_lead_ratio = 0.5;
+        config.validate().unwrap();
+
+        config.validity_priority_lead_payload = Some(TxTypeConfig::Eip8430Transfer);
+        assert!(config.validate().is_err(), "native envelopes cannot carry validity predicates");
     }
 
     #[test]

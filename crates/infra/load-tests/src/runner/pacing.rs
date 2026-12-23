@@ -680,7 +680,8 @@ impl LoadRunner {
             .config
             .validity_priority_lead_payload
             .as_ref()
-            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, self.b20_run_salt));
+            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, self.b20_run_salt))
+            .transpose()?;
         let producer_recipient_keys = self.recipient_keys.take();
         let producer_recipient_rng = std::mem::take(&mut self.recipient_rng);
 
@@ -2343,7 +2344,7 @@ mod tests {
         let lead_payload = config
             .validity_priority_lead_payload
             .as_ref()
-            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, None));
+            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, None).unwrap());
         let mut generator = runner.generator;
         let mut keys = runner.recipient_keys;
         let mut rng = crate::workload::SeededRng::new(42);

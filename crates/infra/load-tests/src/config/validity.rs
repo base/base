@@ -1,7 +1,7 @@
 use base_execution_txpool::DEFAULT_MAX_VALIDITY_PREDICATES;
 use serde::{Deserialize, Serialize};
 
-use super::TxTypeConfig;
+use super::{TxTypeConfig, ensure_ratio};
 use crate::{
     runner::ValidityPredicateTemplate,
     utils::{BaselineError, Result},
@@ -78,35 +78,48 @@ impl Default for ValidityConfig {
 impl ValidityConfig {
     /// Validates the validity configuration.
     pub fn validate(&self) -> Result<()> {
-        if self.priority_fee_divisor < 1 {
+        Self::check(
+            self.ratio,
+            self.priority_lead_ratio,
+            self.priority_lead_multiplier,
+            self.priority_fee_divisor,
+            self.priority_lead_payload.as_ref(),
+            self.predicates.len(),
+        )
+    }
+
+    /// Validates validity settings wherever they live, so [`ValidityConfig::validate`] and
+    /// [`LoadConfig::validate`](crate::LoadConfig::validate) share one implementation.
+    pub fn check(
+        ratio: f64,
+        priority_lead_ratio: f64,
+        priority_lead_multiplier: u128,
+        priority_fee_divisor: u128,
+        priority_lead_payload: Option<&TxTypeConfig>,
+        predicate_count: usize,
+    ) -> Result<()> {
+        if priority_fee_divisor < 1 {
             return Err(BaselineError::Config("validity.priority_fee_divisor must be >= 1".into()));
         }
-        if self.priority_lead_multiplier < 1 {
+        if priority_lead_multiplier < 1 {
             return Err(BaselineError::Config(
                 "validity.priority_lead_multiplier must be >= 1".into(),
             ));
         }
-        if !(0.0..=1.0).contains(&self.ratio) {
-            return Err(BaselineError::Config("validity.ratio must be between 0.0 and 1.0".into()));
-        }
-        if !(0.0..=1.0).contains(&self.priority_lead_ratio) {
-            return Err(BaselineError::Config(
-                "validity.priority_lead_ratio must be between 0.0 and 1.0".into(),
-            ));
-        }
-        if self.predicates.len() > DEFAULT_MAX_VALIDITY_PREDICATES {
+        ensure_ratio(ratio, "validity.ratio")?;
+        ensure_ratio(priority_lead_ratio, "validity.priority_lead_ratio")?;
+        if predicate_count > DEFAULT_MAX_VALIDITY_PREDICATES {
             return Err(BaselineError::Config(format!(
-                "validity.predicates has {} entries, exceeding the maximum of {DEFAULT_MAX_VALIDITY_PREDICATES}",
-                self.predicates.len()
+                "validity.predicates has {predicate_count} entries, exceeding the maximum of {DEFAULT_MAX_VALIDITY_PREDICATES}"
             )));
         }
-        if self.ratio > 0.0 && self.predicates.is_empty() {
+        if ratio > 0.0 && predicate_count == 0 {
             return Err(BaselineError::Config(
                 "validity.predicates must be non-empty when validity.ratio > 0".into(),
             ));
         }
-        if let Some(payload) = &self.priority_lead_payload {
-            if self.ratio <= 0.0 || self.priority_lead_ratio <= 0.0 {
+        if let Some(payload) = priority_lead_payload {
+            if ratio <= 0.0 || priority_lead_ratio <= 0.0 {
                 return Err(BaselineError::Config(
                     "validity.priority_lead_payload requires validity.ratio > 0 and validity.priority_lead_ratio > 0"
                         .into(),
@@ -267,7 +280,7 @@ mod tests {
         let parsed: Vec<ValidityPredicateTemplate> = serde_yaml::from_str(yaml).unwrap();
         let reparsed: Vec<ValidityPredicateTemplate> =
             serde_yaml::from_str(&serde_yaml::to_string(&parsed).unwrap()).unwrap();
-        assert_eq!(format!("{parsed:?}"), format!("{reparsed:?}"));
+        assert_eq!(parsed, reparsed);
     }
 
     #[test]

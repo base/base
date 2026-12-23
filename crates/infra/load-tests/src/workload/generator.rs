@@ -13,12 +13,9 @@ use super::{
 };
 use crate::{
     BaselineError,
-    config::{TxTypeConfig, WeightedTxType, WorkloadConfig},
+    config::{TxTypeConfig, WeightedTxType, WorkloadConfig, require_address},
     utils::Result,
 };
-
-/// Panic message for swap addresses that `LoadConfig::validate` guarantees are set.
-const SWAP_ADDRESS_RESOLVED: &str = "LoadConfig::validate requires resolved swap addresses";
 
 /// Selected payload plus whether it consumes the runner-supplied recipient.
 #[derive(Debug, Clone)]
@@ -32,8 +29,8 @@ impl SelectedPayload {
     /// Used for cohorts that always send one transaction shape, such as the validity
     /// priority-lead cohort's reverting arb. The payload is not registered with any generator, so
     /// [`Payload::prepare`] and [`Payload::teardown`] never run for it.
-    pub(crate) fn from_tx_type(tx_type: &TxTypeConfig, b20_run_salt: Option<B256>) -> Self {
-        Self { payload: WorkloadGenerator::payload_for(tx_type, b20_run_salt) }
+    pub(crate) fn from_tx_type(tx_type: &TxTypeConfig, b20_run_salt: Option<B256>) -> Result<Self> {
+        Ok(Self { payload: WorkloadGenerator::payload_for(tx_type, b20_run_salt)? })
     }
 
     /// Returns true when this payload uses the runner-supplied recipient address.
@@ -82,7 +79,7 @@ impl WorkloadGenerator {
             let weight_pct = (tx_config.weight as f64 / total_weight as f64) * 100.0;
             generator
                 .payloads
-                .push((Self::payload_for(&tx_config.tx_type, b20_run_salt), weight_pct));
+                .push((Self::payload_for(&tx_config.tx_type, b20_run_salt)?, weight_pct));
         }
 
         Ok(generator)
@@ -92,8 +89,13 @@ impl WorkloadGenerator {
     ///
     /// For B-20, a `None` salt installs a pending payload whose run salt is filled during
     /// [`Self::prepare_all`]; `Some` applies the salt immediately.
-    pub fn payload_for(tx_type: &TxTypeConfig, b20_run_salt: Option<B256>) -> Arc<dyn Payload> {
-        match tx_type {
+    ///
+    /// Fails when a swap address is still unset.
+    pub fn payload_for(
+        tx_type: &TxTypeConfig,
+        b20_run_salt: Option<B256>,
+    ) -> Result<Arc<dyn Payload>> {
+        let payload: Arc<dyn Payload> = match tx_type {
             TxTypeConfig::Transfer => Arc::new(TransferPayload::default()),
             TxTypeConfig::Eip8430Transfer => Arc::new(super::Eip8430TransferPayload),
             TxTypeConfig::Calldata { max_size, repeat_count } => {
@@ -151,9 +153,9 @@ impl WorkloadGenerator {
                 ..
             } => Arc::new(
                 UniswapV3Payload::new(
-                    router.expect(SWAP_ADDRESS_RESOLVED),
-                    token_in.expect(SWAP_ADDRESS_RESOLVED),
-                    token_out.expect(SWAP_ADDRESS_RESOLVED),
+                    require_address(*router, "uniswap_v3 router")?,
+                    require_address(*token_in, "uniswap_v3 token_in")?,
+                    require_address(*token_out, "uniswap_v3 token_out")?,
                     *fee,
                     *min_amount,
                     *max_amount,
@@ -175,9 +177,9 @@ impl WorkloadGenerator {
                 reverse_min_amount,
                 reverse_max_amount,
             } => Arc::new(AerodromeClPayload::new(
-                router.expect(SWAP_ADDRESS_RESOLVED),
-                token_in.expect(SWAP_ADDRESS_RESOLVED),
-                token_out.expect(SWAP_ADDRESS_RESOLVED),
+                require_address(*router, "aerodrome_cl router")?,
+                require_address(*token_in, "aerodrome_cl token_in")?,
+                require_address(*token_out, "aerodrome_cl token_out")?,
                 *tick_spacing,
                 *min_amount,
                 *max_amount,
@@ -190,7 +192,8 @@ impl WorkloadGenerator {
             TxTypeConfig::RevertArb { contract, gas_limit } => {
                 Arc::new(RevertArbPayload::new(*contract, *gas_limit))
             }
-        }
+        };
+        Ok(payload)
     }
 
     /// Runs [`Payload::prepare`] for every configured payload.
@@ -372,7 +375,8 @@ mod tests {
         let arb = SelectedPayload::from_tx_type(
             &TxTypeConfig::RevertArb { contract, gas_limit: 777_000 },
             None,
-        );
+        )
+        .unwrap();
 
         assert!(!arb.uses_runner_recipient());
         let request = generator.generate_selected_payload(

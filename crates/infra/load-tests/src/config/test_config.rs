@@ -12,9 +12,11 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as SerdeError};
 use url::Url;
 
 use super::{
-    parsing::{require_address, validate_swap_amounts},
+    ensure_nonzero, ensure_nonzero_when_set, ensure_ratio,
+    parsing::validate_swap_amounts,
     precompile::PrecompileTarget,
     real_token::{RealTokenSetupConfig, parse_real_token_setup},
+    require_address, validate_rpc_urls, validate_timing,
     validity::ValidityConfig,
 };
 use crate::{
@@ -723,70 +725,28 @@ impl TestConfig {
 
     /// Validates that all required fields are set and values are sensible.
     pub fn validate(&self) -> Result<()> {
-        if self.sender_count == 0 {
-            return Err(BaselineError::Config("sender_count must be > 0".into()));
-        }
-        if self.in_flight_per_sender == 0 {
-            return Err(BaselineError::Config("in_flight_per_sender must be > 0".into()));
-        }
-        if self.max_total_in_flight == Some(0) {
-            return Err(BaselineError::Config("max_total_in_flight must be > 0 when set".into()));
-        }
-        if self.max_concurrent_submit_requests == Some(0) {
-            return Err(BaselineError::Config(
-                "max_concurrent_submit_requests must be > 0 when set".into(),
-            ));
-        }
-        if self.batch_size == 0 {
-            return Err(BaselineError::Config("batch_size must be > 0".into()));
-        }
-        if self.target_gps == Some(0) {
-            return Err(BaselineError::Config("target_gps must be > 0 when set".into()));
-        }
-        if self.parse_duration()? == Some(Duration::ZERO) {
-            return Err(BaselineError::Config(
-                "duration must be > 0 (or omit for continuous)".into(),
-            ));
-        }
-        if self.measurement_blocks == Some(0) {
-            return Err(BaselineError::Config("measurement_blocks must be > 0 when set".into()));
-        }
-
-        if self.transaction_submission_rpcs.is_empty() {
-            return Err(BaselineError::Config(
-                "transaction_submission_rpcs must not be empty".into(),
-            ));
-        }
-        for url in &self.transaction_submission_rpcs {
-            Self::validate_http_url(url, "transaction_submission_rpcs")?;
-        }
-
-        if let Some(url) = &self.query_rpc {
-            Self::validate_http_url(url, "query_rpc")?;
-        }
-        for url in &self.txpool_nodes {
-            Self::validate_http_url(url, "txpool_nodes")?;
-        }
-
-        if !(0.0..=1.0).contains(&self.fresh_recipient_ratio) {
-            return Err(BaselineError::Config(
-                "fresh_recipient_ratio must be between 0.0 and 1.0".into(),
-            ));
-        }
-        if self.parse_block_time()?.is_zero() {
-            return Err(BaselineError::Config("block_time must be > 0".into()));
-        }
-        if let Some(interval) = self.parse_steady_submission_interval()? {
-            if interval.is_zero() {
-                return Err(BaselineError::Config("steady_submission_interval must be > 0".into()));
-            }
-            if self.target_gps.is_none() {
-                return Err(BaselineError::Config(
-                    "steady_submission_interval requires target_gps".into(),
-                ));
-            }
-        }
-
+        ensure_nonzero(self.sender_count, "sender_count")?;
+        ensure_nonzero(self.in_flight_per_sender, "in_flight_per_sender")?;
+        ensure_nonzero_when_set(self.max_total_in_flight, "max_total_in_flight")?;
+        ensure_nonzero_when_set(
+            self.max_concurrent_submit_requests,
+            "max_concurrent_submit_requests",
+        )?;
+        ensure_nonzero(self.batch_size, "batch_size")?;
+        ensure_nonzero_when_set(self.target_gps, "target_gps")?;
+        ensure_nonzero_when_set(self.measurement_blocks, "measurement_blocks")?;
+        validate_rpc_urls(
+            &self.transaction_submission_rpcs,
+            self.query_rpc.as_ref(),
+            &self.txpool_nodes,
+        )?;
+        ensure_ratio(self.fresh_recipient_ratio, "fresh_recipient_ratio")?;
+        validate_timing(
+            self.parse_block_time()?,
+            self.parse_steady_submission_interval()?,
+            self.target_gps,
+            self.parse_duration()?,
+        )?;
         self.validity.validate()?;
 
         let needs_real_tokens = self.transactions.iter().find_map(|tx| match tx.tx_type {
@@ -809,21 +769,6 @@ impl TestConfig {
         self.transaction_submission_rpcs.first().ok_or_else(|| {
             BaselineError::Config("transaction_submission_rpcs must not be empty".into())
         })
-    }
-
-    fn validate_http_url(url: &Url, field_name: &str) -> Result<()> {
-        match url.scheme() {
-            "http" | "https" => Ok(()),
-            "ws" => Err(BaselineError::Config(format!(
-                "{field_name} uses 'ws://' scheme but requires 'http://' for JSON-RPC requests"
-            ))),
-            "wss" => Err(BaselineError::Config(format!(
-                "{field_name} uses 'wss://' scheme but requires 'https://' for JSON-RPC requests"
-            ))),
-            scheme => Err(BaselineError::Config(format!(
-                "{field_name} has invalid scheme '{scheme}', expected 'http://' or 'https://'"
-            ))),
-        }
     }
 
     /// Returns the funder key from the `FUNDER_KEY` environment variable.
@@ -1030,8 +975,9 @@ impl TestConfig {
         match &mut tx_type {
             TxTypeConfig::X402 { context } => *context = Arc::default(),
             TxTypeConfig::TokenMove { context, .. } => *context = Arc::default(),
-            TxTypeConfig::Precompile { looper_contract, .. } => {
-                *looper_contract = self.looper_contract;
+            TxTypeConfig::Precompile { iterations, looper_contract, .. } => {
+                *looper_contract =
+                    self.looper_contract.or(*looper_contract).filter(|_| *iterations > 1);
             }
             _ => {}
         }
