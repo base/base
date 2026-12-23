@@ -20,7 +20,6 @@ vsock or NSM hardware.
 | `server` | `NitroProverServer` — JSON-RPC server (`enclave_*`) |
 | `pool` | `NitroEnclavePool` — reusable enclave selection, concurrency, and registration guard |
 | `proof_generator` | Claimed-job handler that proves via the enclave pool and submits through `base-proof-worker` |
-| `backend` | `NitroBackend` — `ProverBackend` impl dispatching to the enclave through `EnclaveClient` |
 | `stats` | `EnclaveStatsReporter`, `EnclaveStatsTarget`, `AfterProveReport` — periodic and post-prove enclave memory/job telemetry |
 | `metrics` | `NitroHostMetrics` — Prometheus gauges and error counters for enclave stats |
 
@@ -33,7 +32,7 @@ base-proof-tee-nitro-host = { workspace = true }
 
 ## Enclave telemetry
 
-`NitroHost` polls every configured enclave concurrently on startup and every 30s (`DEFAULT_ENCLAVE_STATS_INTERVAL`) via `EnclaveClient::stats`, and `NitroBackend` dispatches a bounded post-prove poll after each enclave proof attempt. Snapshots are emitted as structured `enclave stats` logs (with `enclave_index` and vsock `cid`) and exported as `base_proof_tee_nitro_host` Prometheus gauges when the `metrics` feature is enabled.
+`NitroHost` polls every configured enclave concurrently on startup and every 30s (`DEFAULT_ENCLAVE_STATS_INTERVAL`) via `EnclaveClient::stats`, and `NitroEnclavePool` dispatches a bounded post-prove poll after each enclave proof attempt. Snapshots are emitted as structured `enclave stats` logs (with `enclave_index` and vsock `cid`) and exported as `base_proof_tee_nitro_host` Prometheus gauges when the `metrics` feature is enabled.
 
 ## License
 

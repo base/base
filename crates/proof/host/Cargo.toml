@@ -60,6 +60,7 @@ metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 httpmock.workspace = true
+metrics-util = { workspace = true, features = ["debugging"] }
 tokio = { workspace = true, features = ["net", "test-util"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 

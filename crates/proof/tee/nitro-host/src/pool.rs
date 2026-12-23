@@ -2,16 +2,16 @@
 
 use std::{fmt, sync::Arc};
 
-use base_proof_host::{ProverConfig, ProverError, ProverService};
+use base_proof_host::{Metrics, ProofRunner, ProverConfig, ProverError};
 use base_proof_primitives::{ProofRequest, ProofResult};
-use base_proof_tee_nitro_enclave::EnclaveClient;
+use base_proof_tee_nitro_enclave::{EnclaveClient, Oracle};
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::{
-    EnclaveStatsTarget, NitroBackend,
+    AfterProveReport, EnclaveStatsTarget, NitroHostError,
     registration::{RegistrationChecker, RegistrationError},
 };
 
@@ -23,20 +23,20 @@ use super::{
 /// back off and retry instead of piling up.
 pub const MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE: usize = 1;
 
-struct EnclaveService {
+struct EnclaveSlot {
     enclave_client: Arc<EnclaveClient>,
-    service: ProverService<NitroBackend>,
     prove_permit: Arc<Semaphore>,
     stats_target: Arc<EnclaveStatsTarget>,
 }
 
 /// Reusable host-side pool for proving through one or more Nitro enclaves.
 ///
-/// The pool owns enclave clients, per-enclave proving services, per-enclave
-/// concurrency permits, optional registration checks, and multi-enclave signer
-/// selection.
+/// The pool owns enclave clients, a shared [`ProofRunner`], per-enclave
+/// concurrency permits, telemetry targets, optional registration checks, and
+/// multi-enclave signer selection.
 pub struct NitroEnclavePool {
-    enclaves: Vec<EnclaveService>,
+    runner: ProofRunner,
+    enclaves: Vec<EnclaveSlot>,
     checker: Option<Arc<RegistrationChecker>>,
     stats_cancel: CancellationToken,
 }
@@ -76,11 +76,8 @@ impl NitroEnclavePool {
             .map(|(enclave_index, enclave_client)| {
                 let stats_target =
                     Arc::new(EnclaveStatsTarget::new(enclave_index, Arc::clone(&enclave_client)));
-                let backend = NitroBackend::new(Arc::clone(&enclave_client))
-                    .with_stats_target(Arc::clone(&stats_target), stats_cancel.clone());
-                EnclaveService {
+                EnclaveSlot {
                     enclave_client,
-                    service: ProverService::new(config.clone(), backend),
                     prove_permit: Arc::new(Semaphore::new(
                         MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE,
                     )),
@@ -89,7 +86,7 @@ impl NitroEnclavePool {
             })
             .collect();
 
-        Self { enclaves, checker: None, stats_cancel }
+        Self { runner: ProofRunner::new(config), enclaves, checker: None, stats_cancel }
     }
 
     /// Attach a registration checker used to select valid enclave signers.
@@ -136,14 +133,34 @@ impl NitroEnclavePool {
     pub async fn prove(&self, request: ProofRequest) -> Result<ProofResult, NitroEnclavePoolError> {
         let l2_block = request.claimed_l2_block_number;
         let (enclave, _permit) = self.acquire_enclave(l2_block).await?;
-
-        enclave.service.prove_block(request).await.map_err(NitroEnclavePoolError::Prover)
+        self.runner
+            .prove_block_with(
+                request,
+                Oracle::empty(),
+                Metrics::PROVER_NITRO,
+                |oracle| async move {
+                    let preimages = oracle.into_preimages().map_err(NitroHostError::Enclave)?;
+                    #[cfg(feature = "metrics")]
+                    Metrics::witness_size_bytes(Metrics::PROVER_NITRO).record(
+                        preimages.iter().map(|(_, value)| value.len()).sum::<usize>() as f64,
+                    );
+                    let mut report = AfterProveReport::new(
+                        Arc::clone(&enclave.stats_target),
+                        self.stats_cancel.clone(),
+                    );
+                    let result = enclave.enclave_client.prove(preimages).await?;
+                    report.mark_succeeded();
+                    Ok(result)
+                },
+            )
+            .await
+            .map_err(NitroEnclavePoolError::Prover)
     }
 
     async fn acquire_enclave(
         &self,
         l2_block: u64,
-    ) -> Result<(&EnclaveService, OwnedSemaphorePermit), NitroEnclavePoolError> {
+    ) -> Result<(&EnclaveSlot, OwnedSemaphorePermit), NitroEnclavePoolError> {
         let candidate_indices: Vec<usize> = match &self.checker {
             Some(checker) => checker
                 .select_all_valid_enclaves()
@@ -225,7 +242,7 @@ pub enum NitroEnclavePoolError {
     Busy,
     /// Witness generation or enclave proving failed.
     #[error(transparent)]
-    Prover(#[from] ProverError<NitroBackend>),
+    Prover(#[from] ProverError<NitroHostError>),
 }
 
 impl NitroEnclavePoolError {
