@@ -86,9 +86,10 @@ pub fn flz_compress_len(input: &[u8]) -> u32 {
                 htab.fill(0);
                 *base = 0;
             }
-            let size = compress_len(input, htab, *base);
+            // Reserve the range before writing so unwinding cannot leave live entries.
+            let start = *base;
             *base += len + 1;
-            Some(size)
+            Some(compress_len(input, htab, start))
         });
         if let Ok(Some(size)) = reused {
             return size;
@@ -224,10 +225,13 @@ fn u64_at(input: &[u8], idx: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
+
     use hex_literal::hex;
     use proptest::prelude::*;
     use rstest::rstest;
 
+    use self::alloc::{vec, vec::Vec};
     use super::*;
 
     #[rstest]
@@ -326,33 +330,6 @@ mod tests {
         literals(input.len() as u32 - anchor, size)
     }
 
-    /// Deterministic inputs mixing random bytes, zero runs, and repeated fragments, so both
-    /// literal and match paths (including long word-compared matches) are exercised.
-    fn mixed_input(seed: u64, len: usize) -> Vec<u8> {
-        let mut state = seed | 1;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let run = (next() % 80) as usize + 1;
-            match next() % 3 {
-                0 => out.extend((0..run).map(|_| next() as u8)),
-                1 => out.extend(core::iter::repeat_n(0, run)),
-                _ if out.len() > run => {
-                    let start = (next() as usize) % (out.len() - run);
-                    out.extend_from_within(start..start + run);
-                }
-                _ => out.push(next() as u8),
-            }
-        }
-        out.truncate(len);
-        out
-    }
-
     /// Builds an input from segments of random bytes, byte runs, and (possibly overlapping)
     /// copies of earlier output, which drive both literal and match paths.
     fn build_input(segments: &[(u8, usize, u64)]) -> Vec<u8> {
@@ -401,7 +378,13 @@ mod tests {
         // Sequential calls on one thread also exercise stale slots left by earlier inputs.
         let lens = (0..600).chain([4095, 8191, 8192, 8193, 32 * 1024, 32 * 1024 + 1, 70_000]);
         for (seed, len) in lens.enumerate() {
-            let input = mixed_input(seed as u64, len);
+            let run = len / 4;
+            let input = build_input(&[
+                (0, run, seed as u64),
+                (1, run, 0),
+                (2, run, 0),
+                (0, len - 3 * run, 9),
+            ]);
             assert_eq!(flz_compress_len(&input), reference_compress_len(&input), "len {len}");
         }
         for len in [1000, 20_000, 131_072] {
@@ -436,7 +419,7 @@ mod tests {
     #[test]
     #[cfg(feature = "std")]
     fn test_flz_compress_len_reused_table_overflow() {
-        let input = mixed_input(42, 2000);
+        let input = build_input(&[(0, 1000, 42), (2, 1000, 0)]);
         let expected = reference_compress_len(&input);
         REUSED_HTAB.with_borrow_mut(|(base, htab)| {
             htab.fill(u32::MAX - 10);
@@ -449,7 +432,7 @@ mod tests {
     #[test]
     #[cfg(feature = "std")]
     fn test_flz_compress_len_falls_back_while_table_borrowed() {
-        let input = mixed_input(7, 2000);
+        let input = build_input(&[(0, 1000, 7), (2, 1000, 0)]);
         let expected = reference_compress_len(&input);
         REUSED_HTAB.with_borrow(|_| assert_eq!(flz_compress_len(&input), expected));
     }

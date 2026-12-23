@@ -9,6 +9,10 @@ function `data_gas_fjord` computes how much L1 data gas a transaction consumes a
 compression, using the Fjord cost model (16 gas/byte compressed). Also provides
 `tx_estimated_size_fjord` for raw size estimates and constants for the fee formula coefficients.
 
+For inputs up to 32 KiB, `std` builds reuse a thread-local match table. Each call reserves
+its own position range before writing, so entries from earlier calls read as empty. If the
+table is unavailable, or in `no_std`, a fresh table must give the same result.
+
 ## Usage
 
 Add the dependency to your `Cargo.toml`:
