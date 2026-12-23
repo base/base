@@ -17,8 +17,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_primitives::B256;
-use reth_storage_api::errors::{ProviderError, ProviderResult};
+use alloy_primitives::{B256, keccak256};
+use base_common_consensus::Predeploys;
+use reth_storage_api::{
+    StorageRootProvider,
+    errors::{ProviderError, ProviderResult},
+};
 use reth_trie_common::{HashedPostState, SortedTrieData, updates::TrieUpdates};
 
 use crate::metrics::PostStateRootMetrics;
@@ -102,15 +106,15 @@ impl PostStateRootService {
     /// Starts a single serial worker lazily; Never and pre-fork callers must not call this.
     pub fn manager(&self) -> ProviderResult<Arc<PostStateRootManager>> {
         if let Some(manager) = self.manager.get() {
-            return Ok(manager.clone());
+            return Ok(Arc::clone(manager));
         }
         let _initializing = self.initializing.lock().map_err(PostStateRootManager::error)?;
         if let Some(manager) = self.manager.get() {
-            return Ok(manager.clone());
+            return Ok(Arc::clone(manager));
         }
         let manager = Arc::new(PostStateRootManager::new(self.limits)?);
         self.manager
-            .set(manager.clone())
+            .set(Arc::clone(&manager))
             .map_err(|_| PostStateRootManager::error("root manager initialized twice"))?;
         Ok(manager)
     }
@@ -141,6 +145,8 @@ pub enum PostStateRootSource {
 pub struct PostStateRootData {
     /// Actual same-height MPT root.
     pub root: B256,
+    /// Actual same-height `L2ToL1MessagePasser` storage root (`W(n)`).
+    pub withdrawals_root: B256,
     /// Actual same-height node updates.
     pub updates: Arc<TrieUpdates>,
     /// Sorted current state and nodes, ready before engine admission.
@@ -149,14 +155,32 @@ pub struct PostStateRootData {
 
 impl PostStateRootData {
     /// Materializes current state and trie nodes before returning a successful completion.
-    pub fn new(root: B256, hashed: &HashedPostState, updates: TrieUpdates) -> Self {
+    pub fn new(
+        root: B256,
+        withdrawals_root: B256,
+        hashed: &HashedPostState,
+        updates: TrieUpdates,
+    ) -> Self {
         let start = Instant::now();
         let sorted = SortedTrieData::new(
             Arc::new(hashed.clone_into_sorted()),
             Arc::new(updates.clone_into_sorted()),
         );
         PostStateRootMetrics::sorting_duration().record(start.elapsed().as_secs_f64());
-        Self { root, updates: Arc::new(updates), sorted }
+        Self { root, withdrawals_root, updates: Arc::new(updates), sorted }
+    }
+
+    /// Computes the same-height `L2ToL1MessagePasser` storage root against `provider` and `hashed`.
+    pub fn compute_withdrawals_root<P: StorageRootProvider + ?Sized>(
+        provider: &P,
+        hashed: &HashedPostState,
+    ) -> ProviderResult<B256> {
+        let storage_updates = hashed
+            .storages
+            .get(&keccak256(Predeploys::L2_TO_L1_MESSAGE_PASSER))
+            .cloned()
+            .unwrap_or_default();
+        provider.storage_root(Predeploys::L2_TO_L1_MESSAGE_PASSER, storage_updates)
     }
 }
 
@@ -188,7 +212,7 @@ pub struct PostStateRootWork {
     pub operation: PostStateRootOperation,
     /// Monotonic admission timestamp for queue lag accounting.
     pub enqueued: Instant,
-    /// Private result, never an unbounded LazyTrieData producer.
+    /// Private result, never an unbounded `LazyTrieData` producer.
     pub result: mpsc::SyncSender<ProviderResult<PostStateRootData>>,
     /// Cooperative cancellation checked before and after the indivisible provider calculation.
     pub cancelled: Arc<AtomicBool>,
@@ -328,7 +352,7 @@ impl Drop for PostStateRootCandidateLease {
                     manager.candidates.lock().map_err(PostStateRootManager::error)?;
                 if let Some(candidate) = candidates.get(&self.key) {
                     // A fresh owner may have reacquired this identity while this destructor waited.
-                    if candidate.lease.as_ptr() != self as *const Self {
+                    if !std::ptr::eq(candidate.lease.as_ptr(), self) {
                         return Ok(());
                     }
                     if candidate.selected {
@@ -406,11 +430,11 @@ impl PostStateRootManager {
             return Err(Self::error("post-state root limits must be positive"));
         }
         let queue = Arc::new((Mutex::new(PostStateRootQueue::default()), Condvar::new()));
-        let pending = queue.clone();
+        let pending = Arc::clone(&queue);
         let computed = Arc::new(AtomicUsize::new(0));
-        let computations = computed.clone();
+        let computations = Arc::clone(&computed);
         let failed = Arc::new(AtomicBool::new(false));
-        let health = failed.clone();
+        let health = Arc::clone(&failed);
         let worker = thread::Builder::new()
             .name("base-post-state-root".into())
             .spawn(move || {
@@ -496,8 +520,8 @@ impl PostStateRootManager {
             operation,
             builder,
             result,
-            cancelled: cancelled.clone(),
-            detached: detached.clone(),
+            cancelled: Arc::clone(&cancelled),
+            detached: Arc::clone(&detached),
             enqueued: Instant::now(),
         };
         loop {
@@ -512,12 +536,11 @@ impl PostStateRootManager {
             if queue.closed {
                 return Err(Self::error("post-state root manager stopped"));
             }
-            if let Some(key) = builder {
-                if builders.contains_key(&key)
-                    || self.get(key, PostStateRootSource::Builder)?.is_some()
-                {
-                    return Ok(None);
-                }
+            if let Some(key) = builder
+                && (builders.contains_key(&key)
+                    || self.get(key, PostStateRootSource::Builder)?.is_some())
+            {
+                return Ok(None);
             }
             if Instant::now() >= deadline {
                 self.failed.store(true, Ordering::Release);
@@ -547,7 +570,7 @@ impl PostStateRootManager {
         Ok(Some(PostStateRootCompletion {
             receiver,
             cancelled,
-            failed: self.failed.clone(),
+            failed: Arc::clone(&self.failed),
             deadline,
             detached,
             completed: false,
@@ -603,7 +626,7 @@ impl PostStateRootManager {
         operation: PostStateRootOperation,
     ) -> ProviderResult<()> {
         self.check_health()?;
-        let manager = self.clone();
+        let manager = Arc::clone(self);
         match self.enqueue_work(
             Box::new(move || {
                 let result = operation().and_then(|data| {
@@ -837,11 +860,13 @@ impl PostStateRootManager {
         }
         let mut ready = self.ready.lock().map_err(Self::error)?;
         for provenance in [PostStateRootSource::Builder, PostStateRootSource::Validator] {
-            if let Some(previous) = ready.entries.get(&(key, provenance)) {
-                if previous.root != data.root || previous.sorted != data.sorted {
-                    self.failed.store(true, Ordering::Release);
-                    return Err(Self::error("independent builder/validator post-state mismatch"));
-                }
+            if let Some(previous) = ready.entries.get(&(key, provenance))
+                && (previous.root != data.root
+                    || previous.withdrawals_root != data.withdrawals_root
+                    || previous.sorted != data.sorted)
+            {
+                self.failed.store(true, Ordering::Release);
+                return Err(Self::error("independent builder/validator post-state mismatch"));
             }
         }
         // This builder has already compared its real root with independent accepted execution.
@@ -923,6 +948,7 @@ mod tests {
     fn data(byte: u8) -> PostStateRootData {
         PostStateRootData::new(
             B256::repeat_byte(byte),
+            B256::repeat_byte(byte.wrapping_add(1)),
             &HashedPostState::default(),
             TrieUpdates::default(),
         )
@@ -1297,7 +1323,7 @@ mod tests {
             .unwrap();
         let next = manager.candidate(key(2), &Default::default()).unwrap();
         let (done, admitted) = mpsc::channel();
-        let waiting = manager.clone();
+        let waiting = Arc::clone(&manager);
         let admission = thread::spawn(move || {
             done.send(waiting.enqueue_builder(key(2), Box::new(|| Ok(data(2))))).unwrap();
         });
@@ -1369,7 +1395,7 @@ mod tests {
             .unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         manager.enqueue_builder(key(2), Box::new(|| Ok(data(2)))).unwrap();
-        let waiting = manager.clone();
+        let waiting = Arc::clone(&manager);
         let (done, response) = mpsc::channel();
         let admission = thread::spawn(move || {
             done.send(waiting.enqueue_builder(key(3), Box::new(|| Ok(data(3))))).unwrap();
@@ -1438,7 +1464,7 @@ mod tests {
             .unwrap();
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         let second = manager.enqueue(Box::new(|| Ok(data(2)))).unwrap();
-        let waiting = manager.clone();
+        let waiting = Arc::clone(&manager);
         let (done, response) = mpsc::channel();
         let admission = thread::spawn(move || {
             done.send(waiting.enqueue(Box::new(|| Ok(data(3)))).map(|_| ())).unwrap();
@@ -1450,7 +1476,7 @@ mod tests {
             ),
             "full queue must wait until capacity or shutdown"
         );
-        let draining = manager.clone();
+        let draining = Arc::clone(&manager);
         let drain = thread::spawn(move || draining.drain());
         assert!(
             response

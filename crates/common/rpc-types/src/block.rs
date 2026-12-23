@@ -12,6 +12,16 @@ use crate::Transaction;
 /// Base block RPC response type.
 pub type BaseBlockResponse<T = Transaction> = Block<T, BaseHeaderResponse>;
 
+/// Deserializes a JSON field that is present (either `null` or a value) as `Some(Option<T>)`,
+/// preserving the distinction between an omitted field (`None`) and an explicit `null` (`Some(None)`).
+fn deserialize_present_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Base header RPC response type.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,17 +32,38 @@ pub struct BaseHeaderResponse<H = Header> {
     /// Full Unix timestamp in milliseconds when sub-second timing is available.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "alloy_serde::quantity::opt")]
     pub timestamp_ms: Option<u64>,
+    /// Actual post-execution state root `R(n)` when `DeferredStateRoot` is active.
+    ///
+    /// Serialized as `null` while block `n` is within the latest `k` tip blocks (before block
+    /// `n + k` commits `R(n)`), populated once block `n + k` exists, and omitted pre-fork.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub post_state_root: Option<Option<B256>>,
+    /// Actual post-execution `L2ToL1MessagePasser` storage root `W(n)` when `DeferredStateRoot`
+    /// and `L2ToL1MessageRoot` are active.
+    ///
+    /// Serialized as `null` while block `n` is within the latest `k` tip blocks, populated once
+    /// block `n + k` exists, and omitted pre-fork.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub post_withdrawals_root: Option<Option<B256>>,
 }
 
 impl<H> BaseHeaderResponse<H> {
-    /// Creates a header response without Base millisecond timestamp extensions.
+    /// Creates a header response without Base extensions.
     pub const fn new(inner: H) -> Self {
-        Self { inner, timestamp_ms: None }
+        Self { inner, timestamp_ms: None, post_state_root: None, post_withdrawals_root: None }
     }
 
     /// Creates a header response with an explicit millisecond timestamp.
     pub const fn with_timestamp_ms(inner: H, timestamp_ms: Option<u64>) -> Self {
-        Self { inner, timestamp_ms }
+        Self { inner, timestamp_ms, post_state_root: None, post_withdrawals_root: None }
     }
 
     /// Consumes the response and returns the wrapped Ethereum header response.
@@ -232,5 +263,37 @@ mod tests {
         let decoded: BaseHeaderResponse = serde_json::from_value(json).unwrap();
 
         assert_eq!(original, decoded);
+    }
+
+    #[test]
+    fn base_header_response_post_roots_serialize_three_states_and_round_trip() {
+        let inner = Header::new(ConsensusHeader { timestamp: 42, ..Default::default() });
+
+        // Pre-fork: omitted completely.
+        let pre_fork = BaseHeaderResponse::new(inner.clone());
+        let pre_json = serde_json::to_value(&pre_fork).unwrap();
+        assert!(pre_json.get("postStateRoot").is_none());
+        assert!(pre_json.get("postWithdrawalsRoot").is_none());
+        assert_eq!(serde_json::from_value::<BaseHeaderResponse>(pre_json).unwrap(), pre_fork);
+
+        // Post-fork within tip window k: explicit JSON null.
+        let mut tip = BaseHeaderResponse::new(inner.clone());
+        tip.post_state_root = Some(None);
+        tip.post_withdrawals_root = Some(None);
+        let tip_json = serde_json::to_value(&tip).unwrap();
+        assert_eq!(tip_json.get("postStateRoot"), Some(&serde_json::Value::Null));
+        assert_eq!(tip_json.get("postWithdrawalsRoot"), Some(&serde_json::Value::Null));
+        assert_eq!(serde_json::from_value::<BaseHeaderResponse>(tip_json).unwrap(), tip);
+
+        // Post-fork matured (block n + k exists): explicit hex hashes.
+        let state = alloy_primitives::B256::repeat_byte(0xaa);
+        let withdrawals = alloy_primitives::B256::repeat_byte(0xbb);
+        let mut matured = BaseHeaderResponse::new(inner);
+        matured.post_state_root = Some(Some(state));
+        matured.post_withdrawals_root = Some(Some(withdrawals));
+        let matured_json = serde_json::to_value(&matured).unwrap();
+        assert_eq!(matured_json["postStateRoot"], json!(state));
+        assert_eq!(matured_json["postWithdrawalsRoot"], json!(withdrawals));
+        assert_eq!(serde_json::from_value::<BaseHeaderResponse>(matured_json).unwrap(), matured);
     }
 }

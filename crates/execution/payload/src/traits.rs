@@ -1,4 +1,4 @@
-use alloy_consensus::BlockBody;
+use alloy_consensus::{BlockBody, Header};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::PayloadId;
 use base_common_consensus::{BaseTransaction, DepositReceiptExt};
@@ -9,6 +9,18 @@ use reth_primitives_traits::{
 };
 
 use crate::BasePayloadBuilderAttributes;
+
+/// Mutator for the header `withdrawals_root` commitment field.
+pub trait WithdrawalsRootMut {
+    /// Updates the header's `withdrawals_root`.
+    fn set_withdrawals_root(&mut self, withdrawals_root: Option<B256>);
+}
+
+impl WithdrawalsRootMut for Header {
+    fn set_withdrawals_root(&mut self, withdrawals_root: Option<B256>) {
+        self.withdrawals_root = withdrawals_root;
+    }
+}
 
 /// Helper trait to encapsulate common bounds on [`NodePrimitives`] for the payload builder.
 pub trait PayloadPrimitives:
@@ -22,22 +34,22 @@ pub trait PayloadPrimitives:
     /// Helper AT to bound [`NodePrimitives::Block`] type without causing bound cycle.
     type _TX: SignedTransaction + BaseTransaction;
     /// Helper AT to bound [`NodePrimitives::Block`] type without causing bound cycle.
-    type _Header: FullBlockHeader + HeaderMut;
+    type _Header: FullBlockHeader + HeaderMut + WithdrawalsRootMut;
 }
 
-impl<Tx, T, Header> PayloadPrimitives for T
+impl<Tx, T, H> PayloadPrimitives for T
 where
     Tx: SignedTransaction + BaseTransaction,
     T: NodePrimitives<
             SignedTx = Tx,
             Receipt: DepositReceiptExt,
-            BlockBody = BlockBody<Tx, Header>,
-            BlockHeader = Header,
+            BlockBody = BlockBody<Tx, H>,
+            BlockHeader = H,
         >,
-    Header: FullBlockHeader + HeaderMut,
+    H: FullBlockHeader + HeaderMut + WithdrawalsRootMut,
 {
     type _TX = Tx;
-    type _Header = Header;
+    type _Header = H;
 }
 
 /// Attributes for the payload builder.

@@ -664,6 +664,8 @@ pub struct BaseAddOnsBuilder<NetworkT, RpcMiddleware = Identity> {
     sequencer_url: Option<String>,
     /// Disable proof publication in isolated root controls.
     pub proofs_disabled: bool,
+    /// Configured `DeferredStateRoot` commitment lag `k` for RPC post-root lookups.
+    pub deferred_state_root_lag: u64,
     /// Headers to use for the sequencer client requests.
     sequencer_headers: Vec<String>,
     /// Data availability configuration for the payload builder.
@@ -683,6 +685,7 @@ impl<NetworkT> Default for BaseAddOnsBuilder<NetworkT> {
         Self {
             sequencer_url: None,
             proofs_disabled: false,
+            deferred_state_root_lag: 1,
             sequencer_headers: Vec::new(),
             da_config: None,
             gas_limit_config: None,
@@ -697,6 +700,12 @@ impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
     /// Applies the same fail-closed proof policy to every isolated root cohort.
     pub const fn with_proofs_disabled(mut self, disabled: bool) -> Self {
         self.proofs_disabled = disabled;
+        self
+    }
+
+    /// Configures the `DeferredStateRoot` commitment lag `k` used for RPC post-root lookups.
+    pub const fn with_deferred_state_root_lag(mut self, lag: u64) -> Self {
+        self.deferred_state_root_lag = lag;
         self
     }
 
@@ -735,6 +744,7 @@ impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
         let Self {
             sequencer_url,
             proofs_disabled,
+            deferred_state_root_lag,
             sequencer_headers,
             da_config,
             gas_limit_config,
@@ -745,6 +755,7 @@ impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
         BaseAddOnsBuilder {
             sequencer_url,
             proofs_disabled,
+            deferred_state_root_lag,
             sequencer_headers,
             da_config,
             gas_limit_config,
@@ -770,6 +781,7 @@ impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
         let Self {
             sequencer_url,
             proofs_disabled,
+            deferred_state_root_lag,
             sequencer_headers,
             da_config,
             gas_limit_config,
@@ -782,6 +794,7 @@ impl<NetworkT, RpcMiddleware> BaseAddOnsBuilder<NetworkT, RpcMiddleware> {
             RpcAddOns::new(
                 BaseEthApiBuilder::default()
                     .with_proofs_disabled(proofs_disabled)
+                    .with_deferred_state_root_lag(deferred_state_root_lag)
                     .with_sequencer(sequencer_url)
                     .with_sequencer_headers(sequencer_headers)
                     .with_min_suggested_priority_fee(min_suggested_priority_fee),
