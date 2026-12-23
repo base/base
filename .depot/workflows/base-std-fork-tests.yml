@@ -51,7 +51,7 @@ jobs:
         shell: bash
         run: |
           if git diff --name-only HEAD^1 HEAD | grep -qE \
-            '^(Cargo\.toml|Cargo\.lock|\.cargo/|rust-toolchain\.toml|crates/common/chains/|crates/common/precompiles/|\.depot/actions/setup/|\.depot/workflows/base-std-fork-tests\.yml|etc/scripts/ci/base_std_mock_only_skips\.py)'; then
+            '^(Cargo\.toml|Cargo\.lock|\.cargo/|rust-toolchain\.toml|crates/common/chains/|crates/common/precompile-storage/|crates/common/precompiles/|\.depot/actions/setup/|\.depot/workflows/base-std-fork-tests\.yml|etc/scripts/ci/base_std_mock_only_skips\.py)'; then
             echo "base-std=true" >> "$GITHUB_OUTPUT"
           else
             echo "base-std=false" >> "$GITHUB_OUTPUT"
@@ -89,7 +89,7 @@ jobs:
     env:
       FORK_NAME: ${{ matrix.fork }}
       FORK_KEY: ${{ matrix.key }}
-      BASE_ANVIL_REF: 5c742064393c6a594d918c0dcabaf891ecf1683a
+      BASE_ANVIL_REF: cd6e56f052f4939c6be082736a6b9635553ecab3
       BASE_STD_REF: ${{ matrix.base_std_ref }}
       # Consumed by base-std's fork harness to launch `anvil --base $BASE_UPGRADE`.
       BASE_UPGRADE: ${{ matrix.upgrade }}
@@ -157,6 +157,7 @@ jobs:
           cargo \
             --config "patch.\"https://github.com/base/base.git\".base-common-precompiles.path=\"$GITHUB_WORKSPACE/crates/common/precompiles\"" \
             --config "patch.\"https://github.com/base/base.git\".base-common-chains.path=\"$GITHUB_WORKSPACE/crates/common/chains\"" \
+            --config "patch.\"https://github.com/base/base.git\".base-precompile-storage.path=\"$GITHUB_WORKSPACE/crates/common/precompile-storage\"" \
             build --release --no-default-features --features anvil/cli -p anvil -p forge
 
           "$BASE_ANVIL_DIR/target/release/anvil" --version

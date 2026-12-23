@@ -15,7 +15,7 @@ on:
       base_anvil_ref:
         description: "base/base-anvil ref to build from"
         required: false
-        default: 5c742064393c6a594d918c0dcabaf891ecf1683a
+        default: cd6e56f052f4939c6be082736a6b9635553ecab3
       base_std_ref:
         description: "base/base-std ref to smoke test against"
         required: false
@@ -28,7 +28,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 env:
-  BASE_ANVIL_REF: ${{ github.event.inputs.base_anvil_ref || '5c742064393c6a594d918c0dcabaf891ecf1683a' }}
+  BASE_ANVIL_REF: ${{ github.event.inputs.base_anvil_ref || 'cd6e56f052f4939c6be082736a6b9635553ecab3' }}
   BASE_STD_REF: ${{ github.event.inputs.base_std_ref || 'main' }}
   BASE_UPGRADE: ${{ github.event.inputs.base_upgrade || 'denim' }}
   CARGO_TERM_COLOR: always
@@ -135,6 +135,7 @@ jobs:
           cargo \
             --config "patch.\"https://github.com/base/base.git\".base-common-precompiles.path=\"$GITHUB_WORKSPACE/crates/common/precompiles\"" \
             --config "patch.\"https://github.com/base/base.git\".base-common-chains.path=\"$GITHUB_WORKSPACE/crates/common/chains\"" \
+            --config "patch.\"https://github.com/base/base.git\".base-precompile-storage.path=\"$GITHUB_WORKSPACE/crates/common/precompile-storage\"" \
             build --release --no-default-features --features anvil/cli -p anvil -p forge
 
           "$BASE_ANVIL_DIR/target/release/anvil" --version
@@ -326,7 +327,7 @@ jobs:
           primary_tag="sha-$GITHUB_SHA"
           tags=("$REGISTRY_IMAGE:$primary_tag")
 
-          if [[ "$GITHUB_REF_NAME" == "main" && "$BASE_ANVIL_REF" == "5c742064393c6a594d918c0dcabaf891ecf1683a" && "$BASE_STD_REF" == "main" && "$BASE_UPGRADE" == "denim" ]]; then
+          if [[ "$GITHUB_REF_NAME" == "main" && "$BASE_ANVIL_REF" == "cd6e56f052f4939c6be082736a6b9635553ecab3" && "$BASE_STD_REF" == "main" && "$BASE_UPGRADE" == "denim" ]]; then
             tags+=("$REGISTRY_IMAGE:main")
             tags+=("$REGISTRY_IMAGE:main-$commit_date-$short_sha")
           else
