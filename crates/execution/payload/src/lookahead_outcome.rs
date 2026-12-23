@@ -6,19 +6,22 @@
 
 use std::{
     fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread,
     time::Duration,
 };
 
 use alloy_primitives::TxHash;
 use base_execution_lookahead::{
-    LookaheadDrop, LookaheadFailureKind, LookaheadMetrics, LookaheadTruncationCause,
-    LookaheadWorkerFailure, LookaheadWorkerHandle,
+    LookaheadDrop, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadProgress,
+    LookaheadTruncationCause, LookaheadWorkerFailure, LookaheadWorkerHandle,
 };
-use crossbeam_channel::{Receiver, TryRecvError};
+use base_execution_txpool::DormancyBuild;
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use tracing::warn;
 
 use crate::{
@@ -32,12 +35,94 @@ pub type LookaheadScoutResult = Result<LookaheadScoutOutput, LookaheadScoutError
 /// Circuit-breaker verdict for one lookahead build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookaheadVerdict {
-    /// The scout and follower completed cleanly.
+    /// The follower consumed everything the scout accepted, and neither was stopped.
     Success,
     /// The run was stopped before it proved anything about worker health.
     Inconclusive,
     /// The run failed in a breaker-eligible way.
     Failure(LookaheadFailureKind),
+}
+
+/// Publishes a scout's result and closes the accepted-transaction feed, in that order.
+///
+/// Holds its own sender on the feed, so the feed stays open on every return path until a result is
+/// published. If the scout panics, unwinding drops this value and closes the feed with nothing
+/// published, which the follower must treat as an unknown outcome.
+#[derive(Debug)]
+pub struct ScoutPublisher<T> {
+    results: Sender<LookaheadScoutResult>,
+    feed: Option<LookaheadFeed<T>>,
+    progress: Arc<LookaheadProgress>,
+}
+
+impl<T> ScoutPublisher<T> {
+    /// Creates a publisher that keeps `feed` open until it publishes on `results`.
+    pub const fn new(
+        results: Sender<LookaheadScoutResult>,
+        feed: LookaheadFeed<T>,
+        progress: Arc<LookaheadProgress>,
+    ) -> Self {
+        Self { results, feed: Some(feed), progress }
+    }
+
+    /// Publishes `result` and releases the feed. Only the first call has an effect.
+    pub fn publish(&mut self, result: LookaheadScoutResult) {
+        let Some(feed) = self.feed.take() else { return };
+        let completed = result.as_ref().is_ok_and(|output| !output.cancelled);
+        let _ = self.results.try_send(result);
+        if completed {
+            self.progress.mark_finished();
+        }
+        drop(feed);
+    }
+}
+
+/// Drops unsealed dormancy indexes on a background thread.
+///
+/// Dropping one takes the pool's write lock, so the build thread must not do it. The queue needs no
+/// capacity limit because a pool lends its index to one build at a time.
+#[derive(Debug)]
+pub struct DormancyDisposer {
+    sender: Sender<DormancyBuild>,
+    waiting: Arc<AtomicUsize>,
+}
+
+impl DormancyDisposer {
+    /// Spawns the disposal thread, which exits once this value is dropped and the queue is empty.
+    pub fn new() -> Self {
+        let (sender, receiver) = crossbeam_channel::unbounded::<DormancyBuild>();
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let remaining = Arc::clone(&waiting);
+        thread::Builder::new()
+            .name("lookahead-disposer".to_owned())
+            .spawn(move || {
+                for index in receiver {
+                    if catch_unwind(AssertUnwindSafe(|| drop(index))).is_err() {
+                        warn!(target: "payload_builder", "discarding a dormancy index panicked");
+                    }
+                    remaining.fetch_sub(1, Ordering::AcqRel);
+                }
+            })
+            .expect("spawn lookahead disposer thread");
+        Self { sender, waiting }
+    }
+
+    /// Queues `index` to be dropped, without blocking.
+    pub fn dispose(&self, index: DormancyBuild) {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let _ = self.sender.send(index);
+    }
+
+    /// Returns the number of indexes not dropped yet.
+    pub fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Acquire)
+    }
+}
+
+impl Default for DormancyDisposer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Everything newly observed by one [`ScoutRun::poll`].
@@ -168,6 +253,8 @@ pub struct PendingScoutOutcome {
     pub outcome_received: bool,
     /// Breaker verdict not yet recorded, held back because a late failure would replace it.
     pub verdict: Option<LookaheadVerdict>,
+    /// Whether a verdict was already recorded for this run.
+    pub verdict_recorded: bool,
     /// Whether a failure was already attributed to this run.
     pub failed: bool,
     /// Evicts drops reported after the build finished. `None` unless the build enforced the
@@ -197,9 +284,10 @@ impl PendingScoutOutcome {
                         eviction.evict(runtime, late);
                     }
                     // The block sealed without this result, so its evictions and dormancy state
-                    // describe transactions that block may not contain.
-                    if self.verdict.is_some() && !self.failed {
-                        self.verdict = Some(output.verdict());
+                    // describe transactions that block may not contain. The build did not follow
+                    // the scout to the end either, so the result is no evidence of success.
+                    if let Some(index) = output.dormancy {
+                        runtime.dispose_dormancy(index);
                     }
                 }
                 Err(error) => {
@@ -252,14 +340,77 @@ impl PendingScoutOutcome {
     }
 
     /// Records the held verdict on the circuit breaker, if it has not been recorded yet.
+    ///
+    /// A failure found after another verdict was recorded counts against the current breaker epoch,
+    /// because recording that verdict may have ended the epoch this run was admitted in.
     pub fn commit_verdict(&mut self, runtime: &LookaheadRuntime) {
-        if let Some(verdict) = self.verdict.take() {
-            runtime.record_verdict(verdict, self.breaker_epoch);
+        match self.verdict.take() {
+            Some(LookaheadVerdict::Failure(kind)) if self.verdict_recorded => {
+                runtime.record_late_failure(kind);
+            }
+            Some(verdict) => runtime.record_verdict(verdict, self.breaker_epoch),
+            None => return,
         }
+        self.verdict_recorded = true;
     }
 
     /// Returns `true` while the scout may still hold the dormancy index.
     pub fn holds_dormancy(&self) -> bool {
         !self.outcome_received && self.dormancy.is_started()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use base_execution_lookahead::LookaheadChannel;
+    use crossbeam_channel::RecvTimeoutError;
+
+    use super::*;
+
+    #[test]
+    fn publisher_publishes_error_before_closing_feed() {
+        let (feed, accepted) = LookaheadChannel::bounded::<u64>(1);
+        let (results, published) = crossbeam_channel::bounded(1);
+        let progress = Arc::new(LookaheadProgress::new());
+        let mut publisher = ScoutPublisher::new(results, feed.clone(), Arc::clone(&progress));
+        drop(feed);
+        assert_eq!(
+            accepted.recv_timeout(Duration::ZERO).unwrap_err(),
+            RecvTimeoutError::Timeout,
+            "the feed stays open until a result is published"
+        );
+
+        let error = LookaheadScoutError::Setup("provider error".to_owned());
+        let scout_error = error.clone();
+        let scout = thread::spawn(move || publisher.publish(Err(scout_error)));
+        assert_eq!(
+            accepted.recv_timeout(Duration::from_secs(10)).unwrap_err(),
+            RecvTimeoutError::Disconnected
+        );
+        let result = published.try_recv().expect("published before the feed closed");
+        assert_eq!(result.unwrap_err(), error);
+        assert!(!progress.is_finished());
+        scout.join().expect("publisher thread");
+    }
+
+    #[test]
+    fn panicking_scout_closes_feed_without_a_result() {
+        let (feed, accepted) = LookaheadChannel::bounded::<u64>(1);
+        let (results, published) = crossbeam_channel::bounded(1);
+        let progress = Arc::new(LookaheadProgress::new());
+        let publisher = ScoutPublisher::new(results, feed, Arc::clone(&progress));
+        let scout = thread::spawn(move || {
+            let _publisher = publisher;
+            panic!("intentional scout test panic");
+        });
+        assert!(scout.join().is_err());
+        assert_eq!(
+            accepted.recv_timeout(Duration::ZERO).unwrap_err(),
+            RecvTimeoutError::Disconnected
+        );
+        assert!(published.try_recv().is_err());
+        assert!(!progress.is_finished());
     }
 }

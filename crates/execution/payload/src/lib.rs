@@ -64,8 +64,8 @@ pub use lookahead_build::{
 };
 mod lookahead_outcome;
 pub use lookahead_outcome::{
-    LookaheadDropEviction, LookaheadScoutResult, LookaheadVerdict, PendingScoutOutcome,
-    ScoutDormancy, ScoutPoll, ScoutRun,
+    DormancyDisposer, LookaheadDropEviction, LookaheadScoutResult, LookaheadVerdict,
+    PendingScoutOutcome, ScoutDormancy, ScoutPoll, ScoutPublisher, ScoutRun,
 };
 
 mod metrics;
