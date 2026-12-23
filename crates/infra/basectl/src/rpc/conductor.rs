@@ -57,7 +57,7 @@ pub struct ConductorNodeStatus {
     pub discovered: bool,
 }
 
-/// Typed conductor RPC helper surface for non-TUI commands.
+/// Typed conductor RPC helper surface.
 #[derive(Debug)]
 pub struct ConductorControl;
 
