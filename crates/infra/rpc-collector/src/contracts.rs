@@ -122,8 +122,8 @@ sol! {
     interface IFaultDisputeGame {
         /// Fields identifying the game in its factory.
         function gameData() external view returns (uint32 gameType, bytes32 rootClaim, bytes memory extraData);
-        /// Proposed L2 block.
-        function l2BlockNumber() external view returns (uint256);
+        /// Proposed L2 block. `l2BlockNumber` reverts on aggregate verifier games.
+        function l2SequenceNumber() external view returns (uint256);
     }
 
     /// Dispute game accepting TEE and ZK proofs.

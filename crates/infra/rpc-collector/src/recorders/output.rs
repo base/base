@@ -4,7 +4,7 @@ use alloy_provider::RootProvider;
 use alloy_rpc_types_eth::Block;
 use anyhow::Context;
 use async_trait::async_trait;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     IDisputeGameFactory, IFaultDisputeGame, IL2OutputOracle, MetricNames, Metrics, OutputSource,
@@ -19,9 +19,6 @@ pub struct OutputRecorder {
 }
 
 impl OutputRecorder {
-    /// Game type searched for in the dispute game factory.
-    pub const GAME_TYPE: u32 = 0;
-
     /// Creates a recorder reading proposals from `source`.
     pub const fn new(provider: RootProvider<Ethereum>, source: OutputSource) -> Self {
         Self { provider, source }
@@ -37,9 +34,14 @@ impl OutputRecorder {
             .context("failed to read latest output block")
     }
 
-    /// Reads the L2 block proposed by the latest dispute game as of L1 block `number`, or `None`
-    /// when there is no game.
-    pub async fn latest_game(&self, factory: Address, number: u64) -> anyhow::Result<Option<U256>> {
+    /// Reads the L2 block proposed by the latest dispute game of type `game_type` as of L1 block
+    /// `number`, or `None` when there is no such game.
+    pub async fn latest_game(
+        &self,
+        factory: Address,
+        game_type: u32,
+        number: u64,
+    ) -> anyhow::Result<Option<U256>> {
         let factory = IDisputeGameFactory::new(factory, &self.provider);
         let count = factory
             .gameCount()
@@ -48,15 +50,22 @@ impl OutputRecorder {
             .await
             .context("failed to read game count")?;
         let Some(last) = count.checked_sub(U256::ONE) else {
+            debug!(block = number, "no dispute games found");
             return Ok(None);
         };
         let games = factory
-            .findLatestGames(Self::GAME_TYPE, last, U256::ONE)
+            .findLatestGames(game_type, last, U256::ONE)
             .block(number.into())
             .call()
             .await
             .context("failed to find latest game")?;
         let Some(latest) = games.first() else {
+            warn!(
+                block = number,
+                game_type,
+                games = %count,
+                "no dispute games of the configured type found"
+            );
             return Ok(None);
         };
         let game = factory
@@ -66,7 +75,7 @@ impl OutputRecorder {
             .await
             .context("failed to read game at index")?;
         IFaultDisputeGame::new(game.proxy, &self.provider)
-            .l2BlockNumber()
+            .l2SequenceNumber()
             .block(number.into())
             .call()
             .await
@@ -84,14 +93,13 @@ impl Recorder<Ethereum> for OutputRecorder {
     async fn record(&mut self, block: &Block, metrics: &Metrics) -> anyhow::Result<()> {
         let number = block.header.number;
         let latest = match self.source {
-            OutputSource::DisputeGameFactory(factory) => self.latest_game(factory, number).await?,
+            OutputSource::DisputeGameFactory { factory, game_type } => {
+                self.latest_game(factory, game_type, number).await?
+            }
             OutputSource::OutputOracle(oracle) => Some(self.latest_output(oracle, number).await?),
         };
-        match latest {
-            Some(latest) => {
-                metrics.gauge(MetricNames::OUTPUT_ORACLE_LATEST_BLOCK, f64::from(latest), &[]);
-            }
-            None => debug!(block = number, "no dispute games found"),
+        if let Some(latest) = latest {
+            metrics.gauge(MetricNames::OUTPUT_ORACLE_LATEST_BLOCK, f64::from(latest), &[]);
         }
         Ok(())
     }
@@ -108,6 +116,8 @@ mod tests {
 
     const CONTRACT: Address = Address::repeat_byte(0x0f);
     const GAME: Address = Address::repeat_byte(0x9a);
+    const GAMES: OutputSource =
+        OutputSource::DisputeGameFactory { factory: CONTRACT, game_type: 621 };
 
     async fn record(asserter: &Asserter, source: OutputSource) -> anyhow::Result<Vec<String>> {
         let capture = MetricsCapture::new();
@@ -143,15 +153,12 @@ mod tests {
                 extraData: Bytes::new(),
             }],
         );
-        MockRpc::push_output(&asserter, (0u32, 0u64, GAME));
+        MockRpc::push_output(&asserter, (621u32, 0u64, GAME));
         MockRpc::push_output(&asserter, U256::from(5678));
-        assert_eq!(
-            record(&asserter, OutputSource::DisputeGameFactory(CONTRACT)).await.unwrap(),
-            ["base.output.latest.block:5678|g"]
-        );
+        assert_eq!(record(&asserter, GAMES).await.unwrap(), ["base.output.latest.block:5678|g"]);
 
         let search = IDisputeGameFactory::findLatestGamesCall {
-            gameType: 0,
+            gameType: 621,
             start: U256::from(7),
             n: U256::ONE,
         };
@@ -160,7 +167,7 @@ mod tests {
             (CONTRACT, IDisputeGameFactory::gameCountCall {}.abi_encode()),
             (CONTRACT, search.abi_encode()),
             (CONTRACT, at_index.abi_encode()),
-            (GAME, IFaultDisputeGame::l2BlockNumberCall {}.abi_encode()),
+            (GAME, IFaultDisputeGame::l2SequenceNumberCall {}.abi_encode()),
         ];
         assert_eq!(
             MockRpc::calls(&asserter),
@@ -169,15 +176,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn emits_nothing_without_games() {
-        let source = OutputSource::DisputeGameFactory(CONTRACT);
+    async fn emits_nothing_without_games_of_the_type() {
         let asserter = Asserter::new();
         MockRpc::push_output(&asserter, U256::ZERO);
-        assert!(record(&asserter, source).await.unwrap().is_empty());
+        assert!(record(&asserter, GAMES).await.unwrap().is_empty());
 
         MockRpc::push_output(&asserter, U256::from(8));
         MockRpc::push_output(&asserter, Vec::<IDisputeGameFactory::GameSearchResult>::new());
-        assert!(record(&asserter, source).await.unwrap().is_empty());
+        assert!(record(&asserter, GAMES).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -186,6 +192,6 @@ mod tests {
         asserter.push_failure_msg("unavailable");
         record(&asserter, OutputSource::OutputOracle(CONTRACT)).await.unwrap_err();
         asserter.push_failure_msg("unavailable");
-        record(&asserter, OutputSource::DisputeGameFactory(CONTRACT)).await.unwrap_err();
+        record(&asserter, GAMES).await.unwrap_err();
     }
 }

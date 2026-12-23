@@ -30,6 +30,11 @@ Every option of [`RpcCollectorArgs`] is a flag and an environment variable; run
 `rpc-collector --help` for the list. Lists are comma-separated, and surrounding whitespace, double
 quotes and empty entries are ignored. An empty string leaves an optional value unset.
 
+Output proposals are read from the dispute game factory if one is set, or else from the output
+oracle. The factory also needs `--dispute-game-type`, the type of the games to read. Update it when
+the chain moves to another game type, or `base.output.latest.block` stays at the last game of the
+old type.
+
 RPC endpoints must use HTTP or HTTPS. Endpoint URLs can carry credentials, so [`RpcUrl`] hides them
 in debug output, errors from [`Rpc`] providers never include them, and metrics are tagged with the
 scheme and host at most. Snapshot bucket URLs must not carry credentials, because they are logged

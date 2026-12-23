@@ -125,8 +125,13 @@ impl FromStr for CanaryBuilders {
 /// Contract that output proposals are read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputSource {
-    /// Dispute game factory.
-    DisputeGameFactory(Address),
+    /// Dispute games of one type.
+    DisputeGameFactory {
+        /// Factory that the games are registered in.
+        factory: Address,
+        /// Type of the games that carry output proposals.
+        game_type: u32,
+    },
     /// Legacy output oracle.
     OutputOracle(Address),
 }
@@ -188,6 +193,16 @@ pub struct RpcCollectorArgs {
         hide_default_value = true
     )]
     pub dispute_game_factory_address: Optional<Address>,
+
+    /// Type of the dispute games that output proposals are read from. Required with a dispute game
+    /// factory.
+    #[arg(
+        long,
+        env = "RPC_COLLECTOR_DISPUTE_GAME_TYPE",
+        default_value = "",
+        hide_default_value = true
+    )]
+    pub dispute_game_type: Optional<u32>,
 
     /// Standard bridge contract on L1.
     #[arg(long, env = "RPC_COLLECTOR_L1_STANDARD_BRIDGE_ADDRESS")]
@@ -359,12 +374,20 @@ impl RpcCollectorArgs {
         })
     }
 
-    /// Selects where output proposals are read from, preferring the dispute game factory.
+    /// Selects where output proposals are read from, preferring the dispute game factory. The
+    /// factory needs a game type, because a wrong guess would report the last game of a type that
+    /// is no longer in use.
     pub fn output_source(&self) -> anyhow::Result<OutputSource> {
-        self.dispute_game_factory_address
+        if let Some(factory) = self.dispute_game_factory_address.0 {
+            let game_type = self
+                .dispute_game_type
+                .0
+                .context("--dispute-game-type is required with --dispute-game-factory-address")?;
+            return Ok(OutputSource::DisputeGameFactory { factory, game_type });
+        }
+        self.output_oracle_address
             .0
-            .map(OutputSource::DisputeGameFactory)
-            .or_else(|| self.output_oracle_address.0.map(OutputSource::OutputOracle))
+            .map(OutputSource::OutputOracle)
             .context("either --dispute-game-factory-address or --output-oracle-address is required")
     }
 
@@ -492,14 +515,28 @@ mod tests {
         let factory = "--dispute-game-factory-address=0x1111111111111111111111111111111111111111";
         let oracle = "--output-oracle-address=0x2222222222222222222222222222222222222222";
         assert_eq!(
-            TestArgs::parse(&[factory, oracle]).output_source().unwrap(),
-            OutputSource::DisputeGameFactory(Address::repeat_byte(0x11))
+            TestArgs::parse(&[factory, "--dispute-game-type=621", oracle]).output_source().unwrap(),
+            OutputSource::DisputeGameFactory {
+                factory: Address::repeat_byte(0x11),
+                game_type: 621
+            }
         );
         assert_eq!(
             TestArgs::parse(&[oracle]).output_source().unwrap(),
             OutputSource::OutputOracle(Address::repeat_byte(0x22))
         );
         TestArgs::parse(&[]).output_source().unwrap_err();
+    }
+
+    #[rstest]
+    #[case::missing(&[])]
+    #[case::empty(&["--dispute-game-type="])]
+    fn a_dispute_game_factory_requires_a_game_type(#[case] game_type: &[&str]) {
+        let factory = "--dispute-game-factory-address=0x1111111111111111111111111111111111111111";
+        let oracle = "--output-oracle-address=0x2222222222222222222222222222222222222222";
+        let args = TestArgs::parse(&[&[factory, oracle], game_type].concat());
+        let error = args.output_source().unwrap_err().to_string();
+        assert!(error.contains("--dispute-game-type"), "{error}");
     }
 
     #[rstest]

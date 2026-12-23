@@ -101,7 +101,7 @@ impl RpcCollector {
         ];
         let source = args.output_source()?;
         recorders.push(Box::new(OutputRecorder::new(l1.clone(), source)));
-        if let OutputSource::DisputeGameFactory(factory) = source {
+        if let OutputSource::DisputeGameFactory { factory, .. } = source {
             recorders.push(Box::new(AggregateVerifierRecorder::new(l1.clone(), factory)));
         }
         for (metric, account) in [
@@ -166,10 +166,12 @@ mod tests {
 
     const FACTORY: &str =
         "--dispute-game-factory-address=0x1111111111111111111111111111111111111111";
+    const GAME_TYPE: &str = "--dispute-game-type=621";
     const ORACLE: &str = "--output-oracle-address=0x2222222222222222222222222222222222222222";
 
     #[rstest]
-    #[case::dispute_games(&[FACTORY, ORACLE], Some(true))]
+    #[case::dispute_games(&[FACTORY, GAME_TYPE, ORACLE], Some(true))]
+    #[case::no_game_type(&[FACTORY, ORACLE], None)]
     #[case::output_oracle(&[ORACLE], Some(false))]
     #[case::neither(&[], None)]
     fn aggregate_verifiers_need_a_dispute_game_factory(
