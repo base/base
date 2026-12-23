@@ -4975,7 +4975,7 @@ mod tests {
             other => panic!("expected a built payload, got {other:?}"),
         };
         let hashes: Vec<_> =
-            payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect();
+            payload.block().body().transactions.iter().map(|tx| *tx.tx_hash()).collect();
         assert_eq!(hashes, vec![sequencer_hash]);
         assert!(evicted.lock().unwrap().is_empty());
         assert_eq!(invalid.lock().unwrap().len(), 1);
