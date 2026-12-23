@@ -12,6 +12,7 @@ use std::{
 use alloy_rpc_types_engine::JwtSecret;
 use base_builder_core::{BuilderConfig, NativePayloadServiceBuilder};
 use base_execution_chainspec::BaseChainSpec;
+use base_execution_payload_builder::PostStateRootCohort;
 use base_execution_txpool::{
     BasePooledTransaction, BuilderApiImpl, BuilderApiServer, CanonicalBuilderHead,
     DEFAULT_MAX_VALIDITY_PREDICATES, ValiditySignatureMode,
@@ -160,6 +161,16 @@ impl InProcessBuilder {
             // Root experiment admission refuses the default witness invalid-block hook.
             node_config.debug.invalid_block_hook = None;
         }
+        if config.persistence_threshold.is_some()
+            && config
+                .root_experiment
+                .as_ref()
+                .is_some_and(|experiment| experiment.cohort == PostStateRootCohort::Deferred)
+        {
+            // Disable state masking so raising memory_block_buffer_target to `lag` stays valid
+            // when `persistence_threshold == lag`.
+            node_config.engine.num_state_masking_blocks = 0;
+        }
         let p2p_port = node_config.network.port;
 
         let rollup_args =
@@ -210,7 +221,11 @@ impl InProcessBuilder {
             "root experiments require an admitted snapshot builder datadir"
         );
         if let Some(admission) = &admission {
-            admission.verify_before_launch(&launch.node_config, db.clone(), launch.runtime.clone())?;
+            admission.verify_before_launch(
+                &launch.node_config,
+                db.clone(),
+                launch.runtime.clone(),
+            )?;
         }
 
         let builder_config = BuilderConfig { ..Default::default() };
@@ -261,8 +276,11 @@ impl InProcessBuilder {
             .with_launch_context(launch.runtime.clone())
             .with_types::<BaseNode>();
 
-        let builder =
-            config.extra_extensions.into_iter().fold(hooks, |hooks, ext| ext.apply(hooks)).apply_to(
+        let builder = config
+            .extra_extensions
+            .into_iter()
+            .fold(hooks, |hooks, ext| ext.apply(hooks))
+            .apply_to(
                 node_builder
                     .with_components(
                         base_node
@@ -270,15 +288,19 @@ impl InProcessBuilder {
                             .pool(BasePoolBuilder::<BasePooledTransaction>::default())
                             .payload(NativePayloadServiceBuilder {
                                 builder_config,
+                                payload_ready: None,
                                 deferred_state_root: base_node.deferred_state_root.clone(),
                             }),
                     )
                     .with_add_ons(addons)
                     .on_component_initialized(move |_ctx| Ok(())),
             );
-        let launcher = builder
-            .engine_api_launcher()
-            .with_backfill(DeferredStateRootBackfillBuilder { admission });
+        let mut launcher = builder.engine_api_launcher();
+        if let Some(admission) = &admission {
+            launcher.engine_tree_config =
+                admission.configure_tree_config(launcher.engine_tree_config);
+        }
+        let launcher = launcher.with_backfill(DeferredStateRootBackfillBuilder { admission });
         let handle =
             builder.launch_with(launcher).await.wrap_err("Failed to launch builder node")?;
 

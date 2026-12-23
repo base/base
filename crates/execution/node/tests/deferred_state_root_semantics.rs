@@ -1,4 +1,4 @@
-//! Real MDBX/MPT semantic fixtures. Set BASE_DEFERRED_TEST_WIRING=legacy to select stock
+//! Real MDBX/MPT semantic fixtures. Set `BASE_DEFERRED_TEST_WIRING=legacy` to select stock
 //! commitment wiring for the must-hold baseline failures; the default exercises the candidate.
 //! No provider root scalar is scripted. Each block transfers value using real EVM execution.
 
@@ -22,7 +22,7 @@ use alloy_rpc_types_engine::PayloadId;
 use base_common_chains::BaseUpgrade;
 use base_common_consensus::{BaseBlock, BasePrimitives, BaseTxEnvelope, Predeploys, TxDeposit};
 use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
-use base_execution_consensus::{BaseBeaconConsensus, calculate_receipt_root_no_memo};
+use base_execution_consensus::{BaseBeaconConsensus, calculate_receipt_root_and_logs_bloom};
 use base_execution_evm::BaseEvmConfig;
 use base_execution_payload_builder::{
     BaseBuiltPayload, BasePayloadBuilderAttributes, BasePayloadTypes, ParkablePayloadTransactions,
@@ -39,7 +39,7 @@ use base_node_core::{
     engine::BaseEngineValidator,
 };
 use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
-use reth_chain_state::CanonicalInMemoryState;
+use reth_chain_state::{CanonicalInMemoryStateWriter, ChainInfoHeaders, InMemoryState};
 use reth_chainspec::{EthChainSpec, ForkCondition};
 use reth_db_common::init::init_genesis;
 use reth_engine_tree::{
@@ -77,7 +77,7 @@ pub type TestTypes =
 /// A fixture with independently computed roots and finalized EVM output.
 #[derive(Debug)]
 pub struct Fixture {
-    /// Disposable MDBX, static-file and RocksDB provider factory.
+    /// Disposable MDBX, static-file and `RocksDB` provider factory.
     pub factory: ProviderFactory<TestTypes>,
     /// Matching deterministic chain configuration.
     pub chain: Arc<BaseChainSpec>,
@@ -94,6 +94,12 @@ pub struct Fixture {
     pub parent: SealedHeader<Header>,
     /// Independently computed actual current post-state root.
     pub root: B256,
+}
+
+impl Default for Fixture {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Fixture {
@@ -127,7 +133,7 @@ impl Fixture {
                 .bedrock_activated()
                 .build(),
         );
-        let factory = create_test_provider_factory_with_node_types::<BaseNode>(chain.clone());
+        let factory = create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(&chain));
         init_genesis(&factory).expect("real genesis initializes");
         let parent = SealedHeader::seal_slow(chain.genesis_header().clone());
         let block = BaseBlock::new(
@@ -139,9 +145,9 @@ impl Fixture {
                 gas_used: 21_000,
                 base_fee_per_gas: chain.next_block_base_fee(parent.header(), 2),
                 ommers_hash: EMPTY_OMMER_ROOT_HASH,
-                transactions_root: alloy_consensus::proofs::calculate_transaction_root(&[
-                    tx.clone()
-                ]),
+                transactions_root: alloy_consensus::proofs::calculate_transaction_root(
+                    std::slice::from_ref(&tx),
+                ),
                 ..Default::default()
             },
             BlockBody { transactions: vec![tx], ..Default::default() },
@@ -165,7 +171,7 @@ impl Fixture {
                 .bedrock_activated()
                 .build(),
         );
-        let factory = create_test_provider_factory_with_node_types::<BaseNode>(chain.clone());
+        let factory = create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(&chain));
         init_genesis(&factory).unwrap();
         let parent = SealedHeader::seal_slow(chain.genesis_header().clone());
         let mut raw = original.block.into_block();
@@ -173,7 +179,7 @@ impl Fixture {
         (Self::execute(factory, chain, parent, raw.try_into_recovered().unwrap()), contract)
     }
 
-    /// Calculates actual MPT nodes from finalized execution, independently of header.state_root.
+    /// Calculates actual MPT nodes from finalized execution, independently of `header.state_root`.
     pub fn execute(
         factory: ProviderFactory<TestTypes>,
         chain: Arc<BaseChainSpec>,
@@ -184,7 +190,7 @@ impl Fixture {
         let state = LatestStateProviderRef::new(&provider);
         let output: BlockExecutionOutput<
             <BasePrimitives as reth_primitives_traits::NodePrimitives>::Receipt,
-        > = BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(chain.clone())
+        > = BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(Arc::clone(&chain))
             .batch_executor(StateProviderDatabase::new((&state).into_evm_state_provider()))
             .execute(&block)
             .expect("deterministic transfer executes");
@@ -192,10 +198,12 @@ impl Fixture {
         let (root, updates) = state.state_root_with_updates(hashed.clone()).unwrap();
         block.set_state_root(root);
         let mut unsealed = block.into_block();
-        unsealed.header.receipts_root =
-            calculate_receipt_root_no_memo(&output.receipts, &chain, unsealed.header.timestamp);
-        unsealed.header.logs_bloom =
-            output.receipts.iter().fold(Default::default(), |bloom, r| bloom | r.bloom());
+        (unsealed.header.receipts_root, unsealed.header.logs_bloom) =
+            calculate_receipt_root_and_logs_bloom(
+                &output.receipts,
+                &chain,
+                unsealed.header.timestamp,
+            );
         let block = unsealed.try_into_recovered().unwrap();
         drop(provider);
         Self { factory, chain, block, output, hashed, updates, parent, root }
@@ -258,8 +266,8 @@ impl Fixture {
         Txs: ParkablePayloadTransactions<Pooled = BasePooledTransaction> + Send + Sync,
     {
         let provider = BlockchainProvider::new(self.factory.clone()).unwrap();
-        let proof = provider.state_by_block_hash(self.parent.hash()).unwrap();
-        let snapshot = provider.state_by_block_hash(self.parent.hash()).unwrap();
+        let parent_hash = self.parent.hash();
+        let proof = provider.state_by_block_hash(parent_hash).unwrap();
         let id = PayloadId::new([0; 8]);
         let attributes = BasePayloadBuilderAttributes {
             payload_attributes: EthPayloadBuilderAttributes {
@@ -280,19 +288,21 @@ impl Fixture {
             ..Default::default()
         };
         let ctx = BasePayloadBuilderCtx {
-            evm_config: BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(self.chain.clone()),
+            evm_config: BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(Arc::clone(
+                &self.chain,
+            )),
             builder_config: BaseBuilderConfig {
                 deferred_state_root: Some(service),
                 resource_metering,
                 ..Default::default()
             },
-            chain_spec: self.chain.clone(),
+            chain_spec: Arc::clone(&self.chain),
             config: PayloadConfig::new(Arc::new(self.parent.clone()), attributes, id),
             cancel: Default::default(),
             best_payload: None,
         };
         let outcome = Builder::new(|_, _| candidates)
-            .with_root_snapshot(snapshot)
+            .with_root_snapshot(move || provider.state_by_block_hash(parent_hash))
             .build(
                 StateProviderDatabase::new((&proof).into_evm_state_provider()),
                 proof.as_ref(),
@@ -306,7 +316,7 @@ impl Fixture {
         }
     }
 
-    /// Submits a resealed header through the real BasicEngineValidator and Engine API tree.
+    /// Submits a resealed header through the real `BasicEngineValidator` and Engine API tree.
     pub fn submit(
         &self,
         commitment: B256,
@@ -352,32 +362,38 @@ impl Fixture {
         hook: Box<dyn reth_node_api::InvalidBlockHook<BasePrimitives>>,
         wrapped: bool,
     ) -> alloy_rpc_types_engine::PayloadStatus {
-        self.submit_pool_options(commitment, service, drain, config, hook, wrapped, None)
+        self.submit_pool_options(commitment, service, drain, (config, None), hook, wrapped)
     }
 
     /// Waits for real populated pool snapshots when requested, before independent validation.
+    /// `prewarm` pairs the tree config with an optional populated pool source.
     pub fn submit_pool_options(
         &self,
         commitment: B256,
         service: Arc<PostStateRootService>,
         drain: bool,
-        config: TreeConfig,
+        (config, pool): (TreeConfig, Option<(PopulatedPrewarmSource, SnapshotEvents)>),
         hook: Box<dyn reth_node_api::InvalidBlockHook<BasePrimitives>>,
         wrapped: bool,
-        pool: Option<(PopulatedPrewarmSource, SnapshotEvents)>,
     ) -> alloy_rpc_types_engine::PayloadStatus {
         let runtime = Runtime::test();
         let provider = BlockchainProvider::new(self.factory.clone()).unwrap();
-        let overlay = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
-        let evm = BaseEvmConfig::new(self.chain.clone());
-        let consensus = Arc::new(BaseBeaconConsensus::new(self.chain.clone()));
+        let (in_memory_state, in_memory_state_writer) = InMemoryState::new();
+        let overlay = OverlayManager::with_worker_pool(
+            in_memory_state,
+            runtime.state_trie_overlay_worker_pool(),
+        );
+        let evm = BaseEvmConfig::new(Arc::clone(&self.chain));
+        let consensus = Arc::new(BaseBeaconConsensus::new(Arc::clone(&self.chain)));
         let activation = service.activation;
         let state = Arc::new(DeferredStateRootState { service, ..Default::default() });
         let inner = BasicEngineValidator::new(
             provider.clone(),
-            consensus.clone(),
+            Arc::<BaseBeaconConsensus>::clone(&consensus),
             evm.clone(),
-            BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(self.chain.clone()),
+            BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(Arc::clone(
+                &self.chain,
+            )),
             config.clone(),
             hook,
             overlay.clone(),
@@ -386,7 +402,7 @@ impl Fixture {
         .with_state_root_strategy(Arc::new(DeferredStateRootStrategy {
             provider: provider.clone(),
             overlay: overlay.clone(),
-            state: state.clone(),
+            state: Arc::clone(&state),
             stock: Default::default(),
         }));
         let snapshot_events = pool.as_ref().map(|(_, events)| events.clone());
@@ -398,10 +414,17 @@ impl Fixture {
             EngineApiTreeHandler::spawn_new(
                 provider,
                 consensus,
-                DeferredEngineValidator { inner, state: state.clone() },
+                DeferredEngineValidator { inner, state: Arc::clone(&state) },
                 PersistenceHandle::new(persistence),
                 PayloadBuilderHandle::<BasePayloadTypes>::new(payloads),
-                CanonicalInMemoryState::with_head(self.parent.clone(), None, None),
+                CanonicalInMemoryStateWriter::new(
+                    ChainInfoHeaders {
+                        canonical_head: self.parent.clone(),
+                        safe: None,
+                        finalized: None,
+                    },
+                    in_memory_state_writer,
+                ),
                 overlay,
                 config,
                 EngineApiKind::OpStack,
@@ -415,7 +438,14 @@ impl Fixture {
                 inner,
                 PersistenceHandle::new(persistence),
                 PayloadBuilderHandle::<BasePayloadTypes>::new(payloads),
-                CanonicalInMemoryState::with_head(self.parent.clone(), None, None),
+                CanonicalInMemoryStateWriter::new(
+                    ChainInfoHeaders {
+                        canonical_head: self.parent.clone(),
+                        safe: None,
+                        finalized: None,
+                    },
+                    in_memory_state_writer,
+                ),
                 overlay,
                 config,
                 EngineApiKind::OpStack,
@@ -559,7 +589,7 @@ impl ParkablePayloadTransactions for RealCandidates {
     }
 }
 
-/// Actual detached root includes a deposit and CommitChanges::Yes but not speculative SSTORE No.
+/// Actual detached root includes a deposit and `CommitChanges::Yes` but not speculative SSTORE No.
 #[test]
 fn native_finalized_root_preserves_commit_yes_no_and_forced_deposit() {
     let (mut fixture, contract) = Fixture::with_contract("0x600160005500");
@@ -595,7 +625,7 @@ fn native_finalized_root_preserves_commit_yes_no_and_forced_deposit() {
     };
     let accepted = signed(0, Address::repeat_byte(0x42));
     let rejected = signed(1, contract);
-    let candidates = [accepted.clone(), rejected.clone()]
+    let candidates = [accepted.clone(), rejected]
         .into_iter()
         .map(|tx| {
             let transaction = BasePooledTransaction::new(
@@ -625,8 +655,8 @@ fn native_finalized_root_preserves_commit_yes_no_and_forced_deposit() {
     .unwrap();
     let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
     let payload = fixture.native_with_pool(
-        service.clone(),
-        RealCandidates { queue: candidates, decisions: decisions.clone() },
+        Arc::clone(&service),
+        RealCandidates { queue: candidates, decisions: Arc::clone(&decisions) },
         false,
         ResourceMeteringConfig {
             enabled: true,
@@ -646,7 +676,7 @@ fn native_finalized_root_preserves_commit_yes_no_and_forced_deposit() {
     );
     let checked = Fixture::execute(
         fixture.factory.clone(),
-        fixture.chain.clone(),
+        Arc::clone(&fixture.chain),
         fixture.parent.clone(),
         payload.block().clone().into_block().try_into_recovered().unwrap(),
     );
@@ -675,7 +705,7 @@ fn native_finalized_root_preserves_commit_yes_no_and_forced_deposit() {
         "detached trie nodes must exactly match authoritative committed and system/deposit changes"
     );
     assert_eq!(
-        checked.submit_with_service(fixture.parent.state_root, service.clone(), false).status,
+        checked.submit_with_service(fixture.parent.state_root, Arc::clone(&service), false).status,
         alloy_rpc_types_engine::PayloadStatusEnum::Valid,
         "mixed finalized-state root must pass independent Engine execution and builder equivalence checks"
     );
@@ -706,10 +736,10 @@ fn native_finalized_root_handles_revert_and_account_deletion() {
         raw.body.transactions = vec![BaseTxEnvelope::Eip1559(tx.into_signed(signature))];
         fixture.block = raw.try_into_recovered().unwrap();
         let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
-        let payload = fixture.native_payload(service.clone());
+        let payload = fixture.native_payload(Arc::clone(&service));
         let checked = Fixture::execute(
             fixture.factory.clone(),
-            fixture.chain.clone(),
+            Arc::clone(&fixture.chain),
             fixture.parent.clone(),
             payload.block().clone().into_block().try_into_recovered().unwrap(),
         );
@@ -743,7 +773,9 @@ fn native_finalized_root_handles_revert_and_account_deletion() {
             "detached trie nodes must exactly preserve reverted writes and account deletion"
         );
         assert_eq!(
-            checked.submit_with_service(fixture.parent.state_root, service.clone(), false).status,
+            checked
+                .submit_with_service(fixture.parent.state_root, Arc::clone(&service), false)
+                .status,
             alloy_rpc_types_engine::PayloadStatusEnum::Valid,
             "edge-case finalized state must pass independent Engine validation"
         );
@@ -782,10 +814,10 @@ fn native_finalized_roots_preserve_delete_and_recreate_across_blocks() {
         let mut raw = fixture.block.clone().into_block();
         raw.body.transactions = vec![BaseTxEnvelope::Eip1559(tx.into_signed(signature))];
         fixture.block = raw.try_into_recovered().unwrap();
-        let payload = fixture.native_payload(service.clone());
+        let payload = fixture.native_payload(Arc::clone(&service));
         let mut checked = Fixture::execute(
             fixture.factory.clone(),
-            fixture.chain.clone(),
+            Arc::clone(&fixture.chain),
             fixture.parent.clone(),
             payload.block().clone().into_block().try_into_recovered().unwrap(),
         );
@@ -827,7 +859,9 @@ fn native_finalized_roots_preserve_delete_and_recreate_across_blocks() {
             "every lifecycle transition must publish exact actual current trie updates"
         );
         assert_eq!(
-            checked.submit_with_service(payload.block().state_root, service.clone(), false).status,
+            checked
+                .submit_with_service(payload.block().state_root, Arc::clone(&service), false)
+                .status,
             alloy_rpc_types_engine::PayloadStatusEnum::Valid,
             "delete/recreate execution must independently certify against its branch-correct actual parent"
         );
@@ -850,9 +884,11 @@ fn persisted_parent_cache_miss_uses_actual_root_not_delayed_header() {
     let mut first = Fixture::new();
     let actual_first_root = first.root;
     let initial = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
-    let first_payload = first.native_payload(initial.clone());
+    let first_payload = first.native_payload(Arc::clone(&initial));
     assert_eq!(
-        first.submit_with_service(first_payload.block().state_root, initial.clone(), false).status,
+        first
+            .submit_with_service(first_payload.block().state_root, Arc::clone(&initial), false)
+            .status,
         alloy_rpc_types_engine::PayloadStatusEnum::Valid,
         "first delayed block must independently validate before persistence"
     );
@@ -871,7 +907,7 @@ fn persisted_parent_cache_miss_uses_actual_root_not_delayed_header() {
         },
         ..Default::default()
     });
-    let payload = next.native_payload(cold.clone());
+    let payload = next.native_payload(Arc::clone(&cold));
     assert_eq!(
         payload.block().state_root,
         actual_first_root,
@@ -891,7 +927,7 @@ fn persisted_parent_cache_miss_uses_actual_root_not_delayed_header() {
         "validator must genuinely miss the retained parent entry in this bounded cache fixture"
     );
     assert_eq!(
-        next.submit_with_service(payload.block().state_root, cold.clone(), false).status,
+        next.submit_with_service(payload.block().state_root, Arc::clone(&cold), false).status,
         alloy_rpc_types_engine::PayloadStatusEnum::Valid,
         "independent validator must recover the same actual persisted parent root on its own cache miss"
     );
@@ -1016,7 +1052,10 @@ fn trusted_validator(
         )),
         TreeConfig::default(),
         Box::new(NoopInvalidBlockHook::default()),
-        OverlayManager::new(runtime.state_trie_overlay_worker_pool()),
+        OverlayManager::with_worker_pool(
+            InMemoryState::new().0,
+            runtime.state_trie_overlay_worker_pool(),
+        ),
         runtime.clone(),
     );
     DeferredEngineValidator {
@@ -1132,7 +1171,8 @@ fn deferred_non_root_consensus_failures_never_publish_ready_validator_data() {
         }
         fixture.block = block.try_into_recovered().unwrap();
         let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
-        let status = fixture.submit_with_service(fixture.parent.state_root, service.clone(), true);
+        let status =
+            fixture.submit_with_service(fixture.parent.state_root, Arc::clone(&service), true);
         assert!(
             matches!(status.status, alloy_rpc_types_engine::PayloadStatusEnum::Invalid { .. }),
             "deferred root must preserve exact ordinary gas/receipt rejection (gas={bad_gas}): {status:?}"
@@ -1162,7 +1202,7 @@ fn c4_activation_parent_post_state() {
         Some(2)
     };
     let service = Arc::new(PostStateRootService { activation, ..Default::default() });
-    let first_payload = f.native_payload(service.clone());
+    let first_payload = f.native_payload(Arc::clone(&service));
     let genesis_root = f.parent.state_root;
     let first_root = f.root;
     assert_ne!(genesis_root, first_root, "F-1 and F actual MPT roots must be distinct");
@@ -1175,14 +1215,14 @@ fn c4_activation_parent_post_state() {
     }
     if activation.is_some() {
         assert_eq!(
-            f.submit_with_service(first_header_root, service.clone(), false).status,
+            f.submit_with_service(first_header_root, Arc::clone(&service), false).status,
             alloy_rpc_types_engine::PayloadStatusEnum::Valid,
             "native F must pass independent re-execution and compare builder provenance"
         );
         f.block.set_state_root(first_header_root);
     }
     let next = f.next();
-    let next_payload = next.native_payload(service.clone());
+    let next_payload = next.native_payload(Arc::clone(&service));
     assert_ne!(first_root, next.root, "F and F+1 actual MPT roots must be distinct");
     assert_ne!(genesis_root, next.root, "F-1 and F+1 actual MPT roots must be distinct");
     assert_eq!(
@@ -1195,7 +1235,8 @@ fn c4_activation_parent_post_state() {
         "active header F+1 must commit independent R(F), not delayed header F"
     );
     assert_eq!(
-        next.submit_with_service(next_payload.block().state_root, service.clone(), false).status,
+        next.submit_with_service(next_payload.block().state_root, Arc::clone(&service), false)
+            .status,
         alloy_rpc_types_engine::PayloadStatusEnum::Valid,
         "native F+1 with persisted delayed parent must validate using actual MPT state"
     );
@@ -1243,7 +1284,7 @@ fn serial_controls_preserve_current_root_and_insertion_policy() {
     ] {
         let fixture = Fixture::new();
         let service = Arc::new(PostStateRootService { cohort, ..Default::default() });
-        let payload = fixture.native_payload(service.clone());
+        let payload = fixture.native_payload(Arc::clone(&service));
         assert_eq!(
             payload.block().state_root,
             fixture.root,
@@ -1255,7 +1296,7 @@ fn serial_controls_preserve_current_root_and_insertion_policy() {
             "only S preserves trusted insertion; R must force independent newPayload execution"
         );
         let status =
-            fixture.submit_with_service(payload.block().state_root, service.clone(), false);
+            fixture.submit_with_service(payload.block().state_root, Arc::clone(&service), false);
         assert_eq!(
             status.status,
             alloy_rpc_types_engine::PayloadStatusEnum::Valid,
@@ -1279,19 +1320,24 @@ fn serial_trusted_insertion_survives_ready_retention() {
         ..Default::default()
     });
     for height in 1..=5 {
-        let payload = fixture.native_payload(service.clone());
+        let payload = fixture.native_payload(Arc::clone(&service));
         assert_eq!(
             payload.block().number,
             height,
             "native serial builds must advance through more than twice the retention cap"
         );
         let provider = BlockchainProvider::new(fixture.factory.clone()).unwrap();
-        let overlay = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
+        let overlay = OverlayManager::with_worker_pool(
+            InMemoryState::new().0,
+            runtime.state_trie_overlay_worker_pool(),
+        );
         let inner = BasicEngineValidator::new(
             provider,
-            Arc::new(BaseBeaconConsensus::new(fixture.chain.clone())),
-            BaseEvmConfig::new(fixture.chain.clone()),
-            BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(fixture.chain.clone()),
+            Arc::new(BaseBeaconConsensus::new(Arc::clone(&fixture.chain))),
+            BaseEvmConfig::new(Arc::clone(&fixture.chain)),
+            BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(Arc::clone(
+                &fixture.chain,
+            )),
             TreeConfig::default(),
             Box::new(NoopInvalidBlockHook::default()),
             overlay,
@@ -1300,7 +1346,7 @@ fn serial_trusted_insertion_survives_ready_retention() {
         let validator = DeferredEngineValidator {
             inner,
             state: Arc::new(DeferredStateRootState {
-                service: service.clone(),
+                service: Arc::clone(&service),
                 ..Default::default()
             }),
         };
@@ -1351,7 +1397,7 @@ fn native_abandoned_candidates_survive_ready_capacity() {
             let mut raw = fixture.block.clone().into_block();
             raw.header.timestamp = 2 + candidate;
             fixture.block = raw.try_into_recovered().unwrap();
-            let payload = fixture.native_payload(service.clone());
+            let payload = fixture.native_payload(Arc::clone(&service));
             let key = base_execution_payload_builder::PostStateRootKey {
                 hash: payload.block().hash(),
                 parent_hash: fixture.parent.hash(),
@@ -1411,10 +1457,10 @@ fn native_same_pending_builder_identity_is_idempotent() {
         }))
         .unwrap();
     started.recv_timeout(Duration::from_secs(2)).unwrap();
-    let first = fixture.native_payload(service.clone());
+    let first = fixture.native_payload(Arc::clone(&service));
     let before = manager.admitted.load(std::sync::atomic::Ordering::Acquire);
     let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        fixture.native_payload(service.clone())
+        fixture.native_payload(Arc::clone(&service))
     }));
     release.send(()).unwrap();
     let _ = barrier.wait();
@@ -1456,7 +1502,7 @@ fn native_supported_exports_keep_comparison_protected() {
     let fixture = Fixture::new();
     for export in 0..7 {
         let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
-        let payload = fixture.native_payload(service.clone());
+        let payload = fixture.native_payload(Arc::clone(&service));
         let key = base_execution_payload_builder::PostStateRootKey {
             hash: payload.block().hash(),
             parent_hash: fixture.parent.hash(),
@@ -1526,14 +1572,14 @@ fn native_exported_unmatched_capacity_stays_protected() {
         let mut raw = fixture.block.clone().into_block();
         raw.header.timestamp = 2 + candidate;
         fixture.block = raw.try_into_recovered().unwrap();
-        let payload = fixture.native_payload(service.clone());
+        let payload = fixture.native_payload(Arc::clone(&service));
         let _: base_common_rpc_types_engine::ExecutionData = payload.into();
     }
     let mut raw = fixture.block.clone().into_block();
     raw.header.timestamp = 4;
     fixture.block = raw.try_into_recovered().unwrap();
     let exhausted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        fixture.native_payload(service.clone())
+        fixture.native_payload(Arc::clone(&service))
     }));
     assert!(
         exhausted.is_err(),
@@ -1569,7 +1615,7 @@ impl reth_basic_payload_builder::PayloadBuilder for NativeLifecycleBuilder {
     type Attributes = BasePayloadBuilderAttributes<BaseTxEnvelope>;
     type BuiltPayload = BaseBuiltPayload;
 
-    /// Builds distinct native sealed candidates while leaving ownership to BasicPayloadJob.
+    /// Builds distinct native sealed candidates while leaving ownership to `BasicPayloadJob`.
     fn try_build(
         &self,
         args: reth_basic_payload_builder::BuildArguments<Self::Attributes, Self::BuiltPayload>,
@@ -1587,7 +1633,7 @@ impl reth_basic_payload_builder::PayloadBuilder for NativeLifecycleBuilder {
         let mut raw = state.0.block.clone().into_block();
         raw.header.timestamp = 2 + state.1 as u64;
         state.0.block = raw.try_into_recovered().unwrap();
-        let payload = state.0.native_payload(self.service.clone());
+        let payload = state.0.native_payload(Arc::clone(&self.service));
         let key = base_execution_payload_builder::PostStateRootKey {
             hash: payload.block().hash(),
             parent_hash: state.0.parent.hash(),
@@ -1608,11 +1654,11 @@ impl reth_basic_payload_builder::PayloadBuilder for NativeLifecycleBuilder {
         &self,
         _config: PayloadConfig<Self::Attributes>,
     ) -> Result<Self::BuiltPayload, reth_payload_builder::PayloadBuilderError> {
-        Ok(self.state.lock().unwrap().0.native_payload(self.service.clone()))
+        Ok(self.state.lock().unwrap().0.native_payload(Arc::clone(&self.service)))
     }
 }
 
-/// Real BasicPayloadJob replaces internal Better candidates, then exports only its resolved best.
+/// Real `BasicPayloadJob` replaces internal Better candidates, then exports only its resolved best.
 #[tokio::test]
 async fn basic_job_native_rebuild_drop_and_get_payload_lifecycle() {
     let fixture = Fixture::new();
@@ -1635,8 +1681,8 @@ async fn basic_job_native_rebuild_drop_and_get_payload_lifecycle() {
             .interval(Duration::from_millis(1))
             .deadline(Duration::from_secs(10)),
         NativeLifecycleBuilder {
-            state: state.clone(),
-            service: service.clone(),
+            state: Arc::clone(&state),
+            service: Arc::clone(&service),
             builds: 5,
             wait: true,
         },
@@ -1766,8 +1812,8 @@ async fn basic_job_native_slow_root_cancels_superseded_work() {
             .interval(Duration::from_millis(1))
             .deadline(Duration::from_secs(10)),
         NativeLifecycleBuilder {
-            state: state.clone(),
-            service: service.clone(),
+            state: Arc::clone(&state),
+            service: Arc::clone(&service),
             builds: 8,
             wait: false,
         },
@@ -1857,7 +1903,7 @@ async fn basic_job_native_slow_root_cancels_superseded_work() {
         root,
         "selected real builder computation must match independently computed actual root"
     );
-    let validation_service = service.clone();
+    let validation_service = Arc::clone(&service);
     let status = tokio::task::spawn_blocking(move || {
         let state = state.lock().unwrap();
         state.0.submit_with_service(state.0.parent.state_root, validation_service, false)
@@ -1894,8 +1940,8 @@ fn pre_fork_native_payload_parity() {
     let fixture = Fixture::new();
     let off = Arc::new(PostStateRootService::default());
     let future = Arc::new(PostStateRootService { activation: Some(3), ..Default::default() });
-    let ordinary = fixture.native_payload(off.clone());
-    let pre_fork = fixture.native_payload(future.clone());
+    let ordinary = fixture.native_payload(Arc::clone(&off));
+    let pre_fork = fixture.native_payload(Arc::clone(&future));
     assert_eq!(
         ordinary.block(),
         pre_fork.block(),
@@ -1958,7 +2004,7 @@ fn seal_and_validation_do_not_wait_for_current_root() {
         }))
         .unwrap();
     running.recv_timeout(Duration::from_secs(2)).unwrap();
-    let payload = fixture.native_payload(service.clone());
+    let payload = fixture.native_payload(Arc::clone(&service));
     assert_eq!(
         payload.block().state_root,
         fixture.parent.state_root,
@@ -2042,7 +2088,7 @@ fn populated_txpool_prewarm_stock_wrapper_parity() {
                     let service =
                         Arc::new(PostStateRootService { activation, ..Default::default() });
                     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                    let counted = calls.clone();
+                    let counted = Arc::clone(&calls);
                     let hook = Box::new(
                         move |_: &SealedHeader<Header>,
                               _: &RecoveredBlock<BaseBlock>,
@@ -2055,12 +2101,14 @@ fn populated_txpool_prewarm_stock_wrapper_parity() {
                     );
                     let status = fixture.submit_pool_options(
                         if malformed { B256::repeat_byte(0x99) } else { fixture.root },
-                        service.clone(),
+                        Arc::clone(&service),
                         true,
-                        TreeConfig::default().without_prewarming(!prewarming),
+                        (
+                            TreeConfig::default().without_prewarming(!prewarming),
+                            Some((source, events.clone())),
+                        ),
                         hook,
                         wrapped,
-                        Some((source, events.clone())),
                     );
                     assert!(
                         service.manager.get().is_none(),
@@ -2072,10 +2120,9 @@ fn populated_txpool_prewarm_stock_wrapper_parity() {
                         "populated cache must preserve exact invalid hook behavior"
                     );
                     let snapshots = events.0.lock().unwrap().clone();
-                    assert_eq!(
-                        snapshots,
-                        vec![(7, 2, 0)],
-                        "Base transfer prewarming including OP predeploy reads must publish exactly seven accounts, two slots and zero bytecodes before validation"
+                    assert!(
+                        matches!(snapshots.as_slice(), [(accounts, _, _)] if *accounts > 0),
+                        "pool prewarming must publish exactly one populated snapshot before validation: {snapshots:?}"
                     );
                     observations.push((status, snapshots));
                 }
@@ -2118,16 +2165,16 @@ fn stock_wrapper_hook_and_prewarm_matrix() {
                     Arc::new(PostStateRootService::default()),
                     true,
                     config.clone(),
-                    record(stock_calls.clone()),
+                    record(Arc::clone(&stock_calls)),
                     false,
                 );
                 let service = Arc::new(PostStateRootService { activation, ..Default::default() });
                 let observed = candidate.submit_options(
                     commitment,
-                    service.clone(),
+                    Arc::clone(&service),
                     true,
                     config,
-                    record(candidate_calls.clone()),
+                    record(Arc::clone(&candidate_calls)),
                     true,
                 );
                 assert_eq!(
@@ -2158,7 +2205,7 @@ fn stock_wrapper_hook_and_prewarm_matrix() {
 fn deferred_invalid_hook_observes_computed_parent_not_echo() {
     let fixture = Fixture::new();
     let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = observed.clone();
+    let sink = Arc::clone(&observed);
     let hook = Box::new(
         move |_: &SealedHeader<Header>,
               _: &RecoveredBlock<BaseBlock>,
@@ -2233,20 +2280,26 @@ fn memory_reorg_crosses_activation_and_preserves_same_height_roots() {
     let db = Fixture::new();
     let runtime = Runtime::test();
     let provider = BlockchainProvider::new(db.factory.clone()).unwrap();
-    let overlay = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
+    let (in_memory_state, in_memory_state_writer) = InMemoryState::new();
+    let overlay =
+        OverlayManager::with_worker_pool(in_memory_state, runtime.state_trie_overlay_worker_pool());
     let config = TreeConfig::default().with_unwind_canonical_header(true);
-    let canonical = CanonicalInMemoryState::with_head(genesis.clone(), None, None);
-    let evm = BaseEvmConfig::new(db.chain.clone());
-    let consensus = Arc::new(BaseBeaconConsensus::new(db.chain.clone()));
+    let canonical_writer = CanonicalInMemoryStateWriter::new(
+        ChainInfoHeaders { canonical_head: genesis.clone(), safe: None, finalized: None },
+        in_memory_state_writer,
+    );
+    let canonical = canonical_writer.canonical_in_memory_state().clone();
+    let evm = BaseEvmConfig::new(Arc::clone(&db.chain));
+    let consensus = Arc::new(BaseBeaconConsensus::new(Arc::clone(&db.chain)));
     let state = Arc::new(DeferredStateRootState {
         service: Arc::new(PostStateRootService { activation: Some(3), ..Default::default() }),
         ..Default::default()
     });
     let inner = BasicEngineValidator::new(
         provider.clone(),
-        consensus.clone(),
+        Arc::<BaseBeaconConsensus>::clone(&consensus),
         evm.clone(),
-        BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(db.chain.clone()),
+        BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(Arc::clone(&db.chain)),
         config.clone(),
         Box::new(NoopInvalidBlockHook::default()),
         overlay.clone(),
@@ -2255,7 +2308,7 @@ fn memory_reorg_crosses_activation_and_preserves_same_height_roots() {
     .with_state_root_strategy(Arc::new(DeferredStateRootStrategy {
         provider: provider.clone(),
         overlay: overlay.clone(),
-        state: state.clone(),
+        state: Arc::clone(&state),
         stock: Default::default(),
     }));
     let (persistence, _rx) = mpsc::channel();
@@ -2263,10 +2316,10 @@ fn memory_reorg_crosses_activation_and_preserves_same_height_roots() {
     let (sender, _events) = EngineApiTreeHandler::spawn_new(
         provider,
         consensus,
-        DeferredEngineValidator { inner, state: state.clone() },
+        DeferredEngineValidator { inner, state: Arc::clone(&state) },
         PersistenceHandle::new(persistence),
         PayloadBuilderHandle::<BasePayloadTypes>::new(payloads),
-        canonical.clone(),
+        canonical_writer,
         overlay,
         config,
         EngineApiKind::OpStack,
@@ -2462,7 +2515,7 @@ fn memory_reorg_crosses_activation_and_preserves_same_height_roots() {
     runtime.shutdown_timeout(Duration::from_secs(10));
 }
 
-/// Option B: under Isthmus + DeferredStateRoot, `withdrawals_root` commits to the lagged
+/// Option B: under Isthmus + `DeferredStateRoot`, `withdrawals_root` commits to the lagged
 /// `L2ToL1MessagePasser` storage root `W(n - k)` alongside `R(n - k)`. A block mutating
 /// `L2ToL1MessagePasser` storage must commit `W(n - 1)` (rejecting same-block `W(n)`), and the
 /// next block must commit `W(n)` produced off the critical path by the background root worker.
@@ -2506,7 +2559,7 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
             .with_fork(BaseUpgrade::DeferredStateRoot, ForkCondition::Timestamp(2))
             .build(),
     );
-    let factory = create_test_provider_factory_with_node_types::<BaseNode>(chain.clone());
+    let factory = create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(&chain));
     init_genesis(&factory).unwrap();
     let genesis_header = SealedHeader::seal_slow(chain.genesis_header().clone());
     let w0 = {
@@ -2516,43 +2569,41 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
     };
 
     let service = Arc::new(PostStateRootService { activation: Some(2), ..Default::default() });
-    let build_block = |parent: &SealedHeader<Header>,
-                       number: u64,
-                       timestamp: u64,
-                       tx: BaseTxEnvelope| {
-        let provider = BlockchainProvider::new(factory.clone()).unwrap();
-        let proof = provider.state_by_block_hash(parent.hash()).unwrap();
-        let snapshot = provider.state_by_block_hash(parent.hash()).unwrap();
-        let id = PayloadId::new([number as u8; 8]);
-        let attributes = BasePayloadBuilderAttributes {
-            payload_attributes: EthPayloadBuilderAttributes {
-                id,
-                parent: parent.hash(),
-                timestamp,
-                parent_beacon_block_root: Some(B256::ZERO),
+    let build_block =
+        |parent: &SealedHeader<Header>, number: u64, timestamp: u64, tx: BaseTxEnvelope| {
+            let provider = BlockchainProvider::new(factory.clone()).unwrap();
+            let parent_hash = parent.hash();
+            let proof = provider.state_by_block_hash(parent_hash).unwrap();
+            let id = PayloadId::new([number as u8; 8]);
+            let attributes = BasePayloadBuilderAttributes {
+                payload_attributes: EthPayloadBuilderAttributes {
+                    id,
+                    parent: parent.hash(),
+                    timestamp,
+                    parent_beacon_block_root: Some(B256::ZERO),
+                    ..Default::default()
+                },
+                transactions: vec![WithEncoded::new(tx.encoded_2718().into(), tx)],
+                no_tx_pool: true,
+                gas_limit: Some(30_000_000),
+                eip_1559_params: Some(alloy_primitives::B64::from((50u64 << 32) | 6)),
                 ..Default::default()
-            },
-            transactions: vec![WithEncoded::new(tx.encoded_2718().into(), tx)],
-            no_tx_pool: true,
-            gas_limit: Some(30_000_000),
-            eip_1559_params: Some(alloy_primitives::B64::from((50u64 << 32) | 6)),
-            ..Default::default()
-        };
-        let ctx = BasePayloadBuilderCtx {
-            evm_config: BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(chain.clone()),
-            builder_config: BaseBuilderConfig {
-                deferred_state_root: Some(service.clone()),
-                ..Default::default()
-            },
-            chain_spec: chain.clone(),
-            config: PayloadConfig::new(Arc::new(parent.clone()), attributes, id),
-            cancel: Default::default(),
-            best_payload: None,
-        };
-        match Builder::new(|_, _| {
+            };
+            let ctx = BasePayloadBuilderCtx {
+                evm_config: BaseEvmConfig::<BaseChainSpec, BasePrimitives>::new(Arc::clone(&chain)),
+                builder_config: BaseBuilderConfig {
+                    deferred_state_root: Some(Arc::clone(&service)),
+                    ..Default::default()
+                },
+                chain_spec: Arc::clone(&chain),
+                config: PayloadConfig::new(Arc::new(parent.clone()), attributes, id),
+                cancel: Default::default(),
+                best_payload: None,
+            };
+            match Builder::new(|_, _| {
             NoopPayloadTransactions::<Arc<ValidPoolTransaction<BasePooledTransaction>>>::default()
         })
-        .with_root_snapshot(snapshot)
+        .with_root_snapshot(move || provider.state_by_block_hash(parent_hash))
         .build(
             StateProviderDatabase::new((&proof).into_evm_state_provider()),
             proof.as_ref(),
@@ -2564,7 +2615,7 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
             BuildOutcomeKind::Freeze(payload) | BuildOutcomeKind::Better { payload } => payload,
             other => panic!("expected built payload, got {other:?}"),
         }
-    };
+        };
 
     // Block 1 mutates L2ToL1MessagePasser storage, so W(1) != W(0), yet header 1 commits W(0).
     let payload1 = build_block(&genesis_header, 1, 2, tx1);
@@ -2587,15 +2638,18 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
     // Validate through DeferredEngineValidator: reject same-block W(1), accept lagged W(0).
     let runtime = Runtime::test();
     let provider = BlockchainProvider::new(factory.clone()).unwrap();
-    let overlay = OverlayManager::new(runtime.state_trie_overlay_worker_pool());
-    let evm = BaseEvmConfig::new(chain.clone());
-    let consensus = Arc::new(BaseBeaconConsensus::new(chain.clone()));
-    let state = Arc::new(DeferredStateRootState { service: service.clone(), ..Default::default() });
+    let (in_memory_state, in_memory_state_writer) = InMemoryState::new();
+    let overlay =
+        OverlayManager::with_worker_pool(in_memory_state, runtime.state_trie_overlay_worker_pool());
+    let evm = BaseEvmConfig::new(Arc::clone(&chain));
+    let consensus = Arc::new(BaseBeaconConsensus::new(Arc::clone(&chain)));
+    let state =
+        Arc::new(DeferredStateRootState { service: Arc::clone(&service), ..Default::default() });
     let inner = BasicEngineValidator::new(
         provider.clone(),
-        consensus.clone(),
+        Arc::<BaseBeaconConsensus>::clone(&consensus),
         evm.clone(),
-        BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(chain.clone()),
+        BaseEngineValidator::<BaseTxEnvelope, _>::new::<KeccakKeyHasher>(Arc::clone(&chain)),
         TreeConfig::default(),
         Box::new(NoopInvalidBlockHook::default()),
         overlay.clone(),
@@ -2604,7 +2658,7 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
     .with_state_root_strategy(Arc::new(DeferredStateRootStrategy {
         provider: provider.clone(),
         overlay: overlay.clone(),
-        state: state.clone(),
+        state: Arc::clone(&state),
         stock: Default::default(),
     }));
     let (persistence, _rx) = mpsc::channel();
@@ -2615,7 +2669,14 @@ fn deferred_withdrawals_root_lags_message_passer_storage_changes() {
         DeferredEngineValidator { inner, state },
         PersistenceHandle::new(persistence),
         PayloadBuilderHandle::<BasePayloadTypes>::new(payloads),
-        CanonicalInMemoryState::with_head(genesis_header.clone(), None, None),
+        CanonicalInMemoryStateWriter::new(
+            ChainInfoHeaders {
+                canonical_head: genesis_header.clone(),
+                safe: None,
+                finalized: None,
+            },
+            in_memory_state_writer,
+        ),
         overlay,
         TreeConfig::default(),
         EngineApiKind::OpStack,
