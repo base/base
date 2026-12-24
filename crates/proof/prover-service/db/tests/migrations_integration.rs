@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use sqlx::{
     Executor, PgPool,
     migrate::Migrate as _,
-    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 use uuid::Uuid;
 
@@ -232,6 +232,42 @@ async fn baseline_refuses_already_baselined_database() {
 
 #[tokio::test]
 #[ignore = "requires a running Postgres instance"]
+async fn baseline_refuses_dirty_sqlx_migrations_table() {
+    TestSchema::run(|pool| async move {
+        apply_raw_migrations_through(&pool, 18).await;
+
+        sqlx::raw_sql(
+            "CREATE TABLE _sqlx_migrations ( \
+                version BIGINT PRIMARY KEY, \
+                description TEXT NOT NULL, \
+                installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), \
+                success BOOLEAN NOT NULL, \
+                checksum BYTEA NOT NULL, \
+                execution_time BIGINT NOT NULL \
+            ); \
+            INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+            VALUES (1, 'init schema', FALSE, E'\\\\x00', 0);",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed dirty _sqlx_migrations row");
+
+        let err = ProverServiceMigrator::baseline(&pool, 18)
+            .await
+            .expect_err("dirty _sqlx_migrations must refuse baseline");
+        assert!(
+            matches!(
+                err,
+                MigrationError::Migrate { source: sqlx::migrate::MigrateError::Dirty(1), .. }
+            ),
+            "unexpected error: {err:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres instance"]
 async fn baseline_records_existing_versions_and_applies_newer_migrations() {
     TestSchema::run(|pool| async move {
         apply_raw_migrations_through(&pool, 18).await;
@@ -339,7 +375,7 @@ async fn run_with_cancel_terminates_postgres_backend_for_non_superuser() {
         database: parsed.get_database().unwrap_or("prover").to_string(),
         username: role.clone(),
         password,
-        ssl_mode: PgSslMode::Disable,
+        ssl_mode: parsed.get_ssl_mode(),
         max_connections: DatabaseConfig::DEFAULT_MAX_CONNECTIONS,
         connection_timeout: Duration::from_secs(5),
     };

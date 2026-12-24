@@ -2,16 +2,11 @@
 
 use std::{
     future::Future,
-    num::NonZeroU32,
-    pin::Pin,
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, Utc};
-use sqlx::{
-    ConnectOptions as _, Connection, PgConnection, PgPool, migrate::Migrate,
-    postgres::PgPoolOptions,
-};
+use sqlx::{ConnectOptions as _, Connection, PgConnection, PgPool, migrate::Migrate};
 use tracing::{info, warn};
 
 use crate::DatabaseConfig;
@@ -89,7 +84,8 @@ pub enum MigrationError {
 pub struct ProverServiceMigrator;
 
 impl ProverServiceMigrator {
-    /// Bound for server-side backend termination and pool shutdown after migration or cancellation.
+    /// Bound for server-side backend termination and connection shutdown after migration or
+    /// cancellation.
     const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// Returns the sorted list of embedded up-migration versions.
@@ -150,19 +146,19 @@ impl ProverServiceMigrator {
         Self::execute_locked(pool, Some(through_version)).await
     }
 
-    /// Connects to `PostgreSQL` with a single-connection pool and applies or baselines embedded
-    /// migrations, cancelling cleanly if `cancel` resolves.
+    /// Connects directly to `PostgreSQL` and applies or baselines embedded migrations, cancelling
+    /// cleanly if `cancel` resolves.
     ///
     /// On cancellation during an in-flight lock wait or migration, sends `pg_terminate_backend`
     /// for the captured migration backend (matched by `pid` and `backend_start`) before closing
-    /// the pool so Postgres does not leave an orphaned query or session advisory lock behind.
+    /// the connection so Postgres does not leave an orphaned query or session advisory lock behind.
     ///
     /// # Errors
     ///
     /// Returns an error if `baseline` is unknown, `cancel` resolves before migrations complete,
     /// or connecting or migrating fails.
     pub async fn run_with_cancel<F>(
-        mut db_config: DatabaseConfig,
+        db_config: DatabaseConfig,
         baseline: Option<i64>,
         cancel: F,
     ) -> Result<(), MigrationError>
@@ -172,69 +168,20 @@ impl ProverServiceMigrator {
         if let Some(version) = baseline {
             Self::validate_baseline_version(version)?;
         }
-        db_config.max_connections = NonZeroU32::MIN;
 
         let mut cancel = std::pin::pin!(cancel);
-        let pool = tokio::select! {
-            biased;
-            () = &mut cancel => return Err(MigrationError::Cancelled),
-            res = Self::connect_migration_pool(&db_config) => res?,
-        };
-
-        let outcome = Self::run_pool_with_cancel(&pool, &db_config, baseline, &mut cancel).await;
-
-        if tokio::time::timeout(Self::CLEANUP_TIMEOUT, pool.close()).await.is_err() {
-            warn!(timeout = ?Self::CLEANUP_TIMEOUT, "timed out closing database pool after migration");
-        }
-
-        outcome
-    }
-
-    async fn connect_migration_pool(db_config: &DatabaseConfig) -> Result<PgPool, MigrationError> {
-        info!(
-            host = %db_config.host,
-            port = db_config.port,
-            database = %db_config.database,
-            username = %db_config.username,
-            ssl_mode = ?db_config.ssl_mode,
-            max_connections = db_config.max_connections.get(),
-            connection_timeout = ?db_config.connection_timeout,
-            "connecting to database for migrations"
-        );
-
-        PgPoolOptions::new()
-            .max_connections(db_config.max_connections.get())
-            .acquire_timeout(db_config.connection_timeout)
-            .connect_with(db_config.connect_options())
-            .await
-            .map_err(|source| MigrationError::Database {
-                context: "failed to connect to database for migrations",
-                source,
-            })
-    }
-
-    async fn run_pool_with_cancel<F>(
-        pool: &PgPool,
-        db_config: &DatabaseConfig,
-        baseline: Option<i64>,
-        cancel: &mut Pin<&mut F>,
-    ) -> Result<(), MigrationError>
-    where
-        F: Future<Output = ()>,
-    {
         let mut conn = tokio::select! {
             biased;
-            () = &mut *cancel => return Err(MigrationError::Cancelled),
-            res = pool.acquire() => res.map_err(|source| MigrationError::Database {
-                context: "failed to acquire database connection for migrations",
-                source,
-            })?,
+            () = &mut cancel => return Err(MigrationError::Cancelled),
+            res = Self::connect_migration_connection(&db_config) => res?,
         };
-        conn.close_on_drop();
 
         let backend_identity = tokio::select! {
             biased;
-            () = &mut *cancel => return Err(MigrationError::Cancelled),
+            () = &mut cancel => {
+                drop(conn);
+                return Err(MigrationError::Cancelled);
+            }
             identity = Self::query_backend_identity(&mut conn) => identity,
         };
 
@@ -242,28 +189,55 @@ impl ProverServiceMigrator {
             let mut migrate_fut = std::pin::pin!(Self::lock_and_migrate(&mut conn, baseline));
             tokio::select! {
                 biased;
-                () = &mut *cancel => None,
+                () = &mut cancel => None,
                 res = &mut migrate_fut => Some(res),
             }
         };
 
         match outcome {
-            Some(Ok(())) => {
-                Self::unlock_and_close(conn).await;
-                Ok(())
-            }
-            Some(Err(err)) => {
-                let _ = conn.close().await;
-                Err(err)
+            Some(result) => {
+                Self::close_bounded(conn.close()).await;
+                result
             }
             None => {
                 if let Some((pid, backend_start)) = backend_identity {
-                    Self::terminate_backend(db_config, pid, backend_start).await;
+                    Self::terminate_backend(&db_config, pid, backend_start).await;
                 }
                 drop(conn);
                 Err(MigrationError::Cancelled)
             }
         }
+    }
+
+    async fn connect_migration_connection(
+        db_config: &DatabaseConfig,
+    ) -> Result<PgConnection, MigrationError> {
+        info!(
+            host = %db_config.host,
+            port = db_config.port,
+            database = %db_config.database,
+            username = %db_config.username,
+            ssl_mode = ?db_config.ssl_mode,
+            connection_timeout = ?db_config.connection_timeout,
+            "connecting to database for migrations"
+        );
+
+        tokio::time::timeout(db_config.connection_timeout, db_config.connect_options().connect())
+            .await
+            .map_err(|_| MigrationError::Database {
+                context: "timed out connecting to database for migrations",
+                source: sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "connection attempt timed out after {:?}",
+                        db_config.connection_timeout
+                    ),
+                )),
+            })?
+            .map_err(|source| MigrationError::Database {
+                context: "failed to connect to database for migrations",
+                source,
+            })
     }
 
     async fn query_backend_identity(conn: &mut PgConnection) -> Option<(i32, DateTime<Utc>)> {
@@ -339,14 +313,16 @@ impl ProverServiceMigrator {
         }
     }
 
-    async fn unlock_and_close(mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>) {
-        if let Err(err) = conn.unlock().await {
+    async fn close_bounded<F>(close: F)
+    where
+        F: Future<Output = Result<(), sqlx::Error>>,
+    {
+        if tokio::time::timeout(Self::CLEANUP_TIMEOUT, close).await.is_err() {
             warn!(
-                error = %err,
-                "failed to explicitly release migration advisory lock; closing session"
+                timeout = ?Self::CLEANUP_TIMEOUT,
+                "timed out closing migration database connection"
             );
         }
-        let _ = conn.close().await;
     }
 
     async fn execute_locked(pool: &PgPool, baseline: Option<i64>) -> Result<(), MigrationError> {
@@ -361,13 +337,8 @@ impl ProverServiceMigrator {
         conn.close_on_drop();
 
         let result = Self::lock_and_migrate(&mut conn, baseline).await;
-        if result.is_err() {
-            let _ = conn.close().await;
-            return result;
-        }
-
-        Self::unlock_and_close(conn).await;
-        Ok(())
+        Self::close_bounded(conn.close()).await;
+        result
     }
 
     async fn lock_and_migrate(
@@ -381,8 +352,8 @@ impl ProverServiceMigrator {
 
         // Hold the session advisory lock continuously across the preflight/baseline check and
         // `MIGRATOR.run`. Postgres `pg_advisory_lock` is reentrant on the same session:
-        // `MIGRATOR.run` increments the hold count to 2 and decrements it back to 1 on success;
-        // our outer `unlock` (or closing the session on error) releases it to 0.
+        // `MIGRATOR.run` increments the hold count to 2 and decrements it back to 1 on success,
+        // and closing the migration session releases it to 0.
         let applied_before = match baseline {
             Some(through_version) => Self::baseline_locked(conn, through_version).await?,
             None => Self::ensure_safe_to_run(conn).await?,
@@ -394,6 +365,7 @@ impl ProverServiceMigrator {
         let started = Instant::now();
 
         info!(applied_before, total, latest_version, "running prover-service database migrations");
+        // `run_direct` avoids `sqlx::Acquire` HRTB `Send` errors when callers spawn this future.
         MIGRATOR.run_direct(&mut *conn).await.map_err(|source| MigrationError::Migrate {
             context: "failed to run database migrations",
             source,
@@ -466,14 +438,28 @@ impl ProverServiceMigrator {
         }
 
         if has_sqlx_table {
-            let applied =
-                tx.list_applied_migrations().await.map_err(|source| MigrationError::Migrate {
-                    context: "failed to list existing _sqlx_migrations entries",
+            if let Some(version) =
+                tx.dirty_version().await.map_err(|source| MigrationError::Migrate {
+                    context: "failed to check for dirty _sqlx_migrations entries",
+                    source,
+                })?
+            {
+                return Err(MigrationError::Migrate {
+                    context: "refusing to baseline database with dirty migration state",
+                    source: sqlx::migrate::MigrateError::Dirty(version),
+                });
+            }
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|source| MigrationError::Database {
+                    context: "failed to inspect existing _sqlx_migrations rows",
                     source,
                 })?;
-
-            if !applied.is_empty() {
-                return Err(MigrationError::AlreadyBaselined { applied_count: applied.len() });
+            let applied_count = usize::try_from(count).unwrap_or_default();
+            if applied_count > 0 {
+                return Err(MigrationError::AlreadyBaselined { applied_count });
             }
         } else {
             tx.ensure_migrations_table().await.map_err(|source| MigrationError::Migrate {
