@@ -5083,6 +5083,41 @@ mod tests {
         assert_eq!(!included_hashes(&payload).contains(over_limit.hash()), skipped);
     }
 
+    /// A dry run counts a transaction over the limit and includes it all the same.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn native_builder_dry_run_counts_and_keeps_a_transaction_over_the_time_limit() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let transactions = vec![contract_call(CALLING_CONTRACT), pool_transaction(0)];
+        let provider = contract_provider(&transactions);
+        let limit = ExecutionLimitConfig {
+            tx_time_limit: Some(Duration::from_millis(50)),
+            dry_run: true,
+            ..TestClock::ticking(1).limit(ExecutionLimitMode::Off)
+        };
+
+        let limited = metrics::with_local_recorder(&recorder, || {
+            build_contract_calls(
+                limited_context(&limit),
+                &provider,
+                TestParkableTransactions::new(transactions.clone()),
+            )
+        });
+        let unlimited = build_contract_calls(
+            pool_payload_context(DENIM_TIMESTAMP),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+
+        assert_eq!(included_hashes(&limited).len(), 2);
+        assert_same_payload(&limited, &unlimited);
+        let rendered = handle.render();
+        let expected =
+            r#"base_builder_tx_time_limit_exceeded_total{dry_run="true",outcome="interrupted"} 1"#;
+        assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
+    }
+
     /// The clock is read often enough to bound the gas spent between two reads.
     #[rstest::rstest]
     #[case::top_level_call(LOOPING_CONTRACT)]

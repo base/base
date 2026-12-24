@@ -114,6 +114,10 @@ impl FromStr for ExecutionLimitMode {
 pub struct ExecutionLimitConfig {
     /// What to do with a transaction over the limit.
     pub mode: ExecutionLimitMode,
+    /// How long one pool transaction may execute. Unlimited when unset.
+    pub tx_time_limit: Option<Duration>,
+    /// Whether transactions over the limit are only counted, and still included.
+    pub dry_run: bool,
     /// The time source.
     pub clock: ExecutionClock,
     /// Transactions that recently used up their whole limit, which later builds skip until the
@@ -140,6 +144,8 @@ impl ExecutionLimitConfig {
     pub fn new(mode: ExecutionLimitMode) -> Self {
         Self {
             mode,
+            tx_time_limit: None,
+            dry_run: false,
             clock: ExecutionClock::default(),
             cooldown: RejectionCache::new(Self::COOLDOWN_MAX_CAPACITY, Self::COOLDOWN_TTL),
         }

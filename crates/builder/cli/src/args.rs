@@ -350,7 +350,7 @@ mod tests {
     use alloy_primitives::{B256, TxHash, U256};
     use base_builder_core::{MeteringProvider, NoopMeteringProvider};
     use base_bundles::MeterBundleResponse;
-    use clap::{CommandFactory, Parser};
+    use clap::{CommandFactory, Parser, error::ErrorKind};
     use rstest::rstest;
 
     use super::*;
@@ -442,6 +442,40 @@ mod tests {
         let parsed = CommandParser::parse_from(["builder"].iter().chain(flags));
         let config = convert(parsed.args).payload_builder_config();
         assert_eq!(config.execution_limit.mode, expected);
+    }
+
+    #[rstest]
+    #[ignore = "specified before the flags exist"]
+    #[case::unset(&[], None, false)]
+    #[case::limit(&["--builder.tx-time-limit-ms", "40"], Some(40), false)]
+    #[case::dry_run(
+        &["--builder.tx-time-limit-ms", "40", "--builder.tx-time-limit-dry-run"],
+        Some(40),
+        true
+    )]
+    fn tx_time_limit_reaches_the_payload_builder(
+        #[case] flags: &[&str],
+        #[case] limit_ms: Option<u64>,
+        #[case] dry_run: bool,
+    ) {
+        let parsed = CommandParser::try_parse_from(["builder"].iter().chain(flags)).unwrap();
+        let config = convert(parsed.args).payload_builder_config().execution_limit;
+        assert_eq!(config.tx_time_limit, limit_ms.map(Duration::from_millis));
+        assert_eq!(config.dry_run, dry_run);
+    }
+
+    #[rstest]
+    #[ignore = "specified before the flags exist"]
+    #[case::zero(&["--builder.tx-time-limit-ms", "0"], ErrorKind::ValueValidation)]
+    #[case::dry_run_alone(
+        &["--builder.tx-time-limit-dry-run"],
+        ErrorKind::MissingRequiredArgument
+    )]
+    #[case::mode(&["--builder.tx-time-limit-mode", "off"], ErrorKind::UnknownArgument)]
+    fn tx_time_limit_rejects_invalid_flags(#[case] flags: &[&str], #[case] expected: ErrorKind) {
+        let error = CommandParser::try_parse_from(["builder"].iter().chain(flags))
+            .expect_err("the flags should be rejected");
+        assert_eq!(error.kind(), expected, "{error}");
     }
 
     #[test]
