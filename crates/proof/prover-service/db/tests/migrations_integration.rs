@@ -11,12 +11,12 @@
 
 use std::{future::Future, panic::AssertUnwindSafe, path::Path, str::FromStr, time::Duration};
 
-use base_prover_service_db::{MigrationError, ProverServiceMigrator};
+use base_prover_service_db::{DatabaseConfig, MigrationError, ProverServiceMigrator};
 use futures::FutureExt as _;
 use sqlx::{
     Executor, PgPool,
     migrate::Migrate as _,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 use uuid::Uuid;
 
@@ -296,4 +296,125 @@ async fn cancelled_run_closes_pool_without_blocking_on_in_flight_lock_wait() {
         close_result.expect("pool.close() must not hang behind an in-flight cancelled migration");
     })
     .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres instance"]
+async fn run_with_cancel_terminates_postgres_backend_for_non_superuser() {
+    let url = std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://prover:prover@localhost:5433/prover".to_string());
+    let parsed = PgConnectOptions::from_str(&url).expect("valid DATABASE_URL");
+    let suffix = Uuid::new_v4().simple().to_string();
+    let schema = format!("prover_mig_cancel_{suffix}");
+    let role = format!("prover_mig_role_{suffix}");
+    let password = format!("pw_{suffix}");
+
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&url)
+        .await
+        .expect("failed to connect admin pool");
+
+    admin
+        .execute(format!("CREATE ROLE {role} LOGIN NOSUPERUSER PASSWORD '{password}'").as_str())
+        .await
+        .expect("failed to create non-superuser test role");
+    admin
+        .execute(format!("CREATE SCHEMA AUTHORIZATION {role}").as_str())
+        .await
+        .expect("failed to create role-owned schema");
+    admin
+        .execute(format!("ALTER SCHEMA {role} RENAME TO {schema}").as_str())
+        .await
+        .expect("failed to rename role-owned schema");
+    admin
+        .execute(format!("ALTER ROLE {role} SET search_path TO {schema}").as_str())
+        .await
+        .expect("failed to scope role search_path");
+
+    let db_config = DatabaseConfig {
+        host: parsed.get_host().to_string(),
+        port: parsed.get_port(),
+        database: parsed.get_database().unwrap_or("prover").to_string(),
+        username: role.clone(),
+        password,
+        ssl_mode: PgSslMode::Disable,
+        max_connections: DatabaseConfig::DEFAULT_MAX_CONNECTIONS,
+        connection_timeout: Duration::from_secs(5),
+    };
+
+    let outcome = AssertUnwindSafe(async {
+        let mut holder = admin.acquire().await.expect("acquire holder connection");
+        holder.lock().await.expect("acquire advisory lock on holder");
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let migrate_task =
+            tokio::spawn(ProverServiceMigrator::run_with_cancel(db_config, None, async move {
+                let _ = cancel_rx.await;
+            }));
+
+        // Wait until the migration backend is visibly blocked on `pg_advisory_lock`.
+        let mut backend_pid = None;
+        for _ in 0..50 {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE usename = $1 AND query LIKE '%pg_advisory_lock%'",
+            )
+            .bind(&role)
+            .fetch_optional(&admin)
+            .await
+            .expect("query pg_stat_activity");
+            if let Some(pid) = pid {
+                backend_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let backend_pid = backend_pid.expect("migration backend should appear waiting on lock");
+
+        let _ = cancel_tx.send(());
+        let err = tokio::time::timeout(Duration::from_secs(5), migrate_task)
+            .await
+            .expect("cancelled run_with_cancel should return promptly")
+            .expect("migrate task should not panic")
+            .expect_err("cancelled migration must return an error");
+        assert!(matches!(err, MigrationError::Cancelled), "unexpected error: {err:?}");
+
+        // Confirm `pg_terminate_backend` actually ended the server-side backend instead of
+        // leaving it blocked on `pg_advisory_lock`.
+        let mut still_running = true;
+        for _ in 0..40 {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND usename = $2)",
+            )
+            .bind(backend_pid)
+            .bind(&role)
+            .fetch_one(&admin)
+            .await
+            .expect("check backend termination");
+            if !exists {
+                still_running = false;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !still_running,
+            "cancelled migration backend {backend_pid} must be terminated on Postgres"
+        );
+
+        let _ = holder.unlock().await;
+        drop(holder);
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = admin.execute(format!("DROP SCHEMA IF EXISTS {schema} CASCADE").as_str()).await;
+    let _ = admin.execute(format!("DROP ROLE IF EXISTS {role}").as_str()).await;
+    admin.close().await;
+
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
 }

@@ -55,7 +55,7 @@ pub(crate) struct Cli {
 pub(crate) struct MigrateCli {
     /// Record embedded migrations up through this version in `_sqlx_migrations` for an
     /// already-provisioned database, then apply any newer migrations.
-    #[arg(long, value_name = "VERSION")]
+    #[arg(long, value_name = "VERSION", value_parser = MigrateCli::parse_baseline_version)]
     baseline: Option<i64>,
 
     /// Logging arguments.
@@ -92,20 +92,9 @@ impl ParsedCli {
         T: Into<OsString> + Clone,
     {
         let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
-        match raw.get(1).and_then(|arg| arg.to_str()) {
-            Some("migrate") => {
-                let migrate_args = std::iter::once(raw[0].clone()).chain(raw.into_iter().skip(2));
-                return Ok(Self::Migrate(Box::new(MigrateCli::try_parse_from(migrate_args)?)));
-            }
-            Some("help") if raw.len() == 3 && raw[2].to_str() == Some("migrate") => {
-                let help_args = [raw[0].clone(), OsString::from("--help")];
-                return Ok(Self::Migrate(Box::new(MigrateCli::try_parse_from(help_args)?)));
-            }
-            Some("help") if raw.len() == 2 => {
-                let help_args = [raw[0].clone(), OsString::from("--help")];
-                return Ok(Self::Serve(Box::new(Cli::try_parse_from(help_args)?)));
-            }
-            _ => {}
+        if raw.get(1).and_then(|arg| arg.to_str()) == Some("migrate") {
+            let migrate_args = std::iter::once(raw[0].clone()).chain(raw.into_iter().skip(2));
+            return Ok(Self::Migrate(Box::new(MigrateCli::try_parse_from(migrate_args)?)));
         }
         Ok(Self::Serve(Box::new(Cli::try_parse_from(raw)?)))
     }
@@ -267,15 +256,21 @@ impl Cli {
 }
 
 impl MigrateCli {
+    fn parse_baseline_version(raw: &str) -> Result<i64, String> {
+        let version: i64 =
+            raw.parse().map_err(|_| format!("invalid integer '{raw}' for --baseline"))?;
+        ProverServiceMigrator::validate_baseline_version(version).map_err(|err| err.to_string())?;
+        Ok(version)
+    }
+
     /// Applies embedded database migrations and exits.
     fn run(self) -> eyre::Result<()> {
-        if let Some(version) = self.baseline {
-            ProverServiceMigrator::validate_baseline_version(version)?;
-        }
         let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
         RuntimeManager::new().run_until_shutdown(move |cancel| async move {
             LogConfig::from(self.logging).init_tracing_subscriber()?;
-            ProverService::run_migrations(db_config, self.baseline, cancel).await
+            ProverServiceMigrator::run_with_cancel(db_config, self.baseline, cancel.cancelled())
+                .await?;
+            Ok(())
         })
     }
 }
@@ -515,6 +510,11 @@ mod tests {
         assert_eq!(with_baseline.baseline, Some(19));
 
         assert!(
+            MigrateCli::try_parse_from(["base-prover-service", "--baseline", "0"]).is_err(),
+            "migrate parser must reject unknown baseline versions at parse time"
+        );
+
+        assert!(
             MigrateCli::try_parse_from([
                 "base-prover-service",
                 "--rpc-listen-addr",
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_routes_migrate_and_help_to_isolated_parser() {
+    fn dispatch_routes_migrate_to_isolated_parser() {
         let parsed =
             ParsedCli::try_parse_dispatch(["base-prover-service", "migrate", "--baseline", "19"])
                 .expect("migrate dispatch should parse cleanly");
@@ -551,16 +551,12 @@ mod tests {
             ParsedCli::Serve(_) => panic!("expected Migrate dispatch"),
         }
 
-        let help_err = ParsedCli::try_parse_dispatch(["base-prover-service", "help", "migrate"])
-            .err()
-            .expect("help migrate should exit with DisplayHelp");
-        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
         let migrate_help_err =
             ParsedCli::try_parse_dispatch(["base-prover-service", "migrate", "--help"])
                 .err()
                 .expect("migrate --help should exit with DisplayHelp");
+        assert_eq!(migrate_help_err.kind(), clap::error::ErrorKind::DisplayHelp);
         let help_text = migrate_help_err.to_string();
-        assert_eq!(help_err.to_string(), help_text);
         assert!(
             help_text.contains("Usage: base-prover-service migrate"),
             "unexpected migrate help usage: {help_text}"
@@ -569,15 +565,6 @@ mod tests {
             help_text.contains("Apply embedded PostgreSQL migrations and exit"),
             "unexpected migrate help description: {help_text}"
         );
-
-        let top_help_err = ParsedCli::try_parse_dispatch(["base-prover-service", "help"])
-            .err()
-            .expect("bare help should exit with DisplayHelp");
-        assert_eq!(top_help_err.kind(), clap::error::ErrorKind::DisplayHelp);
-        let dash_help_err = ParsedCli::try_parse_dispatch(["base-prover-service", "--help"])
-            .err()
-            .expect("--help should exit with DisplayHelp");
-        assert_eq!(top_help_err.to_string(), dash_help_err.to_string());
 
         assert!(
             ParsedCli::try_parse_dispatch([

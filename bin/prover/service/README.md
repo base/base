@@ -67,7 +67,7 @@ base-prover-service migrate
 
 The `migrate` subcommand ignores service, metrics, health, and `OpenTelemetry` tracing flags and environment variables. It connects with a single-connection pool configured from `POSTGRES_*` (plus standard `sqlx`/`libpq` variables such as `PGSSLROOTCERT`) and logs using `BASE_PROVER_SERVICE_LOG_*` (or `RUST_LOG`).
 
-Run one migrator at a time (for example, a single Kubernetes Job or init container). Non-transactional migrations such as `022_add_job_claim_priority_index.sql` (`CREATE INDEX CONCURRENTLY`) can deadlock if a second migrator blocks on `sqlx`'s advisory lock. On `SIGINT` or `SIGTERM`, `migrate` stops waiting, closes the pool with a 5-second bound, and exits non-zero; it does not send `pg_cancel_backend`, so an interrupted `CREATE INDEX CONCURRENTLY` may leave an `INVALID` index that requires `DROP INDEX CONCURRENTLY idx_proof_requests_job_claim_priority;` before retrying.
+Run one migrator at a time (for example, a single Kubernetes Job or init container). Non-transactional migrations such as `022_add_job_claim_priority_index.sql` (`CREATE INDEX CONCURRENTLY`) can deadlock if a second migrator blocks on `sqlx`'s advisory lock. On `SIGINT` or `SIGTERM`, `migrate` stops waiting, attempts `pg_terminate_backend` on the migration session (bounded by 5 seconds) to abort in-flight statements and release the advisory lock, closes the pool (bounded by 5 seconds), and exits non-zero. If `pg_terminate_backend` fails (for example, on network loss), check `pg_stat_activity` for an orphaned backend before retrying. If `022` was interrupted before version 22 was recorded, the index may exist in a valid or `INVALID` state; drop it with `DROP INDEX CONCURRENTLY IF EXISTS idx_proof_requests_job_claim_priority;` before retrying.
 
 Databases initialized outside `sqlx` (for example through `docker-entrypoint-initdb.d`) lack `_sqlx_migrations` entries; `migrate` fails fast on those rather than replaying DDL from `001`. Adopt an existing database once by passing the highest migration version already applied:
 
@@ -75,4 +75,4 @@ Databases initialized outside `sqlx` (for example through `docker-entrypoint-ini
 base-prover-service migrate --baseline <VERSION>
 ```
 
-If `--baseline` is run with a version lower than the schema already applied, baseline rows up through `<VERSION>` commit before the next migration fails; recover by running `DROP TABLE _sqlx_migrations;` and re-running with the correct version.
+If `--baseline` is run with a version lower than the schema already applied, baseline rows up through `<VERSION>` commit before later migrations run, and idempotent or newer migrations may also commit before a conflict stops the run. Recover by inspecting `_sqlx_migrations` and the database schema to determine the highest version actually applied, then running `DROP TABLE _sqlx_migrations;` and re-running `--baseline` with that version.

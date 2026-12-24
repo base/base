@@ -11,6 +11,9 @@ repository.workspace = true
 alloy-primitives.workspace = true
 base-prover-service-protocol = { workspace = true, features = ["sqlx"] }
 
+# async
+tokio = { workspace = true, features = ["macros", "time"] }
+
 # database
 futures.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "uuid", "chrono", "derive", "migrate", "macros", "tls-rustls-ring"] }
@@ -30,7 +33,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 
 [lints]
