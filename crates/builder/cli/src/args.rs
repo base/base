@@ -445,7 +445,6 @@ mod tests {
     }
 
     #[rstest]
-    #[ignore = "specified before the flags exist"]
     #[case::unset(&[], None, false)]
     #[case::limit(&["--builder.tx-time-limit-ms", "40"], Some(40), false)]
     #[case::dry_run(
@@ -465,7 +464,6 @@ mod tests {
     }
 
     #[rstest]
-    #[ignore = "specified before the flags exist"]
     #[case::zero(&["--builder.tx-time-limit-ms", "0"], ErrorKind::ValueValidation)]
     #[case::dry_run_alone(
         &["--builder.tx-time-limit-dry-run"],
