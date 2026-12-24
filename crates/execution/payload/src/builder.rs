@@ -64,11 +64,11 @@ use tokio::sync::broadcast;
 use tracing::{debug, debug_span, info, instrument, trace, warn};
 
 use crate::{
-    Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
-    InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
+    Attributes, BasePayloadBuilderAttributes, BuildTimeLimit, BuilderMetrics,
+    CoinbaseTipAffordability, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
     ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, StateView,
-    ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
+    PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, StateView, TxTimeLimit,
+    TxTimeLimitReached, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
     ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
     payload::BaseBuiltPayload,
 };
@@ -1286,6 +1286,10 @@ where
     /// each commit and hands it the transactions still parked on a predicate when selection
     /// stops.
     ///
+    /// With [`crate::config::BaseBuilderConfig::execution_limit`] enforced, a transaction that
+    /// executes for too long is dropped for this scan, and a one-shot build stops selecting when
+    /// its time is up; see [`ExecutionLimitConfig`](crate::ExecutionLimitConfig).
+    ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
     pub fn execute_best_transactions(
@@ -1386,7 +1390,12 @@ where
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
         let mut cancelled = false;
+        let mut time_limit =
+            BuildTimeLimit::start(&self.builder_config.execution_limit, can_finalize_early);
         loop {
+            if time_limit.as_mut().is_some_and(BuildTimeLimit::cutoff_reached) {
+                break;
+            }
             // Read before the pull, as the iterator does: the candidate whose pull spends the
             // clock is still evaluated.
             let validity_open = !validity_clock.is_spent();
@@ -1708,6 +1717,26 @@ where
                 continue;
             }
 
+            // Checked last: few candidates get here, and fewer are in cooldown.
+            if time_limit.as_ref().is_some_and(|limit| limit.in_cooldown(&tx_hash)) {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = %tx_hash,
+                    "skipping transaction that recently reached its execution time limit"
+                );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "execution_time_limit_cooldown",
+                        "transaction recently reached the execution time limit",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
             let tx_encoded = tx.encoded_2718().into_owned();
             let tx = tx.clone_into_consensus();
 
@@ -1716,13 +1745,30 @@ where
                 break;
             }
 
+            let tx_time_limit = match time_limit.as_mut() {
+                Some(limit) => match limit.start_transaction() {
+                    Some(tx_limit) => Some(tx_limit),
+                    None => break,
+                },
+                None => None,
+            };
+            if let Some(limit) = &tx_time_limit {
+                builder.evm_mut().set_inspector(limit.clone());
+            }
+
             let mut state_change_effects = StateChangeEffects::default();
             let mut pending_resource_usage = None;
             let mut executed_decision = None;
             let mut metered_gas = None;
-            let gas_output = match builder.execute_transaction_with_commit_condition(
+            let mut finished_late = false;
+            let executed = builder.execute_transaction_with_commit_condition(
                 WithEncoded::new(tx_encoded, tx.clone()),
                 |result, changes| {
+                    // Before anything below records an effect of the transaction.
+                    if tx_time_limit.as_ref().is_some_and(TxTimeLimit::refuses_result) {
+                        finished_late = true;
+                        return CommitChanges::No;
+                    }
                     // The gas this transaction metered, for the accepted event. `None` only if
                     // the transaction never reached settlement, which an included user
                     // transaction always does; the event then reports `null` rather than a
@@ -1760,7 +1806,35 @@ where
                         CommitChanges::Yes
                     }
                 },
-            ) {
+            );
+            if tx_time_limit.is_some() {
+                builder.evm_mut().take_inspector();
+            }
+            let time_limit_reached =
+                finished_late || executed.as_ref().is_err_and(TxTimeLimitReached::caused);
+            if time_limit_reached
+                && let (Some(limit), Some(tx_limit)) = (&time_limit, &tx_time_limit)
+            {
+                limit.cool_down(tx_hash, tx_limit);
+                debug!(
+                    target: "payload_builder",
+                    tx_hash = %tx_hash,
+                    finished_late,
+                    "dropping transaction that reached its execution time limit"
+                );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "execution_time_limit",
+                        "transaction reached the execution time limit",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.signer(), tx.nonce(), replay_independent);
+                continue;
+            }
+            let gas_output = match executed {
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
                     resource_throttled += 1;
@@ -1865,7 +1939,9 @@ where
             for (rescanned, parked_hash) in
                 state_change_effects.affected_transactions.iter().copied().enumerate()
             {
-                if validity_clock.is_spent() {
+                let validity_spent = validity_clock.is_spent();
+                if validity_spent || time_limit.as_mut().is_some_and(BuildTimeLimit::cutoff_reached)
+                {
                     let remaining = state_change_effects.affected_transactions.len() - rescanned;
                     evaluation_counters.increment(
                         ValidityEvaluationOutcome::RescanBudgetExhausted,
@@ -1877,7 +1953,7 @@ where
                     for parked_hash in &state_change_effects.affected_transactions[rescanned..] {
                         predicate_index.remove(*parked_hash);
                     }
-                    predicate_eval_cutoff_hit = true;
+                    predicate_eval_cutoff_hit |= validity_spent;
                     break;
                 }
                 let Some(parked_transaction) = predicate_index.transaction(parked_hash) else {
@@ -1993,6 +2069,10 @@ where
         );
         if let Some(dormancy) = dormancy {
             for (hash, predicate) in predicate_index.parked() {
+                // The rest stay candidates of the next build.
+                if time_limit.as_ref().is_some_and(BuildTimeLimit::reserve_spent) {
+                    break;
+                }
                 dormancy.park(hash, predicate.clone());
             }
         }
@@ -2087,10 +2167,11 @@ mod tests {
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
     use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
     use crate::{
-        BasePayloadBuilderAttributes, ExecutionLimitConfig, ExecutionLimitMode, MeteringProvider,
-        NoopMeteringProvider, ParkablePayloadTransactions, ResourceMeteringConfig,
-        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
-        SharedMeteringProvider, config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
+        BasePayloadBuilderAttributes, ExecutionClock, ExecutionLimitConfig, ExecutionLimitMode,
+        MeteringProvider, NoopMeteringProvider, ParkablePayloadTransactions,
+        ResourceMeteringConfig, ResourceMeteringDimension, ResourceMeteringOperation,
+        ResourceMeteringSchedule, SharedMeteringProvider, config::BaseBuilderConfig,
+        payload::EthPayloadBuilderAttributes,
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
@@ -4614,11 +4695,11 @@ mod tests {
         fn limit(&self, mode: ExecutionLimitMode) -> ExecutionLimitConfig {
             let (clock, start) = (self.clone(), Instant::now());
             ExecutionLimitConfig {
-                clock: Arc::new(move || {
+                clock: ExecutionClock(Arc::new(move || {
                     clock.reads.fetch_add(1, Ordering::Relaxed);
                     let millis = clock.millis.fetch_add(clock.tick, Ordering::Relaxed);
                     start + Duration::from_millis(millis)
-                }),
+                })),
                 ..ExecutionLimitConfig::new(mode)
             }
         }
@@ -4993,5 +5074,54 @@ mod tests {
             TestParkableTransactions::new(transactions),
         );
         assert_eq!(!included_hashes(&payload).contains(over_limit.hash()), skipped);
+    }
+
+    /// The clock is read often enough to bound the gas spent between two reads.
+    #[rstest::rstest]
+    #[case::top_level_call(LOOPING_CONTRACT)]
+    #[case::nested_call(CALLING_CONTRACT)]
+    fn execution_time_is_checked_throughout_a_transaction(#[case] target: Address) {
+        let transactions = vec![contract_call(target)];
+        let provider = contract_provider(&transactions);
+        let clock = TestClock::default();
+
+        build_contract_calls(
+            limited_context(&clock.limit(ExecutionLimitMode::Enforce)),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+
+        // The transaction spends its gas limit of 1,000,000, less what it costs to start.
+        assert!(clock.reads() >= 900_000 / 2_100, "only {} clock reads", clock.reads());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[rstest::rstest]
+    #[case::observe(ExecutionLimitMode::Observe)]
+    #[case::enforce(ExecutionLimitMode::Enforce)]
+    fn native_builder_counts_transactions_over_the_time_limit(#[case] mode: ExecutionLimitMode) {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let transactions = vec![contract_call(CALLING_CONTRACT)];
+        let provider = contract_provider(&transactions);
+
+        metrics::with_local_recorder(&recorder, || {
+            build_contract_calls(
+                limited_context(&TestClock::ticking(1).limit(mode)),
+                &provider,
+                TestParkableTransactions::new(transactions),
+            );
+        });
+
+        let rendered = handle.render();
+        for expected in [
+            format!(
+                r#"base_builder_tx_time_limit_exceeded_total{{mode="{mode}",outcome="interrupted"}} 1"#
+            ),
+            format!(r#"base_builder_tx_time_limit_overshoot_duration_count{{mode="{mode}"}} 1"#),
+        ] {
+            assert!(rendered.contains(&expected), "expected `{expected}`, got: {rendered}");
+        }
+        assert!(!rendered.contains("late_result"));
     }
 }

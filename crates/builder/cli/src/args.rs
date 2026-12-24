@@ -5,8 +5,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
     BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, RejectionCache, ResourceMeteringConfig,
-    SequencerLeadershipConfig, SharedMeteringProvider, ValiditySignatureMode,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ExecutionLimitConfig, ExecutionLimitMode,
+    RejectionCache, ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
+    ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
 use base_execution_cli::ShadowIndexerArgs;
@@ -203,6 +204,11 @@ pub struct Args {
     #[arg(long = "builder.max-uncompressed-block-size")]
     pub max_uncompressed_block_size: Option<u64>,
 
+    /// What to do with a pool transaction that executes for longer than the builder's time limit:
+    /// `off`, `observe` to only count it, or `enforce` to stop it and leave it out of the block.
+    #[arg(long = "builder.tx-time-limit-mode", default_value_t = ExecutionLimitMode::Off)]
+    pub tx_time_limit_mode: ExecutionLimitMode,
+
     /// Buffer size for tx data store (LRU eviction when full)
     #[arg(long = "builder.tx-data-store-buffer-size", default_value = "10000")]
     pub tx_data_store_buffer_size: usize,
@@ -267,6 +273,7 @@ impl Default for Args {
             predicate_eval_hard_cutoff_ms: 10,
             predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             max_uncompressed_block_size: None,
+            tx_time_limit_mode: ExecutionLimitMode::Off,
             tx_data_store_buffer_size: 10000,
             metering_store_ttl_secs: 30,
             rejection_cache_max_capacity: 100_000,
@@ -321,7 +328,7 @@ impl Args {
 
         Ok(BuilderConfig {
             state_provider_metrics: false,
-            execution_limit: Default::default(),
+            execution_limit: ExecutionLimitConfig::new(self.tx_time_limit_mode),
             da_config: Default::default(),
             gas_limit_config: Default::default(),
             max_uncompressed_block_size: self.max_uncompressed_block_size,
@@ -421,6 +428,20 @@ mod tests {
         .expect_err("a maximum above the wire ceiling should be rejected");
 
         assert!(error.to_string().contains("--builder.validity-max-predicates"));
+    }
+
+    #[rstest]
+    #[case::default(&[], ExecutionLimitMode::Off)]
+    #[case::off(&["--builder.tx-time-limit-mode", "off"], ExecutionLimitMode::Off)]
+    #[case::observe(&["--builder.tx-time-limit-mode", "observe"], ExecutionLimitMode::Observe)]
+    #[case::enforce(&["--builder.tx-time-limit-mode", "enforce"], ExecutionLimitMode::Enforce)]
+    fn tx_time_limit_mode_reaches_the_payload_builder(
+        #[case] flags: &[&str],
+        #[case] expected: ExecutionLimitMode,
+    ) {
+        let parsed = CommandParser::parse_from(["builder"].iter().chain(flags));
+        let config = convert(parsed.args).payload_builder_config();
+        assert_eq!(config.execution_limit.mode, expected);
     }
 
     #[test]

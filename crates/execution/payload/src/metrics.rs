@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use crate::{
-    FLOW_STANDARD, FLOW_VALIDITY, InclusionTracker, ParkedPredicateIndex, PredicateLoadTracker,
+    ExecutionLimitMode, ExecutionLimitOutcome, FLOW_STANDARD, FLOW_VALIDITY, InclusionTracker,
+    ParkedPredicateIndex, PredicateLoadTracker,
 };
 
 base_metrics::define_metrics! {
@@ -105,6 +106,30 @@ base_metrics::define_metrics! {
     )]
     #[label(name = "result", default = ["delivered", "no_receiver"])]
     payload_ready_hints_sent_total: counter,
+}
+
+base_metrics::define_metrics! {
+    base_builder,
+    struct = ExecutionLimitMetrics,
+    #[describe("Pool transactions over the execution time limit, by whether it is enforced and how")]
+    #[label(name = "mode", default = ["observe", "enforce"])]
+    #[label(name = "outcome", default = ["interrupted", "build_cutoff", "late_result", "cooldown"])]
+    tx_time_limit_exceeded_total: counter,
+    #[describe(
+        "Time from the end of a pool transaction's execution time limit until the builder noticed it, in seconds"
+    )]
+    #[label(name = "mode", default = ["observe", "enforce"])]
+    tx_time_limit_overshoot_duration: histogram,
+    #[describe("Builds whose time for executing pool transactions was up")]
+    #[label(name = "mode", default = ["observe", "enforce"])]
+    selection_cutoff_builds_total: counter,
+}
+
+impl ExecutionLimitMetrics {
+    /// Counts a pool transaction over the execution time limit.
+    pub fn record(mode: ExecutionLimitMode, outcome: ExecutionLimitOutcome) {
+        Self::tx_time_limit_exceeded_total(mode.as_str(), outcome.as_str()).increment(1);
+    }
 }
 
 impl ValidityMetrics {
