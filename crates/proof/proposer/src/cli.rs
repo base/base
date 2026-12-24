@@ -83,7 +83,7 @@ pub struct ProposerArgs {
     )]
     pub poll_interval: Duration,
 
-    /// RPC request timeout (e.g., "30s", "1m").
+    /// Per-attempt HTTP timeout for RPC requests (e.g., "30s", "1m").
     #[arg(
         long = "rpc-timeout",
         env = cli_env!("RPC_TIMEOUT"),

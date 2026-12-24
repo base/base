@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use base_optimism_rpc::{OptimismRollupProviderExt, OutputAtBlock, SyncStatus};
 
 use super::{
-    HttpProvider, RpcClientConfig,
+    HttpProvider, RpcClientConfig, RpcClientKind,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::RollupProvider,
@@ -31,7 +31,7 @@ impl std::fmt::Debug for RollupClient {
 impl RollupClient {
     /// Creates a new rollup client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
-        let provider = RootProvider::new(config.build_retrying_client("rollup")?);
+        let provider = RootProvider::new(config.build_retrying_client(RpcClientKind::Rollup)?);
 
         let mut output_cache =
             MeteredCache::with_capacity("rollup_output_at_block", config.cache_size);

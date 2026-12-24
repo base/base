@@ -1,7 +1,9 @@
 //! Retrying HTTP transport layer for read-only proof RPC clients.
 
 use std::{
+    collections::hash_map::RandomState,
     fmt,
+    hash::BuildHasher,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
@@ -19,9 +21,63 @@ use crate::{RedactingTransport, RpcError};
 /// EIP-1474 JSON-RPC error code for EVM execution reverts.
 const EXECUTION_REVERTED_CODE: i64 = 3;
 
+/// Standard JSON-RPC 2.0 deterministic protocol error codes (parse error, invalid request, method
+/// not found, invalid params) that must never be retried even when wrapped in a 5xx HTTP status.
+const NON_RETRYABLE_JSON_RPC_CODES: &[i64] = &[-32700, -32600, -32601, -32602];
+
+/// Maximum positive jitter added to a clamped `Retry-After` hint, expressed as `hint / divisor`
+/// (up to +25%) to prevent concurrent callers from synchronizing into retry waves.
+const RETRY_AFTER_MAX_JITTER_DIVISOR: u32 = 4;
+
 /// JSON-RPC method prefixes for transaction, bundle, and user-operation submissions that must
 /// never be replayed automatically.
 const NON_IDEMPOTENT_METHOD_PREFIXES: &[&str] = &["eth_send", "mev_send", "personal_send"];
+
+/// Classification of why [`RetryingTransport`] scheduled a retry attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryReason {
+    /// Retryable HTTP status code (`408`, `429`, or `5xx` other than `501`).
+    HttpStatus,
+    /// Retryable JSON-RPC error payload on a non-retryable HTTP status (for example HTTP 200).
+    JsonRpc,
+    /// Transient HTTP transport failure (connect, timeout, request, or body read error).
+    Transport,
+}
+
+impl RetryReason {
+    /// Returns the Prometheus `reason` label value for this retry classification.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpStatus => "http_status",
+            Self::JsonRpc => "json_rpc",
+            Self::Transport => "transport",
+        }
+    }
+}
+
+/// Prometheus counter metadata for [`RetryingTransport`].
+#[derive(Debug, Clone)]
+pub struct RetryMetrics {
+    metric_name: Arc<str>,
+    client: Arc<str>,
+}
+
+impl RetryMetrics {
+    /// Creates retry counter metadata emitting `{prefix}_rpc_retries_total` labeled by `client`.
+    pub fn new(prefix: &str, client: impl Into<Arc<str>>) -> Self {
+        Self { metric_name: format!("{prefix}_rpc_retries_total").into(), client: client.into() }
+    }
+
+    /// Increments the retry counter for the given [`RetryReason`].
+    pub fn record(&self, reason: RetryReason) {
+        metrics::counter!(
+            Arc::clone(&self.metric_name),
+            "client" => Arc::clone(&self.client),
+            "reason" => reason.as_str(),
+        )
+        .increment(1);
+    }
+}
 
 /// Tower [`Service`] transport wrapper that retries transient failures on read-only RPC calls
 /// using exponential backoff configured by [`RetryConfig`].
@@ -31,7 +87,8 @@ const NON_IDEMPOTENT_METHOD_PREFIXES: &[&str] = &["eth_send", "mev_send", "perso
 /// Alloy-classified retryable JSON-RPC errors (such as rate limits and `header not found`) on
 /// single responses. HTTP 200 batch responses preserve per-item outcomes without replaying the
 /// whole batch, while transport failures and retryable non-2xx responses replay the batch.
-/// Execution reverts and non-retryable application errors are never retried.
+/// Execution reverts, deterministic JSON-RPC protocol errors (`-32700`, `-32600`, `-32601`,
+/// `-32602`), and non-retryable application errors are never retried.
 ///
 /// Only attach this transport to read-only RPC clients; never use it on transaction submission
 /// providers. As defense in depth, requests containing transaction or bundle submission methods are
@@ -40,7 +97,7 @@ const NON_IDEMPOTENT_METHOD_PREFIXES: &[&str] = &["eth_send", "mev_send", "perso
 pub struct RetryingTransport {
     inner: RedactingTransport,
     retry_config: RetryConfig,
-    retries_metric: Option<(Arc<str>, Arc<str>)>,
+    retries_metric: Option<RetryMetrics>,
 }
 
 impl RetryingTransport {
@@ -55,7 +112,7 @@ impl RetryingTransport {
     /// `client` (for example `l1`, `l2`, or `rollup`) and `reason` (`http_status`, `json_rpc`, or
     /// `transport`).
     pub fn with_metrics_prefix(mut self, prefix: &str, client: impl Into<Arc<str>>) -> Self {
-        self.retries_metric = Some((format!("{prefix}_rpc_retries_total").into(), client.into()));
+        self.retries_metric = Some(RetryMetrics::new(prefix, client));
         self
     }
 
@@ -94,12 +151,16 @@ impl RetryingTransport {
                 .any(|window| window.eq_ignore_ascii_case(REVERT))
     }
 
+    fn is_non_retryable_payload(payload: &ErrorPayload) -> bool {
+        Self::is_execution_revert(payload) || NON_RETRYABLE_JSON_RPC_CODES.contains(&payload.code)
+    }
+
     fn should_retry_payload(payload: &ErrorPayload) -> bool {
-        !Self::is_execution_revert(payload) && payload.is_retry_err()
+        !Self::is_non_retryable_payload(payload) && payload.is_retry_err()
     }
 
     fn should_retry_response(packet: &ResponsePacket, status: u16) -> bool {
-        if packet.iter_errors().any(Self::is_execution_revert) {
+        if packet.iter_errors().any(Self::is_non_retryable_payload) {
             return false;
         }
         if Self::is_retryable_http_status(status) {
@@ -134,8 +195,21 @@ impl RetryingTransport {
         backoff_delay: Duration,
         retry_after: Option<Duration>,
         max_delay: Duration,
+        jitter_sample: u64,
     ) -> Duration {
-        retry_after.map_or(backoff_delay, |hint| backoff_delay.max(hint.min(max_delay)))
+        let Some(hint) = retry_after else {
+            return backoff_delay;
+        };
+        let clamped_hint = hint.min(max_delay);
+        if backoff_delay >= clamped_hint {
+            return backoff_delay;
+        }
+        let max_jitter = clamped_hint / RETRY_AFTER_MAX_JITTER_DIVISOR;
+        let jitter = u64::try_from(max_jitter.as_nanos())
+            .ok()
+            .and_then(|max_nanos| max_nanos.checked_add(1))
+            .map_or(Duration::ZERO, |bound| Duration::from_nanos(jitter_sample % bound));
+        clamped_hint.saturating_add(jitter)
     }
 }
 
@@ -178,18 +252,18 @@ impl Service<RequestPacket> for RetryingTransport {
                         if Self::should_retry_response(&response.packet, response.status) =>
                     {
                         let reason = if Self::is_retryable_http_status(response.status) {
-                            "http_status"
+                            RetryReason::HttpStatus
                         } else {
-                            "json_rpc"
+                            RetryReason::JsonRpc
                         };
                         (response.retry_after, reason)
                     }
                     Err(error) if Self::should_retry_error(error) => {
                         let kind = error.as_transport_err();
                         let reason = if kind.and_then(TransportErrorKind::as_http_error).is_some() {
-                            "http_status"
+                            RetryReason::HttpStatus
                         } else {
-                            "transport"
+                            RetryReason::Transport
                         };
                         (kind.and_then(TransportErrorKind::retry_after), reason)
                     }
@@ -201,15 +275,11 @@ impl Service<RequestPacket> for RetryingTransport {
                 };
 
                 retry_attempt = retry_attempt.saturating_add(1);
-                if let Some((name, client)) = &retries_metric {
-                    metrics::counter!(
-                        Arc::clone(name),
-                        "client" => Arc::clone(client),
-                        "reason" => reason,
-                    )
-                    .increment(1);
+                if let Some(metric) = &retries_metric {
+                    metric.record(reason);
                 }
-                let delay = Self::compute_retry_delay(delay, retry_after, max_delay);
+                let jitter_sample = RandomState::new().hash_one(retry_attempt);
+                let delay = Self::compute_retry_delay(delay, retry_after, max_delay, jitter_sample);
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     let methods = RedactingTransport::method_names_display(&req);
                     match &attempt {
@@ -270,7 +340,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        L1Client, L2Client, RollupClient, RollupProvider, RpcClientConfig,
+        L1Client, L2Client, RollupClient, RollupProvider, RpcClientConfig, RpcClientKind,
         test_utils::{
             MockResponder, SpanCapture, http_response, json_rpc_error_body, json_rpc_result_body,
             read_http_request_body, spawn_http_sequence,
@@ -286,7 +356,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(retry_config)
-            .build_retrying_client("test")
+            .build_retrying_client(RpcClientKind::L1)
             .expect("build retrying client");
         RootProvider::new(client)
     }
@@ -382,6 +452,23 @@ mod tests {
         let packet_500_revert = ResponsePacket::Single(error_response(1, 3, "execution reverted"));
         assert!(!RetryingTransport::should_retry_response(&packet_500_revert, 500));
 
+        for (code, message) in [
+            (-32700, "parse error"),
+            (-32600, "invalid request"),
+            (-32601, "method not found"),
+            (-32602, "invalid params"),
+        ] {
+            let packet_500_protocol = ResponsePacket::Single(error_response(1, code, message));
+            assert!(
+                !RetryingTransport::should_retry_response(&packet_500_protocol, 500),
+                "500 with JSON-RPC {code} ({message}) must not retry"
+            );
+        }
+
+        let packet_503_internal =
+            ResponsePacket::Single(error_response(1, -32603, "internal error"));
+        assert!(RetryingTransport::should_retry_response(&packet_503_internal, 503));
+
         let packet_400_non_retryable =
             ResponsePacket::Single(error_response(1, -32000, "filter not found"));
         assert!(!RetryingTransport::should_retry_response(&packet_400_non_retryable, 400));
@@ -468,6 +555,17 @@ mod tests {
                 }),
             ),
             (
+                "500 method not found",
+                Box::new(|body| {
+                    let err = json_rpc_error_body(&body, -32601, "method not found");
+                    http_response(
+                        "500 Internal Server Error",
+                        "content-type: application/json\r\n",
+                        &err,
+                    )
+                }),
+            ),
+            (
                 "400 non-retryable json-rpc",
                 Box::new(|body| {
                     let err = json_rpc_error_body(&body, -32000, "block not found");
@@ -547,7 +645,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(2))
-            .build_retrying_client("test")
+            .build_retrying_client(RpcClientKind::L1)
             .expect("build retrying client");
 
         let mut batch = client.new_batch();
@@ -575,7 +673,12 @@ mod tests {
     fn computes_retry_delay_with_retry_after_and_max_delay_bound() {
         let max_delay = Duration::from_secs(10);
         assert_eq!(
-            RetryingTransport::compute_retry_delay(Duration::from_millis(100), None, max_delay),
+            RetryingTransport::compute_retry_delay(
+                Duration::from_millis(100),
+                None,
+                max_delay,
+                u64::MAX,
+            ),
             Duration::from_millis(100)
         );
         assert_eq!(
@@ -583,6 +686,7 @@ mod tests {
                 Duration::from_secs(2),
                 Some(Duration::from_secs(1)),
                 max_delay,
+                u64::MAX,
             ),
             Duration::from_secs(2)
         );
@@ -591,19 +695,45 @@ mod tests {
                 Duration::from_millis(100),
                 Some(Duration::from_secs(3)),
                 max_delay,
+                0,
             ),
             Duration::from_secs(3)
         );
+        let jittered_hint = RetryingTransport::compute_retry_delay(
+            Duration::from_millis(100),
+            Some(Duration::from_secs(4)),
+            max_delay,
+            500_000_000,
+        );
+        assert_eq!(jittered_hint, Duration::from_millis(4_500));
+        let max_jittered_hint = RetryingTransport::compute_retry_delay(
+            Duration::from_millis(100),
+            Some(Duration::from_secs(4)),
+            max_delay,
+            1_000_000_000,
+        );
+        assert_eq!(max_jittered_hint, Duration::from_secs(5));
         assert_eq!(
             RetryingTransport::compute_retry_delay(
                 Duration::from_millis(100),
                 Some(Duration::from_secs(60)),
                 max_delay,
+                0,
             ),
             max_delay
         );
+        let clamped_with_jitter = RetryingTransport::compute_retry_delay(
+            Duration::from_millis(100),
+            Some(Duration::from_secs(60)),
+            max_delay,
+            1_250_000_000,
+        );
+        assert!(
+            clamped_with_jitter > max_delay && clamped_with_jitter <= Duration::from_millis(12_500),
+            "clamped Retry-After should include bounded positive jitter, got {clamped_with_jitter:?}"
+        );
         assert_eq!(
-            RetryingTransport::compute_retry_delay(Duration::from_secs(13), None, max_delay),
+            RetryingTransport::compute_retry_delay(Duration::from_secs(13), None, max_delay, 0),
             Duration::from_secs(13),
             "jittered backoff above max_delay must not be collapsed to constant max_delay"
         );
@@ -612,9 +742,20 @@ mod tests {
                 Duration::from_secs(13),
                 Some(Duration::from_secs(60)),
                 max_delay,
+                u64::MAX,
             ),
             Duration::from_secs(13),
             "clamped Retry-After must not shorten jittered backoff"
+        );
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(
+                Duration::ZERO,
+                Some(Duration::MAX),
+                Duration::MAX,
+                u64::MAX,
+            ),
+            Duration::MAX,
+            "extreme Retry-After durations must not overflow"
         );
     }
 
@@ -689,7 +830,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(1))
-            .build_retrying_client("test")
+            .build_retrying_client(RpcClientKind::L1)
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client);
         let chain_id = provider
@@ -772,7 +913,7 @@ mod tests {
                 Duration::from_millis(1),
                 Duration::from_millis(5),
             ))
-            .build_retrying_client("test")
+            .build_retrying_client(RpcClientKind::L1)
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client);
 
@@ -806,7 +947,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(3))
-            .build_retrying_client("test")
+            .build_retrying_client(RpcClientKind::L1)
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client.clone());
 
@@ -920,7 +1061,7 @@ mod tests {
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(4))
             .with_metrics_prefix("base_proposer")
-            .build_retrying_client("l1")
+            .build_retrying_client(RpcClientKind::L1)
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client);
 

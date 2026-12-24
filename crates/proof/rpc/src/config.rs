@@ -12,6 +12,28 @@ use crate::{RedactingTransport, RetryingTransport, RpcError, RpcResult};
 /// Default LRU cache size for RPC responses.
 pub const DEFAULT_CACHE_SIZE: usize = 1000;
 
+/// Read-only proof RPC client kind used to label retry metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcClientKind {
+    /// Ethereum L1 RPC client.
+    L1,
+    /// Base L2 execution RPC client.
+    L2,
+    /// Base rollup node (`op-node`) RPC client.
+    Rollup,
+}
+
+impl RpcClientKind {
+    /// Returns the Prometheus `client` label value for this RPC client kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L1 => "l1",
+            Self::L2 => "l2",
+            Self::Rollup => "rollup",
+        }
+    }
+}
+
 /// Configuration for the RPC client.
 #[derive(Clone, derive_more::Debug)]
 pub struct RpcClientConfig {
@@ -43,7 +65,7 @@ impl RpcClientConfig {
         }
     }
 
-    /// Sets the request timeout.
+    /// Sets the per-attempt HTTP request timeout.
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -103,13 +125,12 @@ impl RpcClientConfig {
     /// Builds a read-only HTTP [`RpcClient`] configured with the endpoint, per-attempt timeout,
     /// TLS settings, and transport-level retries using [`Self::retry_config`].
     ///
-    /// `client` labels `{prefix}_rpc_retries_total` when [`Self::metrics_prefix`] is set (for
-    /// example `"l1"`, `"l2"`, or `"rollup"`). Only use this for read-only clients; never use it
-    /// on transaction submission providers.
-    pub fn build_retrying_client(&self, client: &str) -> RpcResult<RpcClient> {
+    /// `client` labels `{prefix}_rpc_retries_total` when [`Self::metrics_prefix`] is set. Only use
+    /// this for read-only clients; never use it on transaction submission providers.
+    pub fn build_retrying_client(&self, client: RpcClientKind) -> RpcResult<RpcClient> {
         let mut transport = RetryingTransport::new(self.build_transport()?, self.retry_config);
         if let Some(prefix) = &self.metrics_prefix {
-            transport = transport.with_metrics_prefix(prefix, client);
+            transport = transport.with_metrics_prefix(prefix, client.as_str());
         }
         Ok(RpcClient::new(transport, false))
     }

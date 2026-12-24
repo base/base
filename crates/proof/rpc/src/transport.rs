@@ -2,6 +2,7 @@
 
 use std::{
     fmt,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -41,7 +42,7 @@ pub struct RedactedHttpResponse {
 pub struct RedactingTransport {
     client: Client,
     url: Url,
-    origin: String,
+    origin: Arc<str>,
 }
 
 impl fmt::Debug for RedactingTransport {
@@ -53,7 +54,7 @@ impl fmt::Debug for RedactingTransport {
 impl RedactingTransport {
     /// Creates a new [`Self`] using the given `reqwest` client and RPC endpoint URL.
     pub fn new(client: Client, url: Url) -> Self {
-        let origin = url.origin().ascii_serialization();
+        let origin: Arc<str> = url.origin().ascii_serialization().into();
         Self { client, url, origin }
     }
 

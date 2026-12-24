@@ -7,7 +7,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
 mod config;
-pub use config::{DEFAULT_CACHE_SIZE, RpcClientConfig};
+pub use config::{DEFAULT_CACHE_SIZE, RpcClientConfig, RpcClientKind};
 
 mod cache;
 pub use cache::MeteredCache;
@@ -19,7 +19,7 @@ mod transport;
 pub use transport::{RedactedHttpResponse, RedactingTransport};
 
 mod retry;
-pub use retry::RetryingTransport;
+pub use retry::{RetryMetrics, RetryReason, RetryingTransport};
 
 mod traits;
 pub use traits::{L1Provider, L2Provider, RollupProvider};

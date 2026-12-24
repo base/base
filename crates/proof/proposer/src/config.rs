@@ -32,7 +32,7 @@ pub struct ProposerConfig {
     pub game_type: u32,
     /// Polling interval for new blocks.
     pub poll_interval: Duration,
-    /// RPC request timeout.
+    /// Per-attempt HTTP timeout for RPC requests.
     pub rpc_timeout: Duration,
     /// URL of the rollup RPC endpoint.
     #[debug("{:?}", rollup_rpc.origin().ascii_serialization())]

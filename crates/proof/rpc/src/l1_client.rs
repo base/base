@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use url::Url;
 
 use super::{
-    HttpProvider, RpcClientConfig,
+    HttpProvider, RpcClientConfig, RpcClientKind,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::L1Provider,
@@ -49,7 +49,7 @@ impl L1Client {
 
     /// Creates a new L1 client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
-        let provider = RootProvider::new(config.build_retrying_client("l1")?);
+        let provider = RootProvider::new(config.build_retrying_client(RpcClientKind::L1)?);
 
         let mut headers_cache = MeteredCache::with_capacity("l1_headers", config.cache_size);
         if let Some(prefix) = &config.metrics_prefix {
