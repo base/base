@@ -4,8 +4,21 @@ set -eu
 component=${1:?component required}
 case "$component" in
     enclave)
-        apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconfig perl make \
-            clang clang-dev git mold protobuf-dev wget zlib-dev zlib-static
+        apk add --no-cache \
+            musl-dev=1.2.5-r12 \
+            openssl-dev=3.3.7-r2 \
+            openssl-libs-static=3.3.7-r2 \
+            pkgconf=2.3.0-r0 \
+            perl=5.40.4-r0 \
+            make=4.4.1-r2 \
+            clang19=19.1.4-r0 \
+            clang19-dev=19.1.4-r0 \
+            git=2.47.3-r0 \
+            mold=2.34.1-r1 \
+            protobuf-dev=24.4-r4 \
+            wget=1.25.0-r0 \
+            zlib-dev=1.4-r0 \
+            zlib-static=1.4-r0
         exit 0 ;;
     linuxkit)
         version=${LINUXKIT_VERSION:-v1.8.2}

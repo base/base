@@ -23,18 +23,18 @@ ENV OPENSSL_LIB_DIR=/usr/lib
 ENV OPENSSL_INCLUDE_DIR=/usr/include
 
 RUN apk add --no-cache \
-    musl-dev \
-    openssl-dev \
-    openssl-libs-static \
-    pkgconfig \
-    perl \
-    make \
-    clang \
-    clang-dev \
-    git \
-    protobuf-dev \
-    zlib-dev \
-    zlib-static
+    musl-dev=1.2.5-r12 \
+    openssl-dev=3.3.7-r2 \
+    openssl-libs-static=3.3.7-r2 \
+    pkgconf=2.3.0-r0 \
+    perl=5.40.4-r0 \
+    make=4.4.1-r2 \
+    clang19=19.1.4-r0 \
+    clang19-dev=19.1.4-r0 \
+    git=2.47.3-r0 \
+    protobuf-dev=24.4-r4 \
+    zlib-dev=1.4-r0 \
+    zlib-static=1.4-r0
 
 # Stage 3: Builder - compile enclave binary and assemble ramdisks
 FROM rust AS builder
@@ -131,7 +131,7 @@ RUN mkdir -p /var/log/nitro_enclaves
 FROM --platform=linux/amd64 debian:trixie-slim@sha256:1d3c811171a08a5adaa4a163fbafd96b61b87aa871bbc7aa15431ac275d3d430
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends udev systemd file ca-certificates && \
+    apt-get install -y --no-install-recommends udev systemd file ca-certificates jq && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
