@@ -32,11 +32,18 @@ use crate::{
     RegistrarMetrics, RegistrationDriver, Result, SignerManager, SignerManagerConfig,
 };
 
+/// TCP/TLS connection timeout for AWS ELB/EC2 discovery calls.
 const AWS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-attempt timeout for a single AWS SDK request.
 const AWS_OPERATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total timeout (including retries) for an AWS SDK discovery operation.
 const AWS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time to drain worker tasks on shutdown (15s + 5s health finalize fits inside
+/// Kubernetes's default 30s `terminationGracePeriodSeconds`, matching `base-prover-service`).
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time to wait for the health HTTP server to finish shutting down.
 const SHUTDOWN_FINALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time to wait for an aborted task handle to unwind.
 const ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Configuration needed to run the registrar service.
@@ -141,10 +148,26 @@ impl RegistrarConfig {
     }
 
     async fn run_with_cancel(self, cancel: CancellationToken) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let bound_health = HealthServer::bind(self.health_addr)
             .await
             .map_err(|e| RegistrarError::Service(format!("{e:#}")))?;
         self.run_with_health(bound_health, cancel).await
+    }
+
+    fn spawn_health_server(
+        bound_health: BoundHealthServer,
+        ready: Arc<AtomicBool>,
+        health_cancel: CancellationToken,
+    ) -> JoinHandle<Result<()>> {
+        tokio::spawn(async move {
+            bound_health
+                .serve(ready, health_cancel)
+                .await
+                .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
+        })
     }
 
     async fn run_with_health(
@@ -157,77 +180,57 @@ impl RegistrarConfig {
         let health_cancel = CancellationToken::new();
         let _health_cancel_guard = health_cancel.clone().drop_guard();
 
-        let health_ready = Arc::clone(&ready);
-        let serve_cancel = health_cancel.clone();
-        let mut health_handle = tokio::spawn(async move {
-            bound_health
-                .serve(health_ready, serve_cancel)
-                .await
-                .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
-        });
+        let mut health_handle =
+            Self::spawn_health_server(bound_health, Arc::clone(&ready), health_cancel.clone());
 
-        let (driver, tx_manager, balance_monitor) = tokio::select! {
+        let startup = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
-                info!("Shutdown signal received during startup, aborting initialization");
-                let res = Self::shutdown_health(
-                    &health_cancel,
-                    health_handle,
-                    SHUTDOWN_FINALIZE_TIMEOUT,
-                )
-                .await;
-                info!("Service stopped");
-                return res;
-            }
+            () = cancel.cancelled() => Ok(None),
             result = &mut health_handle => {
                 cancel.cancel();
                 let err = Self::unexpected_health_exit(result);
                 warn!(error = %err, "Health server exited unexpectedly during startup");
                 return Err(err);
             }
-            result = self.init_components(&cancel) => match result {
-                Ok(initialized) if !cancel.is_cancelled() => initialized,
-                Ok((_, tx_manager, _)) => {
-                    info!("Shutdown signal received during startup, aborting initialization");
+            result = self.init_components(&cancel) => result.map(Some),
+        };
+
+        let (driver, tx_manager, balance_monitor) = match startup {
+            Ok(Some(initialized)) if !cancel.is_cancelled() => initialized,
+            Ok(maybe_initialized) => {
+                info!("Shutdown signal received during startup, aborting initialization");
+                if let Some((_, tx_manager, _)) = maybe_initialized {
                     tx_manager.close();
-                    let res = Self::shutdown_health(
-                        &health_cancel,
-                        health_handle,
-                        SHUTDOWN_FINALIZE_TIMEOUT,
-                    )
-                    .await;
-                    info!("Service stopped");
-                    return res;
                 }
-                Err(err) => {
-                    cancel.cancel();
-                    let _ = Self::shutdown_health(
-                        &health_cancel,
-                        health_handle,
-                        SHUTDOWN_FINALIZE_TIMEOUT,
-                    )
-                    .await;
-                    return Err(err);
-                }
-            },
+                let res = Self::shutdown_health(&health_cancel, health_handle).await;
+                info!("Service stopped");
+                return res;
+            }
+            Err(err) => {
+                cancel.cancel();
+                let _ = Self::shutdown_health(&health_cancel, health_handle).await;
+                return Err(err);
+            }
         };
 
         let balance_monitor_handle = balance_monitor.map(|(account_address, l1_provider)| {
             Self::spawn_balance_monitor(account_address, l1_provider, cancel.clone())
         });
         let driver_handle = tokio::spawn(async move { driver.run().await });
-        ready.store(true, Ordering::SeqCst);
-        RegistrarMetrics::up().set(1.0);
-        info!("Registrar service is ready");
+        if !cancel.is_cancelled() {
+            ready.store(true, Ordering::SeqCst);
+            RegistrarMetrics::up().set(1.0);
+            info!("Registrar service is ready");
+        }
 
         Self::run_until_shutdown(
             &cancel,
             &ready,
-            (&health_cancel, health_handle),
+            &health_cancel,
+            health_handle,
             driver_handle,
-            move || tx_manager.close(),
             balance_monitor_handle,
-            (SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_FINALIZE_TIMEOUT),
+            move || tx_manager.close(),
         )
         .await
     }
@@ -264,17 +267,7 @@ impl RegistrarConfig {
         )
         .await?;
 
-        let aws_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(self.aws_region))
-            .timeout_config(
-                aws_config::timeout::TimeoutConfig::builder()
-                    .connect_timeout(AWS_CONNECT_TIMEOUT)
-                    .operation_attempt_timeout(AWS_OPERATION_ATTEMPT_TIMEOUT)
-                    .operation_timeout(AWS_OPERATION_TIMEOUT)
-                    .build(),
-            )
-            .load()
-            .await;
+        let aws_config = Self::aws_config_loader(self.aws_region).load().await;
         let discovery =
             AwsTargetGroupDiscovery::new(&aws_config, self.target_group_arn, self.prover_port);
 
@@ -314,6 +307,18 @@ impl RegistrarConfig {
         Ok((driver, tx_manager, balance_monitor))
     }
 
+    fn aws_config_loader(region: String) -> aws_config::ConfigLoader {
+        aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new(region))
+            .timeout_config(
+                aws_config::timeout::TimeoutConfig::builder()
+                    .connect_timeout(AWS_CONNECT_TIMEOUT)
+                    .operation_attempt_timeout(AWS_OPERATION_ATTEMPT_TIMEOUT)
+                    .operation_timeout(AWS_OPERATION_TIMEOUT)
+                    .build(),
+            )
+    }
+
     async fn abort_bounded<T>(handle: JoinHandle<T>) {
         handle.abort();
         let _ = tokio::time::timeout(ABORT_JOIN_TIMEOUT, handle).await;
@@ -322,10 +327,9 @@ impl RegistrarConfig {
     async fn shutdown_health(
         health_cancel: &CancellationToken,
         mut health_handle: JoinHandle<Result<()>>,
-        timeout: Duration,
     ) -> Result<()> {
         health_cancel.cancel();
-        match tokio::time::timeout(timeout, &mut health_handle).await {
+        match tokio::time::timeout(SHUTDOWN_FINALIZE_TIMEOUT, &mut health_handle).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(err))) => {
                 warn!(error = %err, "Health server error during shutdown");
@@ -336,10 +340,13 @@ impl RegistrarConfig {
                 Err(RegistrarError::Service(format!("health server task panicked: {err}")))
             }
             Err(_) => {
-                warn!(timeout = ?timeout, "Timed out shutting down health server");
+                warn!(
+                    timeout = ?SHUTDOWN_FINALIZE_TIMEOUT,
+                    "Timed out shutting down health server"
+                );
                 Self::abort_bounded(health_handle).await;
                 Err(RegistrarError::Service(format!(
-                    "timed out after {timeout:?} shutting down health server"
+                    "timed out after {SHUTDOWN_FINALIZE_TIMEOUT:?} shutting down health server"
                 )))
             }
         }
@@ -374,12 +381,11 @@ impl RegistrarConfig {
     async fn drain_workers(
         mut driver_handle: Option<JoinHandle<Result<()>>>,
         mut balance_monitor_handle: Option<JoinHandle<()>>,
-        timeout: Duration,
     ) -> Result<()> {
         let mut driver_result = None;
         let mut monitor_result = None;
 
-        let timed_out = tokio::time::timeout(timeout, async {
+        let timed_out = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
             tokio::join!(
                 async {
                     if let Some(handle) = driver_handle.as_mut() {
@@ -408,7 +414,7 @@ impl RegistrarConfig {
 
         if timed_out {
             warn!(
-                timeout = ?timeout,
+                timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
                 driver_done,
                 balance_monitor_done,
                 "Timed out draining registrar tasks"
@@ -420,7 +426,7 @@ impl RegistrarConfig {
                 Self::abort_bounded(handle).await;
             }
             outcome = outcome.and(Err(RegistrarError::Service(format!(
-                "timed out after {timeout:?} draining registrar tasks"
+                "timed out after {SHUTDOWN_DRAIN_TIMEOUT:?} draining registrar tasks"
             ))));
         }
 
@@ -430,11 +436,11 @@ impl RegistrarConfig {
     async fn run_until_shutdown(
         cancel: &CancellationToken,
         ready: &AtomicBool,
-        (health_cancel, mut health_handle): (&CancellationToken, JoinHandle<Result<()>>),
+        health_cancel: &CancellationToken,
+        mut health_handle: JoinHandle<Result<()>>,
         mut driver_handle: JoinHandle<Result<()>>,
-        close_tx_manager: impl FnOnce(),
         balance_monitor_handle: Option<JoinHandle<()>>,
-        (drain_timeout, finalize_timeout): (Duration, Duration),
+        close_tx_manager: impl FnOnce(),
     ) -> Result<()> {
         let (mut outcome, health_handle, driver_handle) = tokio::select! {
             biased;
@@ -478,13 +484,11 @@ impl RegistrarConfig {
         // Unblock any in-flight `tx_manager.send()` / receipt poll before joining the driver.
         close_tx_manager();
 
-        let drain_outcome =
-            Self::drain_workers(driver_handle, balance_monitor_handle, drain_timeout).await;
+        let drain_outcome = Self::drain_workers(driver_handle, balance_monitor_handle).await;
         outcome = outcome.and(drain_outcome);
 
         if let Some(health_handle) = health_handle {
-            let finalize_outcome =
-                Self::shutdown_health(health_cancel, health_handle, finalize_timeout).await;
+            let finalize_outcome = Self::shutdown_health(health_cancel, health_handle).await;
             outcome = outcome.and(finalize_outcome);
         }
 
@@ -715,8 +719,16 @@ mod tests {
         );
     }
 
-    const TEST_SHUTDOWN_TIMEOUTS: (Duration, Duration) =
-        (Duration::from_secs(2), Duration::from_secs(2));
+    async fn spawn_test_health_server(
+        ready: &Arc<AtomicBool>,
+        health_cancel: &CancellationToken,
+    ) -> (SocketAddr, JoinHandle<Result<()>>) {
+        let bound = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = bound.local_addr();
+        let handle =
+            RegistrarConfig::spawn_health_server(bound, Arc::clone(ready), health_cancel.clone());
+        (addr, handle)
+    }
 
     fn test_config(
         l1_rpc_url: Url,
@@ -801,6 +813,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aws_config_loader_applies_region_and_timeouts() {
+        let sdk_config = RegistrarConfig::aws_config_loader("us-west-2".to_string())
+            .no_credentials()
+            .load()
+            .await;
+
+        assert_eq!(sdk_config.region().map(|r| r.as_ref()), Some("us-west-2"));
+        let timeouts = sdk_config.timeout_config().expect("AWS timeout config must be set");
+        assert_eq!(timeouts.connect_timeout(), Some(AWS_CONNECT_TIMEOUT));
+        assert_eq!(timeouts.operation_attempt_timeout(), Some(AWS_OPERATION_ATTEMPT_TIMEOUT));
+        assert_eq!(timeouts.operation_timeout(), Some(AWS_OPERATION_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn run_with_cancel_returns_immediately_when_already_cancelled() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let health_addr = occupied.local_addr().unwrap();
+        let config = test_config(
+            Url::parse("http://127.0.0.1:1").unwrap(),
+            health_addr,
+            Duration::from_secs(30),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let result = config.run_with_cancel(cancel).await;
+        assert!(
+            result.is_ok(),
+            "pre-cancelled run should exit cleanly without binding, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn run_fails_immediately_when_health_port_is_in_use() {
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let health_addr = occupied.local_addr().unwrap();
@@ -828,7 +873,9 @@ mod tests {
     async fn run_cleans_up_health_server_on_early_startup_failure() {
         let silent_l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let l1_url: Url =
-            format!("http://{}/v3/SECRET_KEY", silent_l1.local_addr().unwrap()).parse().unwrap();
+            format!("http://user:pass@{}/v3/SECRET_KEY?token=abc", silent_l1.local_addr().unwrap())
+                .parse()
+                .unwrap();
         let bound = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let health_addr = bound.local_addr();
         let config = test_config(l1_url, health_addr, Duration::from_millis(50));
@@ -844,7 +891,10 @@ mod tests {
             matches!(err, RegistrarError::Service(ref msg) if msg.contains("L1 chain ID")),
             "expected L1 chain ID error, got {err:?}"
         );
-        assert!(!err.to_string().contains("SECRET_KEY"), "startup error leaked L1 secret: {err}");
+        let display = err.to_string();
+        for secret in ["user", "pass", "SECRET_KEY", "token=abc"] {
+            assert!(!display.contains(secret), "startup error leaked {secret}: {display}");
+        }
         let rebound = tokio::net::TcpListener::bind(health_addr).await;
         assert!(rebound.is_ok(), "health server leaked after startup failure: {rebound:?}");
     }
@@ -882,18 +932,7 @@ mod tests {
         let allow_driver_exit = Arc::new(tokio::sync::Notify::new());
         let driver_drained = Arc::new(AtomicBool::new(false));
 
-        let bound = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let health_addr = bound.local_addr();
-        let health_handle = tokio::spawn({
-            let ready = Arc::clone(&ready);
-            let health_cancel = health_cancel.clone();
-            async move {
-                bound
-                    .serve(ready, health_cancel)
-                    .await
-                    .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
-            }
-        });
+        let (health_addr, health_handle) = spawn_test_health_server(&ready, &health_cancel).await;
 
         let driver_handle = tokio::spawn({
             let allow_driver_exit = Arc::clone(&allow_driver_exit);
@@ -915,10 +954,14 @@ mod tests {
             }
         });
 
-        let resp = reqwest::get(format!("http://{health_addr}/readyz")).await.unwrap();
-        assert_eq!(resp.status(), 200);
-        let resp = reqwest::get(format!("http://{health_addr}/healthz")).await.unwrap();
-        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            reqwest::get(format!("http://{health_addr}/readyz")).await.unwrap().status(),
+            200
+        );
+        assert_eq!(
+            reqwest::get(format!("http://{health_addr}/healthz")).await.unwrap().status(),
+            200
+        );
 
         let shutdown_task = tokio::spawn({
             let cancel = cancel.clone();
@@ -930,14 +973,14 @@ mod tests {
                 RegistrarConfig::run_until_shutdown(
                     &cancel,
                     &ready,
-                    (&health_cancel, health_handle),
+                    &health_cancel,
+                    health_handle,
                     driver_handle,
+                    Some(balance_monitor_handle),
                     move || {
                         tx_closed.store(true, Ordering::SeqCst);
                         tx_closed_notify.notify_one();
                     },
-                    Some(balance_monitor_handle),
-                    TEST_SHUTDOWN_TIMEOUTS,
                 )
                 .await
             }
@@ -955,10 +998,14 @@ mod tests {
         assert!(!driver_drained.load(Ordering::SeqCst));
 
         // Health server stays alive during drain so /readyz serves 503 and /healthz stays 200.
-        let draining_readyz = reqwest::get(format!("http://{health_addr}/readyz")).await.unwrap();
-        assert_eq!(draining_readyz.status(), 503);
-        let draining_healthz = reqwest::get(format!("http://{health_addr}/healthz")).await.unwrap();
-        assert_eq!(draining_healthz.status(), 200);
+        assert_eq!(
+            reqwest::get(format!("http://{health_addr}/readyz")).await.unwrap().status(),
+            503
+        );
+        assert_eq!(
+            reqwest::get(format!("http://{health_addr}/healthz")).await.unwrap().status(),
+            200
+        );
 
         allow_driver_exit.notify_one();
         let result = tokio::time::timeout(Duration::from_secs(2), shutdown_task)
@@ -994,14 +1041,14 @@ mod tests {
             RegistrarConfig::run_until_shutdown(
                 &cancel,
                 &ready,
-                (&health_cancel, health_handle),
+                &health_cancel,
+                health_handle,
                 driver_handle,
+                None,
                 {
                     let tx_closed = Arc::clone(&tx_closed);
                     move || tx_closed.store(true, Ordering::SeqCst)
                 },
-                None,
-                TEST_SHUTDOWN_TIMEOUTS,
             ),
         )
         .await
@@ -1029,11 +1076,11 @@ mod tests {
             RegistrarConfig::run_until_shutdown(
                 &cancel,
                 &ready,
-                (&health_cancel, health_handle),
+                &health_cancel,
+                health_handle,
                 driver_handle,
-                || {},
                 None,
-                TEST_SHUTDOWN_TIMEOUTS,
+                || {},
             ),
         )
         .await
@@ -1049,18 +1096,7 @@ mod tests {
         let health_cancel = CancellationToken::new();
         let ready = Arc::new(AtomicBool::new(true));
         let tx_closed = Arc::new(AtomicBool::new(false));
-        let bound = HealthServer::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-        let health_addr = bound.local_addr();
-        let health_handle = tokio::spawn({
-            let ready = Arc::clone(&ready);
-            let health_cancel = health_cancel.clone();
-            async move {
-                bound
-                    .serve(ready, health_cancel)
-                    .await
-                    .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
-            }
-        });
+        let (health_addr, health_handle) = spawn_test_health_server(&ready, &health_cancel).await;
         let driver_handle = tokio::spawn(async { Ok(()) });
 
         let err = tokio::time::timeout(
@@ -1068,14 +1104,14 @@ mod tests {
             RegistrarConfig::run_until_shutdown(
                 &cancel,
                 &ready,
-                (&health_cancel, health_handle),
+                &health_cancel,
+                health_handle,
                 driver_handle,
+                None,
                 {
                     let tx_closed = Arc::clone(&tx_closed);
                     move || tx_closed.store(true, Ordering::SeqCst)
                 },
-                None,
-                TEST_SHUTDOWN_TIMEOUTS,
             ),
         )
         .await
@@ -1093,7 +1129,7 @@ mod tests {
         assert!(rebound.is_ok(), "health server leaked after driver exit: {rebound:?}");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_until_shutdown_aborts_stalled_driver_after_drain_timeout() {
         let cancel = CancellationToken::new();
         let health_cancel = CancellationToken::new();
@@ -1112,15 +1148,15 @@ mod tests {
         cancel.cancel();
 
         let err = tokio::time::timeout(
-            Duration::from_secs(2),
+            SHUTDOWN_DRAIN_TIMEOUT + SHUTDOWN_FINALIZE_TIMEOUT + Duration::from_secs(5),
             RegistrarConfig::run_until_shutdown(
                 &cancel,
                 &ready,
-                (&health_cancel, health_handle),
+                &health_cancel,
+                health_handle,
                 driver_handle,
-                || {},
                 None,
-                (Duration::from_millis(30), Duration::from_secs(1)),
+                || {},
             ),
         )
         .await
@@ -1136,7 +1172,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_until_shutdown_aborts_stalled_health_server_after_finalize_timeout() {
         let cancel = CancellationToken::new();
         let health_cancel = CancellationToken::new();
@@ -1149,15 +1185,15 @@ mod tests {
         cancel.cancel();
 
         let err = tokio::time::timeout(
-            Duration::from_secs(2),
+            SHUTDOWN_DRAIN_TIMEOUT + SHUTDOWN_FINALIZE_TIMEOUT + Duration::from_secs(5),
             RegistrarConfig::run_until_shutdown(
                 &cancel,
                 &ready,
-                (&health_cancel, health_handle),
+                &health_cancel,
+                health_handle,
                 driver_handle,
-                || {},
                 None,
-                (Duration::from_secs(1), Duration::from_millis(30)),
+                || {},
             ),
         )
         .await
