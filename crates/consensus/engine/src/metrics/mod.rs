@@ -78,6 +78,9 @@ base_metrics::define_metrics! {
     engine_processor_drain_duration_seconds: histogram,
     #[describe("Wall-clock duration the EngineProcessor waits for a new processing request")]
     engine_processor_recv_wait_duration_seconds: histogram,
+    #[describe("Local self-built payload insert fast-path outcomes (hit = FCU canonicalized without newPayload; fallback = FCU returned Syncing and fell back to newPayload + FCU)")]
+    #[label(name = "outcome", default = ["hit", "fallback"])]
+    engine_local_insert_fast_path_total: counter,
 }
 
 impl Metrics {

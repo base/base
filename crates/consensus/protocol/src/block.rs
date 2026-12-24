@@ -224,11 +224,21 @@ impl L2BlockInfo {
         debug_assert_eq!(header.hash(), header.hash_slow(), "seal must be the header's true hash");
         let block_info =
             BlockInfo::new(header.hash(), header.number, header.parent_hash, header.timestamp);
+        Self::from_block_info_and_raw_first_tx(block_info, first_tx, genesis)
+    }
+
+    /// Constructs an [`L2BlockInfo`] from a pre-extracted [`BlockInfo`] and the raw EIP-2718
+    /// encoded first transaction of the block without decoding any other transactions.
+    pub fn from_block_info_and_raw_first_tx(
+        block_info: BlockInfo,
+        first_tx: Option<&Bytes>,
+        genesis: &ChainGenesis,
+    ) -> Result<Self, FromBlockError> {
         // The genesis block carries no L1-info deposit, so its first transaction is not inspected.
         // Deposits decode as a bare `TxDeposit`: sealing them in a `BaseTxEnvelope` would hash
         // the transaction on every block for nothing.
         let first_tx = match first_tx {
-            Some(tx) if header.number != genesis.l2.number => {
+            Some(tx) if block_info.number != genesis.l2.number => {
                 Some(if tx.first() == Some(&DEPOSIT_TX_TYPE_ID) {
                     Ok(TxDeposit::decode_2718_exact(tx.as_ref())?)
                 } else {

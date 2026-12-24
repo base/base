@@ -3,13 +3,14 @@
 use alloc::vec::Vec;
 
 use alloy_consensus::Transaction;
+use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{
     Address, B256, Bytes, Sealable, Sealed, TxKind, U256, address, b256, hex, uint,
 };
 use base_common_genesis::{DenimTimestampSchedule, RollupConfig};
 
 use crate::{
-    BaseTimeDepositSource, BaseTransaction, DepositSourceDomain, Predeploys,
+    BaseTimeDepositSource, BaseTransaction, DEPOSIT_TX_TYPE_ID, DepositSourceDomain, Predeploys,
     REGOLITH_SYSTEM_TX_GAS, SystemAddresses, TxDeposit,
 };
 
@@ -219,6 +220,39 @@ impl BaseTimeUpdateTx {
         block_number: u64,
         timestamp: u64,
     ) -> Result<(), BaseTimeScheduleError> {
+        Self::validate_timestamp_schedule_with(schedule, block_number, timestamp, || {
+            Self::extract_from_transactions(transactions, block_number)
+        })
+    }
+
+    /// Validates a Denim block's timestamp directly from raw EIP-2718 encoded transactions,
+    /// decoding only `tx[1]` instead of every transaction in the block.
+    pub fn validate_raw_block_timestamp(
+        rollup_config: &RollupConfig,
+        raw_transactions: &[Bytes],
+        block_number: u64,
+        timestamp: u64,
+    ) -> Result<(), BaseTimeScheduleError> {
+        let Some(schedule) = rollup_config.denim_timestamp_schedule() else {
+            return Ok(());
+        };
+        Self::validate_timestamp_schedule_with(&schedule, block_number, timestamp, || {
+            let raw = raw_transactions.get(1).ok_or(BaseTimeMetadataError::Missing)?;
+            if raw.first() != Some(&DEPOSIT_TX_TYPE_ID) {
+                return Err(BaseTimeMetadataError::NotDeposit);
+            }
+            let deposit = TxDeposit::decode_2718_exact(raw.as_ref())
+                .map_err(|_| BaseTimeMetadataError::NotDeposit)?;
+            Self::validate_deposit(&deposit, block_number)
+        })
+    }
+
+    fn validate_timestamp_schedule_with(
+        schedule: &DenimTimestampSchedule,
+        block_number: u64,
+        timestamp: u64,
+        extract_base_time: impl FnOnce() -> Result<Self, BaseTimeMetadataError>,
+    ) -> Result<(), BaseTimeScheduleError> {
         if !schedule.is_subsecond_active_at_block(block_number) {
             return Ok(());
         }
@@ -232,8 +266,7 @@ impl BaseTimeUpdateTx {
             });
         }
 
-        let actual_millis_part =
-            Self::extract_from_transactions(transactions, block_number)?.timestamp_millis_part();
+        let actual_millis_part = extract_base_time()?.timestamp_millis_part();
         if actual_millis_part != expected_millis_part {
             return Err(BaseTimeScheduleError::InvalidTimestampMillisPart {
                 expected: expected_millis_part,
@@ -643,5 +676,67 @@ mod tests {
         let mut deposit = base_time_deposit(9, 600);
         mutate(&mut deposit);
         assert_eq!(BaseTimeUpdateTx::validate_deposit(&deposit, 9), Err(expected));
+    }
+
+    #[test]
+    fn raw_and_decoded_denim_timestamp_validation_match() {
+        let rollup_config = base_common_genesis::RollupConfig {
+            block_time: 2,
+            upgrades: base_common_genesis::UpgradeConfig {
+                base: base_common_genesis::BaseUpgradeConfig {
+                    denim: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let l1_info: BaseTransactionSigned = TxDeposit::default().seal_slow().into();
+        let non_deposit: BaseTransactionSigned = alloy_consensus::Signed::new_unchecked(
+            alloy_consensus::TxLegacy::default(),
+            alloy_primitives::Signature::test_signature(),
+            B256::ZERO,
+        )
+        .into();
+        let encode = |txs: &[BaseTransactionSigned]| -> Vec<alloy_primitives::Bytes> {
+            txs.iter().map(|tx| alloy_eips::Encodable2718::encoded_2718(tx).into()).collect()
+        };
+
+        // Block 1 activates Denim at timestamp 2, millis 0; block 2 is timestamp 2, millis 200.
+        let cases = [
+            // Valid Denim block
+            (2, 2, vec![l1_info.clone(), base_time_deposit(2, 200).seal_slow().into()], Ok(())),
+            // Wrong whole-second timestamp
+            (
+                2,
+                3,
+                vec![l1_info.clone(), base_time_deposit(2, 200).seal_slow().into()],
+                Err(BaseTimeScheduleError::InvalidTimestamp { expected: 2, actual: 3 }),
+            ),
+            // Wrong millis part
+            (
+                2,
+                2,
+                vec![l1_info.clone(), base_time_deposit(2, 400).seal_slow().into()],
+                Err(BaseTimeScheduleError::InvalidTimestampMillisPart {
+                    expected: 200,
+                    actual: 400,
+                }),
+            ),
+            // Missing tx[1]
+            (2, 2, vec![l1_info.clone()], Err(BaseTimeMetadataError::Missing.into())),
+            // Non-deposit tx[1]
+            (2, 2, vec![l1_info, non_deposit], Err(BaseTimeMetadataError::NotDeposit.into())),
+        ];
+
+        for (block_num, ts, txs, expected) in cases {
+            let raw = encode(&txs);
+            let decoded_res =
+                BaseTimeUpdateTx::validate_block_timestamp(&rollup_config, &txs, block_num, ts);
+            let raw_res =
+                BaseTimeUpdateTx::validate_raw_block_timestamp(&rollup_config, &raw, block_num, ts);
+            assert_eq!(decoded_res, expected);
+            assert_eq!(raw_res, decoded_res);
+        }
     }
 }
