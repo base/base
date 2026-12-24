@@ -28,10 +28,10 @@ use base_prover_service_protocol::{
     ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use base_tx_manager::{
-    SendHandle, SendResponse, TxCandidate, TxManager, test_utils::MockTxManager,
+    SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError, test_utils::MockTxManager,
 };
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{
     Event as TracingEvent, Level,
@@ -364,6 +364,8 @@ pub struct MockAggregateVerifier {
     pub fast_intervals: (u64, u64),
     /// Addresses for which `read_intervals_for_starting_block` returns a simulated error.
     pub failing_interval_addresses: Mutex<Vec<Address>>,
+    /// Optional token cancelled the first time [`AggregateVerifierClient::status`] is called.
+    pub on_status_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl MockAggregateVerifier {
@@ -382,6 +384,7 @@ impl MockAggregateVerifier {
             fast_activation_block: u64::MAX,
             fast_intervals: (10, 5),
             failing_interval_addresses: Mutex::new(Vec::new()),
+            on_status_cancel: Mutex::new(None),
         }
     }
 
@@ -481,6 +484,10 @@ impl AggregateVerifierClient for MockAggregateVerifier {
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.status_reads.lock().unwrap().push(game_address);
+        let cancel = self.on_status_cancel.lock().unwrap().take();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
         if self.get(game_address, |s| s.status_transient_error)? {
             return Err(ContractError::call(
                 "status read failed",
@@ -879,6 +886,12 @@ pub struct MockZkProofState {
     pub on_get_proof_cancel: Option<CancellationToken>,
     /// Optional gate notified and awaited indefinitely on `get_proof`, for cancellation tests.
     pub block_get_proof: Option<Arc<Notify>>,
+    /// Optional gate notified and awaited indefinitely on `prove_block_range`, for cancellation
+    /// tests.
+    pub block_prove_block_range: Option<Arc<Notify>>,
+    /// Optional gate notified and awaited indefinitely on `delete_proof_request`, for cancellation
+    /// tests.
+    pub block_delete_proof: Option<Arc<Notify>>,
 }
 
 impl MockZkProofState {
@@ -947,6 +960,8 @@ impl Default for MockZkProofState {
             on_prove_cancel: None,
             on_get_proof_cancel: None,
             block_get_proof: None,
+            block_prove_block_range: None,
+            block_delete_proof: None,
         }
     }
 }
@@ -957,6 +972,11 @@ impl ProofRequesterProvider for MockZkProofProvider {
         &self,
         request: ProveBlockRangeRequest,
     ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
+        let block = self.state.lock().unwrap().block_prove_block_range.as_ref().map(Arc::clone);
+        if let Some(entered) = block {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         let session_id = request.proof.session_id.clone();
         let mut state = self.state.lock().unwrap();
         let requester_check = state.check_session_requester(&request);
@@ -1021,6 +1041,11 @@ impl ProofRequesterProvider for MockZkProofProvider {
         &self,
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
+        let block = self.state.lock().unwrap().block_delete_proof.as_ref().map(Arc::clone);
+        if let Some(entered) = block {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.delete_log.push(request.session_id.clone());
         state.delete_requests.push(request);
@@ -1156,6 +1181,46 @@ impl TxManager for ResolvingTxManager {
 
     fn sender_address(&self) -> Address {
         self.inner.sender_address()
+    }
+}
+
+/// Mock transaction manager that cancels a [`CancellationToken`] and returns
+/// [`TxManagerError::ChannelClosed`] on every send, simulating shutdown closing the manager
+/// mid-submission.
+#[derive(Debug, Clone)]
+pub struct CancellingTxManager {
+    /// Cancellation token triggered inside [`TxManager::send`].
+    pub cancel: CancellationToken,
+    /// Number of [`TxManager::send`] calls observed.
+    pub calls: Arc<Mutex<usize>>,
+}
+
+impl CancellingTxManager {
+    /// Creates a new [`CancellingTxManager`] tied to `cancel`.
+    pub fn new(cancel: CancellationToken) -> Self {
+        Self { cancel, calls: Arc::new(Mutex::new(0)) }
+    }
+
+    /// Returns the number of [`TxManager::send`] calls observed.
+    pub fn call_count(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+impl TxManager for CancellingTxManager {
+    async fn send(&self, _candidate: TxCandidate) -> SendResponse {
+        *self.calls.lock().unwrap() += 1;
+        self.cancel.cancel();
+        Err(TxManagerError::ChannelClosed)
+    }
+
+    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
+        let (_tx, rx) = oneshot::channel();
+        SendHandle::new(rx)
+    }
+
+    fn sender_address(&self) -> Address {
+        Address::ZERO
     }
 }
 

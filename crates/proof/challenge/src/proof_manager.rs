@@ -467,18 +467,16 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         reset: &mut SessionReset,
         cancel: &CancellationToken,
     ) -> Result<Option<ProveBlockRangeResponse>, ProverServiceClientError> {
-        if cancel.is_cancelled() {
+        let Some(prove_res) =
+            cancel.run_until_cancelled(proof_requester.prove_block_range(request.clone())).await
+        else {
             return Ok(None);
-        }
-        let error = match proof_requester.prove_block_range(request.clone()).await {
+        };
+        let error = match prove_res {
             Ok(response) => return Ok(Some(response)),
             Err(error) if error.is_retry_exhausted() && *reset == SessionReset::Available => error,
             Err(error) => return Err(error),
         };
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
-        *reset = SessionReset::Spent;
         let session_id = request.proof.session_id.clone();
         let Some(get_proof_res) = cancel
             .run_until_cancelled(
@@ -488,6 +486,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
         else {
             return Ok(None);
         };
+        *reset = SessionReset::Spent;
         match get_proof_res {
             Ok(response) if response.status == ProofStatus::Failed => {
                 if response.error_message.as_deref() == Some(PROOF_REQUEST_CANCELLED_MESSAGE) {
@@ -497,17 +496,18 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                     );
                     return Err(error);
                 }
-                if cancel.is_cancelled() {
-                    return Ok(None);
-                }
-                match proof_requester
-                    .delete_proof_request(DeleteProofRequest {
-                        session_id: session_id.clone(),
-                        expected_status: Some(ProofStatus::Failed),
-                        expected_generation: response.generation,
-                    })
+                let delete_req = DeleteProofRequest {
+                    session_id: session_id.clone(),
+                    expected_status: Some(ProofStatus::Failed),
+                    expected_generation: response.generation,
+                };
+                let Some(delete_res) = cancel
+                    .run_until_cancelled(proof_requester.delete_proof_request(delete_req))
                     .await
-                {
+                else {
+                    return Ok(None);
+                };
+                match delete_res {
                     Ok(()) => info!(
                         session_id = %session_id,
                         "Deleted retry-exhausted proof request for resubmission"
@@ -544,10 +544,12 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                 return Err(error);
             }
         }
-        if cancel.is_cancelled() {
+        let Some(resubmit_res) =
+            cancel.run_until_cancelled(proof_requester.prove_block_range(request)).await
+        else {
             return Ok(None);
-        }
-        proof_requester.prove_block_range(request).await.map(Some)
+        };
+        resubmit_res.map(Some)
     }
 
     /// Deletes a corrupt or malformed `Succeeded` ZK session before reproving.
@@ -559,22 +561,26 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     async fn delete_corrupt_succeeded_session(
         proof_requester: &P,
         corrupt: &CorruptSessionDelete,
-    ) -> Result<(), ProverServiceClientError> {
-        match proof_requester
-            .delete_proof_request(DeleteProofRequest {
-                session_id: corrupt.session_id.clone(),
-                expected_status: Some(ProofStatus::Succeeded),
-                expected_generation: corrupt.generation,
-            })
-            .await
-        {
+        cancel: &CancellationToken,
+    ) -> Result<Option<()>, ProverServiceClientError> {
+        let delete_req = DeleteProofRequest {
+            session_id: corrupt.session_id.clone(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: corrupt.generation,
+        };
+        let Some(delete_res) =
+            cancel.run_until_cancelled(proof_requester.delete_proof_request(delete_req)).await
+        else {
+            return Ok(None);
+        };
+        match delete_res {
             Ok(()) => {
                 info!(
                     session_id = %corrupt.session_id,
                     generation = ?corrupt.generation,
                     "Deleted corrupt Succeeded ZK proof session before reproving"
                 );
-                Ok(())
+                Ok(Some(()))
             }
             Err(error) if error.is_failed_precondition() => {
                 info!(
@@ -582,7 +588,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                     generation = ?corrupt.generation,
                     "Corrupt Succeeded ZK proof session already replaced by another replica; replaying request"
                 );
-                Ok(())
+                Ok(Some(()))
             }
             Err(error) => Err(error),
         }
@@ -701,7 +707,8 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
     }
 
     /// Advances one pending dispute attempt, returning [`ControlFlow::Break`] when shutdown
-    /// cancellation or a closed transaction manager stops further polling.
+    /// cancellation stops further polling (including a shutdown-triggered closed transaction
+    /// manager).
     #[tracing::instrument(
         name = "challenger.poll_or_submit",
         skip_all,
@@ -771,7 +778,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                     Action::Wait(_) => break,
                     Action::Submit { proof_bytes, target, intent, .. } => {
                         match submitter
-                            .submit_dispute_until_cancelled(
+                            .submit_dispute_with_cancel(
                                 game_address,
                                 proof_bytes,
                                 target,
@@ -786,14 +793,19 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             result => Event::Submitted(result.map(|_| ())),
                         }
                     }
-                    Action::DeleteCorruptSession(corrupt) => Event::CorruptSessionDeleted(
-                        Self::delete_corrupt_succeeded_session(
+                    Action::DeleteCorruptSession(corrupt) => {
+                        match Self::delete_corrupt_succeeded_session(
                             self.proof_requester.as_ref(),
                             &corrupt,
+                            cancel,
                         )
                         .await
-                        .map_err(Into::into),
-                    ),
+                        {
+                            Ok(Some(())) => Event::CorruptSessionDeleted(Ok(())),
+                            Ok(None) => return Ok(ControlFlow::Break(())),
+                            Err(err) => Event::CorruptSessionDeleted(Err(err.into())),
+                        }
+                    }
                     Action::Reprove(reprove) => {
                         let request = ChallengerProofAdapter::snark_plonk_prove_block_range_request(
                             game_address,
@@ -808,14 +820,14 @@ impl<L2: L2Provider, P: ProofRequesterProvider> DisputeProofManager<L2, P> {
                             cancel,
                         )
                         .await;
-                        if reset != reprove.session_reset {
-                            attempt.apply(Event::ZkSessionReset, now);
-                        }
                         let response = match result {
                             Ok(Some(response)) => Ok(response.session_id),
                             Ok(None) => return Ok(ControlFlow::Break(())),
                             Err(err) => Err(err.into()),
                         };
+                        if reset != reprove.session_reset {
+                            attempt.apply(Event::ZkSessionReset, now);
+                        }
                         Event::ReproveStarted(response)
                     }
                     Action::Drop(reason) => {
@@ -871,15 +883,13 @@ mod tests {
     use alloy_primitives::Bytes;
     use base_proof_primitives::Proposal;
     use base_prover_service_protocol::{ProofResult, TeeKind, TeeProofResult};
-    use base_tx_manager::{
-        SendHandle, SendResponse, TxCandidate, TxManagerError, test_utils::MockTxManager,
-    };
-    use tokio::sync::{Notify, oneshot};
+    use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::test_utils::{
-        MockAggregateVerifier, MockGameState, MockL1, MockL2Provider, MockZkProofProvider,
-        MockZkProofState, addr,
+        CancellingTxManager, MockAggregateVerifier, MockGameState, MockL1, MockL2Provider,
+        MockZkProofProvider, MockZkProofState, addr,
     };
 
     type TestManager = DisputeProofManager<MockL2Provider, MockZkProofProvider>;
@@ -902,29 +912,6 @@ mod tests {
         assert_eq!(manager.ignored_games_len(), TestManager::MAX_IGNORED_GAMES);
         assert!(!manager.is_ignored(addr(0)));
         assert!(manager.is_ignored(addr(TestManager::MAX_IGNORED_GAMES as u64)));
-    }
-
-    #[derive(Debug, Clone)]
-    struct CancellingTxManager {
-        cancel: CancellationToken,
-        calls: Arc<Mutex<usize>>,
-    }
-
-    impl TxManager for CancellingTxManager {
-        async fn send(&self, _candidate: TxCandidate) -> SendResponse {
-            *self.calls.lock().unwrap() += 1;
-            self.cancel.cancel();
-            Err(TxManagerError::ChannelClosed)
-        }
-
-        async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
-            let (_tx, rx) = oneshot::channel();
-            SendHandle::new(rx)
-        }
-
-        fn sender_address(&self) -> Address {
-            Address::ZERO
-        }
     }
 
     #[tokio::test]
@@ -995,9 +982,8 @@ mod tests {
             );
         }
         let cancel = CancellationToken::new();
-        let calls = Arc::new(Mutex::new(0));
-        let tx = CancellingTxManager { cancel: cancel.clone(), calls: Arc::clone(&calls) };
-        let submitter = ChallengeSubmitter::new(tx);
+        let tx = CancellingTxManager::new(cancel.clone());
+        let submitter = ChallengeSubmitter::new(tx.clone());
 
         manager.poll_pending_proofs(&submitter, &cancel).await;
 
@@ -1006,7 +992,7 @@ mod tests {
             "ChannelClosed during shutdown must not trigger ZK fallback reproving"
         );
         assert_eq!(
-            *calls.lock().unwrap(),
+            tx.call_count(),
             1,
             "ChannelClosed during shutdown must stop polling remaining attempts"
         );
@@ -1327,18 +1313,19 @@ mod tests {
                     tee_kind: TeeKind::AwsNitro,
                     tee_signer: addr(1),
                 })),
-                on_get_proof_cancel: Some(cancel.clone()),
                 ..Default::default()
             }),
         });
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(
+            game,
+            MockGameState { tee_prover: addr(1), ..Default::default() },
+        )])));
+        *verifier.on_status_cancel.lock().unwrap() = Some(cancel.clone());
         let mut manager = TestManager::new(
             OutputValidator::new(Arc::new(MockL2Provider::default())),
             prover,
             Arc::new(MockL1::failure("unused")),
-            Arc::new(MockAggregateVerifier::new(HashMap::from([(
-                game,
-                MockGameState { tee_prover: addr(1), ..Default::default() },
-            )]))),
+            Arc::clone(&verifier),
             Duration::from_secs(60),
             3,
         );
@@ -1363,6 +1350,11 @@ mod tests {
             });
         });
 
+        assert_eq!(
+            verifier.status_read_count(game),
+            1,
+            "test must reach Need::CheckChain and return Action::Submit before cancelling"
+        );
         assert!(tx.recorded_calls().is_empty(), "cancelled poll must not submit dispute tx");
         let metric_names: Vec<String> = snapshotter
             .snapshot()
@@ -1374,6 +1366,111 @@ mod tests {
             !metric_names.iter().any(|name| name.contains("tee_proof_obtained")),
             "cancelled action must not emit tee_proof_obtained metric: {metric_names:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn initiate_zk_proof_cancels_in_flight_prove_block_range_immediately() {
+        let entered = Arc::new(Notify::new());
+        let prover = Arc::new(MockZkProofProvider {
+            state: Mutex::new(MockZkProofState {
+                block_prove_block_range: Some(Arc::clone(&entered)),
+                ..Default::default()
+            }),
+        });
+        let mut manager = TestManager::new(
+            OutputValidator::new(Arc::new(MockL2Provider::default())),
+            prover,
+            Arc::new(MockL1::failure("unused")),
+            Arc::new(MockAggregateVerifier::new(HashMap::new())),
+            Duration::from_secs(60),
+            3,
+        );
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            entered.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.initiate_zk_proof(
+                addr(9),
+                sample_candidate(addr(1), Address::ZERO),
+                DisputeTarget { invalid_index: 0, expected_root: B256::repeat_byte(0xBB) },
+                DisputeIntent::Nullify,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("cancelling during in-flight prove_block_range must return immediately");
+        assert!(result.is_ok(), "cancelled initiate_zk_proof should return Ok: {result:?}");
+        assert_eq!(manager.pending_proofs_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_pending_proofs_cancels_in_flight_corrupt_delete_immediately() {
+        let game = addr(10);
+        let entered = Arc::new(Notify::new());
+        let prover = Arc::new(MockZkProofProvider {
+            state: Mutex::new(MockZkProofState {
+                proof_status: ProofStatus::Succeeded,
+                omit_result_on_success: true,
+                generation: Some(1),
+                block_delete_proof: Some(Arc::clone(&entered)),
+                ..Default::default()
+            }),
+        });
+        let mut manager = TestManager::new(
+            OutputValidator::new(Arc::new(MockL2Provider::default())),
+            prover,
+            Arc::new(MockL1::failure("unused")),
+            Arc::new(MockAggregateVerifier::new(HashMap::from([(
+                game,
+                MockGameState::default(),
+            )]))),
+            Duration::from_secs(60),
+            3,
+        );
+        let request = SnarkPlonkProofRequest {
+            proof: ZkProofRequest {
+                start_block_number: 10,
+                number_of_blocks_to_prove: 10,
+                sequence_window: None,
+                l1_head: None,
+                schedule_l2_block_number: None,
+                intermediate_block_interval: NonZeroU64::MIN,
+                zk_vm: ZkVm::Sp1,
+                zk_backend: ZkBackend::Cluster,
+            },
+            prover_address: addr(9),
+        };
+        manager.attempts.insert(
+            game,
+            DisputeAttempt::awaiting_zk(
+                "corrupt-zk-session".to_owned(),
+                DisputeTarget { invalid_index: 0, expected_root: B256::repeat_byte(0xAA) },
+                request,
+                DisputeIntent::Nullify,
+                manager.attempt_limits_for(game),
+                Instant::now(),
+            ),
+        );
+        let submitter = ChallengeSubmitter::new(MockTxManager::with_responses(vec![]));
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            entered.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.poll_pending_proofs(&submitter, &cancel),
+        )
+        .await
+        .expect("cancelling during in-flight corrupt session delete must return immediately");
+        assert_eq!(manager.pending_proofs_len(), 1);
     }
 
     #[test]

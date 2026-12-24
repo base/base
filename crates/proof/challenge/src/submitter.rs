@@ -63,9 +63,10 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         self.submit_dispute_inner(game_address, proof_bytes, target, intent, None).await
     }
 
-    /// Submits a dispute transaction while suppressing error/latency metrics if the transaction
-    /// manager closes due to `cancel` firing.
-    pub(crate) async fn submit_dispute_until_cancelled(
+    /// Submits a dispute transaction, short-circuiting with [`TxManagerError::ChannelClosed`]
+    /// if `cancel` is already cancelled and suppressing error/latency metrics if the transaction
+    /// manager closes due to `cancel` firing mid-send.
+    pub(crate) async fn submit_dispute_with_cancel(
         &self,
         game_address: Address,
         proof_bytes: Bytes,
@@ -89,6 +90,9 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         intent: DisputeIntent,
         cancel: Option<&CancellationToken>,
     ) -> Result<B256, ChallengeSubmitError> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
+        }
         let intermediate_root_index = target.invalid_index;
         let intermediate_root_to_prove = target.expected_root;
         let calldata = match intent {
@@ -209,8 +213,12 @@ mod tests {
     use base_proof_contracts::l1_origin_too_old_selector;
     use base_proof_submission::KnownRevert;
     use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
+    #[cfg(feature = "metrics")]
+    use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
 
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::CancellingTxManager;
 
     #[tokio::test]
     async fn submit_dispute_success_returns_tx_hash() {
@@ -306,32 +314,50 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn submit_dispute_channel_closed_skips_error_metrics_only_when_cancelled() {
-        use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
-
-        let run_case = |cancelled: bool| -> Vec<String> {
+        let run_case = |pre_cancelled: bool, cancel_mid_send: bool| -> (Vec<String>, usize) {
             let recorder = DebuggingRecorder::new();
             let snapshotter: Snapshotter = recorder.snapshotter();
-            let cancel = CancellationToken::new();
-            if cancelled {
-                cancel.cancel();
-            }
+            let mut send_calls = 0usize;
             metrics::with_local_recorder(&recorder, || {
                 let runtime =
                     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     for intent in [DisputeIntent::Nullify, DisputeIntent::Challenge] {
-                        let mock = MockTxManager::new(Err(TxManagerError::ChannelClosed));
-                        let submitter = ChallengeSubmitter::new(mock);
-                        let err = submitter
-                            .submit_dispute_until_cancelled(
-                                Address::repeat_byte(0x01),
-                                Bytes::from(vec![0x01]),
-                                DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
-                                intent,
-                                &cancel,
-                            )
-                            .await
-                            .unwrap_err();
+                        let cancel = CancellationToken::new();
+                        if pre_cancelled {
+                            cancel.cancel();
+                        }
+                        let err = if cancel_mid_send {
+                            let tx = CancellingTxManager::new(cancel.clone());
+                            let submitter = ChallengeSubmitter::new(tx.clone());
+                            let err = submitter
+                                .submit_dispute_with_cancel(
+                                    Address::repeat_byte(0x01),
+                                    Bytes::from(vec![0x01]),
+                                    DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
+                                    intent,
+                                    &cancel,
+                                )
+                                .await
+                                .unwrap_err();
+                            send_calls += tx.call_count();
+                            err
+                        } else {
+                            let mock = MockTxManager::new(Err(TxManagerError::ChannelClosed));
+                            let submitter = ChallengeSubmitter::new(mock.clone());
+                            let err = submitter
+                                .submit_dispute_with_cancel(
+                                    Address::repeat_byte(0x01),
+                                    Bytes::from(vec![0x01]),
+                                    DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
+                                    intent,
+                                    &cancel,
+                                )
+                                .await
+                                .unwrap_err();
+                            send_calls += mock.recorded_calls().len();
+                            err
+                        };
                         assert!(matches!(
                             err,
                             ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)
@@ -339,15 +365,24 @@ mod tests {
                     }
                 });
             });
-            snapshotter
+            let names = snapshotter
                 .snapshot()
                 .into_vec()
                 .into_iter()
                 .map(|(key, _, _, _)| key.key().name().to_owned())
-                .collect()
+                .collect();
+            (names, send_calls)
         };
 
-        let cancelled_metrics = run_case(true);
+        let (pre_cancelled_metrics, pre_cancelled_calls) = run_case(true, false);
+        assert_eq!(pre_cancelled_calls, 0, "pre-cancelled submit must not invoke tx_manager.send");
+        assert!(
+            pre_cancelled_metrics.is_empty(),
+            "pre-cancelled submit must not record any metrics: {pre_cancelled_metrics:?}"
+        );
+
+        let (cancelled_metrics, cancelled_calls) = run_case(false, true);
+        assert_eq!(cancelled_calls, 2, "mid-send cancellation must have invoked tx_manager.send");
         assert!(
             !cancelled_metrics
                 .iter()
@@ -355,7 +390,8 @@ mod tests {
             "cancelled ChannelClosed must not record outcome or latency metrics: {cancelled_metrics:?}"
         );
 
-        let uncancelled_metrics = run_case(false);
+        let (uncancelled_metrics, uncancelled_calls) = run_case(false, false);
+        assert_eq!(uncancelled_calls, 2);
         assert!(
             uncancelled_metrics.iter().any(|name| name.contains("outcome")),
             "uncancelled ChannelClosed must record outcome metrics: {uncancelled_metrics:?}"

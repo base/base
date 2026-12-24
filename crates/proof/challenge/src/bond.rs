@@ -888,6 +888,8 @@ mod tests {
 
     use alloy_primitives::B256;
     use base_proof_contracts::{GameAtIndex, MockDelayedWETHClient};
+    #[cfg(feature = "metrics")]
+    use base_tx_manager::TxManagerError;
     use base_tx_manager::test_utils::MockTxManager;
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
@@ -898,6 +900,8 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    #[cfg(feature = "metrics")]
+    use crate::test_utils::CancellingTxManager;
     use crate::test_utils::{
         MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, ResolvingTxManager,
         TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, mock_state,
@@ -4643,5 +4647,163 @@ mod tests {
         .expect("cancelling during in-flight bond discovery scan must return immediately")
         .unwrap();
         assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[cfg(feature = "metrics")]
+    fn claim_credit_outcomes(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+        status: &str,
+    ) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.claim_credit_tx_outcome_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "status" && label.value() == status)
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(count) => *count,
+                other => panic!("unexpected metric value {other:?}"),
+            })
+            .sum()
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn resolve_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
+        let run_case = |cancel_mid_send: bool| -> (usize, u64, bool) {
+            let claim_addr = claim_addr();
+            let other = Address::repeat_byte(0xDD);
+            let parent = addr(7);
+            let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+                (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 1, false))),
+                (addr(0), child_game(parent, game_state(other, claim_addr, 0, false))),
+                (addr(1), child_game(parent, game_state(other, claim_addr, 0, false))),
+            ])));
+            let mut mgr = manager_with_games(
+                claim_addr,
+                Arc::new(MockDelayedWETHClient::new()),
+                fixed_clock(2_000_000_000),
+                false,
+                vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
+            );
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let cancel = CancellationToken::new();
+            let mut calls = 0usize;
+
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    if cancel_mid_send {
+                        let tx = CancellingTxManager::new(cancel.clone());
+                        let submitter = ChallengeSubmitter::new(tx.clone());
+                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                            .await
+                            .unwrap();
+                        calls = tx.call_count();
+                    } else {
+                        let (submitter, tx) = bond_submitter(vec![
+                            Err(TxManagerError::ChannelClosed),
+                            Err(TxManagerError::ChannelClosed),
+                        ]);
+                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                            .await
+                            .unwrap();
+                        calls = tx.recorded_calls().len();
+                    }
+                });
+            });
+            (calls, resolve_outcomes(&snapshotter, "error"), mgr.unresolved.contains(&addr(0)))
+        };
+
+        let (cancelled_calls, cancelled_errors, cancelled_unresolved) = run_case(true);
+        assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop remaining bond actions");
+        assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must skip resolve error metric");
+        assert!(
+            !cancelled_unresolved,
+            "shutdown ChannelClosed must not mark game unresolved or forget ancestor cache"
+        );
+
+        let (uncancelled_calls, uncancelled_errors, uncancelled_unresolved) = run_case(false);
+        assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue processing");
+        assert_eq!(uncancelled_errors, 2, "uncancelled ChannelClosed must record error metrics");
+        assert!(uncancelled_unresolved, "uncancelled ChannelClosed must mark game unresolved");
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn claim_credit_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
+        let run_case = |withdraw: bool, cancel_mid_send: bool| -> (usize, u64) {
+            let claim_addr = claim_addr();
+            let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+                (addr(0), game_state(claim_addr, Address::ZERO, 1_000, withdraw)),
+                (addr(1), game_state(claim_addr, Address::ZERO, 1_000, withdraw)),
+            ])));
+            let weth: Arc<dyn DelayedWETHClient> = if withdraw {
+                let mut mock = MockDelayedWETHClient::new();
+                mock.expect_delay()
+                    .withf(|&weth| weth == addr(9))
+                    .times(1)
+                    .returning(|_| Ok(Duration::from_secs(600)));
+                mock.expect_withdrawal_timestamp()
+                    .returning(|_, _, _| Ok(1_999_000_000));
+                Arc::new(mock)
+            } else {
+                Arc::new(MockDelayedWETHClient::new())
+            };
+            let mut mgr = manager_with_games(
+                claim_addr,
+                weth,
+                fixed_clock(2_000_000_000),
+                false,
+                vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
+            );
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let cancel = CancellationToken::new();
+            let mut calls = 0usize;
+
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    if cancel_mid_send {
+                        let tx = CancellingTxManager::new(cancel.clone());
+                        let submitter = ChallengeSubmitter::new(tx.clone());
+                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                            .await
+                            .unwrap();
+                        calls = tx.call_count();
+                    } else {
+                        let (submitter, tx) = bond_submitter(vec![
+                            Err(TxManagerError::ChannelClosed),
+                            Err(TxManagerError::ChannelClosed),
+                        ]);
+                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                            .await
+                            .unwrap();
+                        calls = tx.recorded_calls().len();
+                    }
+                });
+            });
+            (calls, claim_credit_outcomes(&snapshotter, "error"))
+        };
+
+        for withdraw in [false, true] {
+            let (cancelled_calls, cancelled_errors) = run_case(withdraw, true);
+            assert_eq!(cancelled_calls, 1, "withdraw={withdraw}: shutdown must stop actions");
+            assert_eq!(cancelled_errors, 0, "withdraw={withdraw}: shutdown must skip error metric");
+
+            let (uncancelled_calls, uncancelled_errors) = run_case(withdraw, false);
+            assert_eq!(uncancelled_calls, 2, "withdraw={withdraw}: uncancelled must continue");
+            assert_eq!(uncancelled_errors, 2, "withdraw={withdraw}: uncancelled must record error");
+        }
     }
 }
