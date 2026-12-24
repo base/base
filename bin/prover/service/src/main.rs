@@ -11,5 +11,9 @@ fn main() {
     let _ = base_cli_utils::DefaultTraceValues::default()
         .with_service_name("base-prover-service")
         .try_init();
-    base_cli_utils::run_cli_main!(cli::Cli);
+    base_cli_utils::init_common!();
+    if let Err(err) = cli::ParsedCli::run_from_args(std::env::args_os()) {
+        eprintln!("Error: {err:?}");
+        std::process::exit(1);
+    }
 }
