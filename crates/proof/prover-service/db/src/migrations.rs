@@ -311,10 +311,8 @@ impl ProverServiceMigrator {
             }
         };
 
-        // Leave 500ms of RTT headroom so Postgres returns `false` before the client timeout fires.
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait_ms = remaining.saturating_sub(Duration::from_millis(500)).as_millis();
-        let wait_ms = i64::try_from(wait_ms).unwrap_or(0);
+        let wait_ms = Self::termination_wait_ms(remaining);
         let terminate_query = async {
             sqlx::query_scalar::<_, bool>(
                 "SELECT pg_terminate_backend(pid, $3) \
@@ -363,6 +361,28 @@ impl ProverServiceMigrator {
         let close_budget = deadline.saturating_duration_since(Instant::now());
         if !close_budget.is_zero() {
             let _ = tokio::time::timeout(close_budget, control.close()).await;
+        }
+    }
+
+    /// Computes a positive millisecond wait budget for `pg_terminate_backend(pid, timeout)`.
+    ///
+    /// Leaves up to 500ms of RTT headroom before the client deadline and never returns `0`,
+    /// because `PostgreSQL` treats `timeout = 0` as fire-and-forget (returning `true` as soon
+    /// as `SIGTERM` is sent without waiting for backend exit).
+    const fn termination_wait_ms(remaining: Duration) -> i64 {
+        const RTT_HEADROOM_MS: u128 = 500;
+        let remaining_ms = remaining.as_millis();
+        let wait_ms = if remaining_ms >= RTT_HEADROOM_MS * 2 {
+            remaining_ms - RTT_HEADROOM_MS
+        } else {
+            remaining_ms / 2
+        };
+        if wait_ms == 0 {
+            1
+        } else if wait_ms > i64::MAX as u128 {
+            i64::MAX
+        } else {
+            wait_ms as i64
         }
     }
 
@@ -612,5 +632,16 @@ mod tests {
             .await
             .expect_err("pre-cancelled migration should return Cancelled before connecting");
         assert!(matches!(err, MigrationError::Cancelled));
+    }
+
+    #[test]
+    fn termination_wait_ms_is_always_positive_and_preserves_headroom() {
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::ZERO), 1);
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::from_millis(1)), 1);
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::from_millis(400)), 200);
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::from_millis(999)), 499);
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::from_secs(1)), 500);
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::from_secs(5)), 4500);
+        assert_eq!(ProverServiceMigrator::termination_wait_ms(Duration::MAX), i64::MAX);
     }
 }
