@@ -112,13 +112,25 @@ jobs:
       - name: Build binary
         run: |
           if [ "${{ matrix.target.triple }}" = "aarch64-unknown-linux-gnu" ]; then
+            needs_blst=false
             case "${{ matrix.binary }}" in
-              base|base-consensus|basectl)
-                cargo rustc --locked --profile "$CARGO_PROFILE" -p "${{ matrix.binary }}" --bin "${{ matrix.binary }}" -- -C link-arg=-lblst
-                exit
+              base|base-consensus)
+                needs_blst=true
+                ;;
+              basectl)
+                # Older release tags can still pull in blst even without SP1.
+                deps=$(cargo tree --locked --color never -p basectl --target aarch64-unknown-linux-gnu --edges normal --prefix none)
+                if grep -q '^blst v' <<< "$deps"; then
+                  needs_blst=true
+                fi
+                ;;
             esac
+            if [ "$needs_blst" = true ]; then
+              cargo rustc --locked --profile "$CARGO_PROFILE" -p "${{ matrix.binary }}" --bin "${{ matrix.binary }}" -- -C link-arg=-lblst
+              exit
+            fi
           fi
-          cargo build --locked --profile "$CARGO_PROFILE" --bin "${{ matrix.binary }}"
+          cargo build --locked --profile "$CARGO_PROFILE" -p "${{ matrix.binary }}" --bin "${{ matrix.binary }}"
 
       - name: Check glibc compatibility
         if: matrix.target.os == 'linux'
