@@ -4727,8 +4727,7 @@ mod tests {
         assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop remaining bond actions");
         assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must skip resolve error metric");
         assert_eq!(
-            cancelled_unresolved,
-            0,
+            cancelled_unresolved, 0,
             "shutdown ChannelClosed must not mark games unresolved or forget ancestor cache"
         );
 
