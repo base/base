@@ -18,10 +18,10 @@ vsock or NSM hardware.
 |---|---|
 | `host` | `NitroHost` — wires shared worker discovery/submit onto the Nitro enclave pool |
 | `server` | `NitroProverServer` — JSON-RPC server (`enclave_*`) |
-| `pool` | `NitroEnclavePool` — reusable enclave selection, concurrency, and registration guard |
+| `pool` | `NitroEnclavePool` — reusable enclave selection, concurrency, `Busy` fallback/backoff, and registration guard |
 | `proof_generator` | Claimed-job handler that proves via the enclave pool and submits through `base-proof-worker` |
 | `stats` | `EnclaveStatsReporter`, `EnclaveStatsTarget`, `AfterProveReport` — periodic and post-prove enclave memory/job telemetry |
-| `metrics` | `NitroHostMetrics` — Prometheus gauges and error counters for enclave stats |
+| `metrics` | `NitroHostMetrics` — Prometheus gauges and counters for enclave stats and `Busy` fallback/rejections |
 
 ## Usage
 

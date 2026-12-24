@@ -32,4 +32,4 @@ pub use metrics::ProofGuard;
 pub use metrics::{Metrics, NoopProofGuard};
 
 mod service;
-pub use service::{ProofRunner, ProverError};
+pub use service::{BackendError, ProofRunner, ProverError};

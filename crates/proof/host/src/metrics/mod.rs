@@ -8,7 +8,7 @@ base_metrics::define_metrics! {
     requests_total: counter,
 
     #[describe("Proof request outcomes by result")]
-    #[label(name = "outcome", default = ["success", "witness_error", "prove_error", "dropped"])]
+    #[label(name = "outcome", default = ["success", "witness_error", "prove_error", "busy", "dropped"])]
     requests_result_total: counter,
 
     #[describe("Hint requests by type")]
@@ -68,6 +68,9 @@ impl Metrics {
 
     /// Backend proving error outcome.
     pub const OUTCOME_PROVE_ERROR: &str = "prove_error";
+
+    /// Backend rejected the request because it is at capacity.
+    pub const OUTCOME_BUSY: &str = "busy";
 
     /// Future was cancelled (dropped) before completion.
     pub const OUTCOME_DROPPED: &str = "dropped";

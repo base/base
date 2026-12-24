@@ -54,22 +54,34 @@ const YIELD_EVERY_CHUNKS: usize = 32;
 pub struct Frame;
 
 impl Frame {
+    /// Encode a value as a bincode frame payload suitable for [`Self::write_encoded`].
+    pub fn encode<T: serde::Serialize>(value: &T) -> TransportResult<Vec<u8>> {
+        bincode::serde::encode_to_vec(value, bincode::config::standard())
+            .map_err(|e| TransportError::Codec(e.to_string()))
+    }
+
+    /// Write a pre-encoded bincode payload as a length-prefixed frame.
+    pub async fn write_encoded(
+        writer: &mut (impl AsyncWriteExt + Unpin),
+        payload: &[u8],
+    ) -> TransportResult<()> {
+        debug!(payload_bytes = payload.len(), "frame write start");
+
+        writer.write_u64(payload.len() as u64).await?;
+        Self::write_throttled(writer, payload).await?;
+        writer.flush().await?;
+
+        debug!(payload_bytes = payload.len(), "frame write complete");
+        Ok(())
+    }
+
     /// Write a value as a length-prefixed bincode frame.
     pub async fn write<T: serde::Serialize>(
         writer: &mut (impl AsyncWriteExt + Unpin),
         value: &T,
     ) -> TransportResult<()> {
-        let payload = bincode::serde::encode_to_vec(value, bincode::config::standard())
-            .map_err(|e| TransportError::Codec(e.to_string()))?;
-
-        debug!(payload_bytes = payload.len(), "frame write start");
-
-        writer.write_u64(payload.len() as u64).await?;
-        Self::write_throttled(writer, &payload).await?;
-        writer.flush().await?;
-
-        debug!(payload_bytes = payload.len(), "frame write complete");
-        Ok(())
+        let payload = Self::encode(value)?;
+        Self::write_encoded(writer, &payload).await
     }
 
     /// Read a value from a length-prefixed bincode frame.
@@ -160,5 +172,16 @@ mod tests {
         }
         let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
         assert_eq!(decoded, multi_window);
+    }
+
+    #[tokio::test]
+    async fn write_encoded_matches_write_wire_format() {
+        let value = vec![0xEF_u8; 2 * MAX_WRITE_SIZE + 13];
+        let encoded = Frame::encode(&value).unwrap();
+        let mut via_write = Vec::new();
+        let mut via_encoded = Vec::new();
+        Frame::write(&mut via_write, &value).await.unwrap();
+        Frame::write_encoded(&mut via_encoded, &encoded).await.unwrap();
+        assert_eq!(via_encoded, via_write);
     }
 }

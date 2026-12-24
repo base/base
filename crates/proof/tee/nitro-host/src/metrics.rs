@@ -74,13 +74,28 @@ base_metrics::define_metrics! {
     #[describe("Total failed enclave stats polls")]
     #[label(enclave)]
     enclave_stats_errors_total: counter,
+
+    #[describe("Total prove requests rejected with EnclaveFailure::Busy")]
+    #[label(enclave)]
+    enclave_busy_rejections_total: counter,
+
+    #[describe("Total prove requests dispatched to a fallback enclave after EnclaveFailure::Busy")]
+    #[label(enclave)]
+    enclave_busy_fallbacks_total: counter,
+
+    #[describe("Total Busy rejections with an untried locally free sibling whose encoded payload had already been dropped")]
+    #[label(enclave)]
+    enclave_busy_payload_dropped_total: counter,
 }
 
 impl NitroHostMetrics {
-    /// Pre-initialize per-enclave error counters to zero so `rate()` and `increase()` observe the
-    /// first stats poll failure.
+    /// Pre-initialize per-enclave counters to zero so `rate()` and `increase()` observe the first
+    /// stats poll failure or busy rejection.
     pub fn init_enclave(enclave: &str) {
         Self::enclave_stats_errors_total(enclave.to_owned()).absolute(0);
+        Self::enclave_busy_rejections_total(enclave.to_owned()).absolute(0);
+        Self::enclave_busy_fallbacks_total(enclave.to_owned()).absolute(0);
+        Self::enclave_busy_payload_dropped_total(enclave.to_owned()).absolute(0);
     }
 
     /// Record an [`EnclaveStats`] snapshot into Prometheus gauges for `enclave`.
@@ -122,5 +137,21 @@ impl NitroHostMetrics {
     pub fn record_error(enclave: &str) {
         Self::enclave_stats_errors_total(enclave.to_owned()).increment(1);
         Self::enclave_stats_up(enclave.to_owned()).set(0.0);
+    }
+
+    /// Record an [`base_proof_tee_nitro_enclave::EnclaveFailure::Busy`] rejection for `enclave`.
+    pub fn record_busy_rejection(enclave: &str) {
+        Self::enclave_busy_rejections_total(enclave.to_owned()).increment(1);
+    }
+
+    /// Record a fallback dispatch onto `enclave` after another enclave returned `Busy`.
+    pub fn record_busy_fallback(enclave: &str) {
+        Self::enclave_busy_fallbacks_total(enclave.to_owned()).increment(1);
+    }
+
+    /// Record a `Busy` rejection on `enclave` where a locally free sibling existed but the encoded
+    /// payload had already been dropped after upload.
+    pub fn record_busy_payload_dropped(enclave: &str) {
+        Self::enclave_busy_payload_dropped_total(enclave.to_owned()).increment(1);
     }
 }
