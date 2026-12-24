@@ -1,6 +1,8 @@
 //! Retrying HTTP transport layer for read-only proof RPC clients.
 
 use std::{
+    fmt,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -10,7 +12,7 @@ use alloy_transport::{TransportError, TransportErrorKind, TransportFut};
 use backon::{BackoffBuilder, DefaultSleeper, Sleeper};
 use base_retry::RetryConfig;
 use tower::Service;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{RedactingTransport, RpcError};
 
@@ -38,12 +40,34 @@ const NON_IDEMPOTENT_METHOD_PREFIXES: &[&str] = &["eth_send", "mev_send", "perso
 pub struct RetryingTransport {
     inner: RedactingTransport,
     retry_config: RetryConfig,
+    retries_metric_name: Option<Arc<str>>,
 }
 
 impl RetryingTransport {
     /// Creates a new retrying transport wrapping `inner` with the given [`RetryConfig`].
     pub const fn new(inner: RedactingTransport, retry_config: RetryConfig) -> Self {
-        Self { inner, retry_config }
+        Self { inner, retry_config, retries_metric_name: None }
+    }
+
+    /// Sets a Prometheus metrics prefix on this transport.
+    ///
+    /// When set, each scheduled retry attempt increments `{prefix}_rpc_retries_total` labeled with
+    /// `reason` (`http_status`, `json_rpc`, or `transport`).
+    pub fn with_metrics_prefix(mut self, prefix: &str) -> Self {
+        self.retries_metric_name = Some(format!("{prefix}_rpc_retries_total").into());
+        self
+    }
+
+    fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
+        fmt::from_fn(|f| {
+            for (idx, method) in req.method_names().take(3).enumerate() {
+                if idx > 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str(method)?;
+            }
+            Ok(())
+        })
     }
 
     fn is_retryable_request(req: &RequestPacket) -> bool {
@@ -95,11 +119,7 @@ impl RetryingTransport {
         match kind {
             TransportErrorKind::Custom(error) => {
                 error.downcast_ref::<reqwest::Error>().is_some_and(|err| {
-                    !err.is_builder()
-                        && (err.is_connect()
-                            || err.is_timeout()
-                            || err.is_request()
-                            || err.is_body())
+                    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
                 })
             }
             _ => false,
@@ -127,13 +147,20 @@ impl Service<RequestPacket> for RetryingTransport {
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let inner = self.inner.clone();
         if !Self::is_retryable_request(&req) {
-            return Box::pin(
-                async move { inner.send_http_request(&req).await.map(|resp| resp.packet) },
-            );
+            return Box::pin(async move {
+                let methods = Self::method_names_display(&req);
+                warn!(
+                    origin = %inner.origin(),
+                    %methods,
+                    "non-idempotent RPC method sent on read-only retrying transport; forwarding once without retries"
+                );
+                inner.send_http_request(&req).await.map(|resp| resp.packet)
+            });
         }
 
         let retry_config = self.retry_config;
         let max_delay = retry_config.normalized_max_delay();
+        let retries_metric_name = self.retries_metric_name.clone();
 
         Box::pin(async move {
             let mut backoff = retry_config.to_backoff_builder().build();
@@ -142,14 +169,25 @@ impl Service<RequestPacket> for RetryingTransport {
 
             loop {
                 let attempt = inner.send_http_request(&req).await;
-                let retry_after = match &attempt {
+                let (retry_after, reason) = match &attempt {
                     Ok(response)
                         if Self::should_retry_response(&response.packet, response.status) =>
                     {
-                        response.retry_after
+                        let reason = if Self::is_retryable_http_status(response.status) {
+                            "http_status"
+                        } else {
+                            "json_rpc"
+                        };
+                        (response.retry_after, reason)
                     }
                     Err(error) if Self::should_retry_error(error) => {
-                        error.as_transport_err().and_then(TransportErrorKind::retry_after)
+                        let kind = error.as_transport_err();
+                        let reason = if kind.and_then(TransportErrorKind::as_http_error).is_some() {
+                            "http_status"
+                        } else {
+                            "transport"
+                        };
+                        (kind.and_then(TransportErrorKind::retry_after), reason)
                     }
                     _ => return attempt.map(|resp| resp.packet),
                 };
@@ -159,9 +197,12 @@ impl Service<RequestPacket> for RetryingTransport {
                 };
 
                 retry_attempt = retry_attempt.saturating_add(1);
+                if let Some(name) = &retries_metric_name {
+                    metrics::counter!(Arc::clone(name), "reason" => reason).increment(1);
+                }
                 let delay = Self::compute_retry_delay(delay, retry_after, max_delay);
                 if tracing::enabled!(tracing::Level::DEBUG) {
-                    let methods = RedactingTransport::method_names_display(&req);
+                    let methods = Self::method_names_display(&req);
                     match &attempt {
                         Ok(response) => {
                             let first_error = response.packet.as_error();
@@ -212,6 +253,7 @@ mod tests {
     use alloy_json_rpc::{Id, Response, ResponsePayload};
     use alloy_network::Ethereum;
     use alloy_provider::{Provider, RootProvider};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use serde_json::value::to_raw_value;
     use tokio::{io::AsyncWriteExt, net::TcpListener};
     use tracing::instrument::WithSubscriber;
@@ -733,7 +775,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn never_retries_transaction_submission_methods() {
+    async fn never_retries_transaction_submission_methods_and_logs_warning() {
+        let _multi_dispatch_guard =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let (capture, records) = SpanCapture::new();
         let single_methods = [
             "eth_sendRawTransaction",
             "eth_sendRawTransactionSync",
@@ -747,7 +792,8 @@ mod tests {
             .collect();
         let (addr, calls, server) = spawn_http_sequence(responders).await;
 
-        let url = Url::parse(&format!("http://{addr}")).expect("valid url");
+        let url = Url::parse(&format!("http://user:pass@{addr}/v2/secret-key?token=abc"))
+            .expect("valid url");
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(3))
@@ -755,23 +801,121 @@ mod tests {
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client.clone());
 
-        for (idx, method) in single_methods.iter().enumerate() {
-            let _ = provider
-                .raw_request::<_, serde_json::Value>((*method).into(), ("0x00",))
-                .await
-                .expect_err("transaction submission method must not be retried");
-            assert_eq!(calls.load(Ordering::SeqCst), idx + 1, "{method} must not be retried");
-        }
+        async {
+            for (idx, method) in single_methods.iter().enumerate() {
+                let _ = provider
+                    .raw_request::<_, serde_json::Value>((*method).into(), ("0x00",))
+                    .await
+                    .expect_err("transaction submission method must not be retried");
+                assert_eq!(calls.load(Ordering::SeqCst), idx + 1, "{method} must not be retried");
+            }
 
-        let mut batch = client.new_batch();
-        let chain_id =
-            batch.add_call::<_, alloy_primitives::U64>("eth_chainId", &()).expect("add read");
-        let tx = batch
-            .add_call::<_, serde_json::Value>("eth_sendTransaction", &serde_json::json!([{}]))
-            .expect("add write");
-        let _ = batch.send().await.expect_err("batch containing write method must not be retried");
-        drop((chain_id, tx));
+            let mut batch = client.new_batch();
+            let chain_id =
+                batch.add_call::<_, alloy_primitives::U64>("eth_chainId", &()).expect("add read");
+            let tx = batch
+                .add_call::<_, serde_json::Value>("eth_sendTransaction", &serde_json::json!([{}]))
+                .expect("add write");
+            let _ =
+                batch.send().await.expect_err("batch containing write method must not be retried");
+            drop((chain_id, tx));
+        }
+        .with_subscriber(capture)
+        .await;
+
         assert_eq!(calls.load(Ordering::SeqCst), single_methods.len() + 1);
         server.await.expect("server task");
+
+        let warn_events: Vec<String> = records
+            .lock()
+            .expect("lock spans")
+            .iter()
+            .filter(|line| line.contains("non-idempotent RPC method"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            warn_events.len(),
+            single_methods.len() + 1,
+            "expected warning per write request"
+        );
+        for event in &warn_events {
+            assert!(
+                event.contains(&format!("origin=http://{addr}")),
+                "expected origin in warning: {event}"
+            );
+            for secret in ["user", "pass", "secret-key", "token=abc"] {
+                assert!(!event.contains(secret), "leaked {secret} in warning: {event}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn emits_retry_counter_by_reason_when_metrics_prefix_is_set() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            // Attempt 1: abrupt EOF -> transport retry
+            let (stream, _) = listener.accept().await.expect("accept 1");
+            drop(stream);
+
+            // Attempt 2: HTTP 503 with JSON-RPC error body -> http_status retry
+            let (mut stream, _) = listener.accept().await.expect("accept 2");
+            let body = read_http_request_body(&mut stream).await;
+            let err = json_rpc_error_body(&body, -32000, "upstream unavailable");
+            let resp = http_response(
+                "503 Service Unavailable",
+                "content-type: application/json\r\n",
+                &err,
+            );
+            stream.write_all(&resp).await.expect("write 503");
+            let _ = stream.shutdown().await;
+
+            // Attempt 3: HTTP 200 with rate-limit JSON-RPC error -> json_rpc retry
+            let (mut stream, _) = listener.accept().await.expect("accept 3");
+            let body = read_http_request_body(&mut stream).await;
+            let err = json_rpc_error_body(&body, -32005, "rate limit exceeded");
+            let resp = http_response("200 OK", "content-type: application/json\r\n", &err);
+            stream.write_all(&resp).await.expect("write -32005");
+            let _ = stream.shutdown().await;
+
+            // Attempt 4: HTTP 200 success
+            let (mut stream, _) = listener.accept().await.expect("accept 4");
+            let body = read_http_request_body(&mut stream).await;
+            let ok = json_rpc_result_body(&body, "0x2105");
+            let resp = http_response("200 OK", "content-type: application/json\r\n", &ok);
+            stream.write_all(&resp).await.expect("write ok");
+            let _ = stream.shutdown().await;
+        });
+
+        let recorder = DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let url = Url::parse(&format!("http://{addr}")).expect("valid url");
+        let client = RpcClientConfig::new(url)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry_config(fast_retry(4))
+            .with_metrics_prefix("base_proposer")
+            .build_retrying_client()
+            .expect("build retrying client");
+        let provider = RootProvider::<Ethereum>::new(client);
+
+        let chain_id = provider.get_chain_id().await.expect("should recover after retries");
+        assert_eq!(chain_id, 0x2105);
+        server.await.expect("server task");
+
+        let snapshot = recorder.snapshotter().snapshot().into_vec();
+        for reason in ["transport", "http_status", "json_rpc"] {
+            assert!(
+                snapshot.iter().any(|(key, _, _, value)| {
+                    key.key().name() == "base_proposer_rpc_retries_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "reason" && label.value() == reason)
+                        && *value == DebugValue::Counter(1)
+                }),
+                "expected base_proposer_rpc_retries_total{{reason=\"{reason}\"}} == 1, got: {snapshot:?}"
+            );
+        }
     }
 }

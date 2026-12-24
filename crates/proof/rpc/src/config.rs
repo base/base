@@ -26,7 +26,7 @@ pub struct RpcClientConfig {
     pub retry_config: RetryConfig,
     /// Skip TLS certificate verification.
     pub skip_tls_verify: bool,
-    /// Optional Prometheus metrics prefix for cache counters.
+    /// Optional Prometheus metrics prefix for cache and retry counters.
     pub metrics_prefix: Option<String>,
 }
 
@@ -67,7 +67,7 @@ impl RpcClientConfig {
         self
     }
 
-    /// Sets the Prometheus metrics prefix for cache counters.
+    /// Sets the Prometheus metrics prefix for cache and retry counters.
     pub fn with_metrics_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.metrics_prefix = Some(prefix.into());
         self
@@ -105,7 +105,10 @@ impl RpcClientConfig {
     ///
     /// Only use this for read-only clients; never use it on transaction submission providers.
     pub fn build_retrying_client(&self) -> RpcResult<RpcClient> {
-        let transport = RetryingTransport::new(self.build_transport()?, self.retry_config);
+        let mut transport = RetryingTransport::new(self.build_transport()?, self.retry_config);
+        if let Some(prefix) = &self.metrics_prefix {
+            transport = transport.with_metrics_prefix(prefix);
+        }
         Ok(RpcClient::new(transport, false))
     }
 }
