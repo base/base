@@ -59,7 +59,10 @@ impl L1Client {
         Ok(Self { provider, headers_cache })
     }
 
-    /// Returns the underlying [`HttpProvider`].
+    /// Returns the underlying retrying [`HttpProvider`].
+    ///
+    /// Intended for read-only RPC and contract calls; use [`Self::build_provider`] for transaction
+    /// submission providers.
     pub const fn provider(&self) -> &HttpProvider {
         &self.provider
     }

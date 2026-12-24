@@ -73,7 +73,7 @@ impl L2Client {
         &self.proofs_cache
     }
 
-    /// Returns a reference to the underlying provider.
+    /// Returns a reference to the underlying retrying read-only provider.
     pub const fn provider(&self) -> &L2HttpProvider {
         &self.provider
     }

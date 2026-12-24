@@ -46,6 +46,11 @@ impl RedactingTransport {
         Self { client, url, origin }
     }
 
+    /// Returns the redacted origin (`scheme://host[:port]`) of this transport's endpoint.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     /// Replaces the URL attached to a `reqwest::Error` with its origin (`scheme://host[:port]`),
     /// or removes the URL altogether when the origin is opaque or absent.
     fn redact_reqwest_error(err: reqwest::Error) -> reqwest::Error {
@@ -73,26 +78,24 @@ impl RedactingTransport {
     /// metadata so retrying transports can classify non-2xx JSON-RPC error responses.
     pub(crate) async fn send_http_request(
         &self,
-        req: RequestPacket,
+        req: &RequestPacket,
     ) -> TransportResult<(ResponsePacket, u16, Option<Duration>)> {
         let span = debug_span!(
             "RedactingTransport",
             origin = %self.origin,
-            method_names = %Self::method_names_display(&req),
+            method_names = %Self::method_names_display(req),
         );
-        Self::send_request(self.client.clone(), self.url.clone(), req)
-            .instrument(span.or_current())
-            .await
+        self.send_request(req).instrument(span.or_current()).await
     }
 
     async fn send_request(
-        client: Client,
-        url: Url,
-        req: RequestPacket,
+        &self,
+        req: &RequestPacket,
     ) -> TransportResult<(ResponsePacket, u16, Option<Duration>)> {
-        let resp = client
-            .post(url)
-            .json(&req)
+        let resp = self
+            .client
+            .post(self.url.clone())
+            .json(req)
             .headers(req.headers())
             .send()
             .await
@@ -178,7 +181,7 @@ impl Service<RequestPacket> for RedactingTransport {
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let this = self.clone();
-        Box::pin(async move { this.send_http_request(req).await.map(|(packet, _, _)| packet) })
+        Box::pin(async move { this.send_http_request(&req).await.map(|(packet, _, _)| packet) })
     }
 }
 
