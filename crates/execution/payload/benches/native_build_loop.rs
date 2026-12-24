@@ -10,8 +10,8 @@
 //!
 //! The `workload` group builds one block of transfers, instruction-heavy calls, or mixed contract
 //! calls with no gated transactions, to measure execution rather than selection. The `time_limit`
-//! group builds the same blocks with the execution time limit observed and enforced; compare it
-//! with `workload`, which runs with the limit off.
+//! group builds the same blocks with an execution time limit, as a dry run and for real; compare it
+//! with `workload`, which runs without a limit.
 
 #[path = "fixtures/native_build_loop.rs"]
 mod fixture;
@@ -22,9 +22,7 @@ use std::{hint::black_box, time::Duration};
 
 use alloy_consensus::TxReceipt;
 use alloy_primitives::{B256, U256};
-use base_execution_payload_builder::{
-    ExecutionLimitConfig, ExecutionLimitMode, builder::ExecutionInfo,
-};
+use base_execution_payload_builder::{ExecutionLimitConfig, builder::ExecutionInfo};
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
@@ -100,18 +98,19 @@ fn native_build_loop_benches(c: &mut Criterion) {
 }
 
 fn workload_benches(c: &mut Criterion) {
-    let modes = [
-        ("workload", "", ExecutionLimitMode::Off),
-        ("time_limit", "/observe", ExecutionLimitMode::Observe),
-        ("time_limit", "/enforce", ExecutionLimitMode::Enforce),
+    let limit = Some(Duration::from_millis(50));
+    let settings = [
+        ("workload", "", None, false),
+        ("time_limit", "/dry_run", limit, true),
+        ("time_limit", "/drop", limit, false),
     ];
-    for (name, suffix, mode) in modes {
+    for (name, suffix, tx_time_limit, dry_run) in settings {
         let mut group = c.benchmark_group(format!("native_build_loop/{name}"));
         group.sample_size(30).measurement_time(Duration::from_secs(20));
         for workload in Workload::ALL {
             let (pool, db) = workload.pool();
             let mut ctx = workload.context();
-            ctx.builder_config.execution_limit = ExecutionLimitConfig::new(mode);
+            ctx.builder_config.execution_limit = ExecutionLimitConfig::new(tx_time_limit, dry_run);
             group.bench_function(format!("{}{suffix}", workload.name()), |b| {
                 b.iter(|| assert_eq!(run_block(&ctx, &pool, &db, 1), workload.transactions()))
             });

@@ -1286,7 +1286,7 @@ where
     /// each commit and hands it the transactions still parked on a predicate when selection
     /// stops.
     ///
-    /// With [`crate::config::BaseBuilderConfig::execution_limit`] enforced, a transaction that
+    /// With [`crate::config::BaseBuilderConfig::execution_limit`] set, a transaction that
     /// executes for too long is dropped for this scan, and a one-shot build stops selecting when
     /// its time is up; see [`ExecutionLimitConfig`](crate::ExecutionLimitConfig).
     ///
@@ -2167,11 +2167,10 @@ mod tests {
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
     use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
     use crate::{
-        BasePayloadBuilderAttributes, ExecutionClock, ExecutionLimitConfig, ExecutionLimitMode,
-        MeteringProvider, NoopMeteringProvider, ParkablePayloadTransactions,
-        ResourceMeteringConfig, ResourceMeteringDimension, ResourceMeteringOperation,
-        ResourceMeteringSchedule, SharedMeteringProvider, config::BaseBuilderConfig,
-        payload::EthPayloadBuilderAttributes,
+        BasePayloadBuilderAttributes, ExecutionClock, ExecutionLimitConfig, MeteringProvider,
+        NoopMeteringProvider, ParkablePayloadTransactions, ResourceMeteringConfig,
+        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
+        SharedMeteringProvider, config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
@@ -4692,7 +4691,8 @@ mod tests {
             self.reads.load(Ordering::Relaxed)
         }
 
-        fn limit(&self, mode: ExecutionLimitMode) -> ExecutionLimitConfig {
+        /// A limit of 50 ms on this clock.
+        fn limit(&self) -> ExecutionLimitConfig {
             let (clock, start) = (self.clone(), Instant::now());
             ExecutionLimitConfig {
                 clock: ExecutionClock(Arc::new(move || {
@@ -4700,7 +4700,7 @@ mod tests {
                     let millis = clock.millis.fetch_add(clock.tick, Ordering::Relaxed);
                     start + Duration::from_millis(millis)
                 })),
-                ..ExecutionLimitConfig::new(mode)
+                ..ExecutionLimitConfig::new(Some(Duration::from_millis(50)), false)
             }
         }
     }
@@ -4847,7 +4847,7 @@ mod tests {
         let transactions = vec![others[0].clone(), over_limit, others[1].clone()];
         let provider = contract_provider(&transactions);
 
-        let limit = TestClock::ticking(1).limit(ExecutionLimitMode::Enforce);
+        let limit = TestClock::ticking(1).limit();
         let ctx = limited_context(&limit);
         let evm_config = ctx.evm_config.clone();
         let limited =
@@ -4870,18 +4870,13 @@ mod tests {
         assert_eq!(validated.state.state, built.execution_output.state.state);
     }
 
-    /// With the limit off or only observed, the block is the one built without it. The clock is
-    /// not even read when the limit is off.
-    #[rstest::rstest]
-    #[case::off(ExecutionLimitMode::Off)]
-    #[case::observe(ExecutionLimitMode::Observe)]
-    fn native_builder_keeps_transaction_over_the_time_limit_unless_enforced(
-        #[case] mode: ExecutionLimitMode,
-    ) {
+    /// Without a limit the clock is never read, so nothing measures or stops a transaction.
+    #[test]
+    fn native_builder_never_reads_the_clock_without_a_time_limit() {
         let transactions = vec![contract_call(LOOPING_CONTRACT), pool_transaction(0)];
         let provider = contract_provider(&transactions);
         let clock = TestClock::ticking(1);
-        let limit = clock.limit(mode);
+        let limit = ExecutionLimitConfig { tx_time_limit: None, ..clock.limit() };
 
         let limited = build_contract_calls(
             limited_context(&limit),
@@ -4896,7 +4891,7 @@ mod tests {
 
         assert_eq!(included_hashes(&limited).len(), 2);
         assert_same_payload(&limited, &unlimited);
-        assert_eq!(clock.reads() > 0, mode == ExecutionLimitMode::Observe);
+        assert_eq!(clock.reads(), 0);
     }
 
     /// Transactions the block must contain run to completion however long they take.
@@ -4919,13 +4914,13 @@ mod tests {
             build_contract_calls(ctx, &provider, TestParkableTransactions::new(Vec::new()))
         };
 
-        let limited = build(&TestClock::ticking(100).limit(ExecutionLimitMode::Enforce));
+        let limited = build(&TestClock::ticking(100).limit());
         assert_eq!(included_hashes(&limited).len(), 2);
         assert_same_payload(&limited, &build(&ExecutionLimitConfig::default()));
     }
 
     #[test]
-    fn native_builder_aborts_on_an_unrelated_fatal_error_with_the_time_limit_enforced() {
+    fn native_builder_aborts_on_an_unrelated_fatal_error_with_a_time_limit() {
         let transactions = vec![contract_call(READING_CONTRACT)];
         let provider = contract_provider(&transactions);
         let db = WatchedDatabase {
@@ -4938,7 +4933,7 @@ mod tests {
             db,
             &provider,
             Some(state_root_handle()),
-            limited_context(&TestClock::default().limit(ExecutionLimitMode::Enforce)),
+            limited_context(&TestClock::default().limit()),
         );
 
         assert!(matches!(result, Err(PayloadBuilderError::EvmExecutionError(_))));
@@ -4953,7 +4948,7 @@ mod tests {
         let provider = contract_provider(&transactions);
         let late_hash = *transactions[0].hash();
         let clock = TestClock::default();
-        let limit = clock.limit(ExecutionLimitMode::Enforce);
+        let limit = clock.limit();
         let fee_recipient = Address::repeat_byte(0xfe);
         let context = |limit: &ExecutionLimitConfig| {
             let mut ctx = limited_context(limit);
@@ -4987,7 +4982,7 @@ mod tests {
         assert!(limit.cooldown.is_rejected(&late_hash));
         let rendered = handle.render();
         let expected =
-            r#"base_builder_tx_time_limit_exceeded_total{mode="enforce",outcome="late_result"} 1"#;
+            r#"base_builder_tx_time_limit_exceeded_total{dry_run="false",outcome="late_result"} 1"#;
         assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
     }
 
@@ -5019,7 +5014,7 @@ mod tests {
         let transactions = vec![woken, unaffected, trigger, pool_transaction(0)];
         let provider = contract_provider(&transactions);
         let clock = TestClock::default();
-        let ctx = limited_context(&clock.limit(ExecutionLimitMode::Enforce));
+        let ctx = limited_context(&clock.limit());
         let calls = Arc::new(Mutex::new(IteratorCalls::default()));
         let candidates = TestParkableTransactions::new(transactions)
             .observed(Arc::clone(&calls))
@@ -5048,12 +5043,15 @@ mod tests {
         assert_eq!(*sealed.lock().unwrap(), Vec::from_iter(parks.then_some(unaffected_hash)));
     }
 
-    /// A transaction that used up its whole limit is not executed again by the next build. One
-    /// that only ran into the end of the build is.
+    /// A transaction that used up its whole limit, or most of the build, is not executed again by
+    /// the next build. One that only ran into the end of the build is.
     #[rstest::rstest]
-    #[case::whole_limit(0, true)]
-    #[case::end_of_the_build(150, false)]
+    #[case::whole_limit(50, 0, true)]
+    #[case::end_of_the_build(50, 150, false)]
+    #[case::most_of_the_build_with_a_limit_above_the_cutoff(1_000, 0, true)]
+    #[case::end_of_the_build_with_a_limit_above_the_cutoff(1_000, 150, false)]
     fn native_builder_skips_a_recently_dropped_transaction(
+        #[case] limit_ms: u64,
         #[case] elapsed: u64,
         #[case] skipped: bool,
     ) {
@@ -5062,7 +5060,8 @@ mod tests {
         let transactions = vec![first.clone(), over_limit.clone()];
         let provider = contract_provider(&transactions);
         let clock = TestClock::ticking(1);
-        let limit = clock.limit(ExecutionLimitMode::Enforce);
+        let tx_time_limit = Some(Duration::from_millis(limit_ms));
+        let limit = ExecutionLimitConfig { tx_time_limit, ..clock.limit() };
         let payload = build_contract_calls(
             limited_context(&limit),
             &provider,
@@ -5072,8 +5071,9 @@ mod tests {
 
         // Time stands still in the next build, so only a remembered drop keeps it out.
         let still = ExecutionLimitConfig {
+            tx_time_limit,
             cooldown: limit.cooldown,
-            ..TestClock::default().limit(ExecutionLimitMode::Enforce)
+            ..TestClock::default().limit()
         };
         let payload = build_contract_calls(
             limited_context(&still),
@@ -5091,11 +5091,7 @@ mod tests {
         let handle = recorder.handle();
         let transactions = vec![contract_call(CALLING_CONTRACT), pool_transaction(0)];
         let provider = contract_provider(&transactions);
-        let limit = ExecutionLimitConfig {
-            tx_time_limit: Some(Duration::from_millis(50)),
-            dry_run: true,
-            ..TestClock::ticking(1).limit(ExecutionLimitMode::Off)
-        };
+        let limit = ExecutionLimitConfig { dry_run: true, ..TestClock::ticking(1).limit() };
 
         let limited = metrics::with_local_recorder(&recorder, || {
             build_contract_calls(
@@ -5128,7 +5124,7 @@ mod tests {
         let clock = TestClock::default();
 
         build_contract_calls(
-            limited_context(&clock.limit(ExecutionLimitMode::Enforce)),
+            limited_context(&clock.limit()),
             &provider,
             TestParkableTransactions::new(transactions),
         );
@@ -5139,17 +5135,18 @@ mod tests {
 
     #[cfg(feature = "metrics")]
     #[rstest::rstest]
-    #[case::observe(ExecutionLimitMode::Observe)]
-    #[case::enforce(ExecutionLimitMode::Enforce)]
-    fn native_builder_counts_transactions_over_the_time_limit(#[case] mode: ExecutionLimitMode) {
+    #[case::dry_run(true)]
+    #[case::drop(false)]
+    fn native_builder_counts_transactions_over_the_time_limit(#[case] dry_run: bool) {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let transactions = vec![contract_call(CALLING_CONTRACT)];
         let provider = contract_provider(&transactions);
+        let limit = ExecutionLimitConfig { dry_run, ..TestClock::ticking(1).limit() };
 
         metrics::with_local_recorder(&recorder, || {
             build_contract_calls(
-                limited_context(&TestClock::ticking(1).limit(mode)),
+                limited_context(&limit),
                 &provider,
                 TestParkableTransactions::new(transactions),
             );
@@ -5158,9 +5155,11 @@ mod tests {
         let rendered = handle.render();
         for expected in [
             format!(
-                r#"base_builder_tx_time_limit_exceeded_total{{mode="{mode}",outcome="interrupted"}} 1"#
+                r#"base_builder_tx_time_limit_exceeded_total{{dry_run="{dry_run}",outcome="interrupted"}} 1"#
             ),
-            format!(r#"base_builder_tx_time_limit_overshoot_duration_count{{mode="{mode}"}} 1"#),
+            format!(
+                r#"base_builder_tx_time_limit_overshoot_duration_count{{dry_run="{dry_run}"}} 1"#
+            ),
         ] {
             assert!(rendered.contains(&expected), "expected `{expected}`, got: {rendered}");
         }

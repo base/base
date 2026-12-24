@@ -5,8 +5,8 @@ use std::{path::PathBuf, sync::Arc};
 
 use base_builder_core::{
     BuilderApiExtensionConfig, BuilderConfig, DEFAULT_MAX_VALIDITY_PREDICATES,
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ExecutionLimitConfig, ExecutionLimitMode,
-    RejectionCache, ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ExecutionLimitConfig, RejectionCache,
+    ResourceMeteringConfig, SequencerLeadershipConfig, SharedMeteringProvider,
     ValiditySignatureMode,
 };
 use base_builder_metering::MeteringStore;
@@ -204,10 +204,17 @@ pub struct Args {
     #[arg(long = "builder.max-uncompressed-block-size")]
     pub max_uncompressed_block_size: Option<u64>,
 
-    /// What to do with a pool transaction that executes for longer than the builder's time limit:
-    /// `off`, `observe` to only count it, or `enforce` to stop it and leave it out of the block.
-    #[arg(long = "builder.tx-time-limit-mode", default_value_t = ExecutionLimitMode::Off)]
-    pub tx_time_limit_mode: ExecutionLimitMode,
+    /// Maximum time, in milliseconds, that one pool transaction may execute. A transaction over
+    /// the limit is stopped and left out of the block. Unlimited when unset.
+    #[arg(
+        long = "builder.tx-time-limit-ms",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub tx_time_limit_ms: Option<u64>,
+
+    /// Only count pool transactions over `--builder.tx-time-limit-ms`, and still include them.
+    #[arg(long = "builder.tx-time-limit-dry-run", requires = "tx_time_limit_ms")]
+    pub tx_time_limit_dry_run: bool,
 
     /// Buffer size for tx data store (LRU eviction when full)
     #[arg(long = "builder.tx-data-store-buffer-size", default_value = "10000")]
@@ -273,7 +280,8 @@ impl Default for Args {
             predicate_eval_hard_cutoff_ms: 10,
             predicate_bucket_ordered_threshold: DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD,
             max_uncompressed_block_size: None,
-            tx_time_limit_mode: ExecutionLimitMode::Off,
+            tx_time_limit_ms: None,
+            tx_time_limit_dry_run: false,
             tx_data_store_buffer_size: 10000,
             metering_store_ttl_secs: 30,
             rejection_cache_max_capacity: 100_000,
@@ -328,7 +336,10 @@ impl Args {
 
         Ok(BuilderConfig {
             state_provider_metrics: false,
-            execution_limit: ExecutionLimitConfig::new(self.tx_time_limit_mode),
+            execution_limit: ExecutionLimitConfig::new(
+                self.tx_time_limit_ms.map(Duration::from_millis),
+                self.tx_time_limit_dry_run,
+            ),
             da_config: Default::default(),
             gas_limit_config: Default::default(),
             max_uncompressed_block_size: self.max_uncompressed_block_size,
@@ -431,25 +442,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default(&[], ExecutionLimitMode::Off)]
-    #[case::off(&["--builder.tx-time-limit-mode", "off"], ExecutionLimitMode::Off)]
-    #[case::observe(&["--builder.tx-time-limit-mode", "observe"], ExecutionLimitMode::Observe)]
-    #[case::enforce(&["--builder.tx-time-limit-mode", "enforce"], ExecutionLimitMode::Enforce)]
-    fn tx_time_limit_mode_reaches_the_payload_builder(
-        #[case] flags: &[&str],
-        #[case] expected: ExecutionLimitMode,
-    ) {
-        let parsed = CommandParser::parse_from(["builder"].iter().chain(flags));
-        let config = convert(parsed.args).payload_builder_config();
-        assert_eq!(config.execution_limit.mode, expected);
-    }
-
-    #[rstest]
-    #[ignore = "recorded failing before the flags exist"]
     #[case::unset(&[], None, false)]
-    #[ignore = "recorded failing before the flags exist"]
     #[case::limit(&["--builder.tx-time-limit-ms", "40"], Some(40), false)]
-    #[ignore = "recorded failing before the flags exist"]
     #[case::dry_run(
         &["--builder.tx-time-limit-ms", "40", "--builder.tx-time-limit-dry-run"],
         Some(40),
@@ -467,14 +461,11 @@ mod tests {
     }
 
     #[rstest]
-    #[ignore = "recorded failing before the flags exist"]
     #[case::zero(&["--builder.tx-time-limit-ms", "0"], ErrorKind::ValueValidation)]
-    #[ignore = "recorded failing before the flags exist"]
     #[case::dry_run_alone(
         &["--builder.tx-time-limit-dry-run"],
         ErrorKind::MissingRequiredArgument
     )]
-    #[ignore = "recorded failing before the flags exist"]
     #[case::mode(&["--builder.tx-time-limit-mode", "off"], ErrorKind::UnknownArgument)]
     fn tx_time_limit_rejects_invalid_flags(#[case] flags: &[&str], #[case] expected: ErrorKind) {
         let error = CommandParser::try_parse_from(["builder"].iter().chain(flags))

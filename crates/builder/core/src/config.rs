@@ -56,7 +56,7 @@ pub struct BuilderConfig {
     /// driven by reth's `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
 
-    /// Limit on the time one pool transaction may execute. Off by default.
+    /// Limit on the time one pool transaction may execute. Unset by default.
     pub execution_limit: ExecutionLimitConfig,
 }
 

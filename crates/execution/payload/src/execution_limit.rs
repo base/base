@@ -25,10 +25,21 @@
 //! precompile call can overrun the limit by its own duration. Neither is work outside of calls:
 //! validation, and settling fees. The limit is thus a target, not a guarantee. A transaction that
 //! finishes after its time is up is dropped before any of its effects are committed.
+//!
+//! # Transaction limit and build cutoff
+//!
+//! A one-shot build stops executing transactions at its cutoff, whatever the transaction limit.
+//! A transaction limit longer than the time left therefore ends at the cutoff. A limit of at least
+//! the whole time for selection never applies there, only in builds without a cutoff.
+//!
+//! # Dry run
+//!
+//! With [`ExecutionLimitConfig::dry_run`], transactions over the limit and builds that reach the
+//! cutoff are counted, and nothing is stopped, dropped or skipped. A dry run can count more
+//! transactions than a real run drops, because it carries on after the cutoff.
 
 use std::{
     fmt,
-    str::FromStr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -69,65 +80,23 @@ impl fmt::Debug for ExecutionClock {
     }
 }
 
-/// What the builder does with a pool transaction that executes for too long.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ExecutionLimitMode {
-    /// Execution time is not limited or measured.
-    #[default]
-    Off,
-    /// Transactions over the limit are counted, and built as if the limit were off.
-    Observe,
-    /// Transactions over the limit are stopped and left out of the block.
-    Enforce,
-}
-
-impl ExecutionLimitMode {
-    /// The mode's name, as configured and as reported in metrics.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Observe => "observe",
-            Self::Enforce => "enforce",
-        }
-    }
-}
-
-impl fmt::Display for ExecutionLimitMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ExecutionLimitMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        [Self::Off, Self::Observe, Self::Enforce]
-            .into_iter()
-            .find(|mode| mode.as_str() == value)
-            .ok_or_else(|| format!("expected off, observe or enforce, got {value}"))
-    }
-}
-
 /// Settings and shared state of the pool transaction execution limit.
 #[derive(Debug, Clone)]
 pub struct ExecutionLimitConfig {
-    /// What to do with a transaction over the limit.
-    pub mode: ExecutionLimitMode,
-    /// How long one pool transaction may execute. Unlimited when unset.
+    /// How long one pool transaction may execute. Execution time is neither limited nor measured
+    /// when unset.
     pub tx_time_limit: Option<Duration>,
-    /// Whether transactions over the limit are only counted, and still included.
+    /// Whether transactions over the limit are only counted, and still included. Has no effect
+    /// without a limit.
     pub dry_run: bool,
     /// The time source.
     pub clock: ExecutionClock,
-    /// Transactions that recently used up their whole limit, which later builds skip until the
+    /// Transactions recently dropped for executing too long, which later builds skip until the
     /// entry expires.
     pub cooldown: RejectionCache,
 }
 
 impl ExecutionLimitConfig {
-    /// How long one pool transaction may execute.
-    pub const TX_TIME_LIMIT: Duration = Duration::from_millis(50);
     /// How long after the start of pool transaction selection a one-shot build must be done with
     /// selection, including [`Self::FINISH_RESERVE`]. This is the interval between native blocks.
     /// Sealing the block and computing its state root come on top.
@@ -135,17 +104,20 @@ impl ExecutionLimitConfig {
     /// The end of [`Self::SELECTION_TIME_LIMIT`], in which no transaction may execute, that is
     /// kept for finishing the last one and parking the transactions left over.
     pub const FINISH_RESERVE: Duration = Duration::from_millis(10);
-    /// How long a transaction that used up its limit is skipped.
+    /// How long a transaction must have executed to be skipped by later builds if the build's
+    /// cutoff stopped it before its own limit did. Without this, a limit close to or above the
+    /// cutoff would let the same transaction use up every build.
+    pub const COOLDOWN_MIN_TIME: Duration = Duration::from_millis(100);
+    /// How long a transaction dropped for executing too long is skipped.
     pub const COOLDOWN_TTL: Duration = Duration::from_secs(2);
     /// Maximum number of transactions in cooldown.
     pub const COOLDOWN_MAX_CAPACITY: u64 = 1_024;
 
-    /// Creates a limit in `mode` that uses the system clock.
-    pub fn new(mode: ExecutionLimitMode) -> Self {
+    /// Creates a limit that uses the system clock.
+    pub fn new(tx_time_limit: Option<Duration>, dry_run: bool) -> Self {
         Self {
-            mode,
-            tx_time_limit: None,
-            dry_run: false,
+            tx_time_limit,
+            dry_run,
             clock: ExecutionClock::default(),
             cooldown: RejectionCache::new(Self::COOLDOWN_MAX_CAPACITY, Self::COOLDOWN_TTL),
         }
@@ -154,7 +126,7 @@ impl ExecutionLimitConfig {
 
 impl Default for ExecutionLimitConfig {
     fn default() -> Self {
-        Self::new(ExecutionLimitMode::default())
+        Self::new(None, false)
     }
 }
 
@@ -167,7 +139,7 @@ pub enum ExecutionLimitOutcome {
     BuildCutoff,
     /// It finished, but only after its time was up.
     LateResult,
-    /// It was skipped because it used up its limit in a recent build.
+    /// It was skipped because a recent build dropped it for executing too long.
     Cooldown,
 }
 
@@ -188,6 +160,8 @@ impl ExecutionLimitOutcome {
 pub struct BuildTimeLimit {
     /// The configured limit.
     pub config: ExecutionLimitConfig,
+    /// How long each transaction may execute.
+    pub tx_time_limit: Duration,
     /// When a one-shot build stops executing transactions.
     pub cutoff: Option<Instant>,
     /// Whether the build was already reported as having reached its cutoff.
@@ -196,24 +170,17 @@ pub struct BuildTimeLimit {
 
 impl BuildTimeLimit {
     /// Starts the limit for a build whose pool transaction selection begins now, or returns `None`
-    /// if the limit is off. Only a `one_shot` build has a cutoff: other builds are repeated until
+    /// if no limit is set. Only a `one_shot` build has a cutoff: other builds are repeated until
     /// their payload is requested.
     pub fn start(config: &ExecutionLimitConfig, one_shot: bool) -> Option<Self> {
-        if config.mode == ExecutionLimitMode::Off {
-            return None;
-        }
+        let tx_time_limit = config.tx_time_limit?;
         let selection =
             ExecutionLimitConfig::SELECTION_TIME_LIMIT - ExecutionLimitConfig::FINISH_RESERVE;
         let cutoff = one_shot.then(|| config.clock.now() + selection);
-        Some(Self { config: config.clone(), cutoff, cutoff_reported: false })
+        Some(Self { config: config.clone(), tx_time_limit, cutoff, cutoff_reported: false })
     }
 
-    /// Whether drops and cutoffs apply, rather than only being counted.
-    pub fn enforced(&self) -> bool {
-        self.config.mode == ExecutionLimitMode::Enforce
-    }
-
-    /// Whether the build must stop executing transactions.
+    /// Whether the build must stop executing transactions. A dry run never must.
     pub fn cutoff_reached(&mut self) -> bool {
         self.cutoff.is_some() && self.cutoff_reached_at(self.config.clock.now())
     }
@@ -225,25 +192,27 @@ impl BuildTimeLimit {
         }
         if !self.cutoff_reported {
             self.cutoff_reported = true;
-            ExecutionLimitMetrics::selection_cutoff_builds_total(self.config.mode.as_str())
-                .increment(1);
+            ExecutionLimitMetrics::selection_cutoff_builds_total(
+                ExecutionLimitMetrics::dry_run_label(self.config.dry_run),
+            )
+            .increment(1);
         }
-        self.enforced()
+        !self.config.dry_run
     }
 
     /// Whether the reserve after the cutoff is used up too.
     pub fn reserve_spent(&self) -> bool {
-        self.enforced()
+        !self.config.dry_run
             && self.cutoff.is_some_and(|cutoff| {
                 self.config.clock.now() >= cutoff + ExecutionLimitConfig::FINISH_RESERVE
             })
     }
 
-    /// Whether `tx_hash` used up its limit in a recent build and must be skipped.
+    /// Whether a recent build dropped `tx_hash` for executing too long, so it must be skipped.
     pub fn in_cooldown(&self, tx_hash: &TxHash) -> bool {
-        let skip = self.enforced() && self.config.cooldown.is_rejected(tx_hash);
+        let skip = !self.config.dry_run && self.config.cooldown.is_rejected(tx_hash);
         if skip {
-            ExecutionLimitMetrics::record(self.config.mode, ExecutionLimitOutcome::Cooldown);
+            ExecutionLimitMetrics::record(self.config.dry_run, ExecutionLimitOutcome::Cooldown);
         }
         skip
     }
@@ -255,23 +224,26 @@ impl BuildTimeLimit {
         if self.cutoff_reached_at(now) {
             return None;
         }
-        let own_deadline = now + ExecutionLimitConfig::TX_TIME_LIMIT;
-        // An observed build carries on past its cutoff, which then no longer limits transactions.
+        let own_deadline = now + self.tx_time_limit;
+        // A dry run carries on past its cutoff, which then no longer limits transactions.
         let cutoff = self.cutoff.filter(|cutoff| (now..own_deadline).contains(cutoff));
+        let deadline = cutoff.unwrap_or(own_deadline);
         Some(TxTimeLimit {
-            mode: self.config.mode,
+            dry_run: self.config.dry_run,
             clock: self.config.clock.clone(),
-            deadline: cutoff.unwrap_or(own_deadline),
+            deadline,
             at_build_cutoff: cutoff.is_some(),
+            cools_down: cutoff.is_none()
+                || deadline.duration_since(now) >= ExecutionLimitConfig::COOLDOWN_MIN_TIME,
             expired: Arc::new(AtomicBool::new(false)),
             gas_at_clock_read: 0,
         })
     }
 
-    /// Keeps later builds from executing `tx_hash` for a while if it was dropped for using up its
-    /// own limit. One that ran into the build's cutoff may well fit the next build.
+    /// Keeps later builds from executing the dropped `tx_hash` for a while, unless it only ran
+    /// briefly before the build's cutoff and may well fit the next build.
     pub fn cool_down(&self, tx_hash: TxHash, limit: &TxTimeLimit) {
-        if !limit.at_build_cutoff {
+        if limit.cools_down {
             self.config.cooldown.insert(tx_hash);
         }
     }
@@ -302,14 +274,16 @@ impl TxTimeLimitReached {
 /// owns the other.
 #[derive(Debug, Clone)]
 pub struct TxTimeLimit {
-    /// The configured mode.
-    pub mode: ExecutionLimitMode,
+    /// Whether the transaction is only counted when its time is up.
+    pub dry_run: bool,
     /// The time source.
     pub clock: ExecutionClock,
     /// When the transaction's time is up.
     pub deadline: Instant,
     /// Whether the deadline is the build's cutoff, which came before the transaction's own limit.
     pub at_build_cutoff: bool,
+    /// Whether later builds skip the transaction for a while if its time runs out.
+    pub cools_down: bool,
     /// Whether the time was found to be up.
     pub expired: Arc<AtomicBool>,
     /// The running frame's remaining gas at the last clock read.
@@ -365,15 +339,17 @@ impl TxTimeLimit {
             return false;
         };
         self.expired.store(true, Ordering::Relaxed);
-        ExecutionLimitMetrics::record(self.mode, outcome);
-        ExecutionLimitMetrics::tx_time_limit_overshoot_duration(self.mode.as_str())
-            .record(overshoot.as_secs_f64());
+        ExecutionLimitMetrics::record(self.dry_run, outcome);
+        ExecutionLimitMetrics::tx_time_limit_overshoot_duration(
+            ExecutionLimitMetrics::dry_run_label(self.dry_run),
+        )
+        .record(overshoot.as_secs_f64());
         true
     }
 
     /// Whether the finished transaction must be dropped because its time is up.
     pub fn refuses_result(&self) -> bool {
-        self.expire(ExecutionLimitOutcome::LateResult) && self.mode == ExecutionLimitMode::Enforce
+        self.expire(ExecutionLimitOutcome::LateResult) && !self.dry_run
     }
 
     /// Reads the clock and, if the time is up, fails the frame. The caller must also stop the
@@ -388,7 +364,7 @@ impl TxTimeLimit {
         } else {
             ExecutionLimitOutcome::Interrupted
         };
-        (self.expire(outcome) && self.mode == ExecutionLimitMode::Enforce)
+        (self.expire(outcome) && !self.dry_run)
             .then(|| interp.fail(ExecutionError::Fatal(AnyError::new(TxTimeLimitReached))))
     }
 }

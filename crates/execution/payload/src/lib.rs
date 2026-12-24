@@ -19,8 +19,8 @@ mod rejection_cache;
 pub use rejection_cache::{REJECTION_CACHE_MAX_CAPACITY, REJECTION_CACHE_TTL, RejectionCache};
 mod execution_limit;
 pub use execution_limit::{
-    BuildTimeLimit, ExecutionClock, ExecutionLimitConfig, ExecutionLimitMode,
-    ExecutionLimitOutcome, TxTimeLimit, TxTimeLimitReached,
+    BuildTimeLimit, ExecutionClock, ExecutionLimitConfig, ExecutionLimitOutcome, TxTimeLimit,
+    TxTimeLimitReached,
 };
 pub mod error;
 mod metering;
