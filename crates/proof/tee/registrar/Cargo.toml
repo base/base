@@ -45,6 +45,7 @@ base-proof-tee-nitro-verifier.workspace = true
 base-tx-manager.workspace = true
 
 # RPC
+base-proof-rpc.workspace = true
 jsonrpsee = { workspace = true, features = ["http-client", "server"] }
 base-proof-primitives = { workspace = true, features = ["rpc-client"] }
 

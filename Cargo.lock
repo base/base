@@ -5527,6 +5527,7 @@ dependencies = [
  "base-metrics",
  "base-proof-contracts",
  "base-proof-primitives",
+ "base-proof-rpc",
  "base-proof-tee-nitro-verifier",
  "base-tx-manager",
  "ciborium",
