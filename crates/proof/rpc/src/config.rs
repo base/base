@@ -18,7 +18,7 @@ pub struct RpcClientConfig {
     /// RPC endpoint URL.
     #[debug("{:?}", endpoint.origin().ascii_serialization())]
     pub endpoint: Url,
-    /// Request timeout.
+    /// Per-attempt HTTP request timeout.
     pub timeout: Duration,
     /// Cache size for RPC responses.
     pub cache_size: usize,
@@ -100,8 +100,8 @@ impl RpcClientConfig {
         Ok(RpcClient::new(self.build_transport()?, false))
     }
 
-    /// Builds a read-only HTTP [`RpcClient`] configured with the endpoint, timeout, TLS settings,
-    /// and transport-level retries using [`Self::retry_config`].
+    /// Builds a read-only HTTP [`RpcClient`] configured with the endpoint, per-attempt timeout,
+    /// TLS settings, and transport-level retries using [`Self::retry_config`].
     ///
     /// `client` labels `{prefix}_rpc_retries_total` when [`Self::metrics_prefix`] is set (for
     /// example `"l1"`, `"l2"`, or `"rollup"`). Only use this for read-only clients; never use it
