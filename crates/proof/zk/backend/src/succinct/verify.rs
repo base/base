@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use alloy_primitives::{Address, B256, hex, keccak256};
+use alloy_primitives::{Address, B256, U256, hex, keccak256};
 use alloy_sol_types::SolValue;
 use base_common_genesis::RollupConfig;
 use base_proof::{BootInfo, OracleProviderError};
@@ -261,12 +261,15 @@ impl SuccinctProofVerifier {
         backend_session_id: &str,
         backend_label: &'static str,
     ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        let started_at = Instant::now();
         if bytes.len() > Self::MAX_PROOF_ARTIFACT_BYTES {
             let detail = format!(
                 "{backend_label} proof artifact size {} bytes exceeds maximum {} bytes",
                 bytes.len(),
                 Self::MAX_PROOF_ARTIFACT_BYTES
             );
+            ZkBackendMetrics::proof_verification_duration_seconds(ZkBackendMetrics::STAGE_ARTIFACT)
+                .record(started_at.elapsed().as_secs_f64());
             Self::record_artifact_decode_failure(backend_session_id, &detail);
             return Err(ZkProverError::Verification {
                 backend_session_id: backend_session_id.to_owned(),
@@ -274,30 +277,49 @@ impl SuccinctProofVerifier {
             });
         }
 
-        let decode_session_id = backend_session_id.to_owned();
-        let proof: ProofFromNetwork = Self::run_blocking_task(
+        let decode_result = Self::run_blocking_task(
             backend_session_id,
             ZkBackendMetrics::STAGE_ARTIFACT,
             move || {
-                let (proof, _): (ProofFromNetwork, usize) = bincode::serde::decode_from_slice(
+                Ok(bincode::serde::decode_from_slice::<ProofFromNetwork, _>(
                     &bytes,
                     bincode::config::legacy().with_limit::<{ Self::MAX_PROOF_ARTIFACT_BYTES }>(),
                 )
+                .map(|(proof, _)| proof)
                 .map_err(|error| {
-                    let detail =
-                        format!("failed to deserialize {backend_label} proof artifact: {error}");
-                    Self::record_artifact_decode_failure(&decode_session_id, &detail);
-                    ZkProverError::Verification {
-                        backend_session_id: decode_session_id,
-                        source: detail.into(),
-                    }
-                })?;
-                Ok(proof)
+                    format!("failed to deserialize {backend_label} proof artifact: {error}")
+                }))
             },
         )
-        .await?;
+        .await;
 
-        Ok(proof.into())
+        let elapsed = started_at.elapsed();
+        ZkBackendMetrics::proof_verification_duration_seconds(ZkBackendMetrics::STAGE_ARTIFACT)
+            .record(elapsed.as_secs_f64());
+
+        match decode_result? {
+            Ok(proof) => {
+                ZkBackendMetrics::proof_verification_total(
+                    ZkBackendMetrics::STAGE_ARTIFACT,
+                    ZkBackendMetrics::OUTCOME_OK,
+                )
+                .increment(1);
+                debug!(
+                    backend_session_id = %backend_session_id,
+                    stage = %ZkBackendMetrics::STAGE_ARTIFACT,
+                    elapsed_ms = elapsed.as_millis(),
+                    "decoded downloaded SP1 proof artifact"
+                );
+                Ok(proof.into())
+            }
+            Err(detail) => {
+                Self::record_artifact_decode_failure(backend_session_id, &detail);
+                Err(ZkProverError::Verification {
+                    backend_session_id: backend_session_id.to_owned(),
+                    source: detail.into(),
+                })
+            }
+        }
     }
 
     fn record_verification_outcome(
@@ -643,12 +665,30 @@ impl SuccinctProofVerifier {
         }
 
         // On-chain SP1VerifierPlonk hashes public values with SHA-256 (masked to 253 bits), while
-        // SP1's LightProver::verify also accepts Blake3 digests. Reject non-SHA-256 commitments.
-        let expected_pv_hash = proof.public_values.hash_bn254().to_string();
-        if plonk.public_inputs[1] != expected_pv_hash {
+        // SP1's LightProver::verify also accepts Blake3 digests. Parse strictly as an ASCII base-10
+        // 256-bit integer (matching sp1-prover's `parse_bn254_public_input`) and reject non-SHA-256
+        // commitments.
+        let mut expected_pv_hash_bytes: [u8; 32] =
+            Sha256::digest(proof.public_values.as_slice()).into();
+        expected_pv_hash_bytes[0] &= 0b0001_1111;
+        let expected_pv_hash = U256::from_be_bytes(expected_pv_hash_bytes);
+        let raw_pv_input = plonk.public_inputs[1].as_str();
+        let actual_pv_hash =
+            if raw_pv_input.is_empty() || !raw_pv_input.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                U256::from_str_radix(raw_pv_input, 10).ok()
+            }
+            .ok_or_else(|| {
+                let preview: String = raw_pv_input.chars().take(96).collect();
+                ProofVerificationError::InvalidPlonkProof(format!(
+                    "invalid PLONK public_inputs[1] (len {}): {preview:?}",
+                    raw_pv_input.len()
+                ))
+            })?;
+        if actual_pv_hash != expected_pv_hash {
             return Err(ProofVerificationError::InvalidPlonkProof(format!(
-                "PLONK public_inputs[1] {} does not match expected SHA-256 digest {expected_pv_hash}",
-                plonk.public_inputs[1]
+                "PLONK public_inputs[1] {actual_pv_hash} does not match expected SHA-256 digest {expected_pv_hash}"
             )));
         }
 
@@ -1257,21 +1297,55 @@ mod tests {
         if let SP1Proof::Plonk(plonk) = &mut blake3_pv.proof {
             plonk.public_inputs[1] = blake3_bn254;
         }
+        let mut empty_pv = plonk_proof("abcd", expected_digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut empty_pv.proof {
+            plonk.public_inputs[1] = String::new();
+        }
+        let mut underscore_pv = plonk_proof("abcd", expected_digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut underscore_pv.proof {
+            plonk.public_inputs[1] = "1_234".to_owned();
+        }
+        let mut non_numeric_pv = plonk_proof("abcd", expected_digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut non_numeric_pv.proof {
+            plonk.public_inputs[1] = "x".repeat(512);
+        }
+        let mut overflow_pv = plonk_proof("abcd", expected_digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut overflow_pv.proof {
+            // 2^256 exceeds the 32-byte BN254 public input limit.
+            plonk.public_inputs[1] =
+                "115792089237316195423570985008687907853269984665640564039457584007913129639936"
+                    .to_owned();
+        }
         for (proof, expected_msg) in [
             (plonk_proof("", expected_digest.as_slice()), "no proof bytes"),
             (plonk_proof("zzzz", expected_digest.as_slice()), "invalid PLONK proof hex"),
             (plonk_proof("0xabcd", expected_digest.as_slice()), "0x prefix"),
             (bad_vkey_hash, "PLONK vkey hash"),
             (blake3_pv, "SHA-256 digest"),
+            (empty_pv, "invalid PLONK public_inputs[1]"),
+            (underscore_pv, "invalid PLONK public_inputs[1]"),
+            (non_numeric_pv, "invalid PLONK public_inputs[1]"),
+            (overflow_pv, "invalid PLONK public_inputs[1]"),
         ] {
             let err =
                 SuccinctProofVerifier::verify_plonk_structure(&proof, &request, expected_digest)
                     .expect_err("invalid PLONK proof must fail");
             assert!(
-                matches!(err, ProofVerificationError::InvalidPlonkProof(ref m) if m.contains(expected_msg)),
-                "expected InvalidPlonkProof containing {expected_msg:?}, got: {err:?}"
+                matches!(err, ProofVerificationError::InvalidPlonkProof(ref m) if m.contains(expected_msg) && m.len() < 256),
+                "expected bounded InvalidPlonkProof containing {expected_msg:?}, got: {err:?}"
             );
         }
+
+        // Numerically equivalent decimal representation (leading zeros) is accepted.
+        let mut padded_pv = plonk_proof("abcd", expected_digest.as_slice());
+        if let SP1Proof::Plonk(plonk) = &mut padded_pv.proof {
+            plonk.public_inputs[1] = format!("00{}", plonk.public_inputs[1]);
+        }
+        assert_eq!(
+            SuccinctProofVerifier::verify_plonk_structure(&padded_pv, &request, expected_digest)
+                .expect("numerically equivalent decimal public_inputs[1] should pass"),
+            expected_digest
+        );
 
         for (proof, expected_msg) in [
             (plonk_proof("abcd", &[]), "expected 32 bytes, got 0"),
@@ -1537,6 +1611,191 @@ mod tests {
             ZkProverError::Verification { ref backend_session_id, .. }
                 if backend_session_id == "sess-oom"
         ));
+    }
+
+    #[cfg(feature = "metrics")]
+    mod artifact_metrics_tests {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        use super::*;
+        use crate::succinct::ZkBackendMetrics;
+
+        type MetricKey = (String, Vec<(String, String)>);
+
+        #[derive(Default)]
+        struct RecordingState {
+            counters: Mutex<HashMap<MetricKey, u64>>,
+            histograms: Mutex<HashMap<MetricKey, usize>>,
+        }
+
+        struct CounterHandle {
+            state: Arc<RecordingState>,
+            key: MetricKey,
+        }
+
+        impl metrics::CounterFn for CounterHandle {
+            fn increment(&self, value: u64) {
+                *self.state.counters.lock().unwrap().entry(self.key.clone()).or_default() += value;
+            }
+
+            fn absolute(&self, value: u64) {
+                self.state.counters.lock().unwrap().insert(self.key.clone(), value);
+            }
+        }
+
+        struct HistogramHandle {
+            state: Arc<RecordingState>,
+            key: MetricKey,
+        }
+
+        impl metrics::HistogramFn for HistogramHandle {
+            fn record(&self, _value: f64) {
+                *self.state.histograms.lock().unwrap().entry(self.key.clone()).or_default() += 1;
+            }
+        }
+
+        struct TestRecorder {
+            state: Arc<RecordingState>,
+        }
+
+        impl metrics::Recorder for TestRecorder {
+            fn describe_counter(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn describe_gauge(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn describe_histogram(
+                &self,
+                _key: metrics::KeyName,
+                _unit: Option<metrics::Unit>,
+                _description: metrics::SharedString,
+            ) {
+            }
+
+            fn register_counter(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Counter {
+                let mut labels: Vec<(String, String)> =
+                    key.labels().map(|l| (l.key().to_owned(), l.value().to_owned())).collect();
+                labels.sort();
+                metrics::Counter::from_arc(Arc::new(CounterHandle {
+                    state: Arc::clone(&self.state),
+                    key: (key.name().to_owned(), labels),
+                }))
+            }
+
+            fn register_gauge(
+                &self,
+                _key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Gauge {
+                metrics::Gauge::noop()
+            }
+
+            fn register_histogram(
+                &self,
+                key: &metrics::Key,
+                _metadata: &metrics::Metadata<'_>,
+            ) -> metrics::Histogram {
+                let mut labels: Vec<(String, String)> =
+                    key.labels().map(|l| (l.key().to_owned(), l.value().to_owned())).collect();
+                labels.sort();
+                metrics::Histogram::from_arc(Arc::new(HistogramHandle {
+                    state: Arc::clone(&self.state),
+                    key: (key.name().to_owned(), labels),
+                }))
+            }
+        }
+
+        #[test]
+        fn decode_proof_artifact_async_records_ok_and_failure_metrics_and_duration() {
+            let state = Arc::new(RecordingState::default());
+            let recorder = TestRecorder { state: Arc::clone(&state) };
+
+            let mock = compressed_proof_with_boot_info(&sample_boot_info());
+            let network_proof = sp1_sdk::ProofFromNetwork {
+                proof: mock.proof,
+                public_values: mock.public_values,
+                sp1_version: mock.sp1_version,
+            };
+            let encoded = bincode::serde::encode_to_vec(&network_proof, bincode::config::legacy())
+                .expect("encode ProofFromNetwork");
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("build current-thread runtime");
+
+            metrics::with_local_recorder(&recorder, || {
+                rt.block_on(async {
+                    SuccinctProofVerifier::decode_proof_artifact_async(encoded, "m-ok", "test")
+                        .await
+                        .expect("valid artifact must decode");
+                    let _ = SuccinctProofVerifier::decode_proof_artifact_async(
+                        vec![0xff; 16],
+                        "m-bad",
+                        "test",
+                    )
+                    .await
+                    .expect_err("corrupt artifact must fail");
+                    let _ = SuccinctProofVerifier::run_blocking_task::<(), _>(
+                        "m-panic",
+                        ZkBackendMetrics::STAGE_ARTIFACT,
+                        || panic!("simulated artifact decode panic"),
+                    )
+                    .await
+                    .expect_err("panicking artifact task must fail");
+                });
+            });
+
+            let counters = state.counters.lock().unwrap();
+            let ok_key = (
+                "base_proof_zk_backend.proof_verification_total".to_owned(),
+                vec![
+                    ("outcome".to_owned(), ZkBackendMetrics::OUTCOME_OK.to_owned()),
+                    ("stage".to_owned(), ZkBackendMetrics::STAGE_ARTIFACT.to_owned()),
+                ],
+            );
+            let bad_key = (
+                "base_proof_zk_backend.proof_verification_total".to_owned(),
+                vec![
+                    ("outcome".to_owned(), ZkBackendMetrics::OUTCOME_ARTIFACT_DECODE.to_owned()),
+                    ("stage".to_owned(), ZkBackendMetrics::STAGE_ARTIFACT.to_owned()),
+                ],
+            );
+            assert_eq!(counters.get(&ok_key).copied(), Some(1), "counters: {counters:?}");
+            assert_eq!(counters.get(&bad_key).copied(), Some(1), "counters: {counters:?}");
+            let panic_key = (
+                "base_proof_zk_backend.proof_verification_total".to_owned(),
+                vec![
+                    ("outcome".to_owned(), ZkBackendMetrics::OUTCOME_PANIC.to_owned()),
+                    ("stage".to_owned(), ZkBackendMetrics::STAGE_ARTIFACT.to_owned()),
+                ],
+            );
+            assert_eq!(counters.get(&panic_key).copied(), Some(1), "counters: {counters:?}");
+
+            let histograms = state.histograms.lock().unwrap();
+            let dur_key = (
+                "base_proof_zk_backend.proof_verification_duration_seconds".to_owned(),
+                vec![("stage".to_owned(), ZkBackendMetrics::STAGE_ARTIFACT.to_owned())],
+            );
+            assert_eq!(histograms.get(&dur_key).copied(), Some(2), "histograms: {histograms:?}");
+        }
     }
 
     #[tokio::test]
