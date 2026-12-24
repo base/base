@@ -40,39 +40,43 @@ const NON_IDEMPOTENT_METHOD_PREFIXES: &[&str] = &["eth_send", "mev_send", "perso
 pub struct RetryingTransport {
     inner: RedactingTransport,
     retry_config: RetryConfig,
-    retries_metric_name: Option<Arc<str>>,
+    retries_metric: Option<(Arc<str>, Arc<str>)>,
 }
 
 impl RetryingTransport {
     /// Creates a new retrying transport wrapping `inner` with the given [`RetryConfig`].
     pub const fn new(inner: RedactingTransport, retry_config: RetryConfig) -> Self {
-        Self { inner, retry_config, retries_metric_name: None }
+        Self { inner, retry_config, retries_metric: None }
     }
 
-    /// Sets a Prometheus metrics prefix on this transport.
+    /// Sets a Prometheus metrics prefix and client label on this transport.
     ///
     /// When set, each scheduled retry attempt increments `{prefix}_rpc_retries_total` labeled with
-    /// `reason` (`http_status`, `json_rpc`, or `transport`).
-    pub fn with_metrics_prefix(mut self, prefix: &str) -> Self {
-        self.retries_metric_name = Some(format!("{prefix}_rpc_retries_total").into());
+    /// `client` (for example `l1`, `l2`, or `rollup`) and `reason` (`http_status`, `json_rpc`, or
+    /// `transport`).
+    pub fn with_metrics_prefix(mut self, prefix: &str, client: impl Into<Arc<str>>) -> Self {
+        self.retries_metric = Some((format!("{prefix}_rpc_retries_total").into(), client.into()));
         self
     }
 
-    fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
+    fn is_non_idempotent_method(method: &str) -> bool {
+        NON_IDEMPOTENT_METHOD_PREFIXES.iter().any(|prefix| method.starts_with(prefix))
+    }
+
+    fn is_retryable_request(req: &RequestPacket) -> bool {
+        !req.method_names().any(Self::is_non_idempotent_method)
+    }
+
+    fn non_idempotent_methods_display(req: &RequestPacket) -> impl fmt::Display + '_ {
         fmt::from_fn(|f| {
-            for (idx, method) in req.method_names().take(3).enumerate() {
+            let methods = req.method_names().filter(|m| Self::is_non_idempotent_method(m));
+            for (idx, method) in methods.take(3).enumerate() {
                 if idx > 0 {
                     f.write_str(", ")?;
                 }
                 f.write_str(method)?;
             }
             Ok(())
-        })
-    }
-
-    fn is_retryable_request(req: &RequestPacket) -> bool {
-        !req.method_names().any(|method| {
-            NON_IDEMPOTENT_METHOD_PREFIXES.iter().any(|prefix| method.starts_with(prefix))
         })
     }
 
@@ -148,7 +152,7 @@ impl Service<RequestPacket> for RetryingTransport {
         let inner = self.inner.clone();
         if !Self::is_retryable_request(&req) {
             return Box::pin(async move {
-                let methods = Self::method_names_display(&req);
+                let methods = Self::non_idempotent_methods_display(&req);
                 warn!(
                     origin = %inner.origin(),
                     %methods,
@@ -160,7 +164,7 @@ impl Service<RequestPacket> for RetryingTransport {
 
         let retry_config = self.retry_config;
         let max_delay = retry_config.normalized_max_delay();
-        let retries_metric_name = self.retries_metric_name.clone();
+        let retries_metric = self.retries_metric.clone();
 
         Box::pin(async move {
             let mut backoff = retry_config.to_backoff_builder().build();
@@ -197,15 +201,20 @@ impl Service<RequestPacket> for RetryingTransport {
                 };
 
                 retry_attempt = retry_attempt.saturating_add(1);
-                if let Some(name) = &retries_metric_name {
-                    metrics::counter!(Arc::clone(name), "reason" => reason).increment(1);
+                if let Some((name, client)) = &retries_metric {
+                    metrics::counter!(
+                        Arc::clone(name),
+                        "client" => Arc::clone(client),
+                        "reason" => reason,
+                    )
+                    .increment(1);
                 }
                 let delay = Self::compute_retry_delay(delay, retry_after, max_delay);
                 if tracing::enabled!(tracing::Level::DEBUG) {
-                    let methods = Self::method_names_display(&req);
+                    let methods = RedactingTransport::method_names_display(&req);
                     match &attempt {
                         Ok(response) => {
-                            let first_error = response.packet.as_error();
+                            let first_error = response.packet.iter_errors().next();
                             let error_message = first_error
                                 .map(|err| RpcError::truncate_msg(err.message.to_string()));
                             debug!(
@@ -261,7 +270,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        RpcClientConfig,
+        L1Client, L2Client, RollupClient, RollupProvider, RpcClientConfig,
         test_utils::{
             MockResponder, SpanCapture, http_response, json_rpc_error_body, json_rpc_result_body,
             read_http_request_body, spawn_http_sequence,
@@ -277,7 +286,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(retry_config)
-            .build_retrying_client()
+            .build_retrying_client("test")
             .expect("build retrying client");
         RootProvider::new(client)
     }
@@ -538,7 +547,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(2))
-            .build_retrying_client()
+            .build_retrying_client("test")
             .expect("build retrying client");
 
         let mut batch = client.new_batch();
@@ -680,7 +689,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(1))
-            .build_retrying_client()
+            .build_retrying_client("test")
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client);
         let chain_id = provider
@@ -763,7 +772,7 @@ mod tests {
                 Duration::from_millis(1),
                 Duration::from_millis(5),
             ))
-            .build_retrying_client()
+            .build_retrying_client("test")
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client);
 
@@ -797,7 +806,7 @@ mod tests {
         let client = RpcClientConfig::new(url)
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(3))
-            .build_retrying_client()
+            .build_retrying_client("test")
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client.clone());
 
@@ -813,12 +822,17 @@ mod tests {
             let mut batch = client.new_batch();
             let chain_id =
                 batch.add_call::<_, alloy_primitives::U64>("eth_chainId", &()).expect("add read");
+            let block_number = batch
+                .add_call::<_, alloy_primitives::U64>("eth_blockNumber", &())
+                .expect("add read 2");
+            let gas_price =
+                batch.add_call::<_, alloy_primitives::U64>("eth_gasPrice", &()).expect("add read");
             let tx = batch
                 .add_call::<_, serde_json::Value>("eth_sendTransaction", &serde_json::json!([{}]))
                 .expect("add write");
             let _ =
                 batch.send().await.expect_err("batch containing write method must not be retried");
-            drop((chain_id, tx));
+            drop((chain_id, block_number, gas_price, tx));
         }
         .with_subscriber(capture)
         .await;
@@ -838,10 +852,21 @@ mod tests {
             single_methods.len() + 1,
             "expected warning per write request"
         );
-        for event in &warn_events {
+        let expected_methods = [
+            "eth_sendRawTransaction",
+            "eth_sendRawTransactionSync",
+            "eth_sendPrivateRawTransaction",
+            "mev_sendBundle",
+            "eth_sendTransaction",
+        ];
+        for (event, expected_method) in warn_events.iter().zip(expected_methods) {
             assert!(
                 event.contains(&format!("origin=http://{addr}")),
                 "expected origin in warning: {event}"
+            );
+            assert!(
+                event.contains(&format!("methods={expected_method}")),
+                "expected offending method {expected_method} in warning: {event}"
             );
             for secret in ["user", "pass", "secret-key", "token=abc"] {
                 assert!(!event.contains(secret), "leaked {secret} in warning: {event}");
@@ -895,7 +920,7 @@ mod tests {
             .with_timeout(Duration::from_secs(2))
             .with_retry_config(fast_retry(4))
             .with_metrics_prefix("base_proposer")
-            .build_retrying_client()
+            .build_retrying_client("l1")
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client);
 
@@ -911,10 +936,63 @@ mod tests {
                         && key
                             .key()
                             .labels()
+                            .any(|label| label.key() == "client" && label.value() == "l1")
+                        && key
+                            .key()
+                            .labels()
                             .any(|label| label.key() == "reason" && label.value() == reason)
                         && *value == DebugValue::Counter(1)
                 }),
-                "expected base_proposer_rpc_retries_total{{reason=\"{reason}\"}} == 1, got: {snapshot:?}"
+                "expected base_proposer_rpc_retries_total{{client=\"l1\",reason=\"{reason}\"}} == 1, got: {snapshot:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_emit_distinct_retry_client_labels_with_shared_metrics_prefix() {
+        let responders: Vec<MockResponder> = (0..6)
+            .map(|_| {
+                Box::new(|_| http_response("503 Service Unavailable", "", "")) as MockResponder
+            })
+            .collect();
+        let (addr, calls, server) = spawn_http_sequence(responders).await;
+
+        let recorder = DebuggingRecorder::new();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let url = Url::parse(&format!("http://{addr}")).expect("valid url");
+        let base_config = RpcClientConfig::new(url)
+            .with_timeout(Duration::from_secs(2))
+            .with_retry_config(fast_retry(1))
+            .with_metrics_prefix("base_proposer");
+
+        let l1 = L1Client::new(base_config.clone()).expect("build l1 client");
+        let l2 = L2Client::new(base_config.clone()).expect("build l2 client");
+        let rollup = RollupClient::new(base_config).expect("build rollup client");
+
+        let _ = l1.provider().get_chain_id().await.expect_err("l1 should fail after retry");
+        let _ = l2.provider().get_chain_id().await.expect_err("l2 should fail after retry");
+        let _ = rollup.sync_status().await.expect_err("rollup should fail after retry");
+
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        server.await.expect("server task");
+
+        let snapshot = recorder.snapshotter().snapshot().into_vec();
+        for client in ["l1", "l2", "rollup"] {
+            assert!(
+                snapshot.iter().any(|(key, _, _, value)| {
+                    key.key().name() == "base_proposer_rpc_retries_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "client" && label.value() == client)
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "reason" && label.value() == "http_status")
+                        && *value == DebugValue::Counter(1)
+                }),
+                "expected base_proposer_rpc_retries_total{{client=\"{client}\",reason=\"http_status\"}} == 1, got: {snapshot:?}"
             );
         }
     }

@@ -103,11 +103,13 @@ impl RpcClientConfig {
     /// Builds a read-only HTTP [`RpcClient`] configured with the endpoint, timeout, TLS settings,
     /// and transport-level retries using [`Self::retry_config`].
     ///
-    /// Only use this for read-only clients; never use it on transaction submission providers.
-    pub fn build_retrying_client(&self) -> RpcResult<RpcClient> {
+    /// `client` labels `{prefix}_rpc_retries_total` when [`Self::metrics_prefix`] is set (for
+    /// example `"l1"`, `"l2"`, or `"rollup"`). Only use this for read-only clients; never use it
+    /// on transaction submission providers.
+    pub fn build_retrying_client(&self, client: &str) -> RpcResult<RpcClient> {
         let mut transport = RetryingTransport::new(self.build_transport()?, self.retry_config);
         if let Some(prefix) = &self.metrics_prefix {
-            transport = transport.with_metrics_prefix(prefix);
+            transport = transport.with_metrics_prefix(prefix, client);
         }
         Ok(RpcClient::new(transport, false))
     }

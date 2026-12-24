@@ -73,7 +73,7 @@ impl RedactingTransport {
     }
 
     /// Formats up to three JSON-RPC method names from `req` for tracing fields.
-    fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
+    pub fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
         fmt::from_fn(|f| {
             for (idx, method) in req.method_names().take(3).enumerate() {
                 if idx > 0 {

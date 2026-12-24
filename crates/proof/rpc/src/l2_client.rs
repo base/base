@@ -52,7 +52,7 @@ impl std::fmt::Debug for L2Client {
 impl L2Client {
     /// Creates a new L2 client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
-        let provider = RootProvider::new(config.build_retrying_client()?);
+        let provider = RootProvider::new(config.build_retrying_client("l2")?);
         let mut headers_cache = MeteredCache::with_capacity("l2_headers", config.cache_size);
         let mut proofs_cache = MeteredCache::with_capacity("l2_proofs", config.cache_size);
         if let Some(prefix) = &config.metrics_prefix {
