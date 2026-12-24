@@ -4964,6 +4964,7 @@ mod tests {
         let provider = contract_provider(&transactions);
         let late_hash = *transactions[0].hash();
         let clock = TestClock::default();
+        let limit = clock.limit();
         let fee_recipient = Address::repeat_byte(0xfe);
         let context = |limit: Option<ExecutionLimitConfig>| {
             let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
@@ -4985,7 +4986,7 @@ mod tests {
         let handle = recorder.handle();
         let limited = metrics::with_local_recorder(&recorder, || {
             Builder::new(|_, _| TestParkableTransactions::new(transactions.clone()))
-                .build(db, &provider, Some(state_root_handle()), context(Some(clock.limit())))
+                .build(db, &provider, Some(state_root_handle()), context(Some(limit.clone())))
                 .expect("payload must build")
         });
         let without = build_contract_calls(
