@@ -282,10 +282,24 @@ impl OpSuccinctWitnessProvider {
             "fetched L1 headers for aggregation proof"
         );
 
-        get_agg_proof_stdin(proofs, boot_infos, headers, range_vk, l1_head_hash, prover_address)
+        let range_vk = range_vk.clone();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
+            get_agg_proof_stdin(
+                proofs,
+                boot_infos,
+                headers,
+                &range_vk,
+                l1_head_hash,
+                prover_address,
+            )
             .map_err(|source| WitnessError::AggregationStdin {
                 source: source.into_boxed_dyn_error(),
             })
+        })
+        .await
+        .map_err(|source| WitnessError::AggregationStdin { source: Box::new(source) })?
     }
 
     async fn generate_witness_inner(
@@ -345,12 +359,22 @@ impl OpSuccinctWitnessProvider {
 
         debug!(start_block = start_block, end_block = end_block, "host args fetched");
 
-        let witness =
-            self.host.run(&host_args).await.map_err(|source| WitnessError::HostRun {
-                source: source.into_boxed_dyn_error(),
+        // Offload witness execution (WitnessExecutor::run, OnlineBlobStore KZG, and rkyv stdin
+        // serialization) onto Tokio's blocking pool so CPU-heavy work cannot starve worker
+        // heartbeats on the async runtime.
+        let host = Arc::clone(&self.host);
+        let handle = tokio::runtime::Handle::current();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            let _entered = span.enter();
+            let witness = handle.block_on(host.run(&host_args)).map_err(|source| {
+                WitnessError::HostRun { source: source.into_boxed_dyn_error() }
             })?;
-        get_sp1_stdin(witness)
-            .map_err(|source| WitnessError::Stdin { source: source.into_boxed_dyn_error() })
+            get_sp1_stdin(witness)
+                .map_err(|source| WitnessError::Stdin { source: source.into_boxed_dyn_error() })
+        })
+        .await
+        .map_err(|source| WitnessError::HostRun { source: Box::new(source) })?
     }
 }
 
