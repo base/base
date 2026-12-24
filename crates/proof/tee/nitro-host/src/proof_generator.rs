@@ -822,6 +822,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_prover_error_maps_to_generate_error_and_abandons_claim() {
+        let client = MockWorkerClient::new(claimed_tee_job());
+        let generator =
+            generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
+        let request = claimed_tee_request();
+        let err = generator
+            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
+                Err::<(), ProverError<NitroHostError>>(ProverError::Busy)
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProofGeneratorError::Generate { source: ProverError::Busy, .. }));
+        generator.abandon(&request, &err).await;
+        let abandons = client.abandons();
+        assert_eq!(abandons.len(), 1);
+        assert!(abandons[0].error_message.contains("backend is busy"));
+    }
+
+    #[tokio::test]
     async fn abandon_failure_preserves_generation_error() {
         let client = MockWorkerClient::new(claimed_tee_job()).with_abandon_failure();
         let generator =

@@ -259,7 +259,8 @@ impl RegistrationChecker {
         }
     }
 
-    /// Validates candidate enclaves in config order until `try_claim` accepts one.
+    /// Validates candidate enclaves starting at `start_index` (wrapping around) until `try_claim`
+    /// accepts one.
     ///
     /// Calls `is_candidate(index)` before querying L1 so unavailable slots do not trigger
     /// unnecessary RPCs, then calls `try_claim(valid)` after onchain validation succeeds so slow
@@ -274,6 +275,7 @@ impl RegistrationChecker {
     ///   was skipped, and none was valid.
     pub async fn select_first_valid_enclave<T>(
         &self,
+        start_index: usize,
         mut is_candidate: impl FnMut(usize) -> bool,
         mut try_claim: impl FnMut(ValidSigner) -> Option<T>,
     ) -> Result<Option<T>, RegistrationError> {
@@ -282,7 +284,10 @@ impl RegistrationChecker {
         let mut skipped_unavailable = false;
         let mut saw_valid = false;
 
-        for index in 0..self.enclave_clients.len() {
+        let len = self.enclave_clients.len();
+        let start = start_index % len;
+        for offset in 0..len {
+            let index = (start + offset) % len;
             if !is_candidate(index) {
                 skipped_unavailable = true;
                 continue;
@@ -424,13 +429,13 @@ mod tests {
         assert!(matches!(checker.require_valid_signer().await,
             Err(RegistrationError::NotValid { signer }) if signer == pending_signer));
         assert!(matches!(
-            checker.select_first_valid_enclave(|_| true, Some).await,
+            checker.select_first_valid_enclave(0, |_| true, Some).await,
             Err(RegistrationError::NoValidSigner { .. })
         ));
 
         registry.set_signer_validity(current_signer, Ok(true));
         let selected = checker
-            .select_first_valid_enclave(|_| true, Some)
+            .select_first_valid_enclave(0, |_| true, Some)
             .await
             .unwrap()
             .expect("valid enclave should be selected");
@@ -620,7 +625,7 @@ mod tests {
         registry.set_signer_validity(addr0, Ok(false));
         registry.set_signer_validity(addr1, Ok(true));
 
-        let valid = checker.select_first_valid_enclave(|_| true, Some).await.unwrap().unwrap();
+        let valid = checker.select_first_valid_enclave(0, |_| true, Some).await.unwrap().unwrap();
         assert_eq!(valid.index, 1);
         assert_eq!(valid.signer, addr1);
     }
@@ -635,7 +640,7 @@ mod tests {
         registry.set_signer_validity(addr1, Ok(true));
 
         let calls_before = registry.call_count.load(Ordering::Relaxed);
-        let valid = checker.select_first_valid_enclave(|_| true, Some).await.unwrap().unwrap();
+        let valid = checker.select_first_valid_enclave(0, |_| true, Some).await.unwrap().unwrap();
         assert_eq!(valid.index, 0);
         assert_eq!(valid.signer, addr0);
         assert_eq!(registry.call_count.load(Ordering::Relaxed) - calls_before, 1);
@@ -646,7 +651,7 @@ mod tests {
         let registry = MockRegistry::default();
         let checker = two_enclave_client_checker(registry);
 
-        let err = checker.select_first_valid_enclave(|_| true, Some).await.unwrap_err();
+        let err = checker.select_first_valid_enclave(0, |_| true, Some).await.unwrap_err();
         match err {
             RegistrationError::NoValidSigner { signers } => {
                 assert_eq!(signers.len(), 2);
@@ -694,7 +699,7 @@ mod tests {
         registry.set_signer_validity(addr0, Err(MockRegistry::RPC_ERROR));
         registry.set_signer_validity(addr1, Ok(true));
 
-        let valid = checker.select_first_valid_enclave(|_| true, Some).await.unwrap().unwrap();
+        let valid = checker.select_first_valid_enclave(0, |_| true, Some).await.unwrap().unwrap();
         assert_eq!(valid.index, 1);
         assert_eq!(valid.signer, addr1);
     }
@@ -710,7 +715,7 @@ mod tests {
         registry.set_signer_validity(addr0, Err(MockRegistry::RPC_ERROR));
         registry.set_signer_validity(addr1, Ok(false));
 
-        let err = checker.select_first_valid_enclave(|_| true, Some).await.unwrap_err();
+        let err = checker.select_first_valid_enclave(0, |_| true, Some).await.unwrap_err();
         assert!(matches!(err, RegistrationError::Rpc { .. }), "got {err:?}");
     }
 
@@ -728,10 +733,32 @@ mod tests {
         registry.set_signer_validity(addr1, Err(MockRegistry::RPC_ERROR));
 
         let claimed = checker
-            .select_first_valid_enclave(|_| true, |_valid| None::<ValidSigner>)
+            .select_first_valid_enclave(0, |_| true, |_valid| None::<ValidSigner>)
             .await
             .expect("confirmed valid enclave should return Ok(None) despite later RPC error");
         assert!(claimed.is_none());
+    }
+
+    #[tokio::test]
+    async fn select_first_valid_rotates_from_start_index_and_wraps() {
+        let registry = MockRegistry::default();
+        let checker = two_enclave_client_checker(registry.clone());
+        let (addr0, addr1) = two_enclave_client_signers(&checker).await;
+
+        registry.set_signer_validity(addr0, Ok(true));
+        registry.set_signer_validity(addr1, Ok(true));
+
+        let calls_before = registry.call_count.load(Ordering::Relaxed);
+        let valid = checker.select_first_valid_enclave(1, |_| true, Some).await.unwrap().unwrap();
+        assert_eq!(valid.index, 1);
+        assert_eq!(valid.signer, addr1);
+        assert_eq!(registry.call_count.load(Ordering::Relaxed) - calls_before, 1);
+
+        // Wrapping past index 1 selects enclave 0 when index 1 is not a candidate.
+        let valid =
+            checker.select_first_valid_enclave(1, |index| index != 1, Some).await.unwrap().unwrap();
+        assert_eq!(valid.index, 0);
+        assert_eq!(valid.signer, addr0);
     }
 
     #[tokio::test]

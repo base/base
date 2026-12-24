@@ -52,6 +52,7 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
+metrics-util = { workspace = true, features = ["debugging"] }
 
 [features]
 metrics = [ "base-metrics/metrics", "base-proof-host/metrics", "dep:metrics" ]

@@ -25,7 +25,10 @@ mod handler;
 pub use handler::EnclaveHandler;
 
 mod client;
-pub use client::{EnclaveClient, EnclaveConnector, EnclaveLinkError};
+pub use client::{
+    EnclaveClient, EnclaveConnector, EnclaveLinkError, EncodedProveRequest, PayloadRetention,
+    ProveEncodedOutcome,
+};
 
 mod server;
 pub use server::Server;
