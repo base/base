@@ -15,6 +15,7 @@ use base_proof_contracts::{
 use base_proof_rpc::L2Provider;
 use base_tx_manager::TxManager;
 use futures::stream::{self, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{ChallengeSubmitter, ChallengerMetrics, OutputValidator};
@@ -123,8 +124,14 @@ impl AnchorUpdater {
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) {
-        let anchor = match self.anchor_registry_client.anchor_snapshot().await {
+        let Some(anchor_res) =
+            cancel.run_until_cancelled(self.anchor_registry_client.anchor_snapshot()).await
+        else {
+            return;
+        };
+        let anchor = match anchor_res {
             Ok(anchor) => anchor,
             Err(e) => {
                 warn!(error = %e, "failed to read anchor snapshot for anchor update");
@@ -146,17 +153,23 @@ impl AnchorUpdater {
         let game_types = self.game_types.clone();
 
         for game_type in game_types {
-            let Some(game_address) = self
-                .resolve_next_game(
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Some(next_game) = cancel
+                .run_until_cancelled(self.resolve_next_game(
                     verifier_client,
                     anchor,
                     parent,
                     game_type,
                     &mut finalized_l2_block,
                     &mut tick_keys,
-                )
+                ))
                 .await
             else {
+                return;
+            };
+            let Some(game_address) = next_game else {
                 continue;
             };
 
@@ -164,7 +177,12 @@ impl AnchorUpdater {
                 continue;
             }
 
-            match verifier_client.status(game_address).await {
+            let Some(status_res) =
+                cancel.run_until_cancelled(verifier_client.status(game_address)).await
+            else {
+                return;
+            };
+            match status_res {
                 Ok(GameStatus::DefenderWins) => {}
                 Ok(GameStatus::InProgress) => {
                     debug!(game_type, game = %game_address, "anchor update waiting for next game");
@@ -191,7 +209,7 @@ impl AnchorUpdater {
                 }
             }
 
-            match self.try_update(game_address, verifier_client, submitter).await {
+            match self.try_update(game_address, verifier_client, submitter, cancel).await {
                 AnchorUpdateOutcome::Continue => {}
                 AnchorUpdateOutcome::SkipGame => {
                     self.skipped_games.insert(game_address);
@@ -435,17 +453,16 @@ impl AnchorUpdater {
         }
     }
 
-    async fn try_update<T: TxManager>(
+    async fn preflight_update(
         &self,
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
-        submitter: &ChallengeSubmitter<T>,
-    ) -> AnchorUpdateOutcome {
+    ) -> Result<(Address, u64), AnchorUpdateOutcome> {
         let asr_address = match verifier_client.anchor_state_registry(game_address).await {
             Ok(address) => address,
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to read anchor registry for game");
-                return AnchorUpdateOutcome::Continue;
+                return Err(AnchorUpdateOutcome::Continue);
             }
         };
 
@@ -458,18 +475,18 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return AnchorUpdateOutcome::SkipGame;
+            return Err(AnchorUpdateOutcome::SkipGame);
         }
 
         match verifier_client.is_game_finalized(asr_address, game_address).await {
             Ok(true) => {}
             Ok(false) => {
                 debug!(game = %game_address, asr = %asr_address, "anchor update waiting for finality");
-                return AnchorUpdateOutcome::Continue;
+                return Err(AnchorUpdateOutcome::Continue);
             }
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read game finality for anchor update");
-                return AnchorUpdateOutcome::Continue;
+                return Err(AnchorUpdateOutcome::Continue);
             }
         }
 
@@ -477,7 +494,7 @@ impl AnchorUpdater {
             Ok(preflight) => preflight,
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read anchor preflight");
-                return AnchorUpdateOutcome::Continue;
+                return Err(AnchorUpdateOutcome::Continue);
             }
         };
 
@@ -493,12 +510,12 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return AnchorUpdateOutcome::SkipGame;
+            return Err(AnchorUpdateOutcome::SkipGame);
         }
 
         if preflight.paused {
             debug!(game = %game_address, asr = %asr_address, "anchor registry is paused");
-            return AnchorUpdateOutcome::Stop;
+            return Err(AnchorUpdateOutcome::Stop);
         }
         if !preflight.respected {
             debug!(
@@ -506,14 +523,14 @@ impl AnchorUpdater {
                 asr = %asr_address,
                 "anchor update waiting for respected game type"
             );
-            return AnchorUpdateOutcome::Continue;
+            return Err(AnchorUpdateOutcome::Continue);
         }
 
         let game_info = match verifier_client.game_info(game_address).await {
             Ok(info) => info,
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read game info for anchor update");
-                return AnchorUpdateOutcome::Continue;
+                return Err(AnchorUpdateOutcome::Continue);
             }
         };
 
@@ -527,7 +544,31 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return AnchorUpdateOutcome::ResetAnchor;
+            return Err(AnchorUpdateOutcome::ResetAnchor);
+        }
+
+        Ok((asr_address, game_info.l2_block_number))
+    }
+
+    async fn try_update<T: TxManager>(
+        &self,
+        game_address: Address,
+        verifier_client: &dyn AggregateVerifierClient,
+        submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
+    ) -> AnchorUpdateOutcome {
+        let Some(preflight) =
+            cancel.run_until_cancelled(self.preflight_update(game_address, verifier_client)).await
+        else {
+            return AnchorUpdateOutcome::Stop;
+        };
+        let (asr_address, l2_block_number) = match preflight {
+            Ok(ready) => ready,
+            Err(outcome) => return outcome,
+        };
+
+        if cancel.is_cancelled() {
+            return AnchorUpdateOutcome::Stop;
         }
 
         let calldata = encode_set_anchor_state_calldata(game_address);
@@ -543,9 +584,10 @@ impl AnchorUpdater {
                     ChallengerMetrics::STATUS_SUCCESS,
                 )
                 .increment(1);
-                ChallengerMetrics::anchor_l2_block_number().set(game_info.l2_block_number as f64);
+                ChallengerMetrics::anchor_l2_block_number().set(l2_block_number as f64);
                 AnchorUpdateOutcome::ResetAnchor
             }
+            Err(e) if e.is_shutdown_channel_closed(cancel) => AnchorUpdateOutcome::Stop,
             Err(e) => {
                 warn!(
                     game = %game_address,
@@ -563,12 +605,17 @@ impl AnchorUpdater {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
 
     use alloy_eips::BlockNumberOrTag;
     use alloy_primitives::B256;
     use base_protocol::OutputRoot;
     use base_tx_manager::test_utils::MockTxManager;
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
 
     use super::*;
     use crate::test_utils::{
@@ -657,7 +704,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -679,7 +726,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(tx_manager.recorded_calls().is_empty());
     }
@@ -700,7 +747,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let proofs_after_poll1 = l2.proof_request_count();
         let intervals_after_poll1 = verifier.interval_read_count();
@@ -712,7 +759,7 @@ mod tests {
         resolved_state.anchor_state_registry = ASR_ADDRESS;
         verifier.update_game(game, resolved_state);
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert_eq!(l2.header_request_count(), headers_after_poll1);
         assert_eq!(l2.proof_request_count(), proofs_after_poll1);
@@ -740,11 +787,11 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash), tx_success(tx_hash)]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let intervals_after_poll1 = verifier.interval_read_count();
         factory.uuid_games.lock().unwrap().clear();
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(l2.header_request_count() > headers_after_poll1);
         assert!(verifier.interval_read_count() > intervals_after_poll1);
@@ -770,11 +817,11 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let intervals_after_poll1 = verifier.interval_read_count();
         factory.uuid_games.lock().unwrap().clear();
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(l2.header_request_count() > headers_after_poll1);
         assert!(verifier.interval_read_count() > intervals_after_poll1);
@@ -802,7 +849,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -825,7 +872,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![]);
         let mut updater = updater(factory, anchor_registry, Arc::new(l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(tx_manager.recorded_calls().is_empty());
     }
@@ -880,7 +927,7 @@ mod tests {
         let (denim_submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut denim_updater =
             updater(Arc::clone(&factory), Arc::clone(&anchor_registry), Arc::clone(&l2));
-        denim_updater.poll(&denim_verifier, &denim_submitter).await;
+        denim_updater.poll(&denim_verifier, &denim_submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1, "anchor should advance to the post-activation game");
@@ -890,7 +937,7 @@ mod tests {
         // old startup-cached updater would have used. It must not find the game.
         let (stale_submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut stale_updater = updater(factory, anchor_registry, l2);
-        stale_updater.poll(&verifier(games), &stale_submitter).await;
+        stale_updater.poll(&verifier(games), &stale_submitter, &CancellationToken::new()).await;
 
         assert!(
             tx_manager.recorded_calls().is_empty(),
@@ -918,7 +965,7 @@ mod tests {
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
         // Poll 1 caches the finalized lookup key while `stale_game` is InProgress.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(verifier.status_read_count(stale_game), 1);
         let headers_after_poll1 = l2.header_request_count();
         let proofs_after_poll1 = l2.proof_request_count();
@@ -936,7 +983,7 @@ mod tests {
 
         // Poll 2 resolves `replacement_game` immediately via `factory.games` without re-reading
         // L2 roots, resolving intervals, or touching `stale_game` again.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(verifier.status_read_count(stale_game), 1);
         assert_eq!(verifier.status_read_count(replacement_game), 1);
         assert_eq!(l2.header_request_count(), headers_after_poll1);
@@ -969,7 +1016,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert!(tx_manager.recorded_calls().is_empty());
         let poll1_requests = l2.header_requests.lock().unwrap().clone();
         let finalized_pos = poll1_requests
@@ -995,7 +1042,7 @@ mod tests {
         replacement_state.anchor_state_registry = ASR_ADDRESS;
         verifier.update_game(replacement_game, replacement_state);
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
@@ -1023,7 +1070,7 @@ mod tests {
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
         // Poll 1 caches the finalized lookup key while stale_game is InProgress.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(verifier.status_read_count(stale_game), 1);
         let headers_after_poll1 = l2.header_request_count();
         let proofs_after_poll1 = l2.proof_request_count();
@@ -1040,7 +1087,7 @@ mod tests {
 
         // Poll 2 re-queries factory.games with the cached finalized key, immediately resolves
         // replacement_game without touching stale_game or re-reading L2/intervals, and updates.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(verifier.status_read_count(stale_game), 1);
         assert_eq!(verifier.status_read_count(replacement_game), 1);
         assert_eq!(l2.header_request_count(), headers_after_poll1);
@@ -1071,7 +1118,7 @@ mod tests {
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
         // Poll 1 caches the finalized lookup key.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let intervals_after_poll1 = verifier.interval_read_count();
 
@@ -1080,7 +1127,7 @@ mod tests {
         factory.uuid_games.lock().unwrap().clear();
         stale_state.status = GameStatus::DefenderWins;
         verifier.update_game(stale_game, stale_state);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert!(tx_manager.recorded_calls().is_empty());
 
         // Once a replacement game is created, poll 3 re-resolves intervals/L2 roots (picking up
@@ -1090,7 +1137,7 @@ mod tests {
             mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
         replacement_state.anchor_state_registry = ASR_ADDRESS;
         verifier.update_game(replacement_game, replacement_state);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(l2.header_request_count() > headers_after_poll1);
         assert!(verifier.interval_read_count() > intervals_after_poll1);
@@ -1122,7 +1169,7 @@ mod tests {
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
         // Poll 1 attempts to update with stale_game, which reverts (e.g. reorged out mid-poll).
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(
             tx_manager.recorded_calls()[0].tx_data,
@@ -1137,7 +1184,7 @@ mod tests {
         verifier.update_game(replacement_game, replacement_state);
 
         // Poll 2 resolves replacement_game from the factory and submits setAnchorState for it.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].tx_data, encode_set_anchor_state_calldata(replacement_game));
@@ -1162,7 +1209,7 @@ mod tests {
         let mut updater = updater(Arc::clone(&factory), anchor_registry, Arc::clone(&l2));
 
         // Poll 1 caches the finalized lookup key.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let proofs_after_poll1 = l2.proof_request_count();
         let intervals_after_poll1 = verifier.interval_read_count();
@@ -1170,7 +1217,7 @@ mod tests {
 
         // Poll 2: transient L1 RPC error on factory.games().
         factory.set_fail_games_transient(true);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         factory.set_fail_games_transient(false);
         assert_eq!(factory.games_read_count(), games_reads_after_poll1 + 1);
 
@@ -1178,14 +1225,14 @@ mod tests {
         let mut failing_state = state.clone();
         failing_state.status_transient_error = true;
         verifier.update_game(game, failing_state);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert!(tx_manager.recorded_calls().is_empty());
 
         // Poll 4: L1 RPC recovers and game is DefenderWins; must update without re-reading L2 or
         // resolving intervals again.
         state.status = GameStatus::DefenderWins;
         verifier.update_game(game, state);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert_eq!(l2.header_request_count(), headers_after_poll1);
         assert_eq!(l2.proof_request_count(), proofs_after_poll1);
@@ -1215,14 +1262,14 @@ mod tests {
         // Poll 1 computes a finalized key, but the factory lookup fails with a transient L1 error
         // before any proxy address is observed. It must not cache the unconfirmed key.
         factory.set_fail_games_transient(true);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         factory.set_fail_games_transient(false);
         let headers_after_poll1 = l2.header_request_count();
         let intervals_after_poll1 = verifier.interval_read_count();
         assert!(tx_manager.recorded_calls().is_empty());
 
         // Poll 2 must re-read L2 headers and verifier intervals before updating the anchor.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert!(l2.header_request_count() > headers_after_poll1);
         assert!(verifier.interval_read_count() > intervals_after_poll1);
         let calls = tx_manager.recorded_calls();
@@ -1247,7 +1294,7 @@ mod tests {
         let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
         let mut updater = updater(factory, anchor_registry, l2);
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert!(tx_manager.recorded_calls().is_empty());
         assert_eq!(verifier.game_info_read_count(game), 0);
@@ -1298,7 +1345,7 @@ mod tests {
             vec![10, 11, 12, 13, 13],
         );
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(winner));
@@ -1344,7 +1391,7 @@ mod tests {
             vec![1, 2],
         );
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
@@ -1386,7 +1433,7 @@ mod tests {
             vec![1, 2],
         );
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert!(tx_manager.recorded_calls().is_empty());
         assert_eq!(verifier.status_read_count(second_game), 0);
     }
@@ -1426,13 +1473,13 @@ mod tests {
         );
 
         // Poll 1 computes output roots once and caches the finalized key under active type 2.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let proofs_after_poll1 = l2.proof_request_count();
         assert_eq!(proofs_after_poll1, 1);
 
         // Poll 2 must reuse type 2's confirmed finalized key for idle type 1 with zero L2 RPCs.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(l2.header_request_count(), headers_after_poll1);
         assert_eq!(l2.proof_request_count(), proofs_after_poll1);
         assert!(tx_manager.recorded_calls().is_empty());
@@ -1477,7 +1524,7 @@ mod tests {
             vec![1, 2],
         );
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(winner));
@@ -1525,20 +1572,20 @@ mod tests {
         );
 
         // Poll 1 observes the finalized blacklisted proxy and skips it.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         assert_eq!(verifier.status_read_count(blacklisted), 1);
 
         // Poll 2 reuses the confirmed finalized key (0 L2 reads) and skips the blacklisted proxy
         // without re-reading its status.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(l2.header_request_count(), headers_after_poll1);
         assert_eq!(verifier.status_read_count(blacklisted), 1);
         assert!(tx_manager.recorded_calls().is_empty());
 
         // Poll 3: if an L1 reorg replaces the proxy at the same UUID, the updater observes it.
         factory.insert_uuid_game(1, output_root, extra_data, replacement);
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let calls = tx_manager.recorded_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(replacement));
@@ -1579,7 +1626,7 @@ mod tests {
         );
 
         // Poll 1: types 1 and 2 confirm the shared finalized key; idle type 3 reuses it.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         let headers_after_poll1 = l2.header_request_count();
         let proofs_after_poll1 = l2.proof_request_count();
 
@@ -1588,10 +1635,10 @@ mod tests {
             challenger_win,
             mock_state(GameStatus::ChallengerWins, Address::ZERO, BLOCK_INTERVAL),
         );
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         // Poll 3: type 2 still confirms the shared interval key, so no L2 reads recur.
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         assert_eq!(l2.header_request_count(), headers_after_poll1);
         assert_eq!(l2.proof_request_count(), proofs_after_poll1);
         assert!(tx_manager.recorded_calls().is_empty());
@@ -1627,14 +1674,133 @@ mod tests {
             vec![1, 2],
         );
 
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
         factory.push(base_proof_contracts::GameAtIndex {
             game_type: 1,
             timestamp: 300,
             proxy: addr(12),
         });
-        updater.poll(&verifier, &submitter).await;
+        updater.poll(&verifier, &submitter, &CancellationToken::new()).await;
 
         assert_eq!(factory.game_at_index_read_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn poll_cancels_in_flight_read_without_submitting() {
+        let anchor_game = addr(10);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(anchor_game));
+        let l2 = Arc::new(MockL2Provider {
+            header_delay: Some(Duration::from_secs(60)),
+            ..Default::default()
+        });
+        let _ = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+
+        let mut anchor_state = mock_state(GameStatus::DefenderWins, Address::ZERO, 0);
+        anchor_state.game_type = GAME_TYPE;
+        let verifier = verifier(HashMap::from([(anchor_game, anchor_state)]));
+        let (submitter, tx_manager) = submitter(vec![]);
+        let mut updater = AnchorUpdater::new(
+            factory as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            Arc::clone(&l2) as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![GAME_TYPE],
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = tokio::time::Instant::now();
+        updater.poll(&verifier, &submitter, &cancel).await;
+        assert!(
+            l2.header_request_count() >= 1,
+            "poll should have entered the slow L2 header read before cancellation"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "cancelling during in-flight anchor read must abort before the 60s delay, elapsed: {:?}",
+            start.elapsed()
+        );
+        assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn poll_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
+        let run_case = |cancel_mid_send: bool| -> (usize, u64) {
+            let game = addr(1);
+            let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+            let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+            let l2 = Arc::new(MockL2Provider::default());
+            let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+            l2.set_finalized_block(Some(BLOCK_INTERVAL));
+            insert_next_game(&factory, ASR_ADDRESS, output_root, game);
+
+            let mut state = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+            state.anchor_state_registry = ASR_ADDRESS;
+            let verifier = verifier(HashMap::from([(game, state)]));
+            let mut updater = updater(factory, anchor_registry, l2);
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let cancel = CancellationToken::new();
+            let mut calls = 0usize;
+
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    if cancel_mid_send {
+                        let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
+                        let submitter = ChallengeSubmitter::new(tx.clone());
+                        for _ in 0..2 {
+                            updater.poll(&verifier, &submitter, &cancel).await;
+                        }
+                        calls = tx.call_count();
+                    } else {
+                        let (submitter, tx) = submitter(vec![
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                        ]);
+                        for _ in 0..2 {
+                            updater.poll(&verifier, &submitter, &cancel).await;
+                        }
+                        calls = tx.recorded_calls().len();
+                    }
+                });
+            });
+
+            let error_outcomes = snapshotter
+                .snapshot()
+                .into_vec()
+                .iter()
+                .filter(|(key, _, _, _)| {
+                    key.kind() == MetricKind::Counter
+                        && key.key().name() == "base_challenger.anchor_update_tx_outcome_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "status" && label.value() == "error")
+                })
+                .map(|(_, _, _, value)| match value {
+                    DebugValue::Counter(count) => *count,
+                    other => panic!("unexpected metric value {other:?}"),
+                })
+                .sum();
+            (calls, error_outcomes)
+        };
+
+        let (cancelled_calls, cancelled_errors) = run_case(true);
+        assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop subsequent polls");
+        assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must skip anchor error metric");
+
+        let (uncancelled_calls, uncancelled_errors) = run_case(false);
+        assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue polling");
+        assert_eq!(uncancelled_errors, 2, "uncancelled ChannelClosed must record error metrics");
     }
 }

@@ -17,6 +17,7 @@ use base_proof_rpc::L2Provider;
 use base_runtime::Clock;
 use base_tx_manager::TxManager;
 use futures::stream::{self, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -179,75 +180,29 @@ impl<C: Clock> BondManager<C> {
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> eyre::Result<()> {
         if self.claim_addresses.is_empty() {
             debug!("bond manager is disabled, skipping discovery scan");
             return Ok(());
         }
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
 
         let now = self.clock.now();
         if self.scan_due(now) {
-            let game_count = self.factory_client.game_count().await?;
-            if game_count == 0 {
-                self.pending_actions.clear();
-                self.last_scan = Some(now);
-                debug!("no games found, skipping bond discovery scan");
+            let Some(scan_res) =
+                cancel.run_until_cancelled(self.refresh_discovery_scan(now, verifier_client)).await
+            else {
                 return Ok(());
-            }
-
-            let cutoff =
-                self.clock.wall_clock_unix_secs().saturating_sub(self.lookback_duration.as_secs());
-            let start_index = self.first_index_created_at_or_after(cutoff, game_count).await?;
-            info!(
-                start = start_index,
-                end = game_count,
-                cutoff = cutoff,
-                "scanning recent games for claimable bonds"
-            );
-
-            ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
-            let (actions, owned_unresolved) =
-                self.bond_actions(start_index..game_count, verifier_client).await;
-            let claimable_count = actions.len();
-            let unattempted_fallbacks: Vec<Address> = self
-                .pending_actions
-                .iter()
-                .filter_map(|action| match *action {
-                    BondAction::Resolve { game_address, speculative: true, .. } => {
-                        Some(game_address)
-                    }
-                    _ => None,
-                })
-                .collect();
-            let (actions, dependencies) = self
-                .ancestors
-                .with_ancestor_resolves(
-                    actions,
-                    owned_unresolved,
-                    &unattempted_fallbacks,
-                    now,
-                    verifier_client,
-                )
-                .await;
-            let action_count = actions.len();
-            let actions =
-                Self::prioritize_surviving_actions(&self.pending_actions, actions, &dependencies);
-            self.awaited = dependencies.values().copied().collect();
-            self.dependencies = dependencies;
-            self.unresolved.clear();
-            self.pending_actions = actions.into();
-            self.last_scan = Some(now);
-
-            if claimable_count > 0 {
-                ChallengerMetrics::bond_discovery_games_found_total()
-                    .increment(claimable_count as u64);
-            }
-            if action_count > 0 {
-                info!(games = claimable_count, actions = action_count, "bond discovery complete");
-            }
+            };
+            scan_res?;
         }
 
-        while let Some(action) = self.pending_actions.pop_front() {
+        while !cancel.is_cancelled()
+            && let Some(action) = self.pending_actions.pop_front()
+        {
             let game_address = action.game_address();
             if let Some(parent) = self
                 .dependencies
@@ -265,11 +220,74 @@ impl<C: Clock> BondManager<C> {
                 self.unresolved.insert(game_address);
                 continue;
             }
-            if self.process_action(action, verifier_client, submitter).await {
+            if self.process_action(action, verifier_client, submitter, cancel).await {
                 break;
             }
         }
 
+        Ok(())
+    }
+
+    async fn refresh_discovery_scan(
+        &mut self,
+        now: Duration,
+        verifier_client: &dyn AggregateVerifierClient,
+    ) -> eyre::Result<()> {
+        let game_count = self.factory_client.game_count().await?;
+        if game_count == 0 {
+            self.pending_actions.clear();
+            self.last_scan = Some(now);
+            debug!("no games found, skipping bond discovery scan");
+            return Ok(());
+        }
+
+        let cutoff =
+            self.clock.wall_clock_unix_secs().saturating_sub(self.lookback_duration.as_secs());
+        let start_index = self.first_index_created_at_or_after(cutoff, game_count).await?;
+        info!(
+            start = start_index,
+            end = game_count,
+            cutoff = cutoff,
+            "scanning recent games for claimable bonds"
+        );
+
+        ChallengerMetrics::bond_discovery_scans_total("full").increment(1);
+        let (actions, owned_unresolved) =
+            self.bond_actions(start_index..game_count, verifier_client).await;
+        let claimable_count = actions.len();
+        let unattempted_fallbacks: Vec<Address> = self
+            .pending_actions
+            .iter()
+            .filter_map(|action| match *action {
+                BondAction::Resolve { game_address, speculative: true, .. } => Some(game_address),
+                _ => None,
+            })
+            .collect();
+        let (actions, dependencies) = self
+            .ancestors
+            .with_ancestor_resolves(
+                actions,
+                owned_unresolved,
+                &unattempted_fallbacks,
+                now,
+                verifier_client,
+            )
+            .await;
+        let action_count = actions.len();
+        let actions =
+            Self::prioritize_surviving_actions(&self.pending_actions, actions, &dependencies);
+        self.awaited = dependencies.values().copied().collect();
+        self.dependencies = dependencies;
+        self.unresolved.clear();
+        self.pending_actions = actions.into();
+        self.last_scan = Some(now);
+
+        if claimable_count > 0 {
+            ChallengerMetrics::bond_discovery_games_found_total().increment(claimable_count as u64);
+        }
+        if action_count > 0 {
+            info!(games = claimable_count, actions = action_count, "bond discovery complete");
+        }
         Ok(())
     }
 
@@ -515,11 +533,18 @@ impl<C: Clock> BondManager<C> {
         action: BondAction,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> bool {
         match action {
             BondAction::Resolve { game_address, owned, speculative } => {
                 let simulation = if speculative {
-                    Self::simulate_fallback(game_address, verifier_client).await
+                    let Some(simulation) = cancel
+                        .run_until_cancelled(Self::simulate_fallback(game_address, verifier_client))
+                        .await
+                    else {
+                        return true;
+                    };
+                    simulation
                 } else {
                     FallbackSimulation::Accepted
                 };
@@ -530,7 +555,13 @@ impl<C: Clock> BondManager<C> {
                     }
                     FallbackSimulation::Failed(e) => Err(e),
                     FallbackSimulation::Accepted => {
-                        self.try_resolve(game_address, submitter).await.map_err(|e| eyre::eyre!(e))
+                        if cancel.is_cancelled() {
+                            return true;
+                        }
+                        match self.try_resolve(game_address, submitter, cancel).await {
+                            Err(e) if e.is_shutdown_channel_closed(cancel) => return true,
+                            other => other.map_err(|e| eyre::eyre!(e)),
+                        }
                     }
                 };
                 match result {
@@ -541,17 +572,27 @@ impl<C: Clock> BondManager<C> {
                         // checked, and one found unresolved neither unblocks its descendants nor
                         // records a sample.
                         let needs_check = records_finality || self.awaited.contains(&game_address);
-                        if needs_check
-                            && !Self::confirm_resolved(game_address, verifier_client).await
-                        {
-                            self.unresolved.insert(game_address);
-                        } else if records_finality {
-                            self.record_finality_metric(
-                                game_address,
-                                verifier_client,
-                                confirmed_at,
-                            )
-                            .await;
+                        if needs_check {
+                            let Some(resolved) = cancel
+                                .run_until_cancelled(Self::confirm_resolved(
+                                    game_address,
+                                    verifier_client,
+                                ))
+                                .await
+                            else {
+                                return true;
+                            };
+                            if !resolved {
+                                self.unresolved.insert(game_address);
+                            } else if records_finality {
+                                let _ = cancel
+                                    .run_until_cancelled(self.record_finality_metric(
+                                        game_address,
+                                        verifier_client,
+                                        confirmed_at,
+                                    ))
+                                    .await;
+                            }
                         }
                     }
                     Err(e) => {
@@ -565,13 +606,26 @@ impl<C: Clock> BondManager<C> {
                 true
             }
             BondAction::Unlock(game_address) => {
-                if let Err(e) = Self::send_claim_credit(game_address, "unlock", submitter).await {
-                    warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                if cancel.is_cancelled() {
+                    return true;
+                }
+                match Self::send_claim_credit(game_address, "unlock", submitter, cancel).await {
+                    Ok(()) => {}
+                    Err(e) if e.is_shutdown_channel_closed(cancel) => {}
+                    Err(e) => {
+                        warn!(game = %game_address, error = %e, "failed to advance bond claim");
+                    }
                 }
                 true
             }
             BondAction::WithdrawIfReady { game_address, bond_recipient } => match self
-                .try_withdraw_if_ready(game_address, bond_recipient, verifier_client, submitter)
+                .try_withdraw_if_ready(
+                    game_address,
+                    bond_recipient,
+                    verifier_client,
+                    submitter,
+                    cancel,
+                )
                 .await
             {
                 Ok(submitted) => submitted,
@@ -634,6 +688,7 @@ impl<C: Clock> BondManager<C> {
         &self,
         game_address: Address,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> Result<u64, ChallengeSubmitError> {
         let calldata = encode_resolve_calldata();
         info!(game = %game_address, "submitting resolve transaction");
@@ -645,6 +700,7 @@ impl<C: Clock> BondManager<C> {
                     .increment(1);
                 Ok(confirmed_at)
             }
+            Err(e) if e.is_shutdown_channel_closed(cancel) => Err(e),
             Err(e) => {
                 ChallengerMetrics::resolve_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                     .increment(1);
@@ -711,16 +767,14 @@ impl<C: Clock> BondManager<C> {
         ChallengerMetrics::game_finality_time_seconds().record(finality_time_secs as f64);
     }
 
-    async fn try_withdraw_if_ready<T: TxManager>(
+    async fn check_withdrawal_ready(
         &mut self,
         game_address: Address,
         bond_recipient: Address,
         verifier_client: &dyn AggregateVerifierClient,
-        submitter: &ChallengeSubmitter<T>,
     ) -> eyre::Result<bool> {
         let weth_address = verifier_client.delayed_weth(game_address).await?;
         let delay = self.weth_delay(weth_address).await?;
-
         let delay_started_at = self
             .weth_client
             .withdrawal_timestamp(weth_address, game_address, bond_recipient)
@@ -743,15 +797,50 @@ impl<C: Clock> BondManager<C> {
             return Ok(false);
         }
 
-        Self::send_claim_credit(game_address, "withdraw", submitter).await?;
-        ChallengerMetrics::bonds_completed_total().increment(1);
         Ok(true)
+    }
+
+    async fn try_withdraw_if_ready<T: TxManager>(
+        &mut self,
+        game_address: Address,
+        bond_recipient: Address,
+        verifier_client: &dyn AggregateVerifierClient,
+        submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
+    ) -> eyre::Result<bool> {
+        let Some(ready_res) = cancel
+            .run_until_cancelled(self.check_withdrawal_ready(
+                game_address,
+                bond_recipient,
+                verifier_client,
+            ))
+            .await
+        else {
+            return Ok(true);
+        };
+        if !ready_res? {
+            return Ok(false);
+        }
+
+        if cancel.is_cancelled() {
+            return Ok(true);
+        }
+
+        match Self::send_claim_credit(game_address, "withdraw", submitter, cancel).await {
+            Ok(()) => {
+                ChallengerMetrics::bonds_completed_total().increment(1);
+                Ok(true)
+            }
+            Err(e) if e.is_shutdown_channel_closed(cancel) => Ok(true),
+            Err(e) => Err(e.into()),
+        }
     }
 
     async fn send_claim_credit<T: TxManager>(
         game_address: Address,
         step: &'static str,
         submitter: &ChallengeSubmitter<T>,
+        cancel: &CancellationToken,
     ) -> Result<(), ChallengeSubmitError> {
         let calldata = encode_claim_credit_calldata();
         ChallengerMetrics::claim_credit_tx_submitted_total().increment(1);
@@ -764,6 +853,7 @@ impl<C: Clock> BondManager<C> {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_SUCCESS)
                     .increment(1);
             }
+            Err(e) if e.is_shutdown_channel_closed(cancel) => {}
             Err(_) => {
                 ChallengerMetrics::claim_credit_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                     .increment(1)
@@ -805,6 +895,7 @@ mod tests {
         MetricKind,
         debugging::{DebugValue, DebuggingRecorder},
     };
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::test_utils::{
@@ -965,7 +1056,9 @@ mod tests {
         submitter: &ChallengeSubmitter<T>,
     ) {
         loop {
-            mgr.discover_claimable_games(verifier, submitter).await.unwrap();
+            mgr.discover_claimable_games(verifier, submitter, &CancellationToken::new())
+                .await
+                .unwrap();
             if mgr.pending_actions.is_empty() {
                 break;
             }
@@ -999,7 +1092,9 @@ mod tests {
             false,
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(verifier.game_info_read_count(addr(0)), 0);
@@ -1031,7 +1126,9 @@ mod tests {
                 .build()
                 .expect("test runtime must build")
                 .block_on(async {
-                    mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+                    mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                        .await
+                        .unwrap();
                 });
         });
 
@@ -1084,7 +1181,9 @@ mod tests {
         );
 
         let scan = tokio::spawn(async move {
-            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                .await
+                .unwrap();
             (mgr, verifier, submitter)
         });
         tokio::task::yield_now().await;
@@ -1094,8 +1193,9 @@ mod tests {
         tokio::time::advance(FINALITY_METRIC_TIMEOUT).await;
         let (mut mgr, verifier, submitter) = scan.await.unwrap();
 
-        let second_scan =
-            tokio::spawn(async move { mgr.discover_claimable_games(&*verifier, &submitter).await });
+        let second_scan = tokio::spawn(async move {
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new()).await
+        });
         tokio::task::yield_now().await;
         assert_eq!(tx_manager.recorded_calls().len(), 2);
         tokio::time::advance(FINALITY_METRIC_TIMEOUT).await;
@@ -1114,7 +1214,9 @@ mod tests {
             false,
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert!(tx_manager.recorded_calls().is_empty());
     }
@@ -1133,7 +1235,9 @@ mod tests {
             false,
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert_eq!(tx_manager.recorded_calls().len(), 1);
     }
@@ -1146,7 +1250,9 @@ mod tests {
         let (submitter, tx_manager) = resolving_submitter(&verifier, vec![]);
         let mut mgr = manager(claim_addr, mock_weth_client(60, 100), fixed_clock(150), false);
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
         assert!(tx_manager.recorded_calls().is_empty());
@@ -1163,7 +1269,9 @@ mod tests {
         );
         let mut mgr = manager(claim_addr, mock_weth_client(60, 100), fixed_clock(160), false);
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
 
         assert_eq!(verifier.delayed_weth_reads.lock().unwrap().len(), 1);
         assert_eq!(tx_manager.recorded_calls().len(), 1);
@@ -1226,13 +1334,17 @@ mod tests {
             manager_with_games(claim_addr, Arc::new(weth_mock), fixed_clock(180), false, games);
 
         // Step 1: addr(0) uses weth_a (ready at 160 <= 180) and withdraws.
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
 
         // Step 2: addr(1) uses weth_b (ready at 220 > 180) and waits, so the step advances to
         // addr(2), which reuses the cached weth_a delay without a second delay() RPC.
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2);
         assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(2)));
     }
@@ -1274,22 +1386,30 @@ mod tests {
             fixed_clock(2_000_000_000),
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
 
         // Clearing the factory proves subsequent calls drain the queued actions without rescanning.
         factory.games.lock().unwrap().clear();
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2);
         assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(1)));
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3);
         assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(2)));
 
         // Queue is drained and scan interval has not elapsed.
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3);
     }
 
@@ -1327,11 +1447,15 @@ mod tests {
             fixed_clock(150),
         );
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(1)));
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2);
         assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(2)));
     }
@@ -1370,7 +1494,9 @@ mod tests {
         );
 
         // First call queues both games and resolves addr(0), leaving addr(1) queued.
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
         assert_eq!(mgr.pending_actions.len(), 1);
@@ -1387,7 +1513,9 @@ mod tests {
         clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
 
         // Fresh scan replaces the stale queue instead of submitting a stale resolve for addr(1).
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
     }
 
@@ -1431,7 +1559,9 @@ mod tests {
         );
 
         // Call 1: failed Resolve for addr(0) consumes the step budget without trying addr(1).
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
         assert!(verifier.delayed_weth_reads.lock().unwrap().is_empty());
@@ -1440,18 +1570,24 @@ mod tests {
         verifier.games.lock().unwrap().remove(&addr(2));
 
         // Call 2: failed Unlock for addr(1) consumes the step budget without trying addr(2).
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2);
         assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(1)));
         assert!(verifier.delayed_weth_reads.lock().unwrap().is_empty());
 
         // Call 3: failed WithdrawIfReady for addr(2) consumes the step budget without trying addr(3).
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(*verifier.delayed_weth_reads.lock().unwrap(), vec![addr(2)]);
         assert_eq!(tx_manager.recorded_calls().len(), 2);
 
         // Call 4: next call advances addr(3).
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3);
         assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(3)));
     }
@@ -4016,7 +4152,9 @@ mod tests {
         };
         let mut mgr = new_manager(Arc::new(MockDelayedWETHClient::new()));
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert!(tx_manager.recorded_calls().is_empty());
 
         for index in 1..=1001 {
@@ -4025,24 +4163,28 @@ mod tests {
         state.game_over = true;
         verifier.update_game(addr(0), state.clone());
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1, "resolve after later games");
 
         new_manager(Arc::new(MockDelayedWETHClient::new()))
-            .discover_claimable_games(&*verifier, &submitter)
+            .discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2, "resolve after restart");
 
         state.resolved_at = NOW;
         verifier.update_game(addr(0), state.clone());
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3, "unlock after later games");
 
         state.bond_unlocked = true;
         verifier.update_game(addr(0), state);
         new_manager(mock_weth_client(60, NOW))
-            .discover_claimable_games(&*verifier, &submitter)
+            .discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 4, "withdraw after restart");
@@ -4169,7 +4311,9 @@ mod tests {
         );
 
         // Tick 1: scans and attempts addr(0), which fails.
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 1);
         assert_eq!(tx_manager.recorded_calls()[0].to, Some(addr(0)));
 
@@ -4185,7 +4329,9 @@ mod tests {
 
         // Tick 2: refresh drops stale addr(2), keeps surviving Unlock(addr(3)) first, and keeps
         // dependent child addr(1) behind parent addr(0).
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 2);
         assert_eq!(tx_manager.recorded_calls()[1].to, Some(addr(3)));
 
@@ -4194,11 +4340,15 @@ mod tests {
             let mut games = verifier.games.lock().unwrap();
             games.get_mut(&addr(0)).unwrap().resolved_at = 1_002;
         }
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 3);
         assert_eq!(tx_manager.recorded_calls()[2].to, Some(addr(0)));
 
-        mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+        mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(tx_manager.recorded_calls().len(), 4);
         assert_eq!(tx_manager.recorded_calls()[3].to, Some(addr(1)));
     }
@@ -4267,7 +4417,9 @@ mod tests {
             if expected > 0 {
                 clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
             }
-            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                .await
+                .unwrap();
             let calls = tx_manager.recorded_calls();
             assert_eq!(calls.len(), expected as usize + 1);
             assert_eq!(calls[expected as usize].to, Some(addr(expected)));
@@ -4330,7 +4482,9 @@ mod tests {
             if expected > 0 {
                 clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
             }
-            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                .await
+                .unwrap();
         }
 
         let targets: Vec<_> = tx_manager.recorded_calls().into_iter().map(|c| c.to).collect();
@@ -4394,7 +4548,9 @@ mod tests {
             if tick > 0 && tick % 5 == 0 {
                 clock_secs.fetch_add(TEST_DISCOVERY_INTERVAL.as_secs(), Ordering::Relaxed);
             }
-            mgr.discover_claimable_games(&*verifier, &submitter).await.unwrap();
+            mgr.discover_claimable_games(&*verifier, &submitter, &CancellationToken::new())
+                .await
+                .unwrap();
             let target = tx_manager.recorded_calls().last().unwrap().to.unwrap();
             let mut map = verifier.games.lock().unwrap();
             if let Some(state) = map.get_mut(&target) {
@@ -4449,5 +4605,208 @@ mod tests {
         scan_until_drained(&mut mgr, &*verifier, &submitter).await;
         let targets: Vec<_> = tx_manager.recorded_calls().iter().filter_map(|c| c.to).collect();
         assert_eq!(targets, vec![addr(0), addr(1), addr(2)]);
+    }
+
+    #[tokio::test]
+    async fn discover_claimable_games_cancels_in_flight_scan_immediately() {
+        let entered = Arc::new(Notify::new());
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        *factory.block_game_count.lock().unwrap() = Some(Arc::clone(&entered));
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::new()));
+        let (submitter, tx_manager) = bond_submitter(vec![]);
+        let mut mgr = BondManager::new(
+            BondManagerConfig {
+                claim_addresses: vec![claim_addr()],
+                lookback_duration: LOOKBACK_DURATION,
+                discovery_interval: TEST_DISCOVERY_INTERVAL,
+                metrics_enabled: false,
+                anchor_state_registry: registry_addr(),
+            },
+            factory,
+            Arc::new(MockDelayedWETHClient::new()),
+            Arc::new(MockL2Provider::default()),
+            fixed_clock(1_010),
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            entered.notified().await;
+            cancel_trigger.cancel();
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            mgr.discover_claimable_games(&*verifier, &submitter, &cancel),
+        )
+        .await
+        .expect("cancelling during in-flight bond discovery scan must return immediately")
+        .unwrap();
+        assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[cfg(feature = "metrics")]
+    fn claim_credit_outcomes(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+        status: &str,
+    ) -> u64 {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .iter()
+            .filter(|(key, _, _, _)| {
+                key.kind() == MetricKind::Counter
+                    && key.key().name() == "base_challenger.claim_credit_tx_outcome_total"
+                    && key
+                        .key()
+                        .labels()
+                        .any(|label| label.key() == "status" && label.value() == status)
+            })
+            .map(|(_, _, _, value)| match value {
+                DebugValue::Counter(count) => *count,
+                other => panic!("unexpected metric value {other:?}"),
+            })
+            .sum()
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn resolve_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
+        let run_case = |cancel_mid_send: bool| -> (usize, u64, usize) {
+            let claim_addr = claim_addr();
+            let other = Address::repeat_byte(0xDD);
+            let parent = addr(7);
+            let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+                (parent, child_game(registry_addr(), game_state(other, Address::ZERO, 1, false))),
+                (addr(0), child_game(parent, game_state(other, claim_addr, 0, false))),
+                (addr(1), child_game(parent, game_state(other, claim_addr, 0, false))),
+            ])));
+            let mut mgr = manager_with_games(
+                claim_addr,
+                Arc::new(MockDelayedWETHClient::new()),
+                fixed_clock(2_000_000_000),
+                false,
+                vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
+            );
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let cancel = CancellationToken::new();
+            let mut calls = 0usize;
+
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    if cancel_mid_send {
+                        let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
+                        let submitter = ChallengeSubmitter::new(tx.clone());
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
+                        calls = tx.call_count();
+                    } else {
+                        let (submitter, tx) = bond_submitter(vec![
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                        ]);
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
+                        calls = tx.recorded_calls().len();
+                    }
+                });
+            });
+            (calls, resolve_outcomes(&snapshotter, "error"), mgr.unresolved.len())
+        };
+
+        let (cancelled_calls, cancelled_errors, cancelled_unresolved) = run_case(true);
+        assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop remaining bond actions");
+        assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must skip resolve error metric");
+        assert_eq!(
+            cancelled_unresolved, 0,
+            "shutdown ChannelClosed must not mark games unresolved or forget ancestor cache"
+        );
+
+        let (uncancelled_calls, uncancelled_errors, uncancelled_unresolved) = run_case(false);
+        assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue processing");
+        assert_eq!(uncancelled_errors, 2, "uncancelled ChannelClosed must record error metrics");
+        assert_eq!(uncancelled_unresolved, 2, "uncancelled ChannelClosed must mark unresolved");
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn claim_credit_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
+        let run_case = |withdraw: bool, cancel_mid_send: bool| -> (usize, u64) {
+            let claim_addr = claim_addr();
+            let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+                (addr(0), game_state(claim_addr, Address::ZERO, 1_000, withdraw)),
+                (addr(1), game_state(claim_addr, Address::ZERO, 1_000, withdraw)),
+            ])));
+            let weth: Arc<dyn DelayedWETHClient> = if withdraw {
+                let mut mock = MockDelayedWETHClient::new();
+                mock.expect_delay()
+                    .withf(|&weth| weth == addr(9))
+                    .times(1)
+                    .returning(|_| Ok(Duration::from_secs(600)));
+                mock.expect_withdrawal_timestamp().returning(|_, _, _| Ok(1_999_000_000));
+                Arc::new(mock)
+            } else {
+                Arc::new(MockDelayedWETHClient::new())
+            };
+            let mut mgr = manager_with_games(
+                claim_addr,
+                weth,
+                fixed_clock(2_000_000_000),
+                false,
+                vec![game_created_at(0, 2_000_000_000), game_created_at(1, 2_000_000_000)],
+            );
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let cancel = CancellationToken::new();
+            let mut calls = 0usize;
+
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    if cancel_mid_send {
+                        let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
+                        let submitter = ChallengeSubmitter::new(tx.clone());
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
+                        calls = tx.call_count();
+                    } else {
+                        let (submitter, tx) = bond_submitter(vec![
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                        ]);
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
+                        calls = tx.recorded_calls().len();
+                    }
+                });
+            });
+            (calls, claim_credit_outcomes(&snapshotter, "error"))
+        };
+
+        for withdraw in [false, true] {
+            let (cancelled_calls, cancelled_errors) = run_case(withdraw, true);
+            assert_eq!(cancelled_calls, 1, "withdraw={withdraw}: shutdown must stop actions");
+            assert_eq!(cancelled_errors, 0, "withdraw={withdraw}: shutdown skips error metric");
+
+            let (uncancelled_calls, uncancelled_errors) = run_case(withdraw, false);
+            assert_eq!(uncancelled_calls, 2, "withdraw={withdraw}: uncancelled must continue");
+            assert_eq!(uncancelled_errors, 2, "withdraw={withdraw}: uncancelled records error");
+        }
     }
 }

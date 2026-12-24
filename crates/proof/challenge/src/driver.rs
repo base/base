@@ -18,8 +18,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     AnchorUpdater, BondManager, CandidateGame, ChallengeSubmitter, ChallengerMetrics,
-    DisputeIntent, DisputeProofManager, GameCategory, GameScanner, IntermediateValidationParams,
-    OutputValidator, ValidatorError,
+    DisputeIntent, DisputeProofManager, DisputeTarget, GameCategory, GameScanner,
+    IntermediateValidationParams, OutputValidator, ValidatorError,
 };
 
 /// Dependencies and runtime settings injected into the [`Driver`].
@@ -146,23 +146,39 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     /// Executes a single scan-validate-prove-submit cycle.
     #[tracing::instrument(name = "challenger.step", skip_all)]
     pub async fn step(&mut self) -> eyre::Result<()> {
-        self.proof_manager.poll_pending_proofs(&self.submitter).await;
-        self.anchor_updater.poll(&*self.verifier_client, &self.submitter).await;
+        self.proof_manager.poll_pending_proofs(&self.submitter, &self.cancel).await;
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        self.anchor_updater.poll(&*self.verifier_client, &self.submitter, &self.cancel).await;
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
 
-        let candidates = self.scanner.scan().await?;
+        let Some(candidates) = self.cancel.run_until_cancelled(self.scanner.scan()).await else {
+            return Ok(());
+        };
+        let candidates = candidates?;
         let scanned_games: HashSet<Address> =
             candidates.iter().map(|candidate| candidate.factory.proxy).collect();
         self.valid_games.retain(|game| scanned_games.contains(game));
         self.proof_manager.prune_backed_off_games(&scanned_games);
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
 
         // Read before any validation so a cached verdict only covers blocks that were already
         // finalized when their roots were checked, never ones finalized on a fork mid-validation.
-        let finalized_l2_block = match self
-            .validator
-            .l2_provider
-            .header_by_number(BlockNumberOrTag::Finalized)
+        let Some(finalized_header) = self
+            .cancel
+            .run_until_cancelled(
+                self.validator.l2_provider.header_by_number(BlockNumberOrTag::Finalized),
+            )
             .await
-        {
+        else {
+            return Ok(());
+        };
+        let finalized_l2_block = match finalized_header {
             Ok(header) => Some(header.number),
             Err(e) => {
                 debug!(error = %e, "failed to fetch L2 finalized head; valid games will be revalidated");
@@ -171,6 +187,9 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
         };
 
         for candidate in candidates {
+            if self.cancel.is_cancelled() {
+                return Ok(());
+            }
             let index = candidate.index;
             let game = candidate.factory.proxy;
             if let Err(e) = self.process_candidate(candidate, finalized_l2_block).await {
@@ -178,10 +197,12 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             }
         }
 
-        if let Some(bond_manager) = &mut self.bond_manager
+        if !self.cancel.is_cancelled()
+            && let Some(bond_manager) = &mut self.bond_manager
             && self.proof_manager.pending_proofs_len() == 0
-            && let Err(e) =
-                bond_manager.discover_claimable_games(&*self.verifier_client, &self.submitter).await
+            && let Err(e) = bond_manager
+                .discover_claimable_games(&*self.verifier_client, &self.submitter, &self.cancel)
+                .await
         {
             warn!(error = %e, "bond discovery scan failed");
         }
@@ -301,7 +322,12 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
     ) -> eyre::Result<()> {
         let game_address = candidate.factory.proxy;
 
-        let result = match self.validate_game(&candidate).await? {
+        let Some(validation) =
+            self.cancel.run_until_cancelled(self.validate_game(&candidate)).await
+        else {
+            return Ok(());
+        };
+        let result = match validation? {
             Some(result) => result,
             None => return Ok(()),
         };
@@ -322,6 +348,10 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                 eyre::eyre!("invalid result missing invalid_intermediate_index")
             })?)?;
         let expected_root = result.expected_root;
+
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
 
         info!(
             game = %game_address,
@@ -364,10 +394,10 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             .initiate_proof(
                 self.submitter.sender_address(),
                 candidate,
-                invalid_index,
-                expected_root,
+                DisputeTarget { invalid_index, expected_root },
                 intent,
                 try_tee_first,
+                &self.cancel,
             )
             .await
     }
@@ -384,33 +414,15 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
         challenged_index: u64,
     ) -> eyre::Result<()> {
         let game_address = candidate.factory.proxy;
-        let on_chain_root =
-            self.verifier_client.intermediate_output_root(game_address, challenged_index).await?;
-        let checkpoint_block = candidate.checkpoint_start_block(challenged_index + 1)?;
-
-        let validation = match self
-            .validator
-            .validate_claimed_root_at_block(game_address, checkpoint_block, on_chain_root)
+        let Some(validation_res) = self
+            .cancel
+            .run_until_cancelled(self.validate_fraudulent_challenge(&candidate, challenged_index))
             .await
-        {
-            Ok(result) => result,
-            Err(ValidatorError::BlockNotAvailable { .. }) => {
-                debug!(
-                    game = %game_address,
-                    block = checkpoint_block,
-                    "block not yet available, skipping game"
-                );
-                return Ok(());
-            }
-            Err(e) => {
-                warn!(
-                    game = %game_address,
-                    block = checkpoint_block,
-                    error = %e,
-                    "output root computation failed, skipping game"
-                );
-                return Ok(());
-            }
+        else {
+            return Ok(());
+        };
+        let Some((on_chain_root, validation)) = validation_res? else {
+            return Ok(());
         };
 
         if !validation.is_valid {
@@ -422,6 +434,10 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                 "ZK challenge is legitimate (challenged root was wrong), skipping"
             );
             self.proof_manager.clear_backoff(game_address);
+            return Ok(());
+        }
+
+        if self.cancel.is_cancelled() {
             return Ok(());
         }
 
@@ -437,10 +453,49 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             .initiate_zk_proof(
                 self.submitter.sender_address(),
                 candidate,
-                challenged_index,
-                validation.expected_root,
+                DisputeTarget {
+                    invalid_index: challenged_index,
+                    expected_root: validation.expected_root,
+                },
                 DisputeIntent::Nullify,
+                &self.cancel,
             )
             .await
+    }
+
+    /// Reads the challenged intermediate root and validates it against the local L2 node.
+    async fn validate_fraudulent_challenge(
+        &self,
+        candidate: &CandidateGame,
+        challenged_index: u64,
+    ) -> eyre::Result<Option<(alloy_primitives::B256, crate::ValidationResult)>> {
+        let game_address = candidate.factory.proxy;
+        let on_chain_root =
+            self.verifier_client.intermediate_output_root(game_address, challenged_index).await?;
+        let checkpoint_block = candidate.checkpoint_start_block(challenged_index + 1)?;
+        match self
+            .validator
+            .validate_claimed_root_at_block(game_address, checkpoint_block, on_chain_root)
+            .await
+        {
+            Ok(result) => Ok(Some((on_chain_root, result))),
+            Err(ValidatorError::BlockNotAvailable { .. }) => {
+                debug!(
+                    game = %game_address,
+                    block = checkpoint_block,
+                    "block not yet available, skipping game"
+                );
+                Ok(None)
+            }
+            Err(e) => {
+                warn!(
+                    game = %game_address,
+                    block = checkpoint_block,
+                    error = %e,
+                    "output root computation failed, skipping game"
+                );
+                Ok(None)
+            }
+        }
     }
 }

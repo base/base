@@ -28,9 +28,11 @@ use base_prover_service_protocol::{
     ProveBlockRangeRequest, ProveBlockRangeResponse, SnarkPlonkProofResult, ZkProofResult, ZkVm,
 };
 use base_tx_manager::{
-    SendHandle, SendResponse, TxCandidate, TxManager, test_utils::MockTxManager,
+    SendHandle, SendResponse, TxCandidate, TxManager, TxManagerError, test_utils::MockTxManager,
 };
 use jsonrpsee::{core::client::Error as JsonRpcClientError, types::ErrorObjectOwned};
+use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::{
     Event as TracingEvent, Level,
     field::Field,
@@ -157,6 +159,8 @@ pub struct MockDisputeGameFactory {
     pub games_reads: Mutex<usize>,
     /// Whether `games` should return a transient transport error (HTTP 502).
     pub fail_games_transient: Mutex<bool>,
+    /// Optional gate notified and awaited indefinitely on `game_count`, for cancellation tests.
+    pub block_game_count: Mutex<Option<Arc<Notify>>>,
 }
 
 impl MockDisputeGameFactory {
@@ -170,6 +174,7 @@ impl MockDisputeGameFactory {
             game_at_index_reads: Mutex::new(0),
             games_reads: Mutex::new(0),
             fail_games_transient: Mutex::new(false),
+            block_game_count: Mutex::new(None),
         }
     }
 
@@ -213,6 +218,11 @@ impl MockDisputeGameFactory {
 #[async_trait]
 impl DisputeGameFactoryClient for MockDisputeGameFactory {
     async fn game_count(&self) -> Result<u64, ContractError> {
+        let block = self.block_game_count.lock().unwrap().clone();
+        if let Some(entered) = block {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         Ok(self.games.lock().unwrap().len() as u64)
     }
 
@@ -276,6 +286,8 @@ pub struct MockAnchorStateRegistry {
     pub snapshot: Mutex<AnchorSnapshot>,
     /// Whether `anchor_snapshot` should return a simulated error.
     pub fail_snapshot: Mutex<bool>,
+    /// Number of `anchor_snapshot` calls observed by the mock.
+    pub snapshot_reads: Mutex<usize>,
 }
 
 impl MockAnchorStateRegistry {
@@ -287,6 +299,7 @@ impl MockAnchorStateRegistry {
                 anchor_game,
             }),
             fail_snapshot: Mutex::new(false),
+            snapshot_reads: Mutex::new(0),
         }
     }
 
@@ -304,6 +317,7 @@ impl MockAnchorStateRegistry {
 #[async_trait]
 impl AnchorStateRegistryClient for MockAnchorStateRegistry {
     async fn anchor_snapshot(&self) -> Result<AnchorSnapshot, ContractError> {
+        *self.snapshot_reads.lock().unwrap() += 1;
         if *self.fail_snapshot.lock().unwrap() {
             return Err(ContractError::Validation("simulated anchor snapshot error".to_owned()));
         }
@@ -350,6 +364,8 @@ pub struct MockAggregateVerifier {
     pub fast_intervals: (u64, u64),
     /// Addresses for which `read_intervals_for_starting_block` returns a simulated error.
     pub failing_interval_addresses: Mutex<Vec<Address>>,
+    /// Optional token cancelled the first time [`AggregateVerifierClient::status`] is called.
+    pub on_status_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl MockAggregateVerifier {
@@ -368,6 +384,7 @@ impl MockAggregateVerifier {
             fast_activation_block: u64::MAX,
             fast_intervals: (10, 5),
             failing_interval_addresses: Mutex::new(Vec::new()),
+            on_status_cancel: Mutex::new(None),
         }
     }
 
@@ -467,6 +484,10 @@ impl AggregateVerifierClient for MockAggregateVerifier {
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
         self.status_reads.lock().unwrap().push(game_address);
+        let cancel = self.on_status_cancel.lock().unwrap().take();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
         if self.get(game_address, |s| s.status_transient_error)? {
             return Err(ContractError::call(
                 "status read failed",
@@ -859,6 +880,18 @@ pub struct MockZkProofState {
     /// different identity is refused with
     /// [`ProverServiceClientError::ERROR_FAILED_PRECONDITION`].
     pub session_requesters: HashMap<String, Address>,
+    /// Optional token cancelled the first time `prove_block_range` is called.
+    pub on_prove_cancel: Option<CancellationToken>,
+    /// Optional token cancelled the first time `get_proof` is called.
+    pub on_get_proof_cancel: Option<CancellationToken>,
+    /// Optional gate notified and awaited indefinitely on `get_proof`, for cancellation tests.
+    pub block_get_proof: Option<Arc<Notify>>,
+    /// Optional gate notified and awaited indefinitely on `prove_block_range`, for cancellation
+    /// tests.
+    pub block_prove_block_range: Option<Arc<Notify>>,
+    /// Optional gate notified and awaited indefinitely on `delete_proof_request`, for cancellation
+    /// tests.
+    pub block_delete_proof: Option<Arc<Notify>>,
 }
 
 impl MockZkProofState {
@@ -924,6 +957,11 @@ impl Default for MockZkProofState {
             delete_error_codes: VecDeque::new(),
             get_proof_results: HashMap::new(),
             session_requesters: HashMap::new(),
+            on_prove_cancel: None,
+            on_get_proof_cancel: None,
+            block_get_proof: None,
+            block_prove_block_range: None,
+            block_delete_proof: None,
         }
     }
 }
@@ -934,10 +972,18 @@ impl ProofRequesterProvider for MockZkProofProvider {
         &self,
         request: ProveBlockRangeRequest,
     ) -> Result<ProveBlockRangeResponse, ProverServiceClientError> {
+        let block = self.state.lock().unwrap().block_prove_block_range.as_ref().map(Arc::clone);
+        if let Some(entered) = block {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         let session_id = request.proof.session_id.clone();
         let mut state = self.state.lock().unwrap();
         let requester_check = state.check_session_requester(&request);
         state.prove_block_range_log.push(request);
+        if let Some(cancel) = state.on_prove_cancel.take() {
+            cancel.cancel();
+        }
         requester_check?;
         if let Some(code) = state.prove_error_codes.pop_front() {
             return Err(MockZkProofState::rpc_error(code));
@@ -949,7 +995,15 @@ impl ProofRequesterProvider for MockZkProofProvider {
         &self,
         request: GetProofRequest,
     ) -> Result<GetProofResponse, ProverServiceClientError> {
+        let block = self.state.lock().unwrap().block_get_proof.clone();
+        if let Some(entered) = block {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         let mut state = self.state.lock().unwrap();
+        if let Some(cancel) = state.on_get_proof_cancel.take() {
+            cancel.cancel();
+        }
         let scripted =
             state.get_proof_results.get_mut(&request.session_id).and_then(VecDeque::pop_front);
         let mut state = state.clone();
@@ -987,6 +1041,11 @@ impl ProofRequesterProvider for MockZkProofProvider {
         &self,
         request: DeleteProofRequest,
     ) -> Result<(), ProverServiceClientError> {
+        let block = self.state.lock().unwrap().block_delete_proof.as_ref().map(Arc::clone);
+        if let Some(entered) = block {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         let mut state = self.state.lock().unwrap();
         state.delete_log.push(request.session_id.clone());
         state.delete_requests.push(request);
@@ -1031,6 +1090,8 @@ pub struct MockL1 {
     pub header_error: Option<String>,
     /// Hashes requested through [`L1Provider::header_by_hash`].
     pub header_by_hash_requests: Mutex<Vec<B256>>,
+    /// Optional gate notified and awaited indefinitely on `header_by_hash`, for cancellation tests.
+    pub block_header_by_hash: Option<Arc<Notify>>,
 }
 
 impl MockL1 {
@@ -1047,6 +1108,7 @@ impl MockL1 {
             )]),
             header_error: None,
             header_by_hash_requests: Mutex::new(Vec::new()),
+            block_header_by_hash: None,
         }
     }
 
@@ -1056,6 +1118,7 @@ impl MockL1 {
             headers_by_hash: HashMap::new(),
             header_error: Some(msg.to_owned()),
             header_by_hash_requests: Mutex::new(Vec::new()),
+            block_header_by_hash: None,
         }
     }
 }
@@ -1068,6 +1131,10 @@ impl L1Provider for MockL1 {
 
     async fn header_by_hash(&self, hash: B256) -> RpcResult<RpcHeader> {
         self.header_by_hash_requests.lock().unwrap().push(hash);
+        if let Some(entered) = &self.block_header_by_hash {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         if let Some(error) = &self.header_error {
             return Err(RpcError::HeaderNotFound(error.clone()));
         }
@@ -1114,6 +1181,46 @@ impl TxManager for ResolvingTxManager {
 
     fn sender_address(&self) -> Address {
         self.inner.sender_address()
+    }
+}
+
+/// Mock transaction manager that cancels a [`CancellationToken`] and returns
+/// [`TxManagerError::ChannelClosed`] on every send, simulating shutdown closing the manager
+/// mid-submission.
+#[derive(Debug, Clone)]
+pub struct CancellingTxManager {
+    /// Cancellation token triggered inside [`TxManager::send`].
+    pub cancel: CancellationToken,
+    /// Number of [`TxManager::send`] calls observed.
+    pub calls: Arc<Mutex<usize>>,
+}
+
+impl CancellingTxManager {
+    /// Creates a new [`CancellingTxManager`] tied to `cancel`.
+    pub fn new(cancel: CancellationToken) -> Self {
+        Self { cancel, calls: Arc::new(Mutex::new(0)) }
+    }
+
+    /// Returns the number of [`TxManager::send`] calls observed.
+    pub fn call_count(&self) -> usize {
+        *self.calls.lock().unwrap()
+    }
+}
+
+impl TxManager for CancellingTxManager {
+    async fn send(&self, _candidate: TxCandidate) -> SendResponse {
+        *self.calls.lock().unwrap() += 1;
+        self.cancel.cancel();
+        Err(TxManagerError::ChannelClosed)
+    }
+
+    async fn send_async(&self, _candidate: TxCandidate) -> SendHandle {
+        let (_tx, rx) = oneshot::channel();
+        SendHandle::new(rx)
+    }
+
+    fn sender_address(&self) -> Address {
+        Address::ZERO
     }
 }
 
