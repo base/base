@@ -335,7 +335,7 @@ where
                             &error,
                             &[(SessionType::Stark, range_session_id.as_str())],
                         )
-                        .await;
+                        .await?;
                         return Err(error);
                     }
                 };
@@ -358,7 +358,7 @@ where
                             (SessionType::Stark, range_session_id.as_str()),
                         ],
                     )
-                    .await;
+                    .await?;
                 }
                 result
             }
@@ -376,7 +376,7 @@ where
                         error,
                         &[(SessionType::Stark, range_session_id.as_str())],
                     )
-                    .await;
+                    .await?;
                 }
                 result
             }
@@ -526,7 +526,7 @@ where
                         session_type,
                         &backend_session_id,
                     )
-                    .await;
+                    .await?;
                     return Err(ZkProverError::BackendSessionFailed { backend_session_id, reason });
                 }
                 ZkSessionState::NotFound => {
@@ -542,7 +542,7 @@ where
                         session_type,
                         &backend_session_id,
                     )
-                    .await;
+                    .await?;
                     return Err(ZkProverError::BackendSessionNotFound { backend_session_id });
                 }
             }
@@ -555,9 +555,11 @@ where
         handle: &ProofSessionHandle<Client>,
         session_type: SessionType,
         backend_session_id: &str,
-    ) {
+    ) -> Result<(), ZkProverError> {
         // Worker upsert rejects terminal states; poll branches log the failure
-        // detail, then Submitting makes the next claim replace this session.
+        // detail, then Submitting makes the next claim replace this session. If recording fails
+        // propagate a session error so the caller does not abandon the job while the rejected
+        // session is still marked Running.
         if let Err(error) = handle
             .record(
                 session_type,
@@ -574,7 +576,9 @@ where
                 error = %error,
                 "failed to mark backend session for resubmission"
             );
+            return Err(ZkProverError::Session(Box::new(error)));
         }
+        Ok(())
     }
 
     async fn mark_session_for_resubmission(
@@ -583,24 +587,25 @@ where
         handle: &ProofSessionHandle<Client>,
         error: &ZkProverError,
         candidates: &[(SessionType, &str)],
-    ) {
+    ) -> Result<(), ZkProverError> {
         let (ZkProverError::BackendSessionFailed { backend_session_id, .. }
         | ZkProverError::BackendSessionNotFound { backend_session_id }
         | ZkProverError::BackendDownloadFailed { backend_session_id, .. }
         | ZkProverError::Verification { backend_session_id, .. }) = error
         else {
-            return;
+            return Ok(());
         };
         for (index, &(_, candidate_id)) in candidates.iter().enumerate() {
             if candidate_id == backend_session_id {
                 // Candidates are ordered downstream-first (for example `[Snark, Stark]`), so
                 // invalidating an upstream stage also marks any downstream stage built on it.
                 for &(reset_type, reset_id) in &candidates[..=index] {
-                    self.record_backend_resubmission(request, handle, reset_type, reset_id).await;
+                    self.record_backend_resubmission(request, handle, reset_type, reset_id).await?;
                 }
                 break;
             }
         }
+        Ok(())
     }
 
     /// Best-effort stop of any running backend session after the requester cancelled the job.
@@ -1528,6 +1533,86 @@ mod tests {
                 source: ZkProverError::Verification { ref backend_session_id, .. },
                 ..
             } if backend_session_id == FRESH_ID
+        ));
+    }
+
+    #[tokio::test]
+    async fn verification_failure_skips_abandon_when_resubmission_record_fails() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let mut worker = MockWorker::new();
+        worker.expect_clone().returning(|| {
+            let mut handle_client = MockWorker::new();
+            handle_client.expect_get_proof_session().returning(|request| {
+                let session = match request.session_type {
+                    SessionType::Stark => Some(BackendSession {
+                        backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                        state: BackendSessionState::Running,
+                        expected_journal_digest: None,
+                    }),
+                    SessionType::Snark => None,
+                };
+                Ok(GetProofSessionResponse { session })
+            });
+            handle_client.expect_record_proof_session().times(1).returning(|_| {
+                Err(ProverServiceClientError::Timeout("service unavailable".to_owned()))
+            });
+            handle_client
+        });
+        worker.expect_abandon_proof().times(0);
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Completed));
+        prover.expect_download().times(1).returning(|_| {
+            Err(ZkProverError::Verification {
+                backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                source: "corrupt artifact".into(),
+            })
+        });
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("failed resubmission recording should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate { source: ZkProverError::Session(_), .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn poll_failure_skips_abandon_when_resubmission_record_fails() {
+        let created_at = DateTime::from_timestamp_nanos(1_700_000_000_123_456_000);
+        let mut worker = MockWorker::new();
+        worker.expect_clone().returning(|| {
+            let mut handle_client = MockWorker::new();
+            handle_client.expect_get_proof_session().returning(|request| {
+                let session = match request.session_type {
+                    SessionType::Stark => Some(BackendSession {
+                        backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
+                        state: BackendSessionState::Running,
+                        expected_journal_digest: None,
+                    }),
+                    SessionType::Snark => None,
+                };
+                Ok(GetProofSessionResponse { session })
+            });
+            handle_client.expect_record_proof_session().times(1).returning(|_| {
+                Err(ProverServiceClientError::Timeout("service unavailable".to_owned()))
+            });
+            handle_client
+        });
+        worker.expect_abandon_proof().times(0);
+
+        let mut prover = MockZkProver::new();
+        prover.expect_poll().returning(|_| Ok(ZkSessionState::Failed("cluster error".to_owned())));
+
+        let error = build_generator(prover, worker)
+            .generate_and_submit(claimed_job(created_at, 0))
+            .await
+            .expect_err("failed resubmission recording on poll failure should fail generation");
+        assert!(matches!(
+            error,
+            ProofGeneratorError::Generate { source: ZkProverError::Session(_), .. }
         ));
     }
 }

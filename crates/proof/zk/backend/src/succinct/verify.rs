@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use slop_algebra::PrimeField32;
 use sp1_recursion_executor::{RECURSIVE_PROOF_NUM_PV_ELTS, RecursionPublicValues};
 use sp1_sdk::{
-    HashableKey, SP1Proof, SP1ProofWithPublicValues, SP1VerifyingKey,
+    HashableKey, ProofFromNetwork, SP1Proof, SP1ProofWithPublicValues, SP1VerifyingKey,
     blocking::{LightProver, Prover as _},
 };
 use thiserror::Error;
@@ -134,6 +134,12 @@ impl SuccinctProofVerifier {
     /// Caps untrusted length prefixes (such as `BootInfoStruct::intermediateRoots`) before bincode
     /// allocates memory, preventing a corrupt or hostile receipt from aborting the worker process.
     pub const MAX_RANGE_PUBLIC_VALUES_BYTES: usize = 16 * 1024 * 1024;
+    /// Maximum byte size allowed when downloading or bincode-decoding a proof artifact.
+    ///
+    /// Caps untrusted HTTP bodies and bincode length prefixes before allocation so a corrupt or
+    /// hostile artifact fails with [`ZkProverError::Verification`] instead of aborting the worker
+    /// process with OOM.
+    pub const MAX_PROOF_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 
     /// Returns a human-readable stage name for an [`SP1Proof`] variant.
     pub const fn proof_stage_name(proof: &SP1Proof) -> &'static str {
@@ -229,6 +235,69 @@ impl SuccinctProofVerifier {
         tokio::task::spawn_blocking(task)
             .await
             .map_err(|error| Self::classify_join_error(backend_session_id, stage, error))?
+    }
+
+    /// Records a raw proof artifact decode, decompression, or size-limit rejection.
+    pub fn record_artifact_decode_failure(backend_session_id: &str, detail: &str) {
+        ZkBackendMetrics::proof_verification_total(
+            ZkBackendMetrics::STAGE_ARTIFACT,
+            ZkBackendMetrics::OUTCOME_ARTIFACT_DECODE,
+        )
+        .increment(1);
+        warn!(
+            backend_session_id = %backend_session_id,
+            stage = %ZkBackendMetrics::STAGE_ARTIFACT,
+            outcome = %ZkBackendMetrics::OUTCOME_ARTIFACT_DECODE,
+            error = %detail,
+            "downloaded SP1 proof artifact failed pre-verification decode"
+        );
+    }
+
+    /// Bincode-decodes a downloaded [`ProofFromNetwork`] artifact on Tokio's blocking pool with a
+    /// strict allocation cap, classifying size-limit, decode, and panic failures as
+    /// [`ZkProverError::Verification`].
+    pub async fn decode_proof_artifact_async(
+        bytes: Vec<u8>,
+        backend_session_id: &str,
+        backend_label: &'static str,
+    ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        if bytes.len() > Self::MAX_PROOF_ARTIFACT_BYTES {
+            let detail = format!(
+                "{backend_label} proof artifact size {} bytes exceeds maximum {} bytes",
+                bytes.len(),
+                Self::MAX_PROOF_ARTIFACT_BYTES
+            );
+            Self::record_artifact_decode_failure(backend_session_id, &detail);
+            return Err(ZkProverError::Verification {
+                backend_session_id: backend_session_id.to_owned(),
+                source: detail.into(),
+            });
+        }
+
+        let decode_session_id = backend_session_id.to_owned();
+        let proof: ProofFromNetwork = Self::run_blocking_task(
+            backend_session_id,
+            ZkBackendMetrics::STAGE_ARTIFACT,
+            move || {
+                let (proof, _): (ProofFromNetwork, usize) = bincode::serde::decode_from_slice(
+                    &bytes,
+                    bincode::config::legacy().with_limit::<{ Self::MAX_PROOF_ARTIFACT_BYTES }>(),
+                )
+                .map_err(|error| {
+                    let detail =
+                        format!("failed to deserialize {backend_label} proof artifact: {error}");
+                    Self::record_artifact_decode_failure(&decode_session_id, &detail);
+                    ZkProverError::Verification {
+                        backend_session_id: decode_session_id,
+                        source: detail.into(),
+                    }
+                })?;
+                Ok(proof)
+            },
+        )
+        .await?;
+
+        Ok(proof.into())
     }
 
     fn record_verification_outcome(
@@ -450,11 +519,11 @@ impl SuccinctProofVerifier {
         keys: &SuccinctVerificationKeys,
     ) -> Result<BootInfoStruct, ProofVerificationError> {
         let boot_info = Self::verify_compressed_journal(proof, request, keys)?;
+        Self::verify_compressed_sha256_digest(proof)?;
 
         Self::light_verifier()
             .verify(proof, &keys.range_vk, None)
             .map_err(|e| ProofVerificationError::Sp1Verification(e.to_string()))?;
-        Self::verify_compressed_sha256_digest(proof)?;
 
         Ok(boot_info)
     }
@@ -657,79 +726,49 @@ impl SuccinctProofVerifier {
             } => {
                 let snark_request = snark_request.clone();
                 let snark_session_id = backend_session_id.clone();
-                if let Some(expected_digest) = *expected_journal_digest {
-                    Self::run_blocking_task(
-                        backend_session_id,
-                        ZkBackendMetrics::STAGE_PLONK,
-                        move || {
-                            let started_at = Instant::now();
-                            let result = Self::verify_plonk(
-                                &proof,
-                                &snark_request.proof,
-                                &keys,
-                                expected_digest,
-                            );
-                            Self::record_verification_outcome(
-                                ZkBackendMetrics::STAGE_PLONK,
-                                &snark_session_id,
-                                started_at,
-                                result.as_ref().map(|_| ()),
-                            );
-                            result.map_err(|e| Self::verification_error(&snark_session_id, e))?;
-                            Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult {
-                                proof: Self::encode_proof(&proof)?,
-                            }))
-                        },
-                    )
-                    .await
-                } else {
-                    let range_proof = fetch_range_proof(range_backend_session_id.clone()).await?;
-                    let range_session_id = range_backend_session_id.clone();
-                    Self::run_blocking_task(
-                        backend_session_id,
-                        ZkBackendMetrics::STAGE_PLONK,
-                        move || {
-                            let range_started_at = Instant::now();
-                            let range_result = Self::verify_compressed_journal(
-                                &range_proof,
-                                &snark_request.proof,
-                                &keys,
-                            );
-                            Self::record_verification_outcome(
-                                ZkBackendMetrics::STAGE_RANGE_JOURNAL,
-                                &range_session_id,
-                                range_started_at,
-                                range_result.as_ref().map(|_| ()),
-                            );
-                            let boot_info = range_result
-                                .map_err(|e| Self::verification_error(&range_session_id, e))?;
-                            let expected_digest = Self::expected_aggregation_digest(
-                                &boot_info,
-                                &keys.range_vk,
-                                snark_request.prover_address,
-                            );
-                            let plonk_started_at = Instant::now();
-                            let plonk_result = Self::verify_plonk(
-                                &proof,
-                                &snark_request.proof,
-                                &keys,
-                                expected_digest,
-                            );
-                            Self::record_verification_outcome(
-                                ZkBackendMetrics::STAGE_PLONK,
-                                &snark_session_id,
-                                plonk_started_at,
-                                plonk_result.as_ref().map(|_| ()),
-                            );
-                            plonk_result
-                                .map_err(|e| Self::verification_error(&snark_session_id, e))?;
-                            Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult {
-                                proof: Self::encode_proof(&proof)?,
-                            }))
-                        },
-                    )
-                    .await
-                }
+                let expected_digest = match *expected_journal_digest {
+                    Some(expected_digest) => expected_digest,
+                    None => {
+                        let range_proof =
+                            fetch_range_proof(range_backend_session_id.clone()).await?;
+                        let boot_info = Self::verify_compressed_journal_async(
+                            range_proof,
+                            &keys,
+                            snark_request.proof.clone(),
+                            range_backend_session_id,
+                        )
+                        .await?;
+                        Self::expected_aggregation_digest(
+                            &boot_info,
+                            &keys.range_vk,
+                            snark_request.prover_address,
+                        )
+                    }
+                };
+                Self::run_blocking_task(
+                    backend_session_id,
+                    ZkBackendMetrics::STAGE_PLONK,
+                    move || {
+                        let started_at = Instant::now();
+                        let result = Self::verify_plonk(
+                            &proof,
+                            &snark_request.proof,
+                            &keys,
+                            expected_digest,
+                        );
+                        Self::record_verification_outcome(
+                            ZkBackendMetrics::STAGE_PLONK,
+                            &snark_session_id,
+                            started_at,
+                            result.as_ref().map(|_| ()),
+                        );
+                        result.map_err(|e| Self::verification_error(&snark_session_id, e))?;
+                        Ok(ProofResult::SnarkPlonk(SnarkPlonkProofResult {
+                            proof: Self::encode_proof(&proof)?,
+                        }))
+                    },
+                )
+                .await
             }
         }
     }
@@ -910,17 +949,46 @@ mod tests {
         assert_eq!(decoded.scheduleId, expected_schedule_id_for(&request));
     }
 
+    fn write_compressed_committed_digest(proof: &mut SP1ProofWithPublicValues, digest: &[u8]) {
+        let SP1Proof::Compressed(reduce_proof) = &mut proof.proof else {
+            panic!("expected compressed proof");
+        };
+        if reduce_proof.proof.public_values.len() != RECURSIVE_PROOF_NUM_PV_ELTS {
+            reduce_proof.proof.public_values =
+                vec![AbstractField::zero(); RECURSIVE_PROOF_NUM_PV_ELTS];
+        }
+        let pv: &mut RecursionPublicValues<_> =
+            reduce_proof.proof.public_values.as_mut_slice().borrow_mut();
+        for (word_idx, chunk) in digest.as_chunks::<4>().0.iter().enumerate() {
+            for (byte_idx, &byte) in chunk.iter().enumerate() {
+                pv.committed_value_digest[word_idx][byte_idx] =
+                    AbstractField::from_canonical_u8(byte);
+            }
+        }
+    }
+
     #[test]
     fn verify_compressed_rejects_mock_proof_via_sp1_verifier() {
         let request = sample_request();
         let keys = sample_keys();
-        let mock = compressed_proof_with_boot_info(&sample_boot_info());
+        let mut mock = compressed_proof_with_boot_info(&sample_boot_info());
 
+        // Without a SHA-256 committed_value_digest, fail fast before expensive STARK verification.
+        let fast_err = SuccinctProofVerifier::verify_compressed(&mock, &request, &keys)
+            .expect_err("mock proof without SHA-256 recursion digest must fail fast");
+        assert!(
+            matches!(fast_err, ProofVerificationError::InvalidJournal(_)),
+            "expected fail-fast InvalidJournal error, got: {fast_err:?}"
+        );
+
+        // With a valid SHA-256 committed_value_digest, verification must reach LightProver::verify.
+        let sha256_digest = mock.public_values.hash();
+        write_compressed_committed_digest(&mut mock, &sha256_digest);
         let err = SuccinctProofVerifier::verify_compressed(&mock, &request, &keys)
             .expect_err("mock compressed proof must fail SP1 verification");
         assert!(
-            matches!(err, ProofVerificationError::Sp1Verification(ref msg) if msg.contains("Invalid public values") && !msg.contains("Version mismatch")),
-            "expected SP1 invalid public values error, got: {err:?}"
+            matches!(err, ProofVerificationError::Sp1Verification(ref msg) if !msg.contains("Version mismatch")),
+            "expected SP1 verification error, got: {err:?}"
         );
     }
 
@@ -1368,29 +1436,11 @@ mod tests {
         let blake3_digest = proof.public_values.blake3_hash();
         assert_ne!(sha256_digest, blake3_digest);
 
-        let write_digest = |proof: &mut SP1ProofWithPublicValues, digest: &[u8]| {
-            let SP1Proof::Compressed(reduce_proof) = &mut proof.proof else {
-                panic!("expected compressed proof");
-            };
-            if reduce_proof.proof.public_values.len() != RECURSIVE_PROOF_NUM_PV_ELTS {
-                reduce_proof.proof.public_values =
-                    vec![AbstractField::zero(); RECURSIVE_PROOF_NUM_PV_ELTS];
-            }
-            let pv: &mut RecursionPublicValues<_> =
-                reduce_proof.proof.public_values.as_mut_slice().borrow_mut();
-            for (word_idx, chunk) in digest.as_chunks::<4>().0.iter().enumerate() {
-                for (byte_idx, &byte) in chunk.iter().enumerate() {
-                    pv.committed_value_digest[word_idx][byte_idx] =
-                        AbstractField::from_canonical_u8(byte);
-                }
-            }
-        };
-
-        write_digest(&mut proof, &sha256_digest);
+        write_compressed_committed_digest(&mut proof, &sha256_digest);
         SuccinctProofVerifier::verify_compressed_sha256_digest(&proof)
             .expect("SHA-256 committed_value_digest must pass");
 
-        write_digest(&mut proof, &blake3_digest);
+        write_compressed_committed_digest(&mut proof, &blake3_digest);
         let err = SuccinctProofVerifier::verify_compressed_sha256_digest(&proof)
             .expect_err("Blake3 committed_value_digest must fail");
         assert!(
@@ -1443,5 +1493,142 @@ mod tests {
             matches!(err, ProofVerificationError::Sp1Verification(_)),
             "expected Sp1Verification for wrong vk, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn decode_proof_artifact_async_decodes_valid_and_rejects_corrupt_or_oversized() {
+        let mock = compressed_proof_with_boot_info(&sample_boot_info());
+        let network_proof = sp1_sdk::ProofFromNetwork {
+            proof: mock.proof,
+            public_values: mock.public_values.clone(),
+            sp1_version: mock.sp1_version.clone(),
+        };
+        let encoded = bincode::serde::encode_to_vec(&network_proof, bincode::config::legacy())
+            .expect("encode ProofFromNetwork");
+        let decoded =
+            SuccinctProofVerifier::decode_proof_artifact_async(encoded, "sess-ok", "test")
+                .await
+                .expect("valid bincode artifact must decode");
+        assert_eq!(decoded.public_values.as_slice(), mock.public_values.as_slice());
+        assert_eq!(decoded.sp1_version, mock.sp1_version);
+
+        let err = SuccinctProofVerifier::decode_proof_artifact_async(
+            vec![0xff; 16],
+            "sess-corrupt",
+            "test",
+        )
+        .await
+        .expect_err("corrupt bincode must fail verification");
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "sess-corrupt"
+        ));
+
+        // Malicious bincode length prefix must be rejected without OOM abort.
+        let mut crafted = vec![0u8; 32];
+        crafted[0..4].copy_from_slice(&2u32.to_le_bytes()); // SP1Proof::Plonk discriminant
+        crafted[4..12].copy_from_slice(&(1u64 << 62).to_le_bytes());
+        let err = SuccinctProofVerifier::decode_proof_artifact_async(crafted, "sess-oom", "test")
+            .await
+            .expect_err("oversized bincode length prefix must fail verification");
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "sess-oom"
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "verifies a real SP1 v6.10.0 PLONK proof; set SP1_TEST_PLONK_PROOF (+ SP1_TEST_PLONK_VK or SP1_TEST_ELF) or SP1_TEST_ELF"]
+    async fn verify_plonk_accepts_real_sp1_plonk_proof() {
+        let request = sample_snark_request();
+        let boot_info = sample_boot_info();
+        let expected_digest = SuccinctProofVerifier::expected_aggregation_digest(
+            &boot_info,
+            &dummy_vk(),
+            request.prover_address,
+        );
+
+        let (proof, aggregation_vk, expected_digest) = if let Ok(proof_path) =
+            std::env::var("SP1_TEST_PLONK_PROOF")
+        {
+            let raw = std::fs::read(&proof_path).expect("read SP1_TEST_PLONK_PROOF");
+            let proof: SP1ProofWithPublicValues = bincode::serde::decode_from_slice::<
+                SP1ProofWithPublicValues,
+                _,
+            >(&raw, bincode::config::legacy())
+            .map(|(p, _)| p)
+            .or_else(|_| {
+                bincode::serde::decode_from_slice::<sp1_sdk::ProofFromNetwork, _>(
+                    &raw,
+                    bincode::config::legacy(),
+                )
+                .map(|(p, _)| p.into())
+            })
+            .expect("decode SP1_TEST_PLONK_PROOF as SP1ProofWithPublicValues or ProofFromNetwork");
+            let aggregation_vk = if let Ok(vk_path) = std::env::var("SP1_TEST_PLONK_VK") {
+                let vk_raw = std::fs::read(&vk_path).expect("read SP1_TEST_PLONK_VK");
+                bincode::serde::decode_from_slice::<SP1VerifyingKey, _>(
+                    &vk_raw,
+                    bincode::config::legacy(),
+                )
+                .expect("decode SP1_TEST_PLONK_VK")
+                .0
+            } else {
+                let elf_path = std::env::var("SP1_TEST_ELF")
+                    .expect("set SP1_TEST_PLONK_VK or SP1_TEST_ELF alongside SP1_TEST_PLONK_PROOF");
+                let elf_bytes = std::fs::read(&elf_path).expect("read SP1_TEST_ELF");
+                let client = CpuProver::new().await;
+                client
+                    .setup(Elf::from(elf_bytes))
+                    .await
+                    .expect("setup SP1 key")
+                    .verifying_key()
+                    .clone()
+            };
+            let digest = B256::from_slice(proof.public_values.as_slice());
+            (proof, aggregation_vk, digest)
+        } else {
+            let elf_path = std::env::var("SP1_TEST_ELF").expect(
+                "set SP1_TEST_PLONK_PROOF or SP1_TEST_ELF pointing to a guest ELF echoing 32-byte digest",
+            );
+            let elf_bytes = std::fs::read(&elf_path).expect("read SP1_TEST_ELF");
+            let client = CpuProver::new().await;
+            let pk = client.setup(Elf::from(elf_bytes)).await.expect("setup SP1 proving key");
+            let mut stdin = SP1Stdin::new();
+            stdin.write_vec(expected_digest.as_slice().to_vec());
+            let proof = client
+                .prove(&pk, stdin)
+                .plonk()
+                .await
+                .expect("generate real SP1 v6.10.0 PLONK proof");
+            (proof, pk.verifying_key().clone(), expected_digest)
+        };
+
+        let keys =
+            SuccinctVerificationKeys::new(dummy_vk(), aggregation_vk, sample_rollup_config());
+        let verified =
+            SuccinctProofVerifier::verify_plonk(&proof, &request.proof, &keys, expected_digest)
+                .expect("real SP1 v6.10.0 PLONK proof must pass verify_plonk");
+        assert_eq!(verified, expected_digest);
+
+        // Mismatched expected digest must fail journal verification.
+        let wrong_digest = B256::from_slice(&[!expected_digest[0]; 32]);
+        let err = SuccinctProofVerifier::verify_plonk(&proof, &request.proof, &keys, wrong_digest)
+            .expect_err("real PLONK proof with wrong expected digest must fail");
+        assert!(matches!(err, ProofVerificationError::InvalidJournal(_)));
+
+        // Mismatched aggregation_vk must fail local SP1 PLONK verification.
+        let wrong_vk_keys =
+            SuccinctVerificationKeys::new(dummy_vk(), dummy_vk(), sample_rollup_config());
+        let err = SuccinctProofVerifier::verify_plonk(
+            &proof,
+            &request.proof,
+            &wrong_vk_keys,
+            expected_digest,
+        )
+        .expect_err("real PLONK proof with mismatched aggregation_vk must fail");
+        assert!(matches!(err, ProofVerificationError::Sp1Verification(_)));
     }
 }

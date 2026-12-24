@@ -26,6 +26,8 @@ base-prover-service-protocol.workspace = true
 # network
 url.workspace = true
 tonic.workspace = true
+aws-sdk-s3.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
 alloy-consensus.workspace = true
 alloy-sol-types.workspace = true
 alloy-primitives.workspace = true

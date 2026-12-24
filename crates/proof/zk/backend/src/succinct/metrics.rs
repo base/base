@@ -5,15 +5,16 @@ base_metrics::define_metrics! {
     struct = ZkBackendMetrics,
 
     #[describe("Duration of local pre-submission SP1 proof verification in seconds")]
-    #[label(name = "stage", default = ["compressed", "plonk", "range_journal"])]
+    #[label(name = "stage", default = ["artifact", "compressed", "plonk", "range_journal"])]
     proof_verification_duration_seconds: histogram,
 
     #[describe("Total local pre-submission SP1 proof verifications by stage and outcome")]
-    #[label(name = "stage", default = ["compressed", "plonk", "range_journal"])]
+    #[label(name = "stage", default = ["artifact", "compressed", "plonk", "range_journal"])]
     #[label(
         name = "outcome",
         default = [
             "ok",
+            "artifact_decode",
             "wrong_stage",
             "tee_unsupported",
             "invalid_request",
@@ -29,6 +30,8 @@ base_metrics::define_metrics! {
 }
 
 impl ZkBackendMetrics {
+    /// Stage label for raw proof artifact decompression, size-limit, and bincode decoding.
+    pub const STAGE_ARTIFACT: &str = "artifact";
     /// Stage label for compressed (STARK) range proof verification.
     pub const STAGE_COMPRESSED: &str = "compressed";
     /// Stage label for PLONK (SNARK) aggregation proof verification.
@@ -38,6 +41,8 @@ impl ZkBackendMetrics {
 
     /// Verification succeeded.
     pub const OUTCOME_OK: &str = "ok";
+    /// Raw proof artifact failed decompression, exceeded the size limit, or failed bincode decode.
+    pub const OUTCOME_ARTIFACT_DECODE: &str = "artifact_decode";
     /// Downloaded proof had the wrong SP1 stage variant.
     pub const OUTCOME_WRONG_STAGE: &str = "wrong_stage";
     /// Downloaded proof unexpectedly carried a TEE-2FA seal.

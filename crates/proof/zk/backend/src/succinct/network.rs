@@ -5,7 +5,11 @@
 //! the network, `poll` checks the network proof request status, and `download`
 //! fetches and serializes the completed proof for `submitProof`.
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use alloy_primitives::B256;
 use async_trait::async_trait;
@@ -22,12 +26,15 @@ use sp1_sdk::{
         NetworkMode,
         proto::{
             GetProofRequestStatusResponse,
+            auction_network::prover_network_client::ProverNetworkClient,
+            auction_types::GetProofRequestStatusRequest,
             types::{FulfillmentStatus, FulfillmentStrategy, ProofRequest},
         },
         signer::NetworkSigner,
     },
 };
 use tokio_util::sync::CancellationToken;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::{error, info};
 
 use crate::succinct::{
@@ -82,6 +89,8 @@ impl fmt::Debug for SuccinctNetworkBackendConfig {
 pub struct NetworkZkProverConfig {
     /// Pre-built SP1 network prover.
     pub network_prover: Arc<NetworkProver>,
+    /// SP1 Network gRPC RPC URL used for bounded proof status lookups and artifact downloads.
+    pub rpc_url: String,
     /// Range program proving key.
     pub range_pk: Arc<SP1ProvingKey>,
     /// Aggregation program proving key.
@@ -106,6 +115,7 @@ impl fmt::Debug for NetworkZkProverConfig {
         let aggregation_pk = self.aggregation_pk.verifying_key().bytes32();
 
         f.debug_struct("NetworkZkProverConfig")
+            .field("rpc_url", &self.rpc_url)
             .field("range_pk", &range_pk)
             .field("aggregation_pk", &aggregation_pk)
             .field("chain_id", &self.effective_rollup_config.l2_chain_id.id())
@@ -124,6 +134,8 @@ pub struct NetworkZkProver {
     provider: OpSuccinctWitnessProvider,
     config: NetworkZkProverConfig,
     verification_keys: SuccinctVerificationKeys,
+    http_client: reqwest::Client,
+    status_channel: Arc<OnceLock<Channel>>,
 }
 
 impl std::fmt::Debug for NetworkZkProver {
@@ -144,7 +156,18 @@ impl NetworkZkProver {
             config.aggregation_pk.verifying_key().clone(),
             config.effective_rollup_config.clone(),
         );
-        Self { provider, config, verification_keys }
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Self::ARTIFACT_CONNECT_TIMEOUT)
+            .timeout(Self::ARTIFACT_DOWNLOAD_TIMEOUT)
+            .build()
+            .expect("failed to build SP1 Network artifact HTTP client");
+        Self {
+            provider,
+            config,
+            verification_keys,
+            http_client,
+            status_channel: Arc::new(OnceLock::new()),
+        }
     }
 
     /// Builds an SP1 Network backend.
@@ -213,6 +236,8 @@ impl NetworkZkProver {
             return Ok(None);
         };
 
+        let rpc_url = Self::resolve_rpc_url(network_mode);
+        let builder_rpc_url = rpc_url.clone();
         info!(
             network_mode = ?network_mode,
             fulfillment_strategy = ?fulfillment_strategy,
@@ -223,6 +248,7 @@ impl NetworkZkProver {
             async move {
                 Ok(ProverClient::builder()
                     .network_for(network_mode)
+                    .rpc_url(&builder_rpc_url)
                     .signer(network_signer)
                     .build()
                     .await)
@@ -237,6 +263,7 @@ impl NetworkZkProver {
 
         let prover_config = NetworkZkProverConfig {
             network_prover,
+            rpc_url,
             range_pk: range_pk.into(),
             aggregation_pk: aggregation_pk.into(),
             effective_rollup_config,
@@ -248,6 +275,41 @@ impl NetworkZkProver {
         };
 
         Ok(Some(Arc::new(Self::new(provider, prover_config))))
+    }
+
+    const ARTIFACT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+    const ARTIFACT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+    const STATUS_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+    const STATUS_RPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// Resolves the SP1 Network gRPC URL matching `sp1-sdk`'s `NETWORK_RPC_URL` override.
+    pub fn resolve_rpc_url(network_mode: NetworkMode) -> String {
+        std::env::var("NETWORK_RPC_URL")
+            .ok()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| sp1_sdk::network::get_default_rpc_url_for_mode(network_mode))
+    }
+
+    fn status_channel(&self) -> Result<Channel, ZkProverError> {
+        if let Some(channel) = self.status_channel.get() {
+            return Ok(channel.clone());
+        }
+        let mut endpoint = Endpoint::new(self.config.rpc_url.clone())
+            .map_err(|e| backend_error!("invalid SP1 Network RPC URL: {e}"))?
+            .timeout(Self::STATUS_RPC_TIMEOUT)
+            .connect_timeout(Self::STATUS_RPC_CONNECT_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .http2_keep_alive_interval(Duration::from_secs(15))
+            .keep_alive_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Some(Duration::from_secs(60)))
+            .tcp_nodelay(true);
+        if self.config.rpc_url.starts_with("https://") {
+            endpoint = endpoint
+                .tls_config(ClientTlsConfig::new().with_enabled_roots())
+                .map_err(|e| backend_error!("failed to configure SP1 Network TLS: {e}"))?;
+        }
+        let channel = endpoint.connect_lazy();
+        Ok(self.status_channel.get_or_init(|| channel).clone())
     }
 
     /// Builds an SP1 Network signer.
@@ -331,62 +393,121 @@ impl NetworkZkProver {
         })
     }
 
-    /// Classifies an `sp1-sdk` `get_proof_status` failure during proof download.
-    ///
-    /// `NetworkClient::get_proof_request_status` downloads and bincode-deserializes the proof
-    /// artifact whenever a request is `Fulfilled`. Corrupt artifacts must classify as
-    /// [`ZkProverError::Verification`], missing requests as
-    /// [`ZkProverError::BackendSessionNotFound`], and missing/purged artifacts as
-    /// [`ZkProverError::BackendDownloadFailed`] so the worker marks the session for resubmission
-    /// instead of polling a broken proof ID until lease expiry. Transient transport and 5xx
-    /// failures stay [`ZkProverError::Backend`].
-    pub fn classify_network_download_error(
-        backend_session_id: &str,
-        error: &anyhow::Error,
-    ) -> ZkProverError {
-        if Self::is_tonic_not_found(error) {
-            return ZkProverError::BackendSessionNotFound {
-                backend_session_id: backend_session_id.to_owned(),
-            };
-        }
-
-        for cause in error.chain() {
-            let msg = cause.to_string();
-            if msg.contains("Failed to deserialize proof") {
-                return ZkProverError::Verification {
-                    backend_session_id: backend_session_id.to_owned(),
-                    source: format!("failed to deserialize network proof artifact: {error:#}")
-                        .into(),
-                };
-            }
-            if msg.contains("No proof URI provided")
-                || msg.contains("Failed to download artifact: HTTP 404")
-                || msg.contains("Failed to download artifact: HTTP 410")
-            {
-                return ZkProverError::BackendDownloadFailed {
-                    backend_session_id: backend_session_id.to_owned(),
-                    source: format!("network proof artifact unavailable: {error:#}").into(),
-                };
-            }
-        }
-
-        backend_error!("failed to get network proof status: {error:#}")
-    }
-
-    /// Fetch the network session state and any proof returned by the SP1 Network.
-    pub async fn get_network_proof_status(
+    /// Fetches the SP1 Network proof request status metadata (including `proof_uri`) without
+    /// triggering `sp1-sdk`'s unbounded inline `bincode::deserialize`.
+    pub async fn get_network_proof_status_metadata(
         &self,
         backend_session_id: &str,
-    ) -> Result<(ZkSessionState, Option<SP1ProofWithPublicValues>), ZkProverError> {
+    ) -> Result<GetProofRequestStatusResponse, ZkProverError> {
         let proof_id = Self::parse_proof_id(backend_session_id)?;
-        let (status, proof) = self
-            .config
-            .network_prover
-            .get_proof_status(proof_id)
+        let channel = self.status_channel()?;
+        let mut client = ProverNetworkClient::new(channel);
+        let response = client
+            .get_proof_request_status(GetProofRequestStatusRequest {
+                request_id: proof_id.to_vec(),
+            })
             .await
-            .map_err(|e| Self::classify_network_download_error(backend_session_id, &e))?;
+            .map_err(|status| {
+                if status.code() == tonic::Code::NotFound {
+                    ZkProverError::BackendSessionNotFound {
+                        backend_session_id: backend_session_id.to_owned(),
+                    }
+                } else {
+                    backend_error!("failed to get network proof status: {status}")
+                }
+            })?
+            .into_inner();
+        Ok(GetProofRequestStatusResponse::Auction(response))
+    }
 
-        Ok((Self::session_state(&status), proof))
+    /// Downloads and bincode-decodes a proof artifact from `proof_uri` using a strict byte cap and
+    /// off-runtime deserialization.
+    pub async fn download_proof_artifact(
+        http_client: &reqwest::Client,
+        backend_session_id: &str,
+        proof_uri: &str,
+    ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        Self::download_proof_artifact_with_limit(
+            http_client,
+            backend_session_id,
+            proof_uri,
+            SuccinctProofVerifier::MAX_PROOF_ARTIFACT_BYTES,
+        )
+        .await
+    }
+
+    async fn download_proof_artifact_with_limit(
+        http_client: &reqwest::Client,
+        backend_session_id: &str,
+        proof_uri: &str,
+        max_bytes: usize,
+    ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
+        let parsed =
+            url::Url::parse(proof_uri).map_err(|error| ZkProverError::BackendDownloadFailed {
+                backend_session_id: backend_session_id.to_owned(),
+                source: format!("invalid network proof artifact URI: {error}").into(),
+            })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ZkProverError::BackendDownloadFailed {
+                backend_session_id: backend_session_id.to_owned(),
+                source: format!(
+                    "unsupported network proof artifact URI scheme: {}",
+                    parsed.scheme()
+                )
+                .into(),
+            });
+        }
+
+        let mut response = http_client.get(parsed).send().await.map_err(|error| {
+            backend_error!("failed to download network proof artifact: {error}")
+        })?;
+
+        let status = response.status();
+        if matches!(status, reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE) {
+            return Err(ZkProverError::BackendDownloadFailed {
+                backend_session_id: backend_session_id.to_owned(),
+                source: format!("network proof artifact unavailable: HTTP {status}").into(),
+            });
+        }
+        if !status.is_success() {
+            return Err(backend_error!("failed to download network proof artifact: HTTP {status}"));
+        }
+
+        if let Some(content_length) = response.content_length()
+            && content_length > max_bytes as u64
+        {
+            let detail = format!(
+                "network proof artifact Content-Length {content_length} bytes exceeds maximum {max_bytes} bytes"
+            );
+            SuccinctProofVerifier::record_artifact_decode_failure(backend_session_id, &detail);
+            return Err(ZkProverError::Verification {
+                backend_session_id: backend_session_id.to_owned(),
+                source: detail.into(),
+            });
+        }
+
+        let initial_cap = response
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map_or(0, |len| len.min(max_bytes));
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            backend_error!("failed to read network proof artifact body: {error}")
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                let detail =
+                    format!("network proof artifact body exceeded maximum {max_bytes} bytes");
+                SuccinctProofVerifier::record_artifact_decode_failure(backend_session_id, &detail);
+                return Err(ZkProverError::Verification {
+                    backend_session_id: backend_session_id.to_owned(),
+                    source: detail.into(),
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        SuccinctProofVerifier::decode_proof_artifact_async(bytes, backend_session_id, "network")
+            .await
     }
 
     /// Submit a compressed range proof to the SP1 prover network.
@@ -549,8 +670,24 @@ impl NetworkZkProver {
         &self,
         backend_session_id: &str,
     ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
-        let (state, proof) = self.get_network_proof_status(backend_session_id).await?;
-        Self::classify_download_status(backend_session_id, state, proof)
+        let status = self.get_network_proof_status_metadata(backend_session_id).await?;
+        let state = Self::session_state(&status);
+        match state {
+            ZkSessionState::Completed => {
+                let proof_uri = status.proof_uri().filter(|uri| !uri.is_empty()).ok_or_else(|| {
+                    ZkProverError::BackendDownloadFailed {
+                        backend_session_id: backend_session_id.to_owned(),
+                        source: format!(
+                            "network proof {backend_session_id} is fulfilled but no proof URI was returned"
+                        )
+                        .into(),
+                    }
+                })?;
+                Self::download_proof_artifact(&self.http_client, backend_session_id, proof_uri)
+                    .await
+            }
+            other => Self::classify_download_status(backend_session_id, other, None),
+        }
     }
 }
 
@@ -715,42 +852,147 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn classify_network_download_error_separates_corrupt_missing_and_transient() {
-        let corrupt = anyhow::anyhow!("unexpected EOF").context("Failed to deserialize proof");
-        assert!(matches!(
-            NetworkZkProver::classify_network_download_error("net-1", &corrupt),
-            ZkProverError::Verification { ref backend_session_id, .. }
-                if backend_session_id == "net-1"
-        ));
+    async fn spawn_http_artifact_server(
+        response: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test HTTP listener");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream.write_all(&response).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/proof.bin"), handle)
+    }
 
-        let not_found = anyhow::Error::new(tonic::Status::not_found("proof not found"));
-        assert!(matches!(
-            NetworkZkProver::classify_network_download_error("net-1", &not_found),
-            ZkProverError::BackendSessionNotFound { ref backend_session_id }
-                if backend_session_id == "net-1"
-        ));
+    #[tokio::test]
+    async fn download_proof_artifact_decodes_valid_and_classifies_http_and_size_errors() {
+        use sp1_sdk::{ProofFromNetwork, SP1_CIRCUIT_VERSION};
 
-        for missing in [
-            anyhow::anyhow!("No proof URI provided"),
-            anyhow::anyhow!("Failed to download artifact: HTTP 404 Not Found"),
-            anyhow::anyhow!("Failed to download artifact: HTTP 410 Gone"),
-        ] {
+        let client = reqwest::Client::new();
+
+        // Valid bincode ProofFromNetwork artifact.
+        let valid_payload = bincode::serde::encode_to_vec(
+            ProofFromNetwork {
+                proof: SP1Proof::Plonk(Default::default()),
+                public_values: SP1PublicValues::from(&[0x42u8; 32][..]),
+                sp1_version: SP1_CIRCUIT_VERSION.to_owned(),
+            },
+            bincode::config::legacy(),
+        )
+        .expect("encode ProofFromNetwork");
+        let mut ok_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            valid_payload.len()
+        )
+        .into_bytes();
+        ok_resp.extend_from_slice(&valid_payload);
+        let (url, task) = spawn_http_artifact_server(ok_resp).await;
+        let decoded = NetworkZkProver::download_proof_artifact(&client, "net-ok", &url)
+            .await
+            .expect("valid HTTP artifact should decode");
+        task.abort();
+        assert_eq!(decoded.public_values.as_slice(), &[0x42u8; 32]);
+
+        // HTTP 404 and 410 -> BackendDownloadFailed.
+        for status_line in ["404 Not Found", "410 Gone"] {
+            let resp =
+                format!("HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .into_bytes();
+            let (url, task) = spawn_http_artifact_server(resp).await;
+            let err = NetworkZkProver::download_proof_artifact(&client, "net-missing", &url)
+                .await
+                .expect_err("missing artifact must fail");
+            task.abort();
             assert!(matches!(
-                NetworkZkProver::classify_network_download_error("net-1", &missing),
+                err,
                 ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
-                    if backend_session_id == "net-1"
+                    if backend_session_id == "net-missing"
             ));
         }
 
-        for transient in [
-            anyhow::anyhow!("Failed to download artifact: HTTP 503 Service Unavailable"),
-            anyhow::Error::new(tonic::Status::unavailable("network overloaded")),
-        ] {
+        // HTTP 503 -> transient Backend.
+        let resp =
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        let (url, task) = spawn_http_artifact_server(resp).await;
+        let err = NetworkZkProver::download_proof_artifact(&client, "net-503", &url)
+            .await
+            .expect_err("503 must fail transiently");
+        task.abort();
+        assert!(matches!(err, ZkProverError::Backend(_)));
+
+        // Unsupported scheme / malformed URI -> BackendDownloadFailed.
+        for bad_uri in ["file:///etc/passwd", "not a url"] {
+            let err = NetworkZkProver::download_proof_artifact(&client, "net-uri", bad_uri)
+                .await
+                .expect_err("bad URI must fail");
             assert!(matches!(
-                NetworkZkProver::classify_network_download_error("net-1", &transient),
-                ZkProverError::Backend(_)
+                err,
+                ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
+                    if backend_session_id == "net-uri"
             ));
         }
+
+        // Oversized Content-Length -> Verification (rejected before body allocation).
+        let oversized_cl = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            SuccinctProofVerifier::MAX_PROOF_ARTIFACT_BYTES + 1
+        )
+        .into_bytes();
+        let (url, task) = spawn_http_artifact_server(oversized_cl).await;
+        let err = NetworkZkProver::download_proof_artifact(&client, "net-cl", &url)
+            .await
+            .expect_err("oversized Content-Length must fail verification");
+        task.abort();
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "net-cl"
+        ));
+
+        // Oversized streamed body without Content-Length -> Verification.
+        let mut streamed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        streamed.extend_from_slice(&[0xaa; 65]);
+        let (url, task) = spawn_http_artifact_server(streamed).await;
+        let err =
+            NetworkZkProver::download_proof_artifact_with_limit(&client, "net-stream", &url, 64)
+                .await
+                .expect_err("oversized streamed body must fail verification");
+        task.abort();
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "net-stream"
+        ));
+
+        // Crafted malicious bincode length prefix -> Verification without OOM.
+        let mut crafted = vec![0u8; 32];
+        crafted[0..4].copy_from_slice(&2u32.to_le_bytes());
+        crafted[4..12].copy_from_slice(&(1u64 << 62).to_le_bytes());
+        let mut oom_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            crafted.len()
+        )
+        .into_bytes();
+        oom_resp.extend_from_slice(&crafted);
+        let (url, task) = spawn_http_artifact_server(oom_resp).await;
+        let err = NetworkZkProver::download_proof_artifact(&client, "net-oom", &url)
+            .await
+            .expect_err("malicious bincode length prefix must fail verification");
+        task.abort();
+        assert!(matches!(
+            err,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "net-oom"
+        ));
     }
 }

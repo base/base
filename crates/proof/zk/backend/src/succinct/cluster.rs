@@ -11,6 +11,10 @@ use std::{
 
 use alloy_primitives::{B256, hex, keccak256};
 use async_trait::async_trait;
+use aws_sdk_s3::{
+    error::SdkError,
+    operation::{get_object::GetObjectError, head_object::HeadObjectError},
+};
 use base_proof_zk_host::{
     ProofJobAttempt, SubmittedBackendSession, ZkDownloadRequest, ZkProver, ZkProverError,
     ZkSessionState,
@@ -26,10 +30,7 @@ use sp1_cluster_common::{
     },
 };
 use sp1_prover_types::{Artifact, ArtifactClient as _, ArtifactType};
-use sp1_sdk::{
-    HashableKey, ProofFromNetwork, SP1ProofWithPublicValues, SP1Stdin,
-    network::proto::types::ProofMode,
-};
+use sp1_sdk::{HashableKey, SP1ProofWithPublicValues, SP1Stdin, network::proto::types::ProofMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -997,7 +998,7 @@ impl ClusterZkProver {
     ///
     /// Caps untrusted length prefixes before allocation so a corrupt artifact fails with
     /// [`ZkProverError::Verification`] instead of aborting the worker with OOM.
-    pub const MAX_PROOF_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+    pub const MAX_PROOF_ARTIFACT_BYTES: usize = SuccinctProofVerifier::MAX_PROOF_ARTIFACT_BYTES;
 
     /// Recovers the expected aggregation journal digest from the range proof artifact when
     /// resuming an already-submitted cluster aggregation request.
@@ -1069,22 +1070,38 @@ impl ClusterZkProver {
         ))
     }
 
-    /// Classifies an artifact store `download_raw` error into permanent missing-artifact vs
-    /// transient backend failure.
+    /// Classifies an artifact store `download_raw` error into corrupt-artifact verification failure,
+    /// permanent missing-artifact failure, or transient backend failure.
     ///
-    /// Only definitive missing-object errors (Redis `"artifact not found:"` / missing chunk, or
-    /// S3 `NoSuchKey` / `NotFound`) become [`ZkProverError::BackendDownloadFailed`] so transient
-    /// S3 5xx or Redis connection blips do not discard an already-completed proof.
+    /// - Corrupt zstd streams (`"Failed to decompress artifact:"` from `sp1-cluster-artifact`)
+    ///   become [`ZkProverError::Verification`] so the worker marks the session for resubmission.
+    /// - Definitive missing-object errors (Redis `"artifact not found:"` / missing chunk, or typed
+    ///   S3 `GetObjectError::NoSuchKey` / `HeadObjectError::NotFound`) become
+    ///   [`ZkProverError::BackendDownloadFailed`].
+    /// - Transient S3 5xx or Redis connection blips stay [`ZkProverError::Backend`] so an
+    ///   already-completed proof is not discarded.
     pub fn classify_artifact_download_error(
         backend_session_id: String,
         error: &anyhow::Error,
     ) -> ZkProverError {
+        let is_corrupt_zstd =
+            error.chain().any(|cause| cause.to_string().contains("Failed to decompress artifact:"));
+        if is_corrupt_zstd {
+            let detail = format!("failed to decompress cluster proof artifact: {error:#}");
+            SuccinctProofVerifier::record_artifact_decode_failure(&backend_session_id, &detail);
+            return ZkProverError::Verification { backend_session_id, source: detail.into() };
+        }
+
         let is_missing = error.chain().any(|cause| {
+            if let Some(sdk_err) = cause.downcast_ref::<SdkError<GetObjectError>>() {
+                return sdk_err.as_service_error().is_some_and(GetObjectError::is_no_such_key);
+            }
+            if let Some(sdk_err) = cause.downcast_ref::<SdkError<HeadObjectError>>() {
+                return sdk_err.as_service_error().is_some_and(HeadObjectError::is_not_found);
+            }
             let msg = cause.to_string();
             msg.contains("artifact not found:")
                 || (msg.contains("chunk ") && msg.contains("disappeared"))
-                || msg.contains("NoSuchKey")
-                || msg.contains("NotFound")
         });
         if is_missing {
             return ZkProverError::BackendDownloadFailed {
@@ -1112,31 +1129,8 @@ impl ClusterZkProver {
         }
         .map_err(|e| Self::classify_artifact_download_error(backend_session_id.clone(), &e))?;
 
-        let decode_session_id = backend_session_id.clone();
-        let proof: ProofFromNetwork = tokio::task::spawn_blocking(move || {
-            let (proof, _): (ProofFromNetwork, usize) = bincode::serde::decode_from_slice(
-                &bytes,
-                bincode::config::legacy().with_limit::<{ Self::MAX_PROOF_ARTIFACT_BYTES }>(),
-            )
-            .map_err(|e| ZkProverError::Verification {
-                backend_session_id: decode_session_id,
-                source: format!("failed to deserialize cluster proof artifact: {e}").into(),
-            })?;
-            Ok(proof)
-        })
-        .await
-        .map_err(|error| {
-            if error.is_panic() {
-                ZkProverError::Verification {
-                    backend_session_id,
-                    source: format!("cluster proof artifact decode panicked: {error}").into(),
-                }
-            } else {
-                backend_error!("cluster proof artifact decode task cancelled: {error}")
-            }
-        })??;
-
-        Ok(proof.into())
+        SuccinctProofVerifier::decode_proof_artifact_async(bytes, &backend_session_id, "cluster")
+            .await
     }
 }
 
@@ -1716,8 +1710,9 @@ mod tests {
     /// Minimal in-memory RESP server supporting inline artifact uploads (`MULTI`/`SET`/`UNLINK`/
     /// `EXEC`) and downloads (`HGET`/`HLEN`/`GET`) so [`RedisArtifactClient`] tests can exercise
     /// both missing-artifact and corrupted-proof download paths over localhost.
-    async fn spawn_fake_redis_server() -> (String, tokio::task::JoinHandle<()>) {
-        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+    async fn spawn_fake_redis_server_with_store(
+        store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redis stub");
         let addr = listener.local_addr().expect("redis stub addr");
         let handle = tokio::spawn(async move {
@@ -1821,8 +1816,9 @@ mod tests {
         (prover, tasks)
     }
 
-    async fn spawn_fake_cluster_prover_with_cancels(
+    async fn spawn_fake_cluster_prover_with_store(
         get_response: FakeClusterGet,
+        redis_store: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     ) -> (ClusterZkProver, Vec<tokio::task::JoinHandle<()>>, Arc<Mutex<Vec<String>>>) {
         let cancelled_proof_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let service_cancels = Arc::clone(&cancelled_proof_ids);
@@ -1838,7 +1834,7 @@ mod tests {
                 .await;
         });
 
-        let (redis_url, redis_handle) = spawn_fake_redis_server().await;
+        let (redis_url, redis_handle) = spawn_fake_redis_server_with_store(redis_store).await;
 
         let endpoint = format!("http://{addr}");
         let mut service_client =
@@ -1896,6 +1892,13 @@ mod tests {
             vec![grpc_handle, redis_handle],
             cancelled_proof_ids,
         )
+    }
+
+    async fn spawn_fake_cluster_prover_with_cancels(
+        get_response: FakeClusterGet,
+    ) -> (ClusterZkProver, Vec<tokio::task::JoinHandle<()>>, Arc<Mutex<Vec<String>>>) {
+        spawn_fake_cluster_prover_with_store(get_response, Arc::new(Mutex::new(HashMap::new())))
+            .await
     }
 
     #[tokio::test]
@@ -2265,12 +2268,40 @@ mod tests {
     }
 
     #[test]
-    fn classify_artifact_download_error_separates_missing_and_transient() {
+    fn classify_artifact_download_error_separates_corrupt_missing_and_transient() {
+        use aws_sdk_s3::{
+            error::SdkError,
+            operation::{get_object::GetObjectError, head_object::HeadObjectError},
+            types::error::{NoSuchKey, NotFound},
+        };
+
+        let corrupt_zstd =
+            anyhow::anyhow!("Failed to decompress artifact: Unknown frame descriptor");
+        assert!(matches!(
+            ClusterZkProver::classify_artifact_download_error("sess-1".to_owned(), &corrupt_zstd),
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "sess-1"
+        ));
+
+        let s3_no_such_key: SdkError<GetObjectError> = SdkError::service_error(
+            GetObjectError::NoSuchKey(NoSuchKey::builder().message("missing").build()),
+            aws_sdk_s3::config::http::HttpResponse::new(
+                404u16.try_into().unwrap(),
+                aws_sdk_s3::primitives::SdkBody::empty(),
+            ),
+        );
+        let s3_head_not_found: SdkError<HeadObjectError> = SdkError::service_error(
+            HeadObjectError::NotFound(NotFound::builder().build()),
+            aws_sdk_s3::config::http::HttpResponse::new(
+                404u16.try_into().unwrap(),
+                aws_sdk_s3::primitives::SdkBody::empty(),
+            ),
+        );
         for missing in [
             anyhow::anyhow!("artifact not found: output-1"),
             anyhow::anyhow!("chunk 0 of artifact output-1 disappeared"),
-            anyhow::anyhow!("service error: NoSuchKey"),
-            anyhow::anyhow!("service error: NotFound"),
+            anyhow::Error::new(s3_no_such_key),
+            anyhow::Error::new(s3_head_not_found),
         ] {
             assert!(matches!(
                 ClusterZkProver::classify_artifact_download_error("sess-1".to_owned(), &missing),
@@ -2279,8 +2310,19 @@ mod tests {
             ));
         }
 
+        let s3_other_error: SdkError<GetObjectError> = SdkError::service_error(
+            GetObjectError::generic(
+                aws_sdk_s3::error::ErrorMetadata::builder().code("ServiceUnavailable").build(),
+            ),
+            aws_sdk_s3::config::http::HttpResponse::new(
+                503u16.try_into().unwrap(),
+                aws_sdk_s3::primitives::SdkBody::empty(),
+            ),
+        );
         for transient in [
+            anyhow::Error::new(s3_other_error),
             anyhow::anyhow!("service error: 503 Service Unavailable"),
+            anyhow::anyhow!("unrelated route NotFound error"),
             anyhow::anyhow!("connection refused"),
             anyhow::anyhow!("redis pool timed out"),
         ] {
@@ -2364,5 +2406,52 @@ mod tests {
             "cancelled proof id should be the aggregation request, got: {}",
             cancelled[0]
         );
+    }
+
+    #[tokio::test]
+    async fn download_cluster_proof_maps_corrupt_zstd_artifact_to_verification() {
+        let redis_store: Arc<Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (prover, tasks, _cancels) = spawn_fake_cluster_prover_with_store(
+            FakeClusterGet::Status(ProofRequestStatus::Completed),
+            Arc::clone(&redis_store),
+        )
+        .await;
+        let session = range_session();
+        let ClusterArtifactStore::Redis(ref client) = prover.config.cluster.artifact_store else {
+            panic!("fake cluster prover must use Redis artifact store");
+        };
+        client
+            .upload_raw(
+                &Artifact::from(session.proof_output_id.clone()),
+                ArtifactType::Proof,
+                vec![0x11; 32],
+            )
+            .await
+            .expect("upload valid zstd artifact to fake Redis");
+        // Overwrite the stored zstd payload with invalid zstd bytes so `download_raw` fails inside
+        // `zstd::decode_all` before bincode decoding runs.
+        {
+            let mut guard = redis_store.lock().unwrap();
+            assert!(!guard.is_empty(), "expected fake Redis to hold uploaded artifact");
+            for val in guard.values_mut() {
+                *val = vec![0xff; 16];
+            }
+        }
+        let session_id = session.to_backend_session_id().unwrap();
+
+        let error = prover
+            .download_cluster_proof(&session)
+            .await
+            .expect_err("corrupt zstd bytes must fail decompression");
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == &session_id
+        ));
     }
 }
