@@ -19,19 +19,18 @@ pub(crate) struct Cli {
 impl Cli {
     /// Run the challenger service.
     pub(crate) fn run(self) -> eyre::Result<()> {
-        let Self { args, traces } = self;
-        let logging = args.logging.clone();
-        let config = base_challenger::ChallengerConfig::from_cli(args)?;
-        config
-            .metrics
-            .init_with(|| {
-                base_cli_utils::register_version_metrics!();
-                base_challenger::ChallengerMetrics::up().set(1.0);
-            })
-            .wrap_err("failed to install Prometheus recorder")?;
-        base_cli_utils::RuntimeManager::new().run_until_ctrl_c(async move {
+        let logging = self.args.logging.clone();
+        let traces = self.traces;
+        let config = base_challenger::ChallengerConfig::from_cli(self.args)?;
+        base_cli_utils::RuntimeManager::new().run_until_shutdown(|cancel| async move {
             base_cli_utils::LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
-            base_challenger::ChallengerService::run(config).await
+            config
+                .metrics
+                .init_with(|| {
+                    base_cli_utils::register_version_metrics!();
+                })
+                .wrap_err("failed to install Prometheus recorder")?;
+            base_challenger::ChallengerService::run(config, cancel).await
         })
     }
 }
