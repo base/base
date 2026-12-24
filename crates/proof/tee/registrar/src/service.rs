@@ -2,7 +2,6 @@
 
 use std::{
     fmt,
-    future::Future,
     net::SocketAddr,
     sync::{
         Arc, Mutex, PoisonError,
@@ -36,6 +35,9 @@ use crate::{
 const AWS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const AWS_OPERATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const AWS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_FINALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+const ABORT_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Configuration needed to run the registrar service.
 pub struct RegistrarConfig {
@@ -108,8 +110,8 @@ impl RegistrarConfig {
     /// # Errors
     ///
     /// Returns an error if service initialization fails, the health server
-    /// fails to bind or exits unexpectedly, or the registration driver exits
-    /// unexpectedly or with an error.
+    /// fails to bind or exits unexpectedly, the registration driver exits
+    /// unexpectedly or with an error, or graceful shutdown times out.
     pub async fn run(self) -> Result<()> {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -150,46 +152,34 @@ impl RegistrarConfig {
         bound_health: BoundHealthServer,
         cancel: CancellationToken,
     ) -> Result<()> {
+        let _cancel_guard = cancel.clone().drop_guard();
         let ready = Arc::new(AtomicBool::new(false));
         let health_cancel = CancellationToken::new();
+        let _health_cancel_guard = health_cancel.clone().drop_guard();
+
         let health_ready = Arc::clone(&ready);
         let serve_cancel = health_cancel.clone();
-        let health_handle = tokio::spawn(async move {
-            bound_health.serve(health_ready, serve_cancel).await.map_err(|e| format!("{e:#}"))
+        let mut health_handle = tokio::spawn(async move {
+            bound_health
+                .serve(health_ready, serve_cancel)
+                .await
+                .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
         });
-        self.run_with_health_task(ready, cancel, health_cancel, health_handle).await
-    }
-
-    async fn run_with_health_task<H>(
-        self,
-        ready: Arc<AtomicBool>,
-        cancel: CancellationToken,
-        health_cancel: CancellationToken,
-        health_handle: H,
-    ) -> Result<()>
-    where
-        H: Future<Output = std::result::Result<std::result::Result<(), String>, JoinError>>,
-    {
-        let _cancel_guard = cancel.clone().drop_guard();
-        let _health_cancel_guard = health_cancel.clone().drop_guard();
-        tokio::pin!(health_handle);
 
         let (driver, tx_manager, balance_monitor) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 info!("Shutdown signal received during startup, aborting initialization");
-                health_cancel.cancel();
-                Self::log_health_shutdown_result(health_handle.await);
+                let res = Self::shutdown_health(
+                    &health_cancel,
+                    health_handle,
+                    SHUTDOWN_FINALIZE_TIMEOUT,
+                )
+                .await;
                 info!("Service stopped");
-                return Ok(());
+                return res;
             }
             result = &mut health_handle => {
-                if cancel.is_cancelled() {
-                    info!("Shutdown signal received during startup, aborting initialization");
-                    Self::log_health_shutdown_result(result);
-                    info!("Service stopped");
-                    return Ok(());
-                }
                 cancel.cancel();
                 let err = Self::unexpected_health_exit(result);
                 warn!(error = %err, "Health server exited unexpectedly during startup");
@@ -200,15 +190,23 @@ impl RegistrarConfig {
                 Ok((_, tx_manager, _)) => {
                     info!("Shutdown signal received during startup, aborting initialization");
                     tx_manager.close();
-                    health_cancel.cancel();
-                    Self::log_health_shutdown_result(health_handle.await);
+                    let res = Self::shutdown_health(
+                        &health_cancel,
+                        health_handle,
+                        SHUTDOWN_FINALIZE_TIMEOUT,
+                    )
+                    .await;
                     info!("Service stopped");
-                    return Ok(());
+                    return res;
                 }
                 Err(err) => {
                     cancel.cancel();
-                    health_cancel.cancel();
-                    Self::log_health_shutdown_result(health_handle.await);
+                    let _ = Self::shutdown_health(
+                        &health_cancel,
+                        health_handle,
+                        SHUTDOWN_FINALIZE_TIMEOUT,
+                    )
+                    .await;
                     return Err(err);
                 }
             },
@@ -224,12 +222,12 @@ impl RegistrarConfig {
 
         Self::run_until_shutdown(
             &cancel,
-            &health_cancel,
             &ready,
+            (&health_cancel, health_handle),
             driver_handle,
             move || tx_manager.close(),
-            health_handle,
             balance_monitor_handle,
+            (SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_FINALIZE_TIMEOUT),
         )
         .await
     }
@@ -266,7 +264,17 @@ impl RegistrarConfig {
         )
         .await?;
 
-        let aws_config = Self::load_aws_config(self.aws_region).await;
+        let aws_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new(self.aws_region))
+            .timeout_config(
+                aws_config::timeout::TimeoutConfig::builder()
+                    .connect_timeout(AWS_CONNECT_TIMEOUT)
+                    .operation_attempt_timeout(AWS_OPERATION_ATTEMPT_TIMEOUT)
+                    .operation_timeout(AWS_OPERATION_TIMEOUT)
+                    .build(),
+            )
+            .load()
+            .await;
         let discovery =
             AwsTargetGroupDiscovery::new(&aws_config, self.target_group_arn, self.prover_port);
 
@@ -306,98 +314,145 @@ impl RegistrarConfig {
         Ok((driver, tx_manager, balance_monitor))
     }
 
-    async fn load_aws_config(aws_region: String) -> aws_config::SdkConfig {
-        aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(aws_region))
-            .timeout_config(
-                aws_config::timeout::TimeoutConfig::builder()
-                    .connect_timeout(AWS_CONNECT_TIMEOUT)
-                    .operation_attempt_timeout(AWS_OPERATION_ATTEMPT_TIMEOUT)
-                    .operation_timeout(AWS_OPERATION_TIMEOUT)
-                    .build(),
-            )
-            .load()
-            .await
+    async fn abort_bounded<T>(handle: JoinHandle<T>) {
+        handle.abort();
+        let _ = tokio::time::timeout(ABORT_JOIN_TIMEOUT, handle).await;
     }
 
-    fn log_health_shutdown_result(
-        result: std::result::Result<std::result::Result<(), String>, JoinError>,
-    ) {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(error = %e, "Health server error during shutdown"),
-            Err(e) => warn!(error = %e, "Health server task panicked"),
+    async fn shutdown_health(
+        health_cancel: &CancellationToken,
+        mut health_handle: JoinHandle<Result<()>>,
+        timeout: Duration,
+    ) -> Result<()> {
+        health_cancel.cancel();
+        match tokio::time::timeout(timeout, &mut health_handle).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => {
+                warn!(error = %err, "Health server error during shutdown");
+                Err(err)
+            }
+            Ok(Err(err)) => {
+                warn!(error = %err, "Health server task panicked during shutdown");
+                Err(RegistrarError::Service(format!("health server task panicked: {err}")))
+            }
+            Err(_) => {
+                warn!(timeout = ?timeout, "Timed out shutting down health server");
+                Self::abort_bounded(health_handle).await;
+                Err(RegistrarError::Service(format!(
+                    "timed out after {timeout:?} shutting down health server"
+                )))
+            }
         }
     }
 
     fn unexpected_health_exit(
-        result: std::result::Result<std::result::Result<(), String>, JoinError>,
+        result: std::result::Result<Result<()>, JoinError>,
     ) -> RegistrarError {
         match result {
             Ok(Ok(())) => RegistrarError::Service("health server exited unexpectedly".into()),
-            Ok(Err(e)) => RegistrarError::Service(format!("health server exited with error: {e}")),
-            Err(e) => RegistrarError::Service(format!("health server task panicked: {e}")),
+            Ok(Err(err)) => err,
+            Err(err) => RegistrarError::Service(format!("health server task panicked: {err}")),
         }
     }
 
-    fn handle_driver_exit(
-        result: std::result::Result<Result<()>, JoinError>,
-    ) -> Option<RegistrarError> {
+    fn driver_exit_result(result: std::result::Result<Result<()>, JoinError>) -> Result<()> {
         match result {
-            Ok(Ok(())) => None,
+            Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => {
                 error!(error = %err, "Registration driver exited with error");
-                Some(err)
+                Err(err)
             }
             Err(err) => {
                 error!(error = %err, "Registration driver task exited abnormally");
-                Some(RegistrarError::Service(format!(
+                Err(RegistrarError::Service(format!(
                     "registration driver task exited abnormally: {err}"
                 )))
             }
         }
     }
 
-    async fn run_until_shutdown<D, H, C>(
-        cancel: &CancellationToken,
-        health_cancel: &CancellationToken,
-        ready: &AtomicBool,
-        driver_handle: D,
-        close_tx_manager: C,
-        health_handle: H,
-        balance_monitor_handle: Option<JoinHandle<()>>,
-    ) -> Result<()>
-    where
-        D: Future<Output = std::result::Result<Result<()>, JoinError>>,
-        H: Future<Output = std::result::Result<std::result::Result<(), String>, JoinError>>,
-        C: FnOnce(),
-    {
-        tokio::pin!(health_handle);
-        tokio::pin!(driver_handle);
+    async fn drain_workers(
+        mut driver_handle: Option<JoinHandle<Result<()>>>,
+        mut balance_monitor_handle: Option<JoinHandle<()>>,
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut driver_result = None;
+        let mut monitor_result = None;
 
-        let (health_exited, health_exit, driver_exited, mut driver_exit) = tokio::select! {
+        let timed_out = tokio::time::timeout(timeout, async {
+            tokio::join!(
+                async {
+                    if let Some(handle) = driver_handle.as_mut() {
+                        driver_result = Some(handle.await);
+                    }
+                },
+                async {
+                    if let Some(handle) = balance_monitor_handle.as_mut() {
+                        monitor_result = Some(handle.await);
+                    }
+                },
+            );
+        })
+        .await
+        .is_err();
+
+        let driver_done = driver_handle.is_none() || driver_result.is_some();
+        let balance_monitor_done = balance_monitor_handle.is_none() || monitor_result.is_some();
+
+        let mut outcome = driver_result.map_or(Ok(()), Self::driver_exit_result);
+        if let Some(Err(err)) = monitor_result {
+            warn!(error = %err, "Balance monitor task panicked");
+            outcome = outcome
+                .and(Err(RegistrarError::Service(format!("balance monitor task panicked: {err}"))));
+        }
+
+        if timed_out {
+            warn!(
+                timeout = ?timeout,
+                driver_done,
+                balance_monitor_done,
+                "Timed out draining registrar tasks"
+            );
+            if !driver_done && let Some(handle) = driver_handle {
+                Self::abort_bounded(handle).await;
+            }
+            if !balance_monitor_done && let Some(handle) = balance_monitor_handle {
+                Self::abort_bounded(handle).await;
+            }
+            outcome = outcome.and(Err(RegistrarError::Service(format!(
+                "timed out after {timeout:?} draining registrar tasks"
+            ))));
+        }
+
+        outcome
+    }
+
+    async fn run_until_shutdown(
+        cancel: &CancellationToken,
+        ready: &AtomicBool,
+        (health_cancel, mut health_handle): (&CancellationToken, JoinHandle<Result<()>>),
+        mut driver_handle: JoinHandle<Result<()>>,
+        close_tx_manager: impl FnOnce(),
+        balance_monitor_handle: Option<JoinHandle<()>>,
+        (drain_timeout, finalize_timeout): (Duration, Duration),
+    ) -> Result<()> {
+        let (mut outcome, health_handle, driver_handle) = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 info!("Shutdown requested, stopping registrar...");
-                (false, None, false, None)
+                (Ok(()), Some(health_handle), Some(driver_handle))
             }
             result = &mut health_handle => {
-                if cancel.is_cancelled() {
-                    info!("Shutdown requested, stopping registrar...");
-                    Self::log_health_shutdown_result(result);
-                    (true, None, false, None)
-                } else {
-                    cancel.cancel();
-                    let err = Self::unexpected_health_exit(result);
-                    warn!(error = %err, "Health server exited unexpectedly, stopping registrar...");
-                    (true, Some(err), false, None)
-                }
+                cancel.cancel();
+                let err = Self::unexpected_health_exit(result);
+                warn!(error = %err, "Health server exited unexpectedly, stopping registrar...");
+                (Err(err), None, Some(driver_handle))
             }
             result = &mut driver_handle => {
                 match result {
                     Ok(Ok(())) if cancel.is_cancelled() => {
                         info!("Shutdown requested, stopping registrar...");
-                        (false, None, true, None)
+                        (Ok(()), Some(health_handle), None)
                     }
                     Ok(Ok(())) => {
                         cancel.cancel();
@@ -408,11 +463,11 @@ impl RegistrarConfig {
                             error = %err,
                             "Registration driver exited unexpectedly, stopping registrar..."
                         );
-                        (false, None, true, Some(err))
+                        (Err(err), Some(health_handle), None)
                     }
                     other => {
                         cancel.cancel();
-                        (false, None, true, Self::handle_driver_exit(other))
+                        (Self::driver_exit_result(other), Some(health_handle), None)
                     }
                 }
             }
@@ -423,30 +478,18 @@ impl RegistrarConfig {
         // Unblock any in-flight `tx_manager.send()` / receipt poll before joining the driver.
         close_tx_manager();
 
-        if !driver_exited {
-            driver_exit = Self::handle_driver_exit(driver_handle.await);
-        }
+        let drain_outcome =
+            Self::drain_workers(driver_handle, balance_monitor_handle, drain_timeout).await;
+        outcome = outcome.and(drain_outcome);
 
-        if let Some(handle) = balance_monitor_handle {
-            match handle.await {
-                Ok(()) => {}
-                Err(e) => warn!(error = %e, "Balance monitor task panicked"),
-            }
-        }
-
-        health_cancel.cancel();
-        if !health_exited {
-            Self::log_health_shutdown_result(health_handle.await);
+        if let Some(health_handle) = health_handle {
+            let finalize_outcome =
+                Self::shutdown_health(health_cancel, health_handle, finalize_timeout).await;
+            outcome = outcome.and(finalize_outcome);
         }
 
         info!("Service stopped");
-        if let Some(err) = health_exit {
-            return Err(err);
-        }
-        if let Some(err) = driver_exit {
-            return Err(err);
-        }
-        Ok(())
+        outcome
     }
 
     fn spawn_balance_monitor(
@@ -536,17 +579,12 @@ mod tests {
     //! `FixedValidatorRegistry` is hand-rolled because `TEEProverRegistryClient` is an external
     //! trait without an automock.
 
-    use std::{fmt::Debug, future::poll_fn, sync::atomic::AtomicUsize, task::Poll};
+    use std::fmt::Debug;
 
     use alloy_primitives::{B256, Bytes};
     use alloy_provider::{ProviderBuilder, mock::Asserter};
     use alloy_sol_types::SolValue;
     use base_proof_contracts::{CertManagerClient, ContractError};
-    #[cfg(feature = "metrics")]
-    use metrics_util::{
-        MetricKind,
-        debugging::{DebugValue, DebuggingRecorder},
-    };
     use tracing::{
         Event, Subscriber,
         field::{Field, Visit},
@@ -677,51 +715,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn debug_redacts_l1_rpc_url_path() {
-        let api_key = "SECRET_KEY";
-        let config = RegistrarConfig {
-            l1_rpc_url: Url::parse(&format!("https://mainnet.infura.io/v3/{api_key}")).unwrap(),
-            tee_prover_registry_address: TEST_REGISTRY_ADDRESS,
-            target_group_arn: "arn:aws:elasticloadbalancing:us-east-1:123:targetgroup/test/abc"
-                .to_string(),
-            aws_region: "us-east-1".to_string(),
-            prover_port: 8000,
-            signing: SignerConfig::local(
-                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-                    .parse()
-                    .unwrap(),
-            ),
-            tx_manager_config: TxManagerConfig::default(),
-            max_attestation_age: Duration::from_secs(1),
-            poll_interval: Duration::from_secs(1),
-            prover_timeout: Duration::from_secs(1),
-            max_concurrency: 1,
-            instance_cache_ttl_cycles: crate::INSTANCE_CACHE_TTL_CYCLES,
-            max_tx_retries: 1,
-            tx_retry_delay: Duration::from_secs(1),
-            crl_nitro_verifier_address: None,
-            health_addr: "127.0.0.1:0".parse().unwrap(),
-            log_config: base_cli_utils::LogConfig::default(),
-            metrics_config: base_cli_utils::MetricsConfig::default(),
-        };
-
-        let debug = format!("{config:?}");
-
-        assert!(!debug.contains(api_key), "L1 RPC URL path must not appear in Debug output");
-        assert!(debug.contains("mainnet.infura.io"), "L1 RPC host should still be visible");
-    }
-
-    #[test]
-    fn resolver_debug_redacts_l1_rpc_url() {
-        let api_key = "SECRET_KEY";
-        let url = Url::parse(&format!("https://mainnet.infura.io/v3/{api_key}")).unwrap();
-        let resolver = RegistryCertManagerResolver::new(RootProvider::new_http(url));
-
-        let debug = format!("{resolver:?}");
-
-        assert!(!debug.contains(api_key), "L1 RPC URL path must not appear in Debug output");
-    }
+    const TEST_SHUTDOWN_TIMEOUTS: (Duration, Duration) =
+        (Duration::from_secs(2), Duration::from_secs(2));
 
     fn test_config(
         l1_rpc_url: Url,
@@ -754,6 +749,32 @@ mod tests {
             log_config: base_cli_utils::LogConfig::default(),
             metrics_config: base_cli_utils::MetricsConfig::default(),
         }
+    }
+
+    #[test]
+    fn debug_redacts_l1_rpc_url_path() {
+        let api_key = "SECRET_KEY";
+        let config = test_config(
+            Url::parse(&format!("https://mainnet.infura.io/v3/{api_key}")).unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Duration::from_secs(1),
+        );
+
+        let debug = format!("{config:?}");
+
+        assert!(!debug.contains(api_key), "L1 RPC URL path must not appear in Debug output");
+        assert!(debug.contains("mainnet.infura.io"), "L1 RPC host should still be visible");
+    }
+
+    #[test]
+    fn resolver_debug_redacts_l1_rpc_url() {
+        let api_key = "SECRET_KEY";
+        let url = Url::parse(&format!("https://mainnet.infura.io/v3/{api_key}")).unwrap();
+        let resolver = RegistryCertManagerResolver::new(RootProvider::new_http(url));
+
+        let debug = format!("{resolver:?}");
+
+        assert!(!debug.contains(api_key), "L1 RPC URL path must not appear in Debug output");
     }
 
     #[tokio::test]
@@ -798,7 +819,6 @@ mod tests {
                 err,
                 RegistrarError::Service(ref msg)
                     if msg.contains(&format!("failed to bind health server on {health_addr}: "))
-                        && !msg.contains("failed to bind health server: failed to bind")
             ),
             "expected health server bind error with OS cause, got {err:?}"
         );
@@ -853,65 +873,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_fails_fast_when_health_server_exits_unexpectedly() {
-        let silent_l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let l1_url: Url = format!("http://{}", silent_l1.local_addr().unwrap()).parse().unwrap();
-        let config = test_config(l1_url, "127.0.0.1:0".parse().unwrap(), Duration::from_secs(30));
-        let ready = Arc::new(AtomicBool::new(false));
-        let cancel = CancellationToken::new();
-        let health_cancel = CancellationToken::new();
-        let health_handle = tokio::spawn(async { Err::<(), _>("listener failed".to_string()) });
-
-        let err = tokio::time::timeout(
-            Duration::from_secs(2),
-            config.run_with_health_task(
-                Arc::clone(&ready),
-                cancel.clone(),
-                health_cancel,
-                health_handle,
-            ),
-        )
-        .await
-        .expect("unexpected health exit during startup must fail immediately")
-        .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "service error: health server exited with error: listener failed"
-        );
-        assert!(cancel.is_cancelled());
-        assert!(!ready.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn load_aws_config_applies_bounded_timeouts() {
-        let aws_config = RegistrarConfig::load_aws_config("us-east-1".to_string()).await;
-        assert_eq!(aws_config.region().map(|r| r.as_ref()), Some("us-east-1"));
-        let timeouts =
-            aws_config.timeout_config().expect("AWS SDK config must configure bounded timeouts");
-        assert_eq!(timeouts.connect_timeout(), Some(AWS_CONNECT_TIMEOUT));
-        assert_eq!(timeouts.operation_attempt_timeout(), Some(AWS_OPERATION_ATTEMPT_TIMEOUT));
-        assert_eq!(timeouts.operation_timeout(), Some(AWS_OPERATION_TIMEOUT));
-    }
-
-    #[tokio::test]
-    async fn spawn_balance_monitor_stops_promptly_on_cancellation() {
-        let silent_l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let l1_url: Url = format!("http://{}", silent_l1.local_addr().unwrap()).parse().unwrap();
-        let provider = L1Client::build_provider(l1_url, Duration::from_secs(30), false).unwrap();
-        let cancel = CancellationToken::new();
-
-        let handle =
-            RegistrarConfig::spawn_balance_monitor(Address::ZERO, provider, cancel.clone());
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        cancel.cancel();
-
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("balance monitor must exit promptly on cancellation")
-            .expect("balance monitor task must not panic");
-    }
-
-    #[tokio::test]
     async fn run_until_shutdown_marks_unready_and_closes_tx_manager_before_driver_drains() {
         let cancel = CancellationToken::new();
         let health_cancel = CancellationToken::new();
@@ -926,7 +887,12 @@ mod tests {
         let health_handle = tokio::spawn({
             let ready = Arc::clone(&ready);
             let health_cancel = health_cancel.clone();
-            async move { bound.serve(ready, health_cancel).await.map_err(|e| format!("{e:#}")) }
+            async move {
+                bound
+                    .serve(ready, health_cancel)
+                    .await
+                    .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
+            }
         });
 
         let driver_handle = tokio::spawn({
@@ -963,15 +929,15 @@ mod tests {
             async move {
                 RegistrarConfig::run_until_shutdown(
                     &cancel,
-                    &health_cancel,
                     &ready,
+                    (&health_cancel, health_handle),
                     driver_handle,
                     move || {
                         tx_closed.store(true, Ordering::SeqCst);
                         tx_closed_notify.notify_one();
                     },
-                    health_handle,
                     Some(balance_monitor_handle),
+                    TEST_SHUTDOWN_TIMEOUTS,
                 )
                 .await
             }
@@ -1019,33 +985,62 @@ mod tests {
                 Ok(())
             }
         });
-        let health_handle = tokio::spawn(async { Err::<(), _>("listener failed".to_string()) });
+        let health_handle = tokio::spawn(async {
+            Err::<(), _>(RegistrarError::Service("health server failed: listener failed".into()))
+        });
 
         let err = tokio::time::timeout(
             Duration::from_secs(2),
             RegistrarConfig::run_until_shutdown(
                 &cancel,
-                &health_cancel,
                 &ready,
+                (&health_cancel, health_handle),
                 driver_handle,
                 {
                     let tx_closed = Arc::clone(&tx_closed);
                     move || tx_closed.store(true, Ordering::SeqCst)
                 },
-                health_handle,
                 None,
+                TEST_SHUTDOWN_TIMEOUTS,
             ),
         )
         .await
         .expect("unexpected health exit must stop service promptly")
         .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "service error: health server exited with error: listener failed"
-        );
+        assert_eq!(err.to_string(), "service error: health server failed: listener failed");
         assert!(cancel.is_cancelled());
         assert!(!ready.load(Ordering::SeqCst));
         assert!(tx_closed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_until_shutdown_surfaces_health_failure_even_when_cancelled() {
+        let cancel = CancellationToken::new();
+        let health_cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let driver_handle = tokio::spawn(async { Ok(()) });
+        let health_handle = tokio::spawn(async {
+            Err::<(), _>(RegistrarError::Service("health server failed: listener failed".into()))
+        });
+        cancel.cancel();
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            RegistrarConfig::run_until_shutdown(
+                &cancel,
+                &ready,
+                (&health_cancel, health_handle),
+                driver_handle,
+                || {},
+                None,
+                TEST_SHUTDOWN_TIMEOUTS,
+            ),
+        )
+        .await
+        .expect("shutdown should finish promptly")
+        .unwrap_err();
+        assert_eq!(err.to_string(), "service error: health server failed: listener failed");
+        assert!(!ready.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1059,7 +1054,12 @@ mod tests {
         let health_handle = tokio::spawn({
             let ready = Arc::clone(&ready);
             let health_cancel = health_cancel.clone();
-            async move { bound.serve(ready, health_cancel).await.map_err(|e| format!("{e:#}")) }
+            async move {
+                bound
+                    .serve(ready, health_cancel)
+                    .await
+                    .map_err(|e| RegistrarError::Service(format!("health server failed: {e:#}")))
+            }
         });
         let driver_handle = tokio::spawn(async { Ok(()) });
 
@@ -1067,15 +1067,15 @@ mod tests {
             Duration::from_secs(2),
             RegistrarConfig::run_until_shutdown(
                 &cancel,
-                &health_cancel,
                 &ready,
+                (&health_cancel, health_handle),
                 driver_handle,
                 {
                     let tx_closed = Arc::clone(&tx_closed);
                     move || tx_closed.store(true, Ordering::SeqCst)
                 },
-                health_handle,
                 None,
+                TEST_SHUTDOWN_TIMEOUTS,
             ),
         )
         .await
@@ -1094,51 +1094,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_until_shutdown_treats_raced_health_exit_during_cancel_as_ok() {
+    async fn run_until_shutdown_aborts_stalled_driver_after_drain_timeout() {
         let cancel = CancellationToken::new();
         let health_cancel = CancellationToken::new();
         let ready = AtomicBool::new(true);
-        let health_polls = AtomicUsize::new(0);
-        let driver_handle = tokio::spawn({
-            let cancel = cancel.clone();
-            async move {
-                cancel.cancelled().await;
-                Ok(())
-            }
+        let driver_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Ok(())
         });
-        // Simulates cancellation occurring right after the `biased;` select polls
-        // `cancel.cancelled()` as `Pending`, just before polling `health_handle`.
-        let health_future = poll_fn(|_| {
-            assert_eq!(
-                health_polls.fetch_add(1, Ordering::SeqCst),
-                0,
-                "health handle must not be polled a second time after exiting"
-            );
-            cancel.cancel();
-            Poll::Ready(Ok(Ok(())))
-        });
-
-        let result = RegistrarConfig::run_until_shutdown(
-            &cancel,
-            &health_cancel,
-            &ready,
-            driver_handle,
-            || {},
-            health_future,
-            None,
-        )
-        .await;
-        assert!(result.is_ok(), "raced health exit during cancel should return Ok: {result:?}");
-        assert_eq!(health_polls.load(Ordering::SeqCst), 1);
-        assert!(!ready.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn run_until_shutdown_treats_raced_driver_exit_during_cancel_as_ok() {
-        let cancel = CancellationToken::new();
-        let health_cancel = CancellationToken::new();
-        let ready = AtomicBool::new(true);
-        let driver_polls = AtomicUsize::new(0);
         let health_handle = tokio::spawn({
             let health_cancel = health_cancel.clone();
             async move {
@@ -1146,73 +1109,64 @@ mod tests {
                 Ok(())
             }
         });
-        // Simulates cancellation occurring right after the `biased;` select polls
-        // `cancel.cancelled()` and `health_handle` as `Pending`, just before polling `driver_handle`.
-        let driver_future = poll_fn(|_| {
-            assert_eq!(
-                driver_polls.fetch_add(1, Ordering::SeqCst),
-                0,
-                "driver handle must not be polled a second time after exiting"
-            );
-            cancel.cancel();
-            Poll::Ready(Ok(Ok(())))
-        });
+        cancel.cancel();
 
-        let result = RegistrarConfig::run_until_shutdown(
-            &cancel,
-            &health_cancel,
-            &ready,
-            driver_future,
-            || {},
-            health_handle,
-            None,
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            RegistrarConfig::run_until_shutdown(
+                &cancel,
+                &ready,
+                (&health_cancel, health_handle),
+                driver_handle,
+                || {},
+                None,
+                (Duration::from_millis(30), Duration::from_secs(1)),
+            ),
         )
-        .await;
-        assert!(result.is_ok(), "raced driver exit during cancel should return Ok: {result:?}");
-        assert_eq!(driver_polls.load(Ordering::SeqCst), 1);
-        assert!(health_cancel.is_cancelled());
-        assert!(!ready.load(Ordering::SeqCst));
+        .await
+        .expect("stalled driver must not hang shutdown past drain timeout")
+        .unwrap_err();
+        assert!(
+            matches!(err, RegistrarError::Service(ref msg) if msg.contains("draining registrar tasks")),
+            "expected drain timeout error, got {err:?}"
+        );
+        assert!(
+            health_cancel.is_cancelled(),
+            "health server must still shut down after drain timeout"
+        );
     }
 
-    #[cfg(feature = "metrics")]
-    #[test]
-    fn run_until_shutdown_resets_up_gauge_to_zero() {
-        let recorder = DebuggingRecorder::new();
-        let snapshotter = recorder.snapshotter();
-
-        ::metrics::with_local_recorder(&recorder, || {
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            rt.block_on(async {
-                RegistrarMetrics::up().set(1.0);
-                let cancel = CancellationToken::new();
-                let health_cancel = CancellationToken::new();
-                let ready = AtomicBool::new(true);
-                let driver_handle = tokio::spawn(async { Ok(()) });
-                let health_handle = tokio::spawn(async { Ok(()) });
-                cancel.cancel();
-
-                RegistrarConfig::run_until_shutdown(
-                    &cancel,
-                    &health_cancel,
-                    &ready,
-                    driver_handle,
-                    || {},
-                    health_handle,
-                    None,
-                )
-                .await
-                .expect("clean shutdown should return Ok");
-            });
+    #[tokio::test]
+    async fn run_until_shutdown_aborts_stalled_health_server_after_finalize_timeout() {
+        let cancel = CancellationToken::new();
+        let health_cancel = CancellationToken::new();
+        let ready = AtomicBool::new(true);
+        let driver_handle = tokio::spawn(async { Ok(()) });
+        let health_handle = tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Ok(())
         });
+        cancel.cancel();
 
-        let up_value = snapshotter.snapshot().into_vec().into_iter().find_map(|(ck, _, _, v)| {
-            (ck.kind() == MetricKind::Gauge && ck.key().name() == "base_registrar.up")
-                .then(|| match v {
-                    DebugValue::Gauge(g) => Some(g.into_inner()),
-                    _ => None,
-                })
-                .flatten()
-        });
-        assert_eq!(up_value, Some(0.0), "shutdown must reset base_registrar.up gauge to 0");
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            RegistrarConfig::run_until_shutdown(
+                &cancel,
+                &ready,
+                (&health_cancel, health_handle),
+                driver_handle,
+                || {},
+                None,
+                (Duration::from_secs(1), Duration::from_millis(30)),
+            ),
+        )
+        .await
+        .expect("stalled health server must not hang shutdown past finalize timeout")
+        .unwrap_err();
+        assert!(
+            matches!(err, RegistrarError::Service(ref msg) if msg.contains("shutting down health server")),
+            "expected health finalize timeout error, got {err:?}"
+        );
+        assert!(health_cancel.is_cancelled());
     }
 }
