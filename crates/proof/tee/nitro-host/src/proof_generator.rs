@@ -173,6 +173,15 @@ where
             }) => generated,
         };
         let generated = generated.inspect_err(|error| match error {
+            ProofGeneratorError::Generate { source: ProverError::Busy, .. } => {
+                info!(
+                    session_id = %request.claim.session_id,
+                    lock_id = %request.claim.lock_id,
+                    worker_id = %request.claim.worker_id,
+                    l2_block,
+                    "all nitro enclaves busy; abandoning proof claim"
+                );
+            }
             ProofGeneratorError::Generate { source, .. } => {
                 warn!(
                     session_id = %request.claim.session_id,

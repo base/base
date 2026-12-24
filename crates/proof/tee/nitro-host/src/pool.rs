@@ -31,10 +31,9 @@ use super::{
 
 /// Maximum number of concurrent proof requests per enclave.
 ///
-/// Proving is CPU- and memory-intensive. The enclave does not reject concurrent
-/// requests itself; it would serialize them under load, adding queueing latency
-/// and resource pressure. The pool enforces the limit host-side so callers can
-/// back off and retry instead of piling up.
+/// Proving is CPU- and memory-intensive. Enforcing this limit host-side avoids
+/// queueing or triggering `EnclaveFailure::Busy` rejections under load, letting
+/// callers back off or fall back to a sibling enclave instead of piling up.
 pub const MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE: usize = 1;
 
 /// Initial per-enclave cooldown duration after an [`base_proof_tee_nitro_enclave::EnclaveFailure::Busy`] rejection.
@@ -71,34 +70,18 @@ impl EnclaveReservation {
         request: ProofRequest,
     ) -> Result<ProofResult, ProverError<NitroHostError>> {
         let pool = Arc::clone(&self.pool);
-        let dispatch_pool = Arc::clone(&pool);
         let l2_block = request.claimed_l2_block_number;
         pool.runner
-            .prove_block_with(
-                request,
-                Oracle::empty(),
-                Metrics::PROVER_NITRO,
-                |oracle| async move {
-                    let encoded = NitroEnclavePool::encode_witness(oracle)?;
-                    let send_pool = Arc::clone(&dispatch_pool);
-                    dispatch_pool
-                        .dispatch_with_fallback(
-                            l2_block,
-                            self,
-                            encoded,
-                            move |index, payload, retention| {
-                                let client = Arc::clone(&send_pool.enclaves[index].enclave_client);
-                                async move {
-                                    client
-                                        .prove_encoded(payload, retention)
-                                        .await
-                                        .map_err(NitroHostError::Link)
-                                }
-                            },
-                        )
-                        .await
-                },
-            )
+            .prove_block_with(request, Oracle::empty(), Metrics::PROVER_NITRO, |oracle| async {
+                let encoded = NitroEnclavePool::encode_witness(oracle)?;
+                pool.dispatch_with_fallback(l2_block, self, encoded, |index, payload, retention| {
+                    let client = Arc::clone(&pool.enclaves[index].enclave_client);
+                    async move {
+                        client.prove_encoded(payload, retention).await.map_err(NitroHostError::Link)
+                    }
+                })
+                .await
+            })
             .await
     }
 }
@@ -366,86 +349,16 @@ impl NitroEnclavePool {
                 }
                 Ok(ProveEncodedOutcome::Busy(retry_payload)) => {
                     drop(report);
-                    let enclave_label = index.to_string();
-                    NitroHostMetrics::record_busy_rejection(&enclave_label);
+                    NitroHostMetrics::record_busy_rejection(&index.to_string());
                     let cooldown = self.mark_enclave_busy(index);
                     drop(permit);
 
-                    if !has_untried_enclaves {
-                        drop(retry_payload);
-                        warn!(
-                            l2_block,
-                            enclave_index = index,
-                            cooldown_secs = cooldown.as_secs(),
-                            "enclave returned busy; no untried enclaves remain"
-                        );
-                        return Err(BackendError::Busy);
-                    }
-
-                    let now = Instant::now();
-                    let has_local_fallback = (0..self.enclaves.len()).any(|candidate| {
-                        !tried.contains(&candidate)
-                            && self.is_enclave_locally_available(candidate, now)
-                    });
-                    if !has_local_fallback {
-                        drop(retry_payload);
-                        warn!(
-                            l2_block,
-                            enclave_index = index,
-                            cooldown_secs = cooldown.as_secs(),
-                            "enclave returned busy; no untried enclave is locally available"
-                        );
-                        return Err(BackendError::Busy);
-                    }
-
-                    let Some(retry_payload) = retry_payload else {
-                        NitroHostMetrics::record_busy_payload_dropped(&enclave_label);
-                        warn!(
-                            l2_block,
-                            enclave_index = index,
-                            cooldown_secs = cooldown.as_secs(),
-                            "enclave returned busy after payload was dropped; cannot fall back"
-                        );
-                        return Err(BackendError::Busy);
-                    };
-
-                    let next = match self
-                        .try_reserve_matching(|candidate| !tried.contains(&candidate))
+                    let Some((next, retry_payload)) = self
+                        .reserve_busy_fallback(l2_block, index, cooldown, &tried, retry_payload)
                         .await
-                    {
-                        Ok(Some(next)) => next,
-                        Ok(None) => {
-                            drop(retry_payload);
-                            warn!(
-                                l2_block,
-                                enclave_index = index,
-                                cooldown_secs = cooldown.as_secs(),
-                                "enclave returned busy; no valid fallback enclave available"
-                            );
-                            return Err(BackendError::Busy);
-                        }
-                        Err(error) => {
-                            drop(retry_payload);
-                            warn!(
-                                l2_block,
-                                enclave_index = index,
-                                cooldown_secs = cooldown.as_secs(),
-                                error = %error,
-                                "failed to revalidate fallback enclaves after busy rejection"
-                            );
-                            return Err(BackendError::Busy);
-                        }
+                    else {
+                        return Err(BackendError::Busy);
                     };
-
-                    let fallback_label = next.index.to_string();
-                    NitroHostMetrics::record_busy_fallback(&fallback_label);
-                    info!(
-                        l2_block,
-                        busy_enclave_index = index,
-                        fallback_enclave_index = next.index,
-                        cooldown_secs = cooldown.as_secs(),
-                        "enclave returned busy; falling back to sibling enclave"
-                    );
                     reservation = next;
                     payload = retry_payload;
                 }
@@ -457,6 +370,89 @@ impl NitroEnclavePool {
                     drop(permit);
                     return Err(BackendError::Failed(error));
                 }
+            }
+        }
+    }
+
+    async fn reserve_busy_fallback(
+        self: &Arc<Self>,
+        l2_block: u64,
+        busy_index: usize,
+        cooldown: Duration,
+        tried: &[usize],
+        retry_payload: Option<EncodedProveRequest>,
+    ) -> Option<(EnclaveReservation, EncodedProveRequest)> {
+        let cooldown_secs = cooldown.as_secs();
+
+        if tried.len() >= self.enclaves.len() {
+            drop(retry_payload);
+            warn!(
+                l2_block,
+                enclave_index = busy_index,
+                cooldown_secs,
+                "enclave returned busy; no untried enclaves remain"
+            );
+            return None;
+        }
+
+        let now = Instant::now();
+        let has_local_fallback = (0..self.enclaves.len()).any(|candidate| {
+            !tried.contains(&candidate) && self.is_enclave_locally_available(candidate, now)
+        });
+        if !has_local_fallback {
+            drop(retry_payload);
+            warn!(
+                l2_block,
+                enclave_index = busy_index,
+                cooldown_secs,
+                "enclave returned busy; no untried enclave is locally available"
+            );
+            return None;
+        }
+
+        let Some(retry_payload) = retry_payload else {
+            NitroHostMetrics::record_busy_payload_dropped(&busy_index.to_string());
+            warn!(
+                l2_block,
+                enclave_index = busy_index,
+                cooldown_secs,
+                "enclave returned busy after payload was dropped; cannot fall back"
+            );
+            return None;
+        };
+
+        match self.try_reserve_matching(|candidate| !tried.contains(&candidate)).await {
+            Ok(Some(next)) => {
+                NitroHostMetrics::record_busy_fallback(&next.index.to_string());
+                info!(
+                    l2_block,
+                    busy_enclave_index = busy_index,
+                    fallback_enclave_index = next.index,
+                    cooldown_secs,
+                    "enclave returned busy; falling back to sibling enclave"
+                );
+                Some((next, retry_payload))
+            }
+            Ok(None) => {
+                drop(retry_payload);
+                warn!(
+                    l2_block,
+                    enclave_index = busy_index,
+                    cooldown_secs,
+                    "enclave returned busy; no valid fallback enclave available"
+                );
+                None
+            }
+            Err(error) => {
+                drop(retry_payload);
+                warn!(
+                    l2_block,
+                    enclave_index = busy_index,
+                    cooldown_secs,
+                    error = %error,
+                    "failed to revalidate fallback enclaves after busy rejection"
+                );
+                None
             }
         }
     }
