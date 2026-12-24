@@ -38,7 +38,7 @@ from pathlib import Path
 
 # Do not compare older builder-side holds with the pool dormancy workload.
 DORMANCY_BENCHES = [
-    ("base-execution-payload-builder", "native_build_loop", r"dormancy/"),
+    ("base-execution-payload-builder", "native_build_loop", r"loop/(dormancy|workload)/"),
 ]
 
 # `native_build_loop/dormancy/... time:   [1.2 s 1.3 s 1.4 s]` across two lines. The middle

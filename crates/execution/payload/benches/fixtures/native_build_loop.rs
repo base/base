@@ -31,7 +31,9 @@ use reth_ethereum_forks::ForkCondition;
 use reth_payload_builder::PayloadId;
 use reth_primitives_traits::{Recovered, SealedHeader};
 use reth_provider::test_utils::ExtendedAccount;
-use reth_transaction_pool::{BestTransactionsAttributes, TransactionOrigin, TransactionPool};
+use reth_transaction_pool::{
+    BestTransactionsAttributes, PoolTransaction, TransactionOrigin, TransactionPool,
+};
 
 pub(crate) struct Pool {
     pool: BenchPool,
@@ -54,19 +56,22 @@ fn address(index: usize) -> Address {
     Address::from_word(keccak256(index.to_be_bytes()))
 }
 
-/// Builds an executable transfer. Gated transfers outbid filler on the first scan.
-fn transaction(
+/// Builds an executable call to `to`, which is a plain transfer when `to` has no code. Gated
+/// transfers outbid filler on the first scan.
+pub(crate) fn transaction(
     sender_index: usize,
+    to: Address,
+    gas_limit: u64,
     priority_fee: u128,
     predicates: Vec<ValidityPredicate>,
 ) -> BasePooledTransaction {
     let tx = TxEip1559 {
         chain_id: pool::chain_id(),
         nonce: 0,
-        gas_limit: TRANSFER_GAS,
+        gas_limit,
         max_fee_per_gas: 1_000_000_000_000,
         max_priority_fee_per_gas: priority_fee,
-        to: TxKind::Call(Address::repeat_byte(0xee)),
+        to: TxKind::Call(to),
         // Distinguishes otherwise identical transfers from different senders.
         value: U256::from(sender_index),
         access_list: Default::default(),
@@ -85,18 +90,15 @@ fn transaction(
 /// Admit gated transactions and one block of filler before measurement. Nothing writes
 /// the watched balances, so the first seal should leave every gated sender dormant.
 pub(crate) fn dormancy_pool(gated: usize) -> (Pool, InMemoryDB) {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
     let mut db = InMemoryDB::default();
-    let pool = runtime.block_on(async {
-        let (pool, client) = pool::build_pool(FILLER_PER_BLOCK);
-        for index in 0..gated + FILLER_PER_BLOCK {
-            let sender = address(SENDER_OFFSET + index);
-            let balance = U256::from(u128::MAX);
-            client.add_account(sender, ExtendedAccount::new(0, balance));
-            db.insert_account_info(&sender, AccountInfo::default().with_balance(balance));
-            let tx = if index < gated {
+    let recipient = Address::repeat_byte(0xee);
+    let transactions = (0..gated + FILLER_PER_BLOCK)
+        .map(|index| {
+            if index < gated {
                 transaction(
                     index,
+                    recipient,
+                    TRANSFER_GAS,
                     10,
                     vec![
                         ValidityPredicate::BlockNumber {
@@ -111,19 +113,34 @@ pub(crate) fn dormancy_pool(gated: usize) -> (Pool, InMemoryDB) {
                     ],
                 )
             } else {
-                transaction(index, 1, Vec::new())
-            };
-            pool.add_transaction(TransactionOrigin::External, tx)
-                .await
-                .expect("admit benchmark transaction");
-        }
-        assert_eq!(pool.pool_size().pending, gated + FILLER_PER_BLOCK);
-        pool
-    });
-    (Pool { pool, _runtime: runtime }, db)
+                transaction(index, recipient, TRANSFER_GAS, 1, Vec::new())
+            }
+        })
+        .collect();
+    (Pool::admit(transactions, &mut db), db)
 }
 
 impl Pool {
+    /// Funds each transaction's sender in the pool's state and `db`, then admits it.
+    pub(crate) fn admit(transactions: Vec<BasePooledTransaction>, db: &mut InMemoryDB) -> Self {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let pool = runtime.block_on(async {
+            let (pool, client) = pool::build_pool(FILLER_PER_BLOCK);
+            let count = transactions.len();
+            for tx in transactions {
+                let balance = U256::from(u128::MAX);
+                client.add_account(tx.sender(), ExtendedAccount::new(0, balance));
+                db.insert_account_info(&tx.sender(), AccountInfo::default().with_balance(balance));
+                pool.add_transaction(TransactionOrigin::External, tx)
+                    .await
+                    .expect("admit benchmark transaction");
+            }
+            assert_eq!(pool.pool_size().pending, count);
+            pool
+        });
+        Self { pool, _runtime: runtime }
+    }
+
     pub(crate) fn begin(
         &self,
         block: u64,
@@ -155,12 +172,19 @@ pub(crate) fn populated_rejection_cache(rejected: usize) -> RejectionCache {
 
 /// A Denim payload context whose gas limit fits exactly one block of filler.
 pub(crate) fn payload_context(rejection_cache: RejectionCache) -> Ctx {
+    payload_context_with_gas_limit(rejection_cache, FILLER_PER_BLOCK as u64 * TRANSFER_GAS)
+}
+
+/// A Denim payload context for a block of `gas_limit` gas.
+pub(crate) fn payload_context_with_gas_limit(
+    rejection_cache: RejectionCache,
+    gas_limit: u64,
+) -> Ctx {
     let chain_spec = Arc::new(
         BaseChainSpecBuilder::base_mainnet()
             .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
             .build(),
     );
-    let gas_limit = FILLER_PER_BLOCK as u64 * TRANSFER_GAS;
     let parent = Arc::new(SealedHeader::seal_slow(Header { gas_limit, ..Default::default() }));
     let payload_id = PayloadId::new([0; 8]);
     let attributes = BasePayloadBuilderAttributes::<BaseTxEnvelope> {
