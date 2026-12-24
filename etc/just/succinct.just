@@ -17,6 +17,9 @@ build-elfs: build-range-elf build-agg-elf
 # crates built into the range and aggregation ELFs pin `rust-version = "1.96"`,
 # so clippy's `incompatible_msrv` rejects newer std APIs in them. Keep that pin
 # on any crate newly pulled into the guest until SP1 ships a newer rustc.
+# evm2 uses `core::mem::DropGuard`, which remains unstable in Rust 1.96. SP1's
+# Docker build sets `RUSTC_BOOTSTRAP=1`, so inject the feature into every guest
+# crate. Remove this flag when `_sp1_tag` ships a rustc where `DropGuard` is stable.
 build-range-elf:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -25,6 +28,7 @@ build-range-elf:
     {{ _cargo_prove }} prove build \
         --elf-name range-elf-embedded \
         --ignore-rust-version \
+        --rustflags='-Zcrate-attr=feature(drop_guard)' \
         --tag {{ _sp1_tag }} \
         --docker \
         --workspace-directory {{ _repo_root }} \
@@ -39,6 +43,7 @@ build-agg-elf:
     {{ _cargo_prove }} prove build \
         --elf-name aggregation-elf \
         --ignore-rust-version \
+        --rustflags='-Zcrate-attr=feature(drop_guard)' \
         --tag {{ _sp1_tag }} \
         --docker \
         --workspace-directory {{ _repo_root }} \
