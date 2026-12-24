@@ -15,6 +15,8 @@ on the native builder dormancy workload:
 
     etc/scripts/local/bench_abba.py --rounds 3
 
+`--filter` selects other benchmarks of that binary. Both refs must have them.
+
 Each ref is checked out into a temporary git worktree with its own target dir, so
 the two builds never invalidate each other. Pass `--skip-build` to reuse binaries
 from an earlier run in the same `--out` directory; the directory's manifest must
@@ -38,7 +40,7 @@ from pathlib import Path
 
 # Do not compare older builder-side holds with the pool dormancy workload.
 DORMANCY_BENCHES = [
-    ("base-execution-payload-builder", "native_build_loop", r"loop/(dormancy|workload)/"),
+    ("base-execution-payload-builder", "native_build_loop", r"dormancy/"),
 ]
 
 # `native_build_loop/dormancy/... time:   [1.2 s 1.3 s 1.4 s]` across two lines. The middle
@@ -104,10 +106,10 @@ def build_arm(arm: Arm, repo: Path, worktrees: Path) -> None:
         run(["git", "-C", str(repo), "worktree", "remove", "--force", str(tree)])
 
 
-def run_arm(arm: Arm, pin: str | None) -> None:
+def run_arm(arm: Arm, pin: str | None, override: str | None) -> None:
     """Runs every bench target of `arm` once and records each benchmark's point estimate."""
     for _, bench, filter_regex in DORMANCY_BENCHES:
-        cmd = [str(arm.binary(bench)), "--bench", filter_regex, "--noplot"]
+        cmd = [str(arm.binary(bench)), "--bench", override or filter_regex, "--noplot"]
         if pin:
             cmd = ["taskset", "-c", pin, *cmd]
         print("+", " ".join(cmd), flush=True)
@@ -173,6 +175,7 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="binary and report directory")
     parser.add_argument("--skip-build", action="store_true", help="reuse binaries in --out")
     parser.add_argument("--pin", help="Linux CPU list for taskset, e.g. 4-15")
+    parser.add_argument("--filter", help="criterion filter regex (default: the dormancy group)")
     args = parser.parse_args()
 
     repo = Path(
@@ -208,7 +211,7 @@ def main() -> None:
     for _ in range(args.rounds):
         for arm in (base, head, head, base):
             print(f"=== arm {arm.label} ({arm.ref[:12]}) load={os.getloadavg()}", flush=True)
-            run_arm(arm, args.pin)
+            run_arm(arm, args.pin, args.filter)
 
     check_complete(base, head, 2 * args.rounds)
     table = report(base, head)

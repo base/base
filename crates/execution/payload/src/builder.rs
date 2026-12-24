@@ -4838,7 +4838,6 @@ mod tests {
     #[rstest::rstest]
     #[case::top_level_call(LOOPING_CONTRACT)]
     #[case::nested_call(CALLING_CONTRACT)]
-    #[ignore = "specified before the time limit is implemented"]
     fn native_builder_drops_transaction_over_the_time_limit(#[case] target: Address) {
         let over_limit = contract_call(target);
         let over_limit_hash = *over_limit.hash();
@@ -4876,7 +4875,6 @@ mod tests {
     #[rstest::rstest]
     #[case::off(ExecutionLimitMode::Off)]
     #[case::observe(ExecutionLimitMode::Observe)]
-    #[ignore = "specified before the time limit is implemented"]
     fn native_builder_keeps_transaction_over_the_time_limit_unless_enforced(
         #[case] mode: ExecutionLimitMode,
     ) {
@@ -4948,6 +4946,7 @@ mod tests {
 
     /// The limit also passes between the last check during execution and the commit, here while
     /// fees are settled. The finished result is then refused.
+    #[cfg(feature = "metrics")]
     #[test]
     fn native_builder_refuses_a_result_that_finishes_after_the_time_limit() {
         let transactions = vec![pool_transaction(0), contract_call(CALLING_CONTRACT)];
@@ -4971,9 +4970,13 @@ mod tests {
             },
         };
 
-        let limited = Builder::new(|_, _| TestParkableTransactions::new(transactions.clone()))
-            .build(db, &provider, Some(state_root_handle()), context(&limit))
-            .expect("payload must build");
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let limited = metrics::with_local_recorder(&recorder, || {
+            Builder::new(|_, _| TestParkableTransactions::new(transactions.clone()))
+                .build(db, &provider, Some(state_root_handle()), context(&limit))
+                .expect("payload must build")
+        });
         let without = build_contract_calls(
             context(&ExecutionLimitConfig::default()),
             &provider,
@@ -4982,6 +4985,10 @@ mod tests {
 
         assert_same_payload(&frozen(limited), &without);
         assert!(limit.cooldown.is_rejected(&late_hash));
+        let rendered = handle.render();
+        let expected =
+            r#"base_builder_tx_time_limit_exceeded_total{mode="enforce",outcome="late_result"} 1"#;
+        assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
     }
 
     /// Once the time for building is up, the builder neither rechecks the transactions the last
