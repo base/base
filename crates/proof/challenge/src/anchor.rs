@@ -611,6 +611,11 @@ mod tests {
     use alloy_primitives::B256;
     use base_protocol::OutputRoot;
     use base_tx_manager::test_utils::MockTxManager;
+    #[cfg(feature = "metrics")]
+    use metrics_util::{
+        MetricKind,
+        debugging::{DebugValue, DebuggingRecorder},
+    };
 
     use super::*;
     use crate::test_utils::{
@@ -1728,14 +1733,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn poll_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
-        use base_tx_manager::TxManagerError;
-        use metrics_util::{
-            MetricKind,
-            debugging::{DebugValue, DebuggingRecorder},
-        };
-
-        use crate::test_utils::CancellingTxManager;
-
         let run_case = |cancel_mid_send: bool| -> (usize, u64) {
             let game = addr(1);
             let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
@@ -1759,7 +1756,7 @@ mod tests {
                     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     if cancel_mid_send {
-                        let tx = CancellingTxManager::new(cancel.clone());
+                        let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
                         let submitter = ChallengeSubmitter::new(tx.clone());
                         for _ in 0..2 {
                             updater.poll(&verifier, &submitter, &cancel).await;
@@ -1767,8 +1764,8 @@ mod tests {
                         calls = tx.call_count();
                     } else {
                         let (submitter, tx) = submitter(vec![
-                            Err(TxManagerError::ChannelClosed),
-                            Err(TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
                         ]);
                         for _ in 0..2 {
                             updater.poll(&verifier, &submitter, &cancel).await;
@@ -1800,7 +1797,7 @@ mod tests {
 
         let (cancelled_calls, cancelled_errors) = run_case(true);
         assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop subsequent polls");
-        assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must suppress anchor error metric");
+        assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must skip anchor error metric");
 
         let (uncancelled_calls, uncancelled_errors) = run_case(false);
         assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue polling");

@@ -1423,7 +1423,7 @@ mod tests {
         });
         let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(
             game,
-            MockGameState { tee_prover: addr(1), ..Default::default() },
+            MockGameState { zk_prover: addr(1), ..Default::default() },
         )])));
         let mut manager = TestManager::new(
             OutputValidator::new(Arc::new(MockL2Provider::default())),

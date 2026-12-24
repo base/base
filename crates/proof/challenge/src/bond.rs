@@ -4672,10 +4672,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn resolve_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
-        use base_tx_manager::TxManagerError;
-
-        use crate::test_utils::CancellingTxManager;
-
         let run_case = |cancel_mid_send: bool| -> (usize, u64, usize) {
             let claim_addr = claim_addr();
             let other = Address::repeat_byte(0xDD);
@@ -4702,7 +4698,7 @@ mod tests {
                     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     if cancel_mid_send {
-                        let tx = CancellingTxManager::new(cancel.clone());
+                        let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
                         let submitter = ChallengeSubmitter::new(tx.clone());
                         for _ in 0..2 {
                             mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
@@ -4712,8 +4708,8 @@ mod tests {
                         calls = tx.call_count();
                     } else {
                         let (submitter, tx) = bond_submitter(vec![
-                            Err(TxManagerError::ChannelClosed),
-                            Err(TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
                         ]);
                         for _ in 0..2 {
                             mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
@@ -4745,10 +4741,6 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn claim_credit_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
-        use base_tx_manager::TxManagerError;
-
-        use crate::test_utils::CancellingTxManager;
-
         let run_case = |withdraw: bool, cancel_mid_send: bool| -> (usize, u64) {
             let claim_addr = claim_addr();
             let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
@@ -4783,7 +4775,7 @@ mod tests {
                     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 runtime.block_on(async {
                     if cancel_mid_send {
-                        let tx = CancellingTxManager::new(cancel.clone());
+                        let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
                         let submitter = ChallengeSubmitter::new(tx.clone());
                         for _ in 0..2 {
                             mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
@@ -4793,8 +4785,8 @@ mod tests {
                         calls = tx.call_count();
                     } else {
                         let (submitter, tx) = bond_submitter(vec![
-                            Err(TxManagerError::ChannelClosed),
-                            Err(TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
+                            Err(base_tx_manager::TxManagerError::ChannelClosed),
                         ]);
                         for _ in 0..2 {
                             mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
@@ -4811,11 +4803,11 @@ mod tests {
         for withdraw in [false, true] {
             let (cancelled_calls, cancelled_errors) = run_case(withdraw, true);
             assert_eq!(cancelled_calls, 1, "withdraw={withdraw}: shutdown must stop actions");
-            assert_eq!(cancelled_errors, 0, "withdraw={withdraw}: shutdown must skip error metric");
+            assert_eq!(cancelled_errors, 0, "withdraw={withdraw}: shutdown skips error metric");
 
             let (uncancelled_calls, uncancelled_errors) = run_case(withdraw, false);
             assert_eq!(uncancelled_calls, 2, "withdraw={withdraw}: uncancelled must continue");
-            assert_eq!(uncancelled_errors, 2, "withdraw={withdraw}: uncancelled must record error");
+            assert_eq!(uncancelled_errors, 2, "withdraw={withdraw}: uncancelled records error");
         }
     }
 }

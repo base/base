@@ -312,8 +312,6 @@ mod tests {
     fn submit_dispute_channel_closed_skips_error_metrics_only_when_cancelled() {
         use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
 
-        use crate::test_utils::CancellingTxManager;
-
         async fn submit_once<T: TxManager>(
             submitter: &ChallengeSubmitter<T>,
             intent: DisputeIntent,
@@ -345,7 +343,7 @@ mod tests {
                             cancel.cancel();
                         }
                         let err = if cancel_mid_send {
-                            let tx = CancellingTxManager::new(cancel.clone());
+                            let tx = crate::test_utils::CancellingTxManager::new(cancel.clone());
                             let submitter = ChallengeSubmitter::new(tx.clone());
                             let err = submit_once(&submitter, intent, &cancel).await;
                             send_calls += tx.call_count();
