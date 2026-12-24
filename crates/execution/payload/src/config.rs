@@ -17,9 +17,10 @@ use reth_storage_api::{EvmStateProvider, EvmStateProviderBox, StateProvider};
 use tracing::{debug, warn};
 
 use crate::{
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MeteringProvider, NoopMeteringProvider,
-    RejectionCache, ResourceMeteringError, ResourceMeteringMetrics, ResourceMeteringSchedule,
-    ResourceMeteringUsage, ResourceSample, ResourceThrottlingDecision, SharedMeteringProvider,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ExecutionLimitConfig, MeteringProvider,
+    NoopMeteringProvider, RejectionCache, ResourceMeteringError, ResourceMeteringMetrics,
+    ResourceMeteringSchedule, ResourceMeteringUsage, ResourceSample, ResourceThrottlingDecision,
+    SharedMeteringProvider,
 };
 
 /// Settings for the Base payload builder.
@@ -61,6 +62,8 @@ pub struct BaseBuilderConfig {
     /// label. Adds overhead to every state read, so it follows reth's
     /// `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
+    /// Limit on the time one pool transaction may execute. Off by default.
+    pub execution_limit: ExecutionLimitConfig,
 }
 
 impl Default for BaseBuilderConfig {
@@ -75,6 +78,7 @@ impl Default for BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
+            execution_limit: ExecutionLimitConfig::default(),
         }
     }
 }
@@ -96,6 +100,7 @@ impl BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
+            execution_limit: ExecutionLimitConfig::default(),
         }
     }
 

@@ -17,6 +17,8 @@ pub mod config;
 pub use config::{BuilderStateProvider, ResourceMeteringConfig};
 mod rejection_cache;
 pub use rejection_cache::{REJECTION_CACHE_MAX_CAPACITY, REJECTION_CACHE_TTL, RejectionCache};
+mod execution_limit;
+pub use execution_limit::{ExecutionClock, ExecutionLimitConfig, ExecutionLimitMode};
 pub mod error;
 mod metering;
 pub use metering::{MeteringProvider, NoopMeteringProvider, SharedMeteringProvider};
