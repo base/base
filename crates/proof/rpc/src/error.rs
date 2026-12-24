@@ -65,15 +65,6 @@ impl RpcError {
         }
         msg
     }
-
-    /// Returns true if this error is transient and the operation should be retried.
-    ///
-    /// Only transport-level errors (network issues, timeouts, connection failures)
-    /// are considered retryable. Application-level errors (not found, invalid data)
-    /// are not retryable.
-    pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::Transport(_) | Self::Timeout(_) | Self::Connection(_))
-    }
 }
 
 impl From<TransportError> for RpcError {

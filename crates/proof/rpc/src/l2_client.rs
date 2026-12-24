@@ -5,12 +5,9 @@ use alloy_primitives::{Address, B256};
 use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_types_eth::{BlockId, EIP1186AccountProofResponse};
 use async_trait::async_trait;
-use backon::Retryable;
-use base_retry::RetryConfig;
-use tracing::debug;
 
 use super::{
-    L2HttpProvider, RpcClientConfig,
+    L2HttpProvider, RpcClientConfig, RpcClientKind,
     cache::MeteredCache,
     error::{RpcError, RpcResult},
     traits::L2Provider,
@@ -41,8 +38,6 @@ pub struct L2Client {
     headers_cache: MeteredCache<B256, BaseHeader>,
     /// Cache for account proofs.
     proofs_cache: MeteredCache<ProofCacheKey, EIP1186AccountProofResponse>,
-    /// Retry configuration.
-    retry_config: RetryConfig,
 }
 
 impl std::fmt::Debug for L2Client {
@@ -57,7 +52,7 @@ impl std::fmt::Debug for L2Client {
 impl L2Client {
     /// Creates a new L2 client from the given configuration.
     pub fn new(config: RpcClientConfig) -> RpcResult<Self> {
-        let provider = RootProvider::new(config.build_client()?);
+        let provider = RootProvider::new(config.build_retrying_client(RpcClientKind::L2)?);
         let mut headers_cache = MeteredCache::with_capacity("l2_headers", config.cache_size);
         let mut proofs_cache = MeteredCache::with_capacity("l2_proofs", config.cache_size);
         if let Some(prefix) = &config.metrics_prefix {
@@ -65,7 +60,7 @@ impl L2Client {
             proofs_cache = proofs_cache.with_metrics_prefix(prefix);
         }
 
-        Ok(Self { provider, headers_cache, proofs_cache, retry_config: config.retry_config })
+        Ok(Self { provider, headers_cache, proofs_cache })
     }
 
     /// Returns the headers cache.
@@ -78,14 +73,9 @@ impl L2Client {
         &self.proofs_cache
     }
 
-    /// Returns a reference to the underlying provider.
+    /// Returns a reference to the underlying retrying read-only provider.
     pub const fn provider(&self) -> &L2HttpProvider {
         &self.provider
-    }
-
-    /// Returns a reference to the retry configuration.
-    pub const fn retry_config(&self) -> &RetryConfig {
-        &self.retry_config
     }
 }
 
@@ -102,25 +92,12 @@ impl L2Provider for L2Client {
             return Ok(proof);
         }
 
-        let empty_keys: Vec<B256> = vec![];
-        let proof: EIP1186AccountProofResponse = (|| async {
-            self.provider
-                .get_proof(address, empty_keys.clone())
-                .hash(block_hash)
-                .await
-                .map_err(RpcError::from)
-        })
-        .retry(self.retry_config.to_backoff_builder())
-        .when(RpcError::is_retryable)
-        .notify(|error, delay| {
-            debug!(
-                error = %error,
-                delay = ?delay,
-                operation = "L2Client::get_proof",
-                "retrying RPC read"
-            );
-        })
-        .await?;
+        let proof: EIP1186AccountProofResponse = self
+            .provider
+            .get_proof(address, Vec::new())
+            .hash(block_hash)
+            .await
+            .map_err(RpcError::from)?;
 
         // Cache the result
         self.proofs_cache.insert(cache_key, proof.clone()).await;
@@ -131,19 +108,8 @@ impl L2Provider for L2Client {
     async fn header_by_number(&self, block: BlockNumberOrTag) -> RpcResult<BaseHeader> {
         let block_id: BlockId = block.into();
 
-        let block = (|| async { self.provider.get_block(block_id).await.map_err(RpcError::from) })
-            .retry(self.retry_config.to_backoff_builder())
-            .when(RpcError::is_retryable)
-            .notify(|error, delay| {
-                debug!(
-                    error = %error,
-                    delay = ?delay,
-                    operation = "L2Client::header_by_number",
-                    "retrying RPC read"
-                );
-            })
-            .await?
-            .ok_or_else(|| {
+        let block =
+            self.provider.get_block(block_id).await.map_err(RpcError::from)?.ok_or_else(|| {
                 RpcError::HeaderNotFound(format!("Header not found for {block_id:?}"))
             })?;
 

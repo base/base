@@ -366,20 +366,12 @@ impl ProofSubmitter {
                         "Dispute game not found by UUID lookup, retrying"
                     );
                 }
+                // Transient RPC errors are already retried by `RetryingTransport` on
+                // `L1Client::provider()`; fail fast here to avoid multiplying transport retries.
                 Err(error) => {
-                    if attempt == RECENT_GAME_LOOKUP_MAX_ATTEMPTS {
-                        return Err(SubmitAction::Failed(ProposerError::Contract(format!(
-                            "matching game lookup failed: {error}"
-                        ))));
-                    }
-                    warn!(
-                        target_block,
-                        output_root = ?output_root,
-                        attempt,
-                        max_attempts = RECENT_GAME_LOOKUP_MAX_ATTEMPTS,
-                        error = %error,
-                        "Dispute game UUID lookup failed, retrying"
-                    );
+                    return Err(SubmitAction::Failed(ProposerError::Contract(format!(
+                        "matching game lookup failed: {error}"
+                    ))));
                 }
             }
 
@@ -1435,7 +1427,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn submit_retries_lookup_recent_game_after_rpc_error_and_cancels_on_backoff() {
+    async fn lookup_recent_game_fails_fast_on_rpc_error_and_cancels_on_zero_address_backoff() {
         let output = Arc::new(MockOutputProposer::default());
         let failing_factory =
             Arc::new(MockDisputeGameFactory { games_should_fail: true, ..Default::default() });
@@ -1447,15 +1439,30 @@ mod tests {
         let (aggregate_proposal, _) = proof_result(TEST_BLOCK_INTERVAL);
         let cancel = CancellationToken::new();
 
-        // Verify lookup_recent_game retries across all attempts on RPC error and exits cleanly if
-        // cancelled during retry backoff.
+        // Transient RPC errors are retried at the transport layer, so lookup_recent_game must fail
+        // fast without stacking an outer retry loop on top of transport retries.
         let err = submitter
             .lookup_recent_game(B256::ZERO, &Bytes::new(), TEST_BLOCK_INTERVAL, &cancel)
             .await
             .unwrap_err();
         assert!(matches!(err, SubmitAction::Failed(ProposerError::Contract(_))));
+        assert_eq!(failing_factory.games_calls.load(Ordering::SeqCst), 1);
+
+        // Missing-game (Address::ZERO) responses still poll across RECENT_GAME_LOOKUP_MAX_ATTEMPTS
+        // to tolerate post-submission RPC indexing lag.
+        let lagging_factory = Arc::new(MockDisputeGameFactory::default());
+        let lagging_submitter = submitter_with(
+            Arc::clone(&output) as Arc<dyn OutputProposer>,
+            Arc::clone(&lagging_factory) as Arc<dyn DisputeGameFactoryClient>,
+            MockAggregateVerifier::default(),
+        );
+        let err = lagging_submitter
+            .lookup_recent_game(B256::ZERO, &Bytes::new(), TEST_BLOCK_INTERVAL, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SubmitAction::GameAlreadyExists));
         assert_eq!(
-            failing_factory.games_calls.load(Ordering::SeqCst),
+            lagging_factory.games_calls.load(Ordering::SeqCst),
             RECENT_GAME_LOOKUP_MAX_ATTEMPTS
         );
 

@@ -7,10 +7,32 @@ use base_retry::RetryConfig;
 use reqwest::Client;
 use url::Url;
 
-use crate::{RedactingTransport, RpcError, RpcResult};
+use crate::{RedactingTransport, RetryingTransport, RpcError, RpcResult};
 
 /// Default LRU cache size for RPC responses.
 pub const DEFAULT_CACHE_SIZE: usize = 1000;
+
+/// Read-only proof RPC client kind used to label retry metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcClientKind {
+    /// Ethereum L1 RPC client.
+    L1,
+    /// Base L2 execution RPC client.
+    L2,
+    /// Base rollup node (`op-node`) RPC client.
+    Rollup,
+}
+
+impl RpcClientKind {
+    /// Returns the Prometheus `client` label value for this RPC client kind.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::L1 => "l1",
+            Self::L2 => "l2",
+            Self::Rollup => "rollup",
+        }
+    }
+}
 
 /// Configuration for the RPC client.
 #[derive(Clone, derive_more::Debug)]
@@ -18,7 +40,7 @@ pub struct RpcClientConfig {
     /// RPC endpoint URL.
     #[debug("{:?}", endpoint.origin().ascii_serialization())]
     pub endpoint: Url,
-    /// Request timeout.
+    /// Per-attempt HTTP request timeout.
     pub timeout: Duration,
     /// Cache size for RPC responses.
     pub cache_size: usize,
@@ -26,7 +48,7 @@ pub struct RpcClientConfig {
     pub retry_config: RetryConfig,
     /// Skip TLS certificate verification.
     pub skip_tls_verify: bool,
-    /// Optional Prometheus metrics prefix for cache counters.
+    /// Optional Prometheus metrics prefix for cache and retry counters.
     pub metrics_prefix: Option<String>,
 }
 
@@ -43,7 +65,7 @@ impl RpcClientConfig {
         }
     }
 
-    /// Sets the request timeout.
+    /// Sets the per-attempt HTTP request timeout.
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -67,14 +89,14 @@ impl RpcClientConfig {
         self
     }
 
-    /// Sets the Prometheus metrics prefix for cache counters.
+    /// Sets the Prometheus metrics prefix for cache and retry counters.
     pub fn with_metrics_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.metrics_prefix = Some(prefix.into());
         self
     }
 
-    /// Builds an HTTP [`RpcClient`] configured with the endpoint, timeout, and TLS settings.
-    pub fn build_client(&self) -> RpcResult<RpcClient> {
+    /// Builds a [`RedactingTransport`] configured with the endpoint, timeout, and TLS settings.
+    fn build_transport(&self) -> RpcResult<RedactingTransport> {
         let mut builder = Client::builder().timeout(self.timeout);
 
         if self.skip_tls_verify {
@@ -89,7 +111,27 @@ impl RpcClientConfig {
             .build()
             .map_err(|e| RpcError::Connection(format!("Failed to build HTTP client: {e}")))?;
 
-        let transport = RedactingTransport::new(client, self.endpoint.clone());
+        Ok(RedactingTransport::new(client, self.endpoint.clone()))
+    }
+
+    /// Builds an HTTP [`RpcClient`] without transport-level retries.
+    ///
+    /// Use this for transaction submission providers (such as `SimpleTxManager`) or callers that
+    /// manage retries externally.
+    pub fn build_client(&self) -> RpcResult<RpcClient> {
+        Ok(RpcClient::new(self.build_transport()?, false))
+    }
+
+    /// Builds a read-only HTTP [`RpcClient`] configured with the endpoint, per-attempt timeout,
+    /// TLS settings, and transport-level retries using [`Self::retry_config`].
+    ///
+    /// `client` labels `{prefix}_rpc_retries_total` when [`Self::metrics_prefix`] is set. Only use
+    /// this for read-only clients; never use it on transaction submission providers.
+    pub fn build_retrying_client(&self, client: RpcClientKind) -> RpcResult<RpcClient> {
+        let mut transport = RetryingTransport::new(self.build_transport()?, self.retry_config);
+        if let Some(prefix) = &self.metrics_prefix {
+            transport = transport.with_metrics_prefix(prefix, client.as_str());
+        }
         Ok(RpcClient::new(transport, false))
     }
 }
