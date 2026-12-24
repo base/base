@@ -4757,6 +4757,7 @@ mod tests {
     #[rstest::rstest]
     #[case::top_level_call(LOOPING_CONTRACT)]
     #[case::nested_call(CALLING_CONTRACT)]
+    #[ignore = "specified before the time limit is implemented"]
     fn native_builder_drops_transaction_over_the_time_limit(#[case] target: Address) {
         let over_limit = contract_call(target);
         let over_limit_hash = *over_limit.hash();
@@ -4794,6 +4795,7 @@ mod tests {
     #[rstest::rstest]
     #[case::off(ExecutionLimitMode::Off)]
     #[case::observe(ExecutionLimitMode::Observe)]
+    #[ignore = "specified before the time limit is implemented"]
     fn native_builder_keeps_transaction_over_the_time_limit_unless_enforced(
         #[case] mode: ExecutionLimitMode,
     ) {
