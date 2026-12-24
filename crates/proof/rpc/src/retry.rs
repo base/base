@@ -17,14 +17,9 @@ use crate::{RedactingTransport, RpcError};
 /// EIP-1474 JSON-RPC error code for EVM execution reverts.
 const EXECUTION_REVERTED_CODE: i64 = 3;
 
-/// JSON-RPC methods that submit transactions or bundles and must never be replayed automatically.
-const NON_IDEMPOTENT_METHODS: &[&str] = &[
-    "eth_sendRawTransaction",
-    "eth_sendTransaction",
-    "eth_sendRawTransactionConditional",
-    "eth_sendTransactionSync",
-    "eth_sendBundle",
-];
+/// JSON-RPC method prefixes for transaction, bundle, and user-operation submissions that must
+/// never be replayed automatically.
+const NON_IDEMPOTENT_METHOD_PREFIXES: &[&str] = &["eth_send", "mev_send", "personal_send"];
 
 /// Tower [`Service`] transport wrapper that retries transient failures on read-only RPC calls
 /// using exponential backoff configured by [`RetryConfig`].
@@ -52,7 +47,9 @@ impl RetryingTransport {
     }
 
     fn is_retryable_request(req: &RequestPacket) -> bool {
-        !req.method_names().any(|method| NON_IDEMPOTENT_METHODS.contains(&method))
+        !req.method_names().any(|method| {
+            NON_IDEMPOTENT_METHOD_PREFIXES.iter().any(|prefix| method.starts_with(prefix))
+        })
     }
 
     const fn is_retryable_http_status(status: u16) -> bool {
@@ -114,7 +111,7 @@ impl RetryingTransport {
         retry_after: Option<Duration>,
         max_delay: Duration,
     ) -> Duration {
-        retry_after.map_or(backoff_delay, |hint| backoff_delay.max(hint)).min(max_delay)
+        retry_after.map_or(backoff_delay, |hint| backoff_delay.max(hint.min(max_delay)))
     }
 }
 
@@ -130,9 +127,9 @@ impl Service<RequestPacket> for RetryingTransport {
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let inner = self.inner.clone();
         if !Self::is_retryable_request(&req) {
-            return Box::pin(async move {
-                inner.send_http_request(&req).await.map(|(packet, _, _)| packet)
-            });
+            return Box::pin(
+                async move { inner.send_http_request(&req).await.map(|resp| resp.packet) },
+            );
         }
 
         let retry_config = self.retry_config;
@@ -146,50 +143,52 @@ impl Service<RequestPacket> for RetryingTransport {
             loop {
                 let attempt = inner.send_http_request(&req).await;
                 let retry_after = match &attempt {
-                    Ok((packet, status, retry_after))
-                        if Self::should_retry_response(packet, *status) =>
+                    Ok(response)
+                        if Self::should_retry_response(&response.packet, response.status) =>
                     {
-                        *retry_after
+                        response.retry_after
                     }
                     Err(error) if Self::should_retry_error(error) => {
                         error.as_transport_err().and_then(TransportErrorKind::retry_after)
                     }
-                    _ => return attempt.map(|(packet, _, _)| packet),
+                    _ => return attempt.map(|resp| resp.packet),
                 };
 
                 let Some(delay) = backoff.next() else {
-                    return attempt.map(|(packet, _, _)| packet);
+                    return attempt.map(|resp| resp.packet);
                 };
 
                 retry_attempt = retry_attempt.saturating_add(1);
                 let delay = Self::compute_retry_delay(delay, retry_after, max_delay);
-                let methods = RedactingTransport::method_names_display(&req);
-                match &attempt {
-                    Ok((packet, status, _)) => {
-                        let first_error = packet.as_error();
-                        let error_message =
-                            first_error.map(|err| RpcError::truncate_msg(err.message.to_string()));
-                        debug!(
-                            origin = %inner.origin(),
-                            attempt = retry_attempt,
-                            status = *status,
-                            error_code = first_error.map(|err| err.code),
-                            error_message = error_message.as_deref(),
-                            delay = ?delay,
-                            %methods,
-                            "retrying RPC read"
-                        );
-                    }
-                    Err(error) => {
-                        let error = RpcError::truncate_msg(error.to_string());
-                        debug!(
-                            origin = %inner.origin(),
-                            attempt = retry_attempt,
-                            error = %error,
-                            delay = ?delay,
-                            %methods,
-                            "retrying RPC read"
-                        );
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let methods = RedactingTransport::method_names_display(&req);
+                    match &attempt {
+                        Ok(response) => {
+                            let first_error = response.packet.as_error();
+                            let error_message = first_error
+                                .map(|err| RpcError::truncate_msg(err.message.to_string()));
+                            debug!(
+                                origin = %inner.origin(),
+                                attempt = retry_attempt,
+                                status = response.status,
+                                error_code = first_error.map(|err| err.code),
+                                error_message = error_message.as_deref(),
+                                delay = ?delay,
+                                %methods,
+                                "retrying RPC read"
+                            );
+                        }
+                        Err(error) => {
+                            let error = RpcError::truncate_msg(error.to_string());
+                            debug!(
+                                origin = %inner.origin(),
+                                attempt = retry_attempt,
+                                error = %error,
+                                delay = ?delay,
+                                %methods,
+                                "retrying RPC read"
+                            );
+                        }
                     }
                 }
 
@@ -552,6 +551,20 @@ mod tests {
             ),
             max_delay
         );
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(Duration::from_secs(13), None, max_delay),
+            Duration::from_secs(13),
+            "jittered backoff above max_delay must not be collapsed to constant max_delay"
+        );
+        assert_eq!(
+            RetryingTransport::compute_retry_delay(
+                Duration::from_secs(13),
+                Some(Duration::from_secs(60)),
+                max_delay,
+            ),
+            Duration::from_secs(13),
+            "clamped Retry-After must not shorten jittered backoff"
+        );
     }
 
     #[tokio::test]
@@ -721,11 +734,18 @@ mod tests {
 
     #[tokio::test]
     async fn never_retries_transaction_submission_methods() {
-        let (addr, calls, server) = spawn_http_sequence(vec![
-            Box::new(|_| http_response("503 Service Unavailable", "", "")),
-            Box::new(|_| http_response("503 Service Unavailable", "", "")),
-        ])
-        .await;
+        let single_methods = [
+            "eth_sendRawTransaction",
+            "eth_sendRawTransactionSync",
+            "eth_sendPrivateRawTransaction",
+            "mev_sendBundle",
+        ];
+        let responders: Vec<MockResponder> = (0..=single_methods.len())
+            .map(|_| {
+                Box::new(|_| http_response("503 Service Unavailable", "", "")) as MockResponder
+            })
+            .collect();
+        let (addr, calls, server) = spawn_http_sequence(responders).await;
 
         let url = Url::parse(&format!("http://{addr}")).expect("valid url");
         let client = RpcClientConfig::new(url)
@@ -735,11 +755,13 @@ mod tests {
             .expect("build retrying client");
         let provider = RootProvider::<Ethereum>::new(client.clone());
 
-        let _ = provider
-            .raw_request::<_, serde_json::Value>("eth_sendRawTransaction".into(), ("0x00",))
-            .await
-            .expect_err("eth_sendRawTransaction must not be retried");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for (idx, method) in single_methods.iter().enumerate() {
+            let _ = provider
+                .raw_request::<_, serde_json::Value>((*method).into(), ("0x00",))
+                .await
+                .expect_err("transaction submission method must not be retried");
+            assert_eq!(calls.load(Ordering::SeqCst), idx + 1, "{method} must not be retried");
+        }
 
         let mut batch = client.new_batch();
         let chain_id =
@@ -749,7 +771,7 @@ mod tests {
             .expect("add write");
         let _ = batch.send().await.expect_err("batch containing write method must not be retried");
         drop((chain_id, tx));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), single_methods.len() + 1);
         server.await.expect("server task");
     }
 }

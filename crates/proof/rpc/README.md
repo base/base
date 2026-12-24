@@ -13,10 +13,15 @@ Provides async client traits and concrete Alloy-backed implementations for:
 - **`L2Client`**: Querying Base L2 headers and account proofs.
 - **`RollupClient`**: Querying output roots and sync status from op-node.
 
-Also provides a `MeteredCache` with hit/miss tracking, `RetryConfig` for exponential
-backoff, tag-aware latest/finalized block access, and an
-`RpcError` type for error handling. Rollup response types such as `L1BlockRef`,
-`L2BlockRef`, and `SyncStatus` are provided by `base-optimism-rpc`.
+Also provides a `MeteredCache` with hit/miss tracking, `RedactingTransport` for origin-only URL
+redaction in errors and tracing spans, `RetryingTransport` for read-only HTTP and JSON-RPC retries,
+tag-aware latest/finalized block access, and an `RpcError` type for error handling. Rollup response
+types such as `L1BlockRef`, `L2BlockRef`, and `SyncStatus` are provided by `base-optimism-rpc`.
+
+`RpcClientConfig::build_retrying_client()` attaches `RetryingTransport` for read-only clients
+(`L1Client`, `L2Client`, and `RollupClient`, including `L1Client::provider()` and
+`L2Client::provider()`). `RpcClientConfig::build_client()` and `L1Client::build_provider()` stay
+non-retrying for transaction submission providers such as `SimpleTxManager`.
 
 These abstractions are used by both [`base-proposer`](../proposer/) and the challenger.
 

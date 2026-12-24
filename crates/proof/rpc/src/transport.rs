@@ -20,6 +20,17 @@ const REDACTED_BODY: &str = "<redacted response body>";
 const BODY_READ_FAILED: &str = "<failed to read response body>";
 const BODY_READ_TIMED_OUT: &str = "<failed to read response body: timeout>";
 
+/// Parsed JSON-RPC response packet paired with HTTP metadata from [`RedactingTransport`].
+#[derive(Debug)]
+pub struct RedactedHttpResponse {
+    /// Parsed JSON-RPC response packet.
+    pub packet: ResponsePacket,
+    /// HTTP status code returned by the server.
+    pub status: u16,
+    /// Parsed `Retry-After` header duration, if present and valid.
+    pub retry_after: Option<Duration>,
+}
+
 /// Tower [`Service`] HTTP transport backed by [`Client`] that redacts endpoint credentials,
 /// paths, and queries to origin-only in tracing spans, `Debug` output, and transport errors.
 ///
@@ -62,7 +73,7 @@ impl RedactingTransport {
     }
 
     /// Formats up to three JSON-RPC method names from `req` for tracing fields.
-    pub(crate) fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
+    pub fn method_names_display(req: &RequestPacket) -> impl fmt::Display + '_ {
         fmt::from_fn(|f| {
             for (idx, method) in req.method_names().take(3).enumerate() {
                 if idx > 0 {
@@ -76,10 +87,10 @@ impl RedactingTransport {
 
     /// Sends `req` and returns the parsed JSON-RPC response along with HTTP status and `Retry-After`
     /// metadata so retrying transports can classify non-2xx JSON-RPC error responses.
-    pub(crate) async fn send_http_request(
+    pub async fn send_http_request(
         &self,
         req: &RequestPacket,
-    ) -> TransportResult<(ResponsePacket, u16, Option<Duration>)> {
+    ) -> TransportResult<RedactedHttpResponse> {
         let span = debug_span!(
             "RedactingTransport",
             origin = %self.origin,
@@ -88,10 +99,7 @@ impl RedactingTransport {
         self.send_request(req).instrument(span.or_current()).await
     }
 
-    async fn send_request(
-        &self,
-        req: &RequestPacket,
-    ) -> TransportResult<(ResponsePacket, u16, Option<Duration>)> {
+    async fn send_request(&self, req: &RequestPacket) -> TransportResult<RedactedHttpResponse> {
         let resp = self
             .client
             .post(self.url.clone())
@@ -134,7 +142,7 @@ impl RedactingTransport {
             if let Ok(packet) = serde_json::from_slice::<ResponsePacket>(&body)
                 && packet.is_error()
             {
-                return Ok((packet, status.as_u16(), retry_after));
+                return Ok(RedactedHttpResponse { packet, status: status.as_u16(), retry_after });
             }
             return Err(TransportErrorKind::http_error_with_retry_after(
                 status.as_u16(),
@@ -147,7 +155,7 @@ impl RedactingTransport {
             err: Self::redact_packet_deser_error(err),
             text: Self::redact_body(!body.is_empty()),
         })?;
-        Ok((packet, status.as_u16(), retry_after))
+        Ok(RedactedHttpResponse { packet, status: status.as_u16(), retry_after })
     }
 
     fn redact_body(has_content: bool) -> String {
@@ -181,7 +189,7 @@ impl Service<RequestPacket> for RedactingTransport {
 
     fn call(&mut self, req: RequestPacket) -> Self::Future {
         let this = self.clone();
-        Box::pin(async move { this.send_http_request(&req).await.map(|(packet, _, _)| packet) })
+        Box::pin(async move { this.send_http_request(&req).await.map(|resp| resp.packet) })
     }
 }
 
