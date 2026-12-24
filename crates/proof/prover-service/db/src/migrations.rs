@@ -149,9 +149,10 @@ impl ProverServiceMigrator {
     /// Connects directly to `PostgreSQL` and applies or baselines embedded migrations, cancelling
     /// cleanly if `cancel` resolves.
     ///
-    /// On cancellation during an in-flight lock wait or migration, sends `pg_terminate_backend`
-    /// for the captured migration backend (matched by `pid` and `backend_start`) before closing
-    /// the connection so Postgres does not leave an orphaned query or session advisory lock behind.
+    /// On cancellation during an in-flight lock wait or migration, calls `pg_terminate_backend`
+    /// for the captured migration backend (matched by `pid` and `backend_start`) and waits up to
+    /// 5 seconds for `PostgreSQL` to terminate it before closing the connection so Postgres does
+    /// not leave an orphaned query or session advisory lock behind.
     ///
     /// # Errors
     ///
@@ -176,13 +177,20 @@ impl ProverServiceMigrator {
             res = Self::connect_migration_connection(&db_config) => res?,
         };
 
+        let timeout = db_config.connection_timeout;
         let backend_identity = tokio::select! {
             biased;
             () = &mut cancel => {
                 drop(conn);
                 return Err(MigrationError::Cancelled);
             }
-            identity = Self::query_backend_identity(&mut conn) => identity,
+            res = Self::query_backend_identity(&mut conn, timeout) => match res {
+                Ok(identity) => identity,
+                Err(err) => {
+                    drop(conn);
+                    return Err(err);
+                }
+            },
         };
 
         let outcome = {
@@ -240,54 +248,94 @@ impl ProverServiceMigrator {
             })
     }
 
-    async fn query_backend_identity(conn: &mut PgConnection) -> Option<(i32, DateTime<Utc>)> {
-        match sqlx::query_as(
-            "SELECT pg_backend_pid(), backend_start \
-             FROM pg_stat_activity \
-             WHERE pid = pg_backend_pid()",
-        )
-        .fetch_optional(conn)
-        .await
-        {
-            Ok(Some(identity)) => Some(identity),
-            Ok(None) => {
+    async fn query_backend_identity(
+        conn: &mut PgConnection,
+        timeout: Duration,
+    ) -> Result<Option<(i32, DateTime<Utc>)>, MigrationError> {
+        let query = async {
+            sqlx::query_as::<_, (i32, DateTime<Utc>)>(
+                "SELECT pg_backend_pid(), backend_start \
+                 FROM pg_stat_activity \
+                 WHERE pid = pg_backend_pid()",
+            )
+            .fetch_optional(conn)
+            .await
+        };
+
+        match tokio::time::timeout(timeout, query).await {
+            Ok(Ok(Some(identity))) => Ok(Some(identity)),
+            Ok(Ok(None)) => {
                 warn!("pg_stat_activity returned no row for current migration backend");
-                None
+                Ok(None)
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!(
                     error = %err,
                     "failed to query migration backend identity; cancellation will close the client socket only"
                 );
-                None
+                Ok(None)
             }
+            Err(_) => Err(MigrationError::Database {
+                context: "timed out querying migration backend identity",
+                source: sqlx::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("backend identity query timed out after {timeout:?}"),
+                )),
+            }),
         }
     }
 
     async fn terminate_backend(db_config: &DatabaseConfig, pid: i32, backend_start: DateTime<Utc>) {
-        let terminate = async {
-            let mut control = db_config.connect_options().connect().await?;
-            let terminated: Option<bool> = sqlx::query_scalar(
-                "SELECT pg_terminate_backend(pid) \
+        let deadline = Instant::now() + Self::CLEANUP_TIMEOUT;
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        let options = db_config.connect_options();
+        let connect_result = tokio::time::timeout_at(tokio_deadline, options.connect()).await;
+
+        let mut control = match connect_result {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                warn!(
+                    backend_pid = pid,
+                    error = %err,
+                    "failed to connect control session to terminate PostgreSQL migration backend; check pg_stat_activity before retrying"
+                );
+                return;
+            }
+            Err(_) => {
+                warn!(
+                    backend_pid = pid,
+                    timeout = ?Self::CLEANUP_TIMEOUT,
+                    "timed out connecting control session to terminate PostgreSQL migration backend; check pg_stat_activity before retrying"
+                );
+                return;
+            }
+        };
+
+        // Leave 500ms of RTT headroom so Postgres returns `false` before the client timeout fires.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait_ms = remaining.saturating_sub(Duration::from_millis(500)).as_millis();
+        let wait_ms = i64::try_from(wait_ms).unwrap_or(0);
+        let terminate_query = async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT pg_terminate_backend(pid, $3) \
                  FROM pg_stat_activity \
                  WHERE pid = $1 AND backend_start = $2",
             )
             .bind(pid)
             .bind(backend_start)
+            .bind(wait_ms)
             .fetch_optional(&mut control)
-            .await?;
-            let _ = control.close().await;
-            Ok::<Option<bool>, sqlx::Error>(terminated)
+            .await
         };
 
-        match tokio::time::timeout(Self::CLEANUP_TIMEOUT, terminate).await {
+        match tokio::time::timeout_at(tokio_deadline, terminate_query).await {
             Ok(Ok(Some(true))) => {
                 info!(backend_pid = pid, "terminated in-flight PostgreSQL migration backend");
             }
             Ok(Ok(Some(false))) => {
                 warn!(
                     backend_pid = pid,
-                    "PostgreSQL declined to terminate in-flight migration backend; check pg_stat_activity before retrying"
+                    "PostgreSQL did not confirm migration backend exit within cleanup bound; check pg_stat_activity before retrying"
                 );
             }
             Ok(Ok(None)) => {
@@ -310,6 +358,11 @@ impl ProverServiceMigrator {
                     "timed out terminating in-flight PostgreSQL migration backend; check pg_stat_activity before retrying"
                 );
             }
+        }
+
+        let close_budget = deadline.saturating_duration_since(Instant::now());
+        if !close_budget.is_zero() {
+            let _ = tokio::time::timeout(close_budget, control.close()).await;
         }
     }
 

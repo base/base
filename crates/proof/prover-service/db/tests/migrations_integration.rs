@@ -2,6 +2,9 @@
 //!
 //! Each test creates a unique schema and connects with `search_path` set to that schema, so tests
 //! are isolated from `public` and also verify non-`public` `search_path` behavior.
+//! `run_with_cancel_terminates_postgres_backend_for_non_superuser` additionally requires
+//! `DATABASE_URL` to connect as a role with `CREATEROLE` (or superuser) privileges so it can
+//! create its temporary `NOSUPERUSER` test role.
 //!
 //! Run with:
 //!   ```sh
