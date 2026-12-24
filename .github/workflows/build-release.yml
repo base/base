@@ -119,7 +119,7 @@ jobs:
                 ;;
               basectl)
                 # Older release tags can still pull in blst even without SP1.
-                deps=$(cargo tree --locked --color never -p basectl --target aarch64-unknown-linux-gnu --edges normal,build --prefix none)
+                deps=$(cargo tree --locked --color never -p basectl --target aarch64-unknown-linux-gnu --edges normal --prefix none)
                 if grep -q '^blst v' <<< "$deps"; then
                   needs_blst=true
                 fi
@@ -130,7 +130,7 @@ jobs:
               exit
             fi
           fi
-          cargo build --locked --profile "$CARGO_PROFILE" --bin "${{ matrix.binary }}"
+          cargo build --locked --profile "$CARGO_PROFILE" -p "${{ matrix.binary }}" --bin "${{ matrix.binary }}"
 
       - name: Check glibc compatibility
         if: matrix.target.os == 'linux'
