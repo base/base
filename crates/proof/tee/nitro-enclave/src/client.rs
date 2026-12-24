@@ -325,10 +325,10 @@ impl EnclaveClient {
                 });
                 Ok(ProveEncodedOutcome::Busy(retained))
             }
-            other => match Self::decode_response(other, true)? {
-                EnclaveResponse::Prove(result) => Ok(ProveEncodedOutcome::Proved(result)),
-                _ => Err(EnclaveLinkError::UnexpectedResponse { expected: "prove" }),
-            },
+            other => {
+                Self::decode_response(other, true)?;
+                Err(EnclaveLinkError::UnexpectedResponse { expected: "prove" })
+            }
         }
     }
 
@@ -873,7 +873,8 @@ mod tests {
 
     struct TrackedPayload {
         bytes: Vec<u8>,
-        dropped: Arc<std::sync::atomic::AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
     }
 
     impl AsRef<[u8]> for TrackedPayload {
@@ -884,19 +885,29 @@ mod tests {
 
     impl Drop for TrackedPayload {
         fn drop(&mut self) {
-            self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.dropped.store(true, Ordering::SeqCst);
+            self.notify.notify_one();
         }
     }
 
     #[tokio::test]
     async fn exchange_prove_encoded_retains_payload_on_mid_upload_and_broken_pipe_busy() {
         // Mid-upload rejection over TCP retains even a payload larger than the post-write cap.
+        // The peer stops reading after the 8-byte frame length header and holds the socket open
+        // until the client finishes, so the >32 MiB write cannot complete into kernel buffers and
+        // must cancel mid-upload.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let key = PreimageKey::new([7; 32], PreimageKeyType::Local);
-        let request =
-            EncodedProveRequest::encode(vec![(key, vec![0xAB; 4 * 1024 * 1024])]).unwrap();
+        let request = EncodedProveRequest::encode(vec![(
+            key,
+            vec![0xAB; EnclaveClient::RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES + 1],
+        )])
+        .unwrap();
         let expected_bytes = request.encoded_bytes();
+        assert!(expected_bytes > EnclaveClient::RETAIN_PAYLOAD_AFTER_WRITE_MAX_BYTES);
+        let client_done = Arc::new(tokio::sync::Notify::new());
+        let client_done_peer = Arc::clone(&client_done);
         let peer = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut header = [0u8; 8];
@@ -905,8 +916,7 @@ mod tests {
                 .await
                 .unwrap();
             tokio::io::AsyncWriteExt::shutdown(&mut stream).await.unwrap();
-            let mut buf = [0u8; 64 * 1024];
-            while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            client_done_peer.notified().await;
         });
         let host = TcpStream::connect(addr).await.unwrap();
         let outcome = EnclaveClient::exchange_prove_encoded(
@@ -916,6 +926,7 @@ mod tests {
         )
         .await
         .unwrap();
+        client_done.notify_one();
         peer.await.unwrap();
         let ProveEncodedOutcome::Busy(Some(retained)) = outcome else {
             panic!("expected Busy with retained payload, got {outcome:?}");
@@ -923,7 +934,7 @@ mod tests {
         assert_eq!(retained.encoded_bytes(), expected_bytes);
         assert_eq!(retained.preimage_count(), 1);
 
-        // BrokenPipe write failure that recovers a Busy frame also retains the payload.
+        // BrokenPipe write failure that recovers a Busy frame also retains an over-cap payload.
         let mut wire = Vec::new();
         Frame::write(&mut wire, &EnclaveResponse::Failure(EnclaveFailure::Busy)).await.unwrap();
         let outcome = EnclaveClient::exchange_prove_encoded(
@@ -1003,8 +1014,12 @@ mod tests {
         // BEFORE the enclave sends its response.
         for cap in [None, Some(len.saturating_sub(1))] {
             let dropped = Arc::new(AtomicBool::new(false));
-            let tracked =
-                TrackedPayload { bytes: payload_bytes.clone(), dropped: Arc::clone(&dropped) };
+            let dropped_notify = Arc::new(tokio::sync::Notify::new());
+            let tracked = TrackedPayload {
+                bytes: payload_bytes.clone(),
+                dropped: Arc::clone(&dropped),
+                notify: Arc::clone(&dropped_notify),
+            };
             let (host, mut peer) = duplex(64 * 1024);
             let read_done = Arc::new(tokio::sync::Notify::new());
             let send_reply = Arc::new(tokio::sync::Notify::new());
@@ -1022,13 +1037,9 @@ mod tests {
                 EnclaveClient::exchange_raw(host, tracked, "prove", None, cap).await
             });
             read_done.notified().await;
-            // Give the client task a chance to observe write completion and enter read_fut.
-            for _ in 0..8 {
-                if dropped.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            timeout(Duration::from_secs(1), dropped_notify.notified())
+                .await
+                .expect("payload must be dropped before awaiting response");
             assert!(
                 dropped.load(Ordering::SeqCst),
                 "payload must be dropped before awaiting response when cap={cap:?}"
@@ -1042,7 +1053,11 @@ mod tests {
 
         // Conversely, when payload length <= cap, it stays alive across read_fut and is returned.
         let dropped = Arc::new(AtomicBool::new(false));
-        let tracked = TrackedPayload { bytes: payload_bytes, dropped: Arc::clone(&dropped) };
+        let tracked = TrackedPayload {
+            bytes: payload_bytes,
+            dropped: Arc::clone(&dropped),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        };
         let (host, mut peer) = duplex(64 * 1024);
         let read_done = Arc::new(tokio::sync::Notify::new());
         let send_reply = Arc::new(tokio::sync::Notify::new());

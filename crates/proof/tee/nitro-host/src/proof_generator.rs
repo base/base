@@ -4,7 +4,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use base_proof_host::ProverError;
-use base_proof_primitives::ProofRequest as NitroProofRequest;
+use base_proof_primitives::{ProofRequest as NitroProofRequest, ProofResult};
 use base_proof_worker::{
     ClaimLease, ClaimedProofJobHandler, ClaimedProofJobMetadata, ClaimedProofJobMetadataError,
     ProofSubmitter, ProofTaskController, WorkerHeartbeat,
@@ -122,6 +122,21 @@ where
         reservation: EnclaveReservation,
     ) -> Result<(), ProofGeneratorError> {
         let request = ProofGeneratorRequest::try_from(job)?;
+        let enclave_index = reservation.enclave_index();
+        let proof_request = request.proof.clone();
+        self.generate_and_submit_with(request, enclave_index, reservation.prove(proof_request))
+            .await
+    }
+
+    async fn generate_and_submit_with<Prove>(
+        &self,
+        request: ProofGeneratorRequest,
+        enclave_index: usize,
+        prove: Prove,
+    ) -> Result<(), ProofGeneratorError>
+    where
+        Prove: Future<Output = Result<ProofResult, ProverError<NitroHostError>>>,
+    {
         let l2_block = request.proof.claimed_l2_block_number;
         tracing::Span::current()
             .record("session_id", tracing::field::display(&request.claim.session_id))
@@ -133,7 +148,7 @@ where
             lock_id = %request.claim.lock_id,
             worker_id = %request.claim.worker_id,
             l2_block,
-            enclave_index = reservation.enclave_index(),
+            enclave_index,
             "starting nitro proof generation"
         );
 
@@ -146,8 +161,7 @@ where
                 session_id: request.claim.session_id.clone(),
             }),
             generated = self.with_heartbeat_while_generating(&request, &lease, async {
-                let proof = reservation
-                    .prove(request.proof.clone())
+                let proof = prove
                     .instrument(info_span!(
                         "nitro.prove",
                         session_id = %request.claim.session_id,
@@ -826,18 +840,18 @@ mod tests {
         let client = MockWorkerClient::new(claimed_tee_job());
         let generator =
             generator_with_heartbeat(client.clone(), ProofGeneratorHeartbeatConfig::default());
-        let request = claimed_tee_request();
         let err = generator
-            .with_heartbeat_while_generating(&request, &ClaimLease::default(), async {
-                Err::<(), ProverError<NitroHostError>>(ProverError::Busy)
-            })
+            .generate_and_submit_with(claimed_tee_request(), 0, async { Err(ProverError::Busy) })
             .await
             .unwrap_err();
         assert!(matches!(err, ProofGeneratorError::Generate { source: ProverError::Busy, .. }));
-        generator.abandon(&request, &err).await;
         let abandons = client.abandons();
         assert_eq!(abandons.len(), 1);
+        assert_eq!(abandons[0].session_id, TEST_SESSION_ID);
+        assert_eq!(abandons[0].lock_id, TEST_LOCK_ID);
+        assert_eq!(abandons[0].worker_id, TEST_WORKER_ID);
         assert!(abandons[0].error_message.contains("backend is busy"));
+        assert_eq!(client.submission_count(), 0);
     }
 
     #[tokio::test]
