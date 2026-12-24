@@ -7,14 +7,22 @@
 //!
 //! The first build seals its failed predicates into the pool. Later builds extend that tip
 //! without writing any watched balances, so only filler remains in their snapshots.
+//!
+//! The `workload` group builds one block of transfers, instruction-heavy calls, or mixed contract
+//! calls with no gated transactions, to measure execution rather than selection. The `time_limit`
+//! group builds the same blocks with an execution time limit, as a dry run and for real; compare it
+//! with `workload`, which runs without a limit.
 
 #[path = "fixtures/native_build_loop.rs"]
 mod fixture;
+#[path = "fixtures/contract_workloads.rs"]
+mod workloads;
 
 use std::{hint::black_box, time::Duration};
 
+use alloy_consensus::TxReceipt;
 use alloy_primitives::{B256, U256};
-use base_execution_payload_builder::builder::ExecutionInfo;
+use base_execution_payload_builder::{ExecutionLimitConfig, builder::ExecutionInfo};
 use base_observability_events::{
     GlobalTransactionEventWriter, TransactionEventProducer, TransactionEventWriterConfig,
 };
@@ -27,6 +35,7 @@ use reth_evm::{
     BundleState,
     execute::{BlockBuilder, BlockExecutor},
 };
+use workloads::Workload;
 
 /// Consecutive blocks built per iteration.
 const BLOCKS: u64 = 10;
@@ -46,7 +55,9 @@ fn run_block(ctx: &Ctx, pool: &Pool, db: &InMemoryDB, block: u64) -> usize {
             .expect("in-memory execution cannot fail"),
     );
     build.seal(B256::from(U256::from(block)), &BundleState::default());
-    builder.executor().receipts().len()
+    let receipts = builder.executor().receipts();
+    assert!(receipts.iter().all(TxReceipt::status));
+    receipts.len()
 }
 
 /// Builds consecutive blocks with no writes to the watched balances.
@@ -86,5 +97,27 @@ fn native_build_loop_benches(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, native_build_loop_benches);
+fn workload_benches(c: &mut Criterion) {
+    let limit = |dry_run| Some(ExecutionLimitConfig::new(Duration::from_millis(50), dry_run));
+    let settings = [
+        ("workload", "", None),
+        ("time_limit", "/dry_run", limit(true)),
+        ("time_limit", "/drop", limit(false)),
+    ];
+    for (name, suffix, execution_limit) in settings {
+        let mut group = c.benchmark_group(format!("native_build_loop/{name}"));
+        group.sample_size(30).measurement_time(Duration::from_secs(20));
+        for workload in Workload::ALL {
+            let (pool, db) = workload.pool();
+            let mut ctx = workload.context();
+            ctx.builder_config.execution_limit = execution_limit.clone();
+            group.bench_function(format!("{}{suffix}", workload.name()), |b| {
+                b.iter(|| assert_eq!(run_block(&ctx, &pool, &db, 1), workload.transactions()))
+            });
+        }
+        group.finish();
+    }
+}
+
+criterion_group!(benches, native_build_loop_benches, workload_benches);
 criterion_main!(benches);

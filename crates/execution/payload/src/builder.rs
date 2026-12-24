@@ -64,11 +64,11 @@ use tokio::sync::broadcast;
 use tracing::{debug, debug_span, info, instrument, trace, warn};
 
 use crate::{
-    Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
-    InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
+    Attributes, BasePayloadBuilderAttributes, BuildTimeLimit, BuilderMetrics,
+    CoinbaseTipAffordability, InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
     ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, StateView,
-    ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
+    PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, StateView, TxTimeLimit,
+    TxTimeLimitReached, ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
     ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
     payload::BaseBuiltPayload,
 };
@@ -1286,6 +1286,10 @@ where
     /// each commit and hands it the transactions still parked on a predicate when selection
     /// stops.
     ///
+    /// With [`crate::config::BaseBuilderConfig::execution_limit`] set, a transaction that
+    /// executes for too long is dropped for this scan, and a one-shot build stops selecting when
+    /// its time is up; see [`ExecutionLimitConfig`](crate::ExecutionLimitConfig).
+    ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
     #[instrument(skip_all, fields(phase = "mempool_txs"))]
     pub fn execute_best_transactions(
@@ -1386,7 +1390,15 @@ where
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
         let mut cancelled = false;
+        let mut time_limit = self
+            .builder_config
+            .execution_limit
+            .as_ref()
+            .map(|limit| BuildTimeLimit::start(limit, can_finalize_early));
         loop {
+            if time_limit.as_mut().is_some_and(BuildTimeLimit::cutoff_reached) {
+                break;
+            }
             // Read before the pull, as the iterator does: the candidate whose pull spends the
             // clock is still evaluated.
             let validity_open = !validity_clock.is_spent();
@@ -1708,6 +1720,26 @@ where
                 continue;
             }
 
+            // Checked last: few candidates get here, and fewer are in cooldown.
+            if time_limit.as_ref().is_some_and(|limit| limit.in_cooldown(&tx_hash)) {
+                trace!(
+                    target: "payload_builder",
+                    tx_hash = %tx_hash,
+                    "skipping transaction that recently reached its execution time limit"
+                );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "execution_time_limit_cooldown",
+                        "transaction recently reached the execution time limit",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.sender(), tx.nonce(), replay_independent);
+                continue;
+            }
+
             let tx_encoded = tx.encoded_2718().into_owned();
             let tx = tx.clone_into_consensus();
 
@@ -1716,13 +1748,30 @@ where
                 break;
             }
 
+            let tx_time_limit = match time_limit.as_mut() {
+                Some(limit) => match limit.start_transaction() {
+                    Some(tx_limit) => Some(tx_limit),
+                    None => break,
+                },
+                None => None,
+            };
+            if let Some(limit) = &tx_time_limit {
+                builder.evm_mut().set_inspector(limit.clone());
+            }
+
             let mut state_change_effects = StateChangeEffects::default();
             let mut pending_resource_usage = None;
             let mut executed_decision = None;
             let mut metered_gas = None;
-            let gas_output = match builder.execute_transaction_with_commit_condition(
+            let mut finished_late = false;
+            let executed = builder.execute_transaction_with_commit_condition(
                 WithEncoded::new(tx_encoded, tx.clone()),
                 |result, changes| {
+                    // Before anything below records an effect of the transaction.
+                    if tx_time_limit.as_ref().is_some_and(TxTimeLimit::refuses_result) {
+                        finished_late = true;
+                        return CommitChanges::No;
+                    }
                     // The gas this transaction metered, for the accepted event. `None` only if
                     // the transaction never reached settlement, which an included user
                     // transaction always does; the event then reports `null` rather than a
@@ -1760,7 +1809,35 @@ where
                         CommitChanges::Yes
                     }
                 },
-            ) {
+            );
+            if tx_time_limit.is_some() {
+                builder.evm_mut().take_inspector();
+            }
+            let time_limit_reached =
+                finished_late || executed.as_ref().is_err_and(TxTimeLimitReached::caused);
+            if time_limit_reached
+                && let (Some(limit), Some(tx_limit)) = (&time_limit, &tx_time_limit)
+            {
+                limit.cool_down(tx_hash, tx_limit);
+                debug!(
+                    target: "payload_builder",
+                    tx_hash = %tx_hash,
+                    finished_late,
+                    "dropping transaction that reached its execution time limit"
+                );
+                if has_validity_predicates {
+                    self.emit_validity_rejection(
+                        tx_hash,
+                        validity_consideration_index,
+                        "execution_time_limit",
+                        "transaction reached the execution time limit",
+                        false,
+                    );
+                }
+                Self::skip_current(&mut best_txs, tx.signer(), tx.nonce(), replay_independent);
+                continue;
+            }
+            let gas_output = match executed {
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
                     resource_throttled += 1;
@@ -1865,19 +1942,24 @@ where
             for (rescanned, parked_hash) in
                 state_change_effects.affected_transactions.iter().copied().enumerate()
             {
-                if validity_clock.is_spent() {
-                    let remaining = state_change_effects.affected_transactions.len() - rescanned;
-                    evaluation_counters.increment(
-                        ValidityEvaluationOutcome::RescanBudgetExhausted,
-                        remaining as u64,
-                    );
+                let validity_spent = validity_clock.is_spent();
+                if validity_spent || time_limit.as_mut().is_some_and(BuildTimeLimit::cutoff_reached)
+                {
+                    if validity_spent {
+                        let remaining =
+                            state_change_effects.affected_transactions.len() - rescanned;
+                        evaluation_counters.increment(
+                            ValidityEvaluationOutcome::RescanBudgetExhausted,
+                            remaining as u64,
+                        );
+                    }
                     // They cannot be rescanned in this build. Dropping them keeps later commits
                     // from waking them again and keeps them from becoming dormant although their
                     // predicates may hold now.
                     for parked_hash in &state_change_effects.affected_transactions[rescanned..] {
                         predicate_index.remove(*parked_hash);
                     }
-                    predicate_eval_cutoff_hit = true;
+                    predicate_eval_cutoff_hit |= validity_spent;
                     break;
                 }
                 let Some(parked_transaction) = predicate_index.transaction(parked_hash) else {
@@ -1993,6 +2075,10 @@ where
         );
         if let Some(dormancy) = dormancy {
             for (hash, predicate) in predicate_index.parked() {
+                // The rest stay candidates of the next build.
+                if time_limit.as_ref().is_some_and(BuildTimeLimit::reserve_spent) {
+                    break;
+                }
                 dormancy.park(hash, predicate.clone());
             }
         }
@@ -2024,7 +2110,10 @@ mod tests {
     use std::{
         collections::{HashMap, VecDeque},
         mem::ManuallyDrop,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{Duration, Instant},
     };
 
@@ -2048,15 +2137,25 @@ mod tests {
         ValidityOperator, ValidityPredicate, WatchManifest,
     };
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
-    use evm2::evm::TxStateChanges;
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{AccountInfo, TxStateChanges},
+        interpreter::op,
+    };
     use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
     use reth_chainspec::ChainSpec;
     use reth_ethereum_forks::ForkCondition;
-    use reth_evm::{Evm as _, database::StateProviderDatabase, execute::BlockBuilder};
+    use reth_evm::{
+        ConfigureEvm, Database, Evm as _,
+        database::StateProviderDatabase,
+        execute::{BlockBuilder, Executor},
+    };
     use reth_payload_builder::PayloadId;
+    use reth_payload_builder_primitives::PayloadBuilderError;
     use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
     use reth_primitives_traits::{SealedHeader, SignedTransaction, WithEncoded};
     use reth_provider::{
+        ProviderError,
         noop::NoopProvider,
         test_utils::{ExtendedAccount, MockEthProvider},
     };
@@ -2074,10 +2173,10 @@ mod tests {
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
     use super::{BasePayloadBuilderCtx, Builder, ExecutionInfo};
     use crate::{
-        BasePayloadBuilderAttributes, MeteringProvider, NoopMeteringProvider,
-        ParkablePayloadTransactions, ResourceMeteringConfig, ResourceMeteringDimension,
-        ResourceMeteringOperation, ResourceMeteringSchedule, SharedMeteringProvider,
-        config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
+        BasePayloadBuilderAttributes, ExecutionClock, ExecutionLimitConfig, MeteringProvider,
+        NoopMeteringProvider, ParkablePayloadTransactions, ResourceMeteringConfig,
+        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
+        SharedMeteringProvider, config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
@@ -2511,6 +2610,8 @@ mod tests {
         /// spent.
         calls: Option<Arc<Mutex<IteratorCalls>>>,
         validity_clock: Option<ValidityClock>,
+        /// Advances the clock by this many milliseconds on the first commit.
+        advance_on_commit: Option<(TestClock, u64)>,
     }
 
     /// What the builder asked of a [`TestParkableTransactions`].
@@ -2543,12 +2644,19 @@ mod tests {
                 wake_on: None,
                 calls: None,
                 validity_clock: None,
+                advance_on_commit: None,
             }
         }
 
         /// Honours the validity clock and records the builder's calls into `calls`.
         fn observed(mut self, calls: Arc<Mutex<IteratorCalls>>) -> Self {
             self.calls = Some(calls);
+            self
+        }
+
+        /// Advances `clock` by `millis` on the first commit.
+        fn advancing_on_commit(mut self, clock: TestClock, millis: u64) -> Self {
+            self.advance_on_commit = Some((clock, millis));
             self
         }
 
@@ -2595,6 +2703,9 @@ mod tests {
 
         fn mark_current_committed(&mut self) {
             self.current = None;
+            if let Some((clock, millis)) = self.advance_on_commit.take() {
+                clock.advance(millis);
+            }
         }
 
         fn promote(&mut self, transaction_hash: B256) -> bool {
@@ -4562,5 +4673,569 @@ mod tests {
             "the cache hit must be timed as well as the read-through; recording only the \
              read-through would hide the benefit of a warm cache"
         );
+    }
+
+    /// Time as the execution limit sees it: it passes only by `tick` on every read and when a
+    /// test advances it.
+    #[derive(Clone, Default)]
+    struct TestClock {
+        millis: Arc<AtomicU64>,
+        reads: Arc<AtomicU64>,
+        tick: u64,
+    }
+
+    impl TestClock {
+        fn ticking(tick: u64) -> Self {
+            Self { tick, ..Default::default() }
+        }
+
+        fn advance(&self, millis: u64) {
+            self.millis.fetch_add(millis, Ordering::Relaxed);
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::Relaxed)
+        }
+
+        /// A limit of 50 ms on this clock.
+        fn limit(&self) -> ExecutionLimitConfig {
+            let (clock, start) = (self.clone(), Instant::now());
+            ExecutionLimitConfig {
+                clock: ExecutionClock(Arc::new(move || {
+                    clock.reads.fetch_add(1, Ordering::Relaxed);
+                    let millis = clock.millis.fetch_add(clock.tick, Ordering::Relaxed);
+                    start + Duration::from_millis(millis)
+                })),
+                ..ExecutionLimitConfig::new(Duration::from_millis(50), false)
+            }
+        }
+    }
+
+    /// The parent state, running `on_read` before each read of `watched`.
+    ///
+    /// Hand-rolled because `Database` is a foreign trait that `automock` cannot derive for.
+    struct WatchedDatabase<DB, F> {
+        inner: DB,
+        watched: Address,
+        on_read: F,
+    }
+
+    impl<DB, F> Database for WatchedDatabase<DB, F>
+    where
+        DB: Database<Error = ProviderError>,
+        F: FnMut() -> Result<(), ProviderError>,
+    {
+        type Error = ProviderError;
+
+        fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, ProviderError> {
+            if *address == self.watched {
+                (self.on_read)()?;
+            }
+            self.inner.get_account(address)
+        }
+
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> Result<Bytecode, ProviderError> {
+            self.inner.get_code_by_hash(code_hash)
+        }
+
+        fn get_storage(&mut self, address: &Address, key: &U256) -> Result<U256, ProviderError> {
+            self.inner.get_storage(address, key)
+        }
+
+        fn get_block_hash(&mut self, number: &U256) -> Result<B256, ProviderError> {
+            self.inner.get_block_hash(number)
+        }
+    }
+
+    /// Runs until it is out of gas.
+    const LOOPING_CONTRACT: Address = Address::repeat_byte(0xc0);
+    /// Calls [`LOOPING_CONTRACT`], ignores the outcome and succeeds.
+    const CALLING_CONTRACT: Address = Address::repeat_byte(0xc1);
+    /// Reads the balance of [`UNREADABLE_ACCOUNT`].
+    const READING_CONTRACT: Address = Address::repeat_byte(0xc2);
+    const UNREADABLE_ACCOUNT: Address = Address::repeat_byte(0xc3);
+
+    /// Creates a contract that runs until it is out of gas, ignores the outcome and succeeds.
+    const CREATING_CONTRACT: Address = Address::repeat_byte(0xc4);
+    /// Calls the identity precompile until it is out of gas.
+    const PRECOMPILE_CONTRACT: Address = Address::repeat_byte(0xc5);
+    /// Calls [`PRECOMPILE_CONTRACT`], ignores the outcome and succeeds.
+    const PRECOMPILE_CALLING_CONTRACT: Address = Address::repeat_byte(0xc6);
+    const LOOPING_CODE: [u8; 3] = [op::JUMPDEST, op::PUSH0, op::JUMP];
+
+    fn contract_call(to: Address) -> BasePooledTransaction {
+        contract_transaction(TxKind::Call(to), Bytes::new())
+    }
+
+    fn contract_transaction(to: TxKind, input: Bytes) -> BasePooledTransaction {
+        let envelope = BaseTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 8_453,
+                gas_limit: 1_000_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1,
+                to,
+                input,
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let encoded_len = envelope.encode_2718_len();
+        BasePooledTransaction::new(
+            envelope.try_into_recovered().expect("test signature must recover"),
+            encoded_len,
+        )
+    }
+
+    /// [`funded_provider`] for the senders of `transactions`, with the test contracts deployed.
+    fn contract_provider(transactions: &[BasePooledTransaction]) -> MockEthProvider {
+        let senders = transactions.iter().map(|tx| tx.sender()).collect::<Vec<_>>();
+        let provider = funded_provider(&senders);
+        let calling = |target: Address| {
+            let mut code = vec![op::PUSH0; 5];
+            code.push(op::PUSH20);
+            code.extend(target);
+            code.extend([op::GAS, op::CALL, op::POP, op::STOP]);
+            code
+        };
+        let mut calling_precompile = vec![op::JUMPDEST];
+        calling_precompile.extend([op::PUSH0; 4]);
+        calling_precompile.extend([op::PUSH1, 4, op::GAS, op::STATICCALL, op::POP]);
+        calling_precompile.extend([op::PUSH0, op::JUMP]);
+        let mut reading = vec![op::PUSH20];
+        reading.extend(UNREADABLE_ACCOUNT);
+        reading.extend([op::BALANCE, op::POP, op::STOP]);
+        // The stored word ends with the init code, at offset 29.
+        let mut creating = vec![op::PUSH3];
+        creating.extend(LOOPING_CODE);
+        creating.extend([op::PUSH0, op::MSTORE, op::PUSH1, 3, op::PUSH1, 29, op::PUSH0]);
+        creating.extend([op::CREATE, op::POP, op::STOP]);
+        for (address, code) in [
+            (LOOPING_CONTRACT, LOOPING_CODE.to_vec()),
+            (CREATING_CONTRACT, creating),
+            (CALLING_CONTRACT, calling(LOOPING_CONTRACT)),
+            (PRECOMPILE_CONTRACT, calling_precompile),
+            (PRECOMPILE_CALLING_CONTRACT, calling(PRECOMPILE_CONTRACT)),
+            (READING_CONTRACT, reading),
+        ] {
+            let account = ExtendedAccount::new(1, U256::ZERO).with_bytecode(code.into());
+            provider.add_account(address, account);
+        }
+        provider
+    }
+
+    fn limited_context(
+        limit: &ExecutionLimitConfig,
+    ) -> BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec> {
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.builder_config.execution_limit = Some(limit.clone());
+        ctx
+    }
+
+    fn build_contract_calls(
+        ctx: BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec>,
+        provider: &MockEthProvider,
+        transactions: TestParkableTransactions,
+    ) -> crate::BaseBuiltPayload<BasePrimitives> {
+        frozen(build_recording_evictions(provider, ctx, transactions).0)
+    }
+
+    fn frozen(
+        outcome: BuildOutcomeKind<crate::BaseBuiltPayload<BasePrimitives>>,
+    ) -> crate::BaseBuiltPayload<BasePrimitives> {
+        let BuildOutcomeKind::Freeze(payload) = outcome else {
+            panic!("Denim payload must freeze")
+        };
+        payload
+    }
+
+    fn included_hashes(payload: &crate::BaseBuiltPayload<BasePrimitives>) -> Vec<TxHash> {
+        payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect()
+    }
+
+    /// Asserts that both payloads have the same block, receipts, fees and state changes.
+    fn assert_same_payload(
+        left: &crate::BaseBuiltPayload<BasePrimitives>,
+        right: &crate::BaseBuiltPayload<BasePrimitives>,
+    ) {
+        assert_eq!(included_hashes(left), included_hashes(right));
+        assert_eq!(left.block().hash(), right.block().hash());
+        assert_eq!(left.fees(), right.fees());
+        let output = |payload: &crate::BaseBuiltPayload<BasePrimitives>| {
+            Arc::clone(&payload.executed_block.as_ref().expect("executed block").execution_output)
+        };
+        assert_eq!(output(left), output(right));
+    }
+
+    /// A transaction over the limit leaves no trace in the block, whichever call or create it was
+    /// in, and the block executes to the same result when it is validated.
+    #[rstest::rstest]
+    #[case::top_level_call(contract_call(LOOPING_CONTRACT))]
+    #[case::nested_call(contract_call(CALLING_CONTRACT))]
+    #[case::top_level_create(contract_transaction(TxKind::Create, LOOPING_CODE.into()))]
+    #[case::nested_create(contract_call(CREATING_CONTRACT))]
+    #[case::precompile_calls(contract_call(PRECOMPILE_CONTRACT))]
+    #[case::nested_precompile_calls(contract_call(PRECOMPILE_CALLING_CONTRACT))]
+    fn native_builder_drops_transaction_over_the_time_limit(
+        #[case] over_limit: BasePooledTransaction,
+    ) {
+        let over_limit_hash = *over_limit.hash();
+        let others = [0x21, 0x22]
+            .map(|to| pool_transaction_to(0, Address::repeat_byte(to), U256::from(7)))
+            .to_vec();
+        let transactions = vec![others[0].clone(), over_limit, others[1].clone()];
+        let provider = contract_provider(&transactions);
+
+        let limit = TestClock::ticking(1).limit();
+        let ctx = limited_context(&limit);
+        let evm_config = ctx.evm_config.clone();
+        let limited =
+            build_contract_calls(ctx, &provider, TestParkableTransactions::new(transactions));
+        let without = build_contract_calls(
+            pool_payload_context(DENIM_TIMESTAMP),
+            &provider,
+            TestParkableTransactions::new(others),
+        );
+
+        assert!(!included_hashes(&limited).contains(&over_limit_hash));
+        assert_same_payload(&limited, &without);
+
+        let built = limited.executed_block.as_ref().expect("executed block");
+        let validated = evm_config
+            .executor(StateProviderDatabase::new((&provider).into_evm_state_provider()))
+            .execute(&built.recovered_block)
+            .expect("built block must execute");
+        assert_eq!(validated.result, built.execution_output.result);
+        assert_eq!(validated.state.state, built.execution_output.state.state);
+    }
+
+    /// Transactions the block must contain run to completion however long they take.
+    #[test]
+    fn native_builder_never_limits_sequencer_transactions() {
+        let forced = contract_call(LOOPING_CONTRACT);
+        let provider = contract_provider(std::slice::from_ref(&forced));
+        let deposit = BaseTxEnvelope::Deposit(Sealed::new(TxDeposit {
+            from: Address::repeat_byte(0x58),
+            to: TxKind::Call(CALLING_CONTRACT),
+            gas_limit: 1_000_000,
+            ..Default::default()
+        }));
+        let build = |limit: Option<ExecutionLimitConfig>| {
+            let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+            ctx.builder_config.execution_limit = limit;
+            ctx.config.attributes.transactions = vec![
+                WithEncoded::new(deposit.encoded_2718().into(), deposit.clone()),
+                sequencer_attribute_tx(&forced),
+            ];
+            build_contract_calls(ctx, &provider, TestParkableTransactions::new(Vec::new()))
+        };
+
+        let limited = build(Some(TestClock::ticking(100).limit()));
+        assert_eq!(included_hashes(&limited).len(), 2);
+        assert_same_payload(&limited, &build(None));
+    }
+
+    #[test]
+    fn native_builder_aborts_on_an_unrelated_fatal_error_with_a_time_limit() {
+        let transactions = vec![contract_call(READING_CONTRACT)];
+        let provider = contract_provider(&transactions);
+        let db = WatchedDatabase {
+            inner: StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            watched: UNREADABLE_ACCOUNT,
+            on_read: || Err(ProviderError::UnsupportedProvider),
+        };
+
+        let result = Builder::new(|_, _| TestParkableTransactions::new(transactions)).build(
+            db,
+            &provider,
+            Some(state_root_handle()),
+            limited_context(&TestClock::default().limit()),
+        );
+
+        assert!(matches!(result, Err(PayloadBuilderError::EvmExecutionError(_))));
+    }
+
+    /// The limit also passes between the last check during execution and the commit, here while
+    /// fees are settled. The finished result is then refused.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn native_builder_refuses_a_result_that_finishes_after_the_time_limit() {
+        let transactions = vec![pool_transaction(0), contract_call(CALLING_CONTRACT)];
+        let provider = contract_provider(&transactions);
+        let late_hash = *transactions[0].hash();
+        let clock = TestClock::default();
+        let limit = clock.limit();
+        let fee_recipient = Address::repeat_byte(0xfe);
+        let context = |limit: Option<ExecutionLimitConfig>| {
+            let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+            ctx.builder_config.execution_limit = limit;
+            ctx.config.attributes.payload_attributes.suggested_fee_recipient = fee_recipient;
+            ctx
+        };
+        let mut delays = vec![60];
+        let db = WatchedDatabase {
+            inner: StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            watched: fee_recipient,
+            on_read: || {
+                clock.advance(delays.pop().unwrap_or_default());
+                Ok(())
+            },
+        };
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let limited = metrics::with_local_recorder(&recorder, || {
+            Builder::new(|_, _| TestParkableTransactions::new(transactions.clone()))
+                .build(db, &provider, Some(state_root_handle()), context(Some(limit.clone())))
+                .expect("payload must build")
+        });
+        let without = build_contract_calls(
+            context(None),
+            &provider,
+            TestParkableTransactions::new(transactions[1..].to_vec()),
+        );
+
+        assert_same_payload(&frozen(limited), &without);
+        assert!(limit.cooldown.is_rejected(&late_hash));
+        let rendered = handle.render();
+        let expected =
+            r#"base_builder_tx_time_limit_exceeded_total{dry_run="false",outcome="late_result"} 1"#;
+        assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
+    }
+
+    /// Once the time for building is up, the builder neither rechecks the transactions the last
+    /// commit woke nor pulls another one. Transactions still parked become dormant only while
+    /// the reserve lasts. The skipped rechecks do not count against the validity budget.
+    #[cfg(feature = "metrics")]
+    #[rstest::rstest]
+    #[case::within_the_reserve(195, true)]
+    #[case::after_the_reserve(205, false)]
+    fn native_builder_stops_selection_after_the_build_cutoff(
+        #[case] elapsed: u64,
+        #[case] parks: bool,
+    ) {
+        let watched = Address::repeat_byte(0x4c);
+        let gated = |to: u8, address| {
+            pool_transaction_to(0, Address::repeat_byte(to), U256::ZERO).with_validity_predicates(
+                vec![ValidityPredicate::Balance {
+                    address,
+                    op: ValidityOperator::Equal,
+                    value: U256::ONE,
+                }],
+            )
+        };
+        let woken = gated(0x5d, watched);
+        let unaffected = gated(0x5e, Address::repeat_byte(0x4d));
+        let unaffected_hash = *unaffected.hash();
+        let trigger = pool_transaction_to(0, watched, U256::ONE);
+        let trigger_hash = *trigger.hash();
+        let transactions = vec![woken, unaffected, trigger, pool_transaction(0)];
+        let provider = contract_provider(&transactions);
+        let clock = TestClock::default();
+        let ctx = limited_context(&clock.limit());
+        let calls = Arc::new(Mutex::new(IteratorCalls::default()));
+        let candidates = TestParkableTransactions::new(transactions)
+            .observed(Arc::clone(&calls))
+            .advancing_on_commit(clock, elapsed);
+        let sealed = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&sealed);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+
+        let outcome = metrics::with_local_recorder(&recorder, || {
+            Builder::new(|_, _| candidates)
+                .with_dormancy(move |_, _, _, cutoff| {
+                    Some(DormancyBuild::new(1, ValidityClock::new(cutoff), move |seal| {
+                        record.lock().unwrap().extend(
+                            seal.into_iter()
+                                .flat_map(|(_, _, parked)| parked)
+                                .map(|(hash, _)| hash),
+                        );
+                    }))
+                })
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    ctx,
+                )
+                .expect("payload must build")
+        });
+
+        assert!(!handle.render().contains("rescan_budget_exhausted"));
+        assert_eq!(included_hashes(&frozen(outcome)), [trigger_hash]);
+        assert_eq!(calls.lock().unwrap().pulled.len(), 3);
+        assert_eq!(*sealed.lock().unwrap(), Vec::from_iter(parks.then_some(unaffected_hash)));
+    }
+
+    /// A transaction that used up its whole limit, or most of the build, is not executed again by
+    /// the next build. One that only ran into the end of the build is.
+    #[rstest::rstest]
+    #[case::whole_limit(50, 0, true)]
+    #[case::end_of_the_build(50, 150, false)]
+    #[case::most_of_the_build_with_a_limit_above_the_cutoff(1_000, 0, true)]
+    #[case::end_of_the_build_with_a_limit_above_the_cutoff(1_000, 150, false)]
+    fn native_builder_skips_a_recently_dropped_transaction(
+        #[case] limit_ms: u64,
+        #[case] elapsed: u64,
+        #[case] skipped: bool,
+    ) {
+        let first = pool_transaction(0);
+        let over_limit = contract_call(LOOPING_CONTRACT);
+        let transactions = vec![first.clone(), over_limit.clone()];
+        let provider = contract_provider(&transactions);
+        let clock = TestClock::ticking(1);
+        let tx_time_limit = Duration::from_millis(limit_ms);
+        let limit = ExecutionLimitConfig { tx_time_limit, ..clock.limit() };
+        let payload = build_contract_calls(
+            limited_context(&limit),
+            &provider,
+            TestParkableTransactions::new(transactions.clone()).advancing_on_commit(clock, elapsed),
+        );
+        assert_eq!(included_hashes(&payload), [*first.hash()]);
+
+        // Time stands still in the next build, so only a remembered drop keeps it out.
+        let still = ExecutionLimitConfig {
+            tx_time_limit,
+            cooldown: limit.cooldown,
+            ..TestClock::default().limit()
+        };
+        let payload = build_contract_calls(
+            limited_context(&still),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+        assert_eq!(!included_hashes(&payload).contains(over_limit.hash()), skipped);
+    }
+
+    /// A dry run counts a transaction over the limit and includes it all the same.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn native_builder_dry_run_counts_and_keeps_a_transaction_over_the_time_limit() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let transactions = vec![contract_call(CALLING_CONTRACT), pool_transaction(0)];
+        let provider = contract_provider(&transactions);
+        let limit = ExecutionLimitConfig { dry_run: true, ..TestClock::ticking(1).limit() };
+
+        let limited = metrics::with_local_recorder(&recorder, || {
+            build_contract_calls(
+                limited_context(&limit),
+                &provider,
+                TestParkableTransactions::new(transactions.clone()),
+            )
+        });
+        let unlimited = build_contract_calls(
+            pool_payload_context(DENIM_TIMESTAMP),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+
+        assert_eq!(included_hashes(&limited).len(), 2);
+        assert_same_payload(&limited, &unlimited);
+        let rendered = handle.render();
+        let expected =
+            r#"base_builder_tx_time_limit_exceeded_total{dry_run="true",outcome="interrupted"} 1"#;
+        assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
+    }
+
+    /// One read can overrun the time left in the build by far. The transaction is then skipped by
+    /// the next build, even though it had little time when it started.
+    #[rstest::rstest]
+    #[case::limit_below_the_cutoff(50)]
+    #[case::limit_above_the_cutoff(1_000)]
+    fn native_builder_skips_a_transaction_that_ran_far_past_the_build_cutoff(
+        #[case] limit_ms: u64,
+    ) {
+        let first = pool_transaction(0);
+        let transactions = vec![first.clone(), contract_call(READING_CONTRACT)];
+        let provider = contract_provider(&transactions);
+        let clock = TestClock::default();
+        let limit = ExecutionLimitConfig {
+            tx_time_limit: Duration::from_millis(limit_ms),
+            ..clock.limit()
+        };
+        let db = WatchedDatabase {
+            inner: StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            watched: UNREADABLE_ACCOUNT,
+            on_read: || {
+                clock.advance(150);
+                Ok(())
+            },
+        };
+
+        let candidates = TestParkableTransactions::new(transactions.clone())
+            .advancing_on_commit(clock.clone(), 170);
+        let outcome = Builder::new(|_, _| candidates)
+            .build(db, &provider, Some(state_root_handle()), limited_context(&limit))
+            .expect("payload must build");
+        assert_eq!(included_hashes(&frozen(outcome)), [*first.hash()]);
+
+        // Time stands still in the next build, so only a remembered drop keeps it out.
+        let still =
+            ExecutionLimitConfig { cooldown: limit.cooldown, ..TestClock::default().limit() };
+        let payload = build_contract_calls(
+            limited_context(&still),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+        assert_eq!(included_hashes(&payload), [*first.hash()]);
+    }
+
+    /// The clock is read often enough to bound the gas spent between two reads, and around every
+    /// precompile call.
+    #[rstest::rstest]
+    #[case::top_level_call(LOOPING_CONTRACT, 2_100)]
+    #[case::nested_call(CALLING_CONTRACT, 2_100)]
+    #[case::precompile_calls(PRECOMPILE_CONTRACT, 100)]
+    fn execution_time_is_checked_throughout_a_transaction(
+        #[case] target: Address,
+        #[case] gas_between_reads: u64,
+    ) {
+        let transactions = vec![contract_call(target)];
+        let provider = contract_provider(&transactions);
+        let clock = TestClock::default();
+
+        build_contract_calls(
+            limited_context(&clock.limit()),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+
+        // The transaction spends its gas limit of 1,000,000, less what it costs to start.
+        assert!(clock.reads() >= 900_000 / gas_between_reads, "only {} clock reads", clock.reads());
+    }
+
+    #[cfg(feature = "metrics")]
+    #[rstest::rstest]
+    #[case::dry_run(true)]
+    #[case::drop(false)]
+    fn native_builder_counts_transactions_over_the_time_limit(#[case] dry_run: bool) {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let transactions = vec![contract_call(CALLING_CONTRACT)];
+        let provider = contract_provider(&transactions);
+        let limit = ExecutionLimitConfig { dry_run, ..TestClock::ticking(1).limit() };
+
+        metrics::with_local_recorder(&recorder, || {
+            build_contract_calls(
+                limited_context(&limit),
+                &provider,
+                TestParkableTransactions::new(transactions),
+            );
+        });
+
+        let rendered = handle.render();
+        for expected in [
+            format!(
+                r#"base_builder_tx_time_limit_exceeded_total{{dry_run="{dry_run}",outcome="interrupted"}} 1"#
+            ),
+            format!(
+                r#"base_builder_tx_time_limit_overshoot_duration_count{{dry_run="{dry_run}"}} 1"#
+            ),
+        ] {
+            assert!(rendered.contains(&expected), "expected `{expected}`, got: {rendered}");
+        }
+        assert!(!rendered.contains("late_result"));
     }
 }

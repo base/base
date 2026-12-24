@@ -18,8 +18,8 @@ pub use leadership::{SequencerLeadershipConfig, SequencerLeadershipProbe};
 
 mod traits;
 pub use base_execution_payload_builder::{
-    MeteringProvider, NoopMeteringProvider, RejectionCache, ResourceMeteringConfig,
-    SharedMeteringProvider,
+    ExecutionLimitConfig, MeteringProvider, NoopMeteringProvider, RejectionCache,
+    ResourceMeteringConfig, SharedMeteringProvider,
 };
 pub use traits::{NodeBounds, PoolBounds};
 

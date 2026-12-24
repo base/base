@@ -49,6 +49,7 @@ alloy-consensus.workspace = true
 alloy-primitives.workspace = true
 base-common-chains.workspace = true
 base-common-evm.workspace = true
+base-common-genesis.workspace = true
 base-common-l1-fees.workspace = true
 alloy-rpc-types-debug.workspace = true
 alloy-rpc-types-engine.workspace = true
