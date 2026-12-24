@@ -14,9 +14,9 @@ use base_challenger::{
     DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator, RetryBackoffKind,
     test_utils::{
         CaptureEvents, DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier,
-        MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockZkProofProvider,
-        MockZkProofState, TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account,
-        factory_game, mock_anchor_registry, mock_state,
+        MockAnchorStateRegistry, MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider,
+        MockZkProofProvider, MockZkProofState, TEST_DISCOVERY_INTERVAL, addr,
+        build_test_header_and_account, factory_game, mock_anchor_registry, mock_state,
     },
 };
 use base_proof_contracts::{
@@ -2438,4 +2438,176 @@ async fn test_step_tee_fallback_to_corrupt_zk_session_deletes_and_recovers() {
     driver.step().await.unwrap();
     assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_exits_immediately_when_already_cancelled() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+    let zk = default_zk_prover();
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        Arc::clone(&l2),
+        Arc::clone(&zk),
+        tx.clone(),
+    );
+    driver.anchor_updater = AnchorUpdater::new(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&anchor_registry) as Arc<dyn base_proof_contracts::AnchorStateRegistryClient>,
+        l2 as Arc<dyn base_proof_rpc::L2Provider>,
+        Address::repeat_byte(0xAA),
+        vec![1],
+    );
+    driver.cancel.cancel();
+
+    driver.step().await.unwrap();
+    assert_eq!(*anchor_registry.snapshot_reads.lock().unwrap(), 0);
+    assert_eq!(*factory.game_at_index_reads.lock().unwrap(), 0);
+    assert_eq!(zk.state.lock().unwrap().prove_block_range_log.len(), 0);
+    assert!(tx.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_step_skips_submit_anchor_and_scan_when_cancelled_during_poll_pending_proofs() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+    let zk = default_zk_prover();
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        Arc::clone(&l2),
+        Arc::clone(&zk),
+        tx.clone(),
+    );
+    driver.anchor_updater = AnchorUpdater::new(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&anchor_registry) as Arc<dyn base_proof_contracts::AnchorStateRegistryClient>,
+        l2 as Arc<dyn base_proof_rpc::L2Provider>,
+        Address::repeat_byte(0xAA),
+        vec![1],
+    );
+
+    // Step 1 queues one pending proof for addr(0) and verifies anchor_updater reads snapshot.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(*anchor_registry.snapshot_reads.lock().unwrap() > 0);
+
+    // Step 2 returns a Succeeded proof and cancels during get_proof: submission, anchor_updater,
+    // and scanner must all be skipped.
+    complete_zk_proof(&zk);
+    *anchor_registry.snapshot_reads.lock().unwrap() = 0;
+    *factory.game_at_index_reads.lock().unwrap() = 0;
+    zk.state.lock().unwrap().on_get_proof_cancel = Some(driver.cancel.clone());
+    driver.step().await.unwrap();
+    assert!(driver.cancel.is_cancelled());
+    assert!(tx.recorded_calls().is_empty());
+    assert_eq!(*anchor_registry.snapshot_reads.lock().unwrap(), 0);
+    assert_eq!(*factory.game_at_index_reads.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn test_step_skips_remaining_candidates_and_bonds_when_cancelled_mid_step() {
+    let (l2, factory, root_15, _) = base_game_mocks();
+    let invalid_game = MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state(20)
+    };
+    let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
+        (addr(0), invalid_game.clone()),
+        (addr(1), invalid_game),
+    ])));
+    factory.games.lock().unwrap().push(factory_game(1, 1));
+    let claim_addr = Address::repeat_byte(0xAA);
+    let mut resolvable = mock_state(GameStatus::InProgress, claim_addr, 100);
+    resolvable.bond_recipient = Address::repeat_byte(0xDD);
+    resolvable.game_over = true;
+    verifier.update_game(addr(2), resolvable);
+    let bond_factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(2, 0)]));
+
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            // Fail candidate 0's proof request so pending_proofs_len stays 0 and only the cancel
+            // guard can suppress bond_manager.discover_claimable_games.
+            prove_error_codes: VecDeque::from([-32000]),
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        Arc::clone(&l2),
+        Arc::clone(&zk),
+        tx.clone(),
+    );
+    driver.bond_manager = Some(BondManager::new(
+        BondManagerConfig {
+            claim_addresses: vec![claim_addr],
+            lookback_duration: Duration::MAX,
+            discovery_interval: TEST_DISCOVERY_INTERVAL,
+            metrics_enabled: false,
+            anchor_state_registry: Address::ZERO,
+        },
+        Arc::<MockDisputeGameFactory>::clone(&bond_factory),
+        Arc::new(MockDelayedWETHClient::new()),
+        l2 as Arc<dyn base_proof_rpc::L2Provider>,
+        TokioRuntime::new(),
+    ));
+    zk.state.lock().unwrap().on_prove_cancel = Some(driver.cancel.clone());
+
+    driver.step().await.unwrap();
+    assert!(driver.cancel.is_cancelled());
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(zk.state.lock().unwrap().prove_block_range_log.len(), 1);
+    assert_eq!(*bond_factory.game_at_index_reads.lock().unwrap(), 0);
+    assert!(tx.recorded_calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_step_cancels_in_flight_validation_without_initiating_proof() {
+    let (l2, factory, root_15, _) = base_game_mocks();
+    let slow_l2 = Arc::new(MockL2Provider {
+        headers: Mutex::new(l2.headers.lock().unwrap().clone()),
+        proofs: Mutex::new(l2.proofs.lock().unwrap().clone()),
+        header_delay: Some(Duration::from_secs(60)),
+        ..Default::default()
+    });
+    let verifier = single_game_verifier(MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state(20)
+    });
+    let zk = default_zk_prover();
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        Arc::clone(&slow_l2),
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+
+    let cancel_trigger = driver.cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel_trigger.cancel();
+    });
+
+    let start = tokio::time::Instant::now();
+    driver.step().await.unwrap();
+    assert!(
+        slow_l2.header_request_count() >= 1,
+        "step should have entered the slow L2 validation read before cancellation"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "cancelling during in-flight validation must abort before the 60s delay, elapsed: {:?}",
+        start.elapsed()
+    );
+    assert!(zk.state.lock().unwrap().prove_block_range_log.is_empty());
+    assert!(tx.recorded_calls().is_empty());
 }

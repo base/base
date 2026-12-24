@@ -12,10 +12,11 @@ use std::time::Instant;
 
 use alloy_primitives::{Address, B256, Bytes};
 use base_proof_contracts::{encode_challenge_calldata, encode_nullify_calldata};
-use base_tx_manager::{TxCandidate, TxManager};
+use base_tx_manager::{TxCandidate, TxManager, TxManagerError};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
-use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent};
+use crate::{ChallengeSubmitError, ChallengerMetrics, DisputeIntent, DisputeTarget};
 
 /// Submits dispute transactions (nullify or challenge) to game contracts on L1.
 #[derive(Debug)]
@@ -47,11 +48,6 @@ impl<T: TxManager> ChallengeSubmitter<T> {
     ///
     /// Returns the transaction hash on success, or an error if the transaction
     /// manager fails or the transaction reverts on-chain.
-    #[tracing::instrument(
-        name = "challenger.submit_dispute",
-        skip_all,
-        fields(game = %game_address, intent = ?intent)
-    )]
     pub async fn submit_dispute(
         &self,
         game_address: Address,
@@ -60,6 +56,41 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         intermediate_root_to_prove: B256,
         intent: DisputeIntent,
     ) -> Result<B256, ChallengeSubmitError> {
+        let target = DisputeTarget {
+            invalid_index: intermediate_root_index,
+            expected_root: intermediate_root_to_prove,
+        };
+        self.submit_dispute_inner(game_address, proof_bytes, target, intent, None).await
+    }
+
+    /// Submits a dispute transaction while suppressing error/latency metrics if the transaction
+    /// manager closes due to `cancel` firing.
+    pub(crate) async fn submit_dispute_until_cancelled(
+        &self,
+        game_address: Address,
+        proof_bytes: Bytes,
+        target: DisputeTarget,
+        intent: DisputeIntent,
+        cancel: &CancellationToken,
+    ) -> Result<B256, ChallengeSubmitError> {
+        self.submit_dispute_inner(game_address, proof_bytes, target, intent, Some(cancel)).await
+    }
+
+    #[tracing::instrument(
+        name = "challenger.submit_dispute",
+        skip_all,
+        fields(game = %game_address, intent = ?intent)
+    )]
+    async fn submit_dispute_inner(
+        &self,
+        game_address: Address,
+        proof_bytes: Bytes,
+        target: DisputeTarget,
+        intent: DisputeIntent,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<B256, ChallengeSubmitError> {
+        let intermediate_root_index = target.invalid_index;
+        let intermediate_root_to_prove = target.expected_root;
         let calldata = match intent {
             DisputeIntent::Nullify => encode_nullify_calldata(
                 proof_bytes,
@@ -98,6 +129,11 @@ impl<T: TxManager> ChallengeSubmitter<T> {
         }
         let start = Instant::now();
         let result = self.tx_manager.send(candidate).await;
+        if matches!(result, Err(TxManagerError::ChannelClosed))
+            && cancel.is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed));
+        }
         let latency = start.elapsed();
 
         let (status_label, succeeded) = match &result {
@@ -264,6 +300,69 @@ mod tests {
         assert!(
             matches!(err, ChallengeSubmitError::KnownRevert(KnownRevert::L1OriginTooOld)),
             "expected L1OriginTooOld, got {err:?}",
+        );
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn submit_dispute_channel_closed_skips_error_metrics_only_when_cancelled() {
+        use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
+
+        let run_case = |cancelled: bool| -> Vec<String> {
+            let recorder = DebuggingRecorder::new();
+            let snapshotter: Snapshotter = recorder.snapshotter();
+            let cancel = CancellationToken::new();
+            if cancelled {
+                cancel.cancel();
+            }
+            metrics::with_local_recorder(&recorder, || {
+                let runtime =
+                    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                runtime.block_on(async {
+                    for intent in [DisputeIntent::Nullify, DisputeIntent::Challenge] {
+                        let mock = MockTxManager::new(Err(TxManagerError::ChannelClosed));
+                        let submitter = ChallengeSubmitter::new(mock);
+                        let err = submitter
+                            .submit_dispute_until_cancelled(
+                                Address::repeat_byte(0x01),
+                                Bytes::from(vec![0x01]),
+                                DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
+                                intent,
+                                &cancel,
+                            )
+                            .await
+                            .unwrap_err();
+                        assert!(matches!(
+                            err,
+                            ChallengeSubmitError::TxManager(TxManagerError::ChannelClosed)
+                        ));
+                    }
+                });
+            });
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .map(|(key, _, _, _)| key.key().name().to_owned())
+                .collect()
+        };
+
+        let cancelled_metrics = run_case(true);
+        assert!(
+            !cancelled_metrics
+                .iter()
+                .any(|name| name.contains("outcome") || name.contains("latency")),
+            "cancelled ChannelClosed must not record outcome or latency metrics: {cancelled_metrics:?}"
+        );
+
+        let uncancelled_metrics = run_case(false);
+        assert!(
+            uncancelled_metrics.iter().any(|name| name.contains("outcome")),
+            "uncancelled ChannelClosed must record outcome metrics: {uncancelled_metrics:?}"
+        );
+        assert!(
+            uncancelled_metrics.iter().any(|name| name.contains("latency")),
+            "uncancelled ChannelClosed must record latency metrics: {uncancelled_metrics:?}"
         );
     }
 }
