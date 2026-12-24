@@ -4754,6 +4754,10 @@ mod tests {
 
     /// Creates a contract that runs until it is out of gas, ignores the outcome and succeeds.
     const CREATING_CONTRACT: Address = Address::repeat_byte(0xc4);
+    /// Calls the identity precompile until it is out of gas.
+    const PRECOMPILE_CONTRACT: Address = Address::repeat_byte(0xc5);
+    /// Calls [`PRECOMPILE_CONTRACT`], ignores the outcome and succeeds.
+    const PRECOMPILE_CALLING_CONTRACT: Address = Address::repeat_byte(0xc6);
     const LOOPING_CODE: [u8; 3] = [op::JUMPDEST, op::PUSH0, op::JUMP];
 
     fn contract_call(to: Address) -> BasePooledTransaction {
@@ -4784,10 +4788,17 @@ mod tests {
     fn contract_provider(transactions: &[BasePooledTransaction]) -> MockEthProvider {
         let senders = transactions.iter().map(|tx| tx.sender()).collect::<Vec<_>>();
         let provider = funded_provider(&senders);
-        let mut calling = vec![op::PUSH0; 5];
-        calling.push(op::PUSH20);
-        calling.extend(LOOPING_CONTRACT);
-        calling.extend([op::GAS, op::CALL, op::POP, op::STOP]);
+        let calling = |target: Address| {
+            let mut code = vec![op::PUSH0; 5];
+            code.push(op::PUSH20);
+            code.extend(target);
+            code.extend([op::GAS, op::CALL, op::POP, op::STOP]);
+            code
+        };
+        let mut calling_precompile = vec![op::JUMPDEST];
+        calling_precompile.extend([op::PUSH0; 4]);
+        calling_precompile.extend([op::PUSH1, 4, op::GAS, op::STATICCALL, op::POP]);
+        calling_precompile.extend([op::PUSH0, op::JUMP]);
         let mut reading = vec![op::PUSH20];
         reading.extend(UNREADABLE_ACCOUNT);
         reading.extend([op::BALANCE, op::POP, op::STOP]);
@@ -4799,7 +4810,9 @@ mod tests {
         for (address, code) in [
             (LOOPING_CONTRACT, LOOPING_CODE.to_vec()),
             (CREATING_CONTRACT, creating),
-            (CALLING_CONTRACT, calling),
+            (CALLING_CONTRACT, calling(LOOPING_CONTRACT)),
+            (PRECOMPILE_CONTRACT, calling_precompile),
+            (PRECOMPILE_CALLING_CONTRACT, calling(PRECOMPILE_CONTRACT)),
             (READING_CONTRACT, reading),
         ] {
             let account = ExtendedAccount::new(1, U256::ZERO).with_bytecode(code.into());
@@ -4858,6 +4871,8 @@ mod tests {
     #[case::nested_call(contract_call(CALLING_CONTRACT))]
     #[case::top_level_create(contract_transaction(TxKind::Create, LOOPING_CODE.into()))]
     #[case::nested_create(contract_call(CREATING_CONTRACT))]
+    #[case::precompile_calls(contract_call(PRECOMPILE_CONTRACT))]
+    #[case::nested_precompile_calls(contract_call(PRECOMPILE_CALLING_CONTRACT))]
     fn native_builder_drops_transaction_over_the_time_limit(
         #[case] over_limit: BasePooledTransaction,
     ) {
@@ -5143,11 +5158,60 @@ mod tests {
         assert!(rendered.contains(expected), "expected `{expected}`, got: {rendered}");
     }
 
-    /// The clock is read often enough to bound the gas spent between two reads.
+    /// One read can overrun the time left in the build by far. The transaction is then skipped by
+    /// the next build, even though it had little time when it started.
     #[rstest::rstest]
-    #[case::top_level_call(LOOPING_CONTRACT)]
-    #[case::nested_call(CALLING_CONTRACT)]
-    fn execution_time_is_checked_throughout_a_transaction(#[case] target: Address) {
+    #[case::limit_below_the_cutoff(50)]
+    #[case::limit_above_the_cutoff(1_000)]
+    fn native_builder_skips_a_transaction_that_ran_far_past_the_build_cutoff(
+        #[case] limit_ms: u64,
+    ) {
+        let first = pool_transaction(0);
+        let over_limit = contract_call(READING_CONTRACT);
+        let transactions = vec![first.clone(), over_limit.clone()];
+        let provider = contract_provider(&transactions);
+        let clock = TestClock::default();
+        let limit = ExecutionLimitConfig {
+            tx_time_limit: Some(Duration::from_millis(limit_ms)),
+            ..clock.limit()
+        };
+        let db = WatchedDatabase {
+            inner: StateProviderDatabase::new((&provider).into_evm_state_provider()),
+            watched: UNREADABLE_ACCOUNT,
+            on_read: || {
+                clock.advance(150);
+                Ok(())
+            },
+        };
+
+        let candidates = TestParkableTransactions::new(transactions.clone())
+            .advancing_on_commit(clock.clone(), 170);
+        let outcome = Builder::new(|_, _| candidates)
+            .build(db, &provider, Some(state_root_handle()), limited_context(&limit))
+            .expect("payload must build");
+        assert_eq!(included_hashes(&frozen(outcome)), [*first.hash()]);
+
+        // Time stands still in the next build, so only a remembered drop keeps it out.
+        let still =
+            ExecutionLimitConfig { cooldown: limit.cooldown, ..TestClock::default().limit() };
+        let payload = build_contract_calls(
+            limited_context(&still),
+            &provider,
+            TestParkableTransactions::new(transactions),
+        );
+        assert_eq!(included_hashes(&payload), [*first.hash()]);
+    }
+
+    /// The clock is read often enough to bound the gas spent between two reads, and around every
+    /// precompile call.
+    #[rstest::rstest]
+    #[case::top_level_call(LOOPING_CONTRACT, 2_100)]
+    #[case::nested_call(CALLING_CONTRACT, 2_100)]
+    #[case::precompile_calls(PRECOMPILE_CONTRACT, 100)]
+    fn execution_time_is_checked_throughout_a_transaction(
+        #[case] target: Address,
+        #[case] gas_between_reads: u64,
+    ) {
         let transactions = vec![contract_call(target)];
         let provider = contract_provider(&transactions);
         let clock = TestClock::default();
@@ -5159,7 +5223,7 @@ mod tests {
         );
 
         // The transaction spends its gas limit of 1,000,000, less what it costs to start.
-        assert!(clock.reads() >= 900_000 / 2_100, "only {} clock reads", clock.reads());
+        assert!(clock.reads() >= 900_000 / gas_between_reads, "only {} clock reads", clock.reads());
     }
 
     #[cfg(feature = "metrics")]
