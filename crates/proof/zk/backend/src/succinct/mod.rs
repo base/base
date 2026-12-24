@@ -35,3 +35,6 @@ pub use utils::{
 
 mod verify;
 pub use verify::{ProofVerificationError, SuccinctProofVerifier, SuccinctVerificationKeys};
+
+mod metrics;
+pub use metrics::ZkBackendMetrics;

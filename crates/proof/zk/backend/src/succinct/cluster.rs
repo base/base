@@ -940,13 +940,17 @@ impl ClusterZkProver {
             .await?;
         if let Some(backend_session_id) = existing_backend_session_id {
             let expected_journal_digest = self
-                .try_expected_aggregation_digest_from_range(
+                .recover_expected_aggregation_digest_from_range(
                     &range_session,
                     range_backend_session_id,
+                    &backend_session_id,
                     request,
                 )
                 .await?;
-            return Ok(SubmittedBackendSession { backend_session_id, expected_journal_digest });
+            return Ok(SubmittedBackendSession {
+                backend_session_id,
+                expected_journal_digest: Some(expected_journal_digest),
+            });
         }
 
         let range_proof = self.download_cluster_proof(&range_session).await?;
@@ -989,63 +993,148 @@ impl ClusterZkProver {
         })
     }
 
-    /// Best-effort recovery of the expected aggregation journal digest from the range proof
-    /// artifact when resuming an already-submitted cluster aggregation request.
+    /// Maximum byte size allowed when bincode-decoding a cluster proof artifact.
     ///
-    /// Propagates [`ZkProverError::Verification`] if the range artifact is present with an invalid
-    /// journal; returns `Ok(None)` if the range artifact can no longer be fetched so resuming the
-    /// in-flight aggregation request still succeeds.
-    async fn try_expected_aggregation_digest_from_range(
+    /// Caps untrusted length prefixes before allocation so a corrupt artifact fails with
+    /// [`ZkProverError::Verification`] instead of aborting the worker with OOM.
+    pub const MAX_PROOF_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+
+    /// Recovers the expected aggregation journal digest from the range proof artifact when
+    /// resuming an already-submitted cluster aggregation request.
+    ///
+    /// Permanent range artifact failures ([`ZkProverError::BackendDownloadFailed`] or
+    /// [`ZkProverError::Verification`]) fail fast and best-effort cancel the orphaned cluster
+    /// aggregation request so the worker does not wait out a SNARK whose fallback verification
+    /// would fail on the same missing or invalid range artifact. Transient store errors stay
+    /// [`ZkProverError::Backend`] without cancelling the running aggregation request.
+    pub async fn recover_expected_aggregation_digest_from_range(
         &self,
         range_session: &ClusterSessionId,
         range_backend_session_id: &str,
+        aggregation_backend_session_id: &str,
         request: &SnarkPlonkProofRequest,
-    ) -> Result<Option<B256>, ZkProverError> {
+    ) -> Result<B256, ZkProverError> {
         let range_proof = match self.download_cluster_proof(range_session).await {
             Ok(proof) => proof,
             Err(error) => {
-                warn!(
-                    proof_id = %range_session.proof_id,
-                    error = %error,
-                    "failed to download range artifact while resuming cluster aggregation; \
-                     continuing without persisted expected_journal_digest"
-                );
-                return Ok(None);
+                if matches!(
+                    error,
+                    ZkProverError::BackendDownloadFailed { .. }
+                        | ZkProverError::Verification { .. }
+                ) {
+                    warn!(
+                        range_proof_id = %range_session.proof_id,
+                        aggregation_backend_session_id = %aggregation_backend_session_id,
+                        error = %error,
+                        "range artifact unavailable or corrupt while resuming cluster aggregation; \
+                         cancelling orphaned aggregation request"
+                    );
+                    if let Err(cancel_error) = self.cancel(aggregation_backend_session_id).await {
+                        warn!(
+                            aggregation_backend_session_id = %aggregation_backend_session_id,
+                            error = %cancel_error,
+                            "failed to cancel orphaned cluster aggregation request"
+                        );
+                    }
+                }
+                return Err(error);
             }
         };
-        let boot_info = SuccinctProofVerifier::verify_compressed_journal_async(
+        let boot_info = match SuccinctProofVerifier::verify_compressed_journal_async(
             range_proof,
             &self.config.verification_keys,
             request.proof.clone(),
             range_backend_session_id,
         )
-        .await?;
-        Ok(Some(SuccinctProofVerifier::expected_aggregation_digest(
+        .await
+        {
+            Ok(boot_info) => boot_info,
+            Err(error) => {
+                if matches!(error, ZkProverError::Verification { .. })
+                    && let Err(cancel_error) = self.cancel(aggregation_backend_session_id).await
+                {
+                    warn!(
+                        aggregation_backend_session_id = %aggregation_backend_session_id,
+                        error = %cancel_error,
+                        "failed to cancel orphaned cluster aggregation request"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        Ok(SuccinctProofVerifier::expected_aggregation_digest(
             &boot_info,
             &self.config.verification_keys.range_vk,
             request.prover_address,
-        )))
+        ))
     }
 
-    /// Download the proof output artifact.
+    /// Classifies an artifact store `download_raw` error into permanent missing-artifact vs
+    /// transient backend failure.
+    ///
+    /// Only definitive missing-object errors (Redis `"artifact not found:"` / missing chunk, or
+    /// S3 `NoSuchKey` / `NotFound`) become [`ZkProverError::BackendDownloadFailed`] so transient
+    /// S3 5xx or Redis connection blips do not discard an already-completed proof.
+    pub fn classify_artifact_download_error(
+        backend_session_id: String,
+        error: &anyhow::Error,
+    ) -> ZkProverError {
+        let is_missing = error.chain().any(|cause| {
+            let msg = cause.to_string();
+            msg.contains("artifact not found:")
+                || (msg.contains("chunk ") && msg.contains("disappeared"))
+                || msg.contains("NoSuchKey")
+                || msg.contains("NotFound")
+        });
+        if is_missing {
+            return ZkProverError::BackendDownloadFailed {
+                backend_session_id,
+                source: format!("failed to download cluster proof artifact: {error:#}").into(),
+            };
+        }
+        backend_error!("failed to download cluster proof artifact: {error:#}")
+    }
+
+    /// Download and deserialize the proof output artifact.
     pub async fn download_cluster_proof(
         &self,
         session: &ClusterSessionId,
     ) -> Result<SP1ProofWithPublicValues, ZkProverError> {
         let backend_session_id = session.to_backend_session_id()?;
         let proof_output_id = Artifact::from(session.proof_output_id.clone());
-        let proof: ProofFromNetwork = match &self.config.cluster.artifact_store {
+        let bytes = match &self.config.cluster.artifact_store {
             ClusterArtifactStore::Redis(client) => {
-                client.download_with_type(&proof_output_id, ArtifactType::Proof).await
+                client.download_raw(&proof_output_id, ArtifactType::Proof).await
             }
             ClusterArtifactStore::S3(client) => {
-                client.download_with_type(&proof_output_id, ArtifactType::Proof).await
+                client.download_raw(&proof_output_id, ArtifactType::Proof).await
             }
         }
-        .map_err(|e| ZkProverError::BackendDownloadFailed {
-            backend_session_id,
-            source: format!("failed to download cluster proof artifact: {e:#}").into(),
-        })?;
+        .map_err(|e| Self::classify_artifact_download_error(backend_session_id.clone(), &e))?;
+
+        let decode_session_id = backend_session_id.clone();
+        let proof: ProofFromNetwork = tokio::task::spawn_blocking(move || {
+            let (proof, _): (ProofFromNetwork, usize) = bincode::serde::decode_from_slice(
+                &bytes,
+                bincode::config::legacy().with_limit::<{ Self::MAX_PROOF_ARTIFACT_BYTES }>(),
+            )
+            .map_err(|e| ZkProverError::Verification {
+                backend_session_id: decode_session_id,
+                source: format!("failed to deserialize cluster proof artifact: {e}").into(),
+            })?;
+            Ok(proof)
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                ZkProverError::Verification {
+                    backend_session_id,
+                    source: format!("cluster proof artifact decode panicked: {error}").into(),
+                }
+            } else {
+                backend_error!("cluster proof artifact decode task cancelled: {error}")
+            }
+        })??;
 
         Ok(proof.into())
     }
@@ -1553,6 +1642,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeClusterService {
         get_response: FakeClusterGet,
+        cancelled_proof_ids: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -1566,9 +1656,10 @@ mod tests {
 
         async fn proof_request_cancel(
             &self,
-            _request: Request<ProofRequestCancelRequest>,
+            request: Request<ProofRequestCancelRequest>,
         ) -> Result<Response<()>, Status> {
-            Err(Status::unimplemented("unused in download tests"))
+            self.cancelled_proof_ids.lock().unwrap().push(request.into_inner().proof_id);
+            Ok(Response::new(()))
         }
 
         async fn proof_request_update(
@@ -1588,6 +1679,7 @@ mod tests {
                         id: request.into_inner().proof_id,
                         proof_status: status as i32,
                         proof_artifact_id: Some("artifact-range-1".to_owned()),
+                        deadline: u64::MAX,
                         ..Default::default()
                     }),
                 })),
@@ -1725,11 +1817,23 @@ mod tests {
     async fn spawn_fake_cluster_prover(
         get_response: FakeClusterGet,
     ) -> (ClusterZkProver, Vec<tokio::task::JoinHandle<()>>) {
+        let (prover, tasks, _cancels) = spawn_fake_cluster_prover_with_cancels(get_response).await;
+        (prover, tasks)
+    }
+
+    async fn spawn_fake_cluster_prover_with_cancels(
+        get_response: FakeClusterGet,
+    ) -> (ClusterZkProver, Vec<tokio::task::JoinHandle<()>>, Arc<Mutex<Vec<String>>>) {
+        let cancelled_proof_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let service_cancels = Arc::clone(&cancelled_proof_ids);
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind cluster stub");
         let addr = listener.local_addr().expect("cluster stub addr");
         let grpc_handle = tokio::spawn(async move {
             let _ = Server::builder()
-                .add_service(ClusterServiceServer::new(FakeClusterService { get_response }))
+                .add_service(ClusterServiceServer::new(FakeClusterService {
+                    get_response,
+                    cancelled_proof_ids: service_cancels,
+                }))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await;
         });
@@ -1787,7 +1891,11 @@ mod tests {
             aggregation_gas_limit: 1,
         };
 
-        (ClusterZkProver::new(provider, config), vec![grpc_handle, redis_handle])
+        (
+            ClusterZkProver::new(provider, config),
+            vec![grpc_handle, redis_handle],
+            cancelled_proof_ids,
+        )
     }
 
     #[tokio::test]
@@ -2154,5 +2262,107 @@ mod tests {
         }
 
         assert_eq!(submitted.expected_journal_digest, Some(expected_digest));
+    }
+
+    #[test]
+    fn classify_artifact_download_error_separates_missing_and_transient() {
+        for missing in [
+            anyhow::anyhow!("artifact not found: output-1"),
+            anyhow::anyhow!("chunk 0 of artifact output-1 disappeared"),
+            anyhow::anyhow!("service error: NoSuchKey"),
+            anyhow::anyhow!("service error: NotFound"),
+        ] {
+            assert!(matches!(
+                ClusterZkProver::classify_artifact_download_error("sess-1".to_owned(), &missing),
+                ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
+                    if backend_session_id == "sess-1"
+            ));
+        }
+
+        for transient in [
+            anyhow::anyhow!("service error: 503 Service Unavailable"),
+            anyhow::anyhow!("connection refused"),
+            anyhow::anyhow!("redis pool timed out"),
+        ] {
+            assert!(matches!(
+                ClusterZkProver::classify_artifact_download_error("sess-1".to_owned(), &transient),
+                ZkProverError::Backend(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn download_cluster_proof_maps_corrupt_artifact_to_verification() {
+        let (prover, tasks) =
+            spawn_fake_cluster_prover(FakeClusterGet::Status(ProofRequestStatus::Completed)).await;
+        let session = range_session();
+        let ClusterArtifactStore::Redis(ref client) = prover.config.cluster.artifact_store else {
+            panic!("fake cluster prover must use Redis artifact store");
+        };
+        client
+            .upload_raw(
+                &Artifact::from(session.proof_output_id.clone()),
+                ArtifactType::Proof,
+                vec![0xff; 16],
+            )
+            .await
+            .expect("upload corrupt bytes to fake Redis");
+        let session_id = session.to_backend_session_id().unwrap();
+
+        let error = prover
+            .download_cluster_proof(&session)
+            .await
+            .expect_err("corrupt artifact bytes must fail deserialization");
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == &session_id
+        ));
+    }
+
+    #[tokio::test]
+    async fn submit_aggregation_proof_resume_fails_fast_and_cancels_when_range_artifact_is_missing()
+    {
+        let (prover, tasks, cancelled_proof_ids) = spawn_fake_cluster_prover_with_cancels(
+            FakeClusterGet::Status(ProofRequestStatus::Pending),
+        )
+        .await;
+        let range = range_session();
+        let range_session_id = range.to_backend_session_id().unwrap();
+
+        let error = prover
+            .submit_aggregation_proof(
+                &aggregation_request(),
+                "session-1",
+                &FIRST_JOB_ATTEMPT,
+                &range_session_id,
+                None,
+            )
+            .await
+            .expect_err("missing range artifact during resume must fail fast");
+        for task in tasks {
+            task.abort();
+        }
+
+        assert!(matches!(
+            error,
+            ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
+                if backend_session_id == &range_session_id
+        ));
+        let cancelled = cancelled_proof_ids.lock().unwrap();
+        assert_eq!(
+            cancelled.len(),
+            1,
+            "expected orphaned cluster aggregation request to be cancelled"
+        );
+        assert!(
+            cancelled[0].contains("_aggregation_"),
+            "cancelled proof id should be the aggregation request, got: {}",
+            cancelled[0]
+        );
     }
 }

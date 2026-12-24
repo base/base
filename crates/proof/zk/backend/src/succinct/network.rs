@@ -22,7 +22,7 @@ use sp1_sdk::{
         NetworkMode,
         proto::{
             GetProofRequestStatusResponse,
-            types::{FulfillmentStatus, FulfillmentStrategy},
+            types::{FulfillmentStatus, FulfillmentStrategy, ProofRequest},
         },
         signer::NetworkSigner,
     },
@@ -285,13 +285,15 @@ impl NetworkZkProver {
         proof_id.parse::<B256>().map_err(|e| backend_error!("invalid network proof ID: {e}"))
     }
 
-    /// Map an SP1 Network proof status response to the service session state.
-    pub fn session_state(status: &GetProofRequestStatusResponse) -> ZkSessionState {
-        match FulfillmentStatus::try_from(status.fulfillment_status()) {
+    /// Map SP1 Network fulfillment and execution status codes to the service session state.
+    pub fn session_state_from_status(
+        fulfillment_status: i32,
+        execution_status: i32,
+    ) -> ZkSessionState {
+        match FulfillmentStatus::try_from(fulfillment_status) {
             Ok(FulfillmentStatus::Fulfilled) => ZkSessionState::Completed,
             Ok(FulfillmentStatus::Unfulfillable) => ZkSessionState::Failed(format!(
-                "proof unfulfillable, execution_status={}",
-                status.execution_status()
+                "proof unfulfillable, execution_status={execution_status}"
             )),
             Ok(FulfillmentStatus::Reverted) => {
                 ZkSessionState::Failed("proof request reverted".to_string())
@@ -305,10 +307,70 @@ impl NetworkZkProver {
                 | FulfillmentStatus::Assigned,
             ) => ZkSessionState::Running,
             Err(_) => ZkSessionState::Failed(format!(
-                "unknown network proof fulfillment status: {}",
-                status.fulfillment_status()
+                "unknown network proof fulfillment status: {fulfillment_status}"
             )),
         }
+    }
+
+    /// Map an SP1 Network proof status response to the service session state.
+    pub fn session_state(status: &GetProofRequestStatusResponse) -> ZkSessionState {
+        Self::session_state_from_status(status.fulfillment_status(), status.execution_status())
+    }
+
+    /// Map an SP1 Network proof request details record to the service session state.
+    pub fn session_state_from_request(request: &ProofRequest) -> ZkSessionState {
+        Self::session_state_from_status(request.fulfillment_status, request.execution_status)
+    }
+
+    /// Returns true if any error in `error`'s chain is a gRPC `NotFound` status.
+    pub fn is_tonic_not_found(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<tonic::Status>()
+                .is_some_and(|status| status.code() == tonic::Code::NotFound)
+        })
+    }
+
+    /// Classifies an `sp1-sdk` `get_proof_status` failure during proof download.
+    ///
+    /// `NetworkClient::get_proof_request_status` downloads and bincode-deserializes the proof
+    /// artifact whenever a request is `Fulfilled`. Corrupt artifacts must classify as
+    /// [`ZkProverError::Verification`], missing requests as
+    /// [`ZkProverError::BackendSessionNotFound`], and missing/purged artifacts as
+    /// [`ZkProverError::BackendDownloadFailed`] so the worker marks the session for resubmission
+    /// instead of polling a broken proof ID until lease expiry. Transient transport and 5xx
+    /// failures stay [`ZkProverError::Backend`].
+    pub fn classify_network_download_error(
+        backend_session_id: &str,
+        error: &anyhow::Error,
+    ) -> ZkProverError {
+        if Self::is_tonic_not_found(error) {
+            return ZkProverError::BackendSessionNotFound {
+                backend_session_id: backend_session_id.to_owned(),
+            };
+        }
+
+        for cause in error.chain() {
+            let msg = cause.to_string();
+            if msg.contains("Failed to deserialize proof") {
+                return ZkProverError::Verification {
+                    backend_session_id: backend_session_id.to_owned(),
+                    source: format!("failed to deserialize network proof artifact: {error:#}")
+                        .into(),
+                };
+            }
+            if msg.contains("No proof URI provided")
+                || msg.contains("Failed to download artifact: HTTP 404")
+                || msg.contains("Failed to download artifact: HTTP 410")
+            {
+                return ZkProverError::BackendDownloadFailed {
+                    backend_session_id: backend_session_id.to_owned(),
+                    source: format!("network proof artifact unavailable: {error:#}").into(),
+                };
+            }
+        }
+
+        backend_error!("failed to get network proof status: {error:#}")
     }
 
     /// Fetch the network session state and any proof returned by the SP1 Network.
@@ -322,7 +384,7 @@ impl NetworkZkProver {
             .network_prover
             .get_proof_status(proof_id)
             .await
-            .map_err(|e| backend_error!("failed to get network proof status: {e}"))?;
+            .map_err(|e| Self::classify_network_download_error(backend_session_id, &e))?;
 
         Ok((Self::session_state(&status), proof))
     }
@@ -517,9 +579,13 @@ impl ZkProver for NetworkZkProver {
     }
 
     async fn poll(&self, backend_session_id: &str) -> Result<ZkSessionState, ZkProverError> {
-        let (state, _proof) = self.get_network_proof_status(backend_session_id).await?;
-
-        Ok(state)
+        let proof_id = Self::parse_proof_id(backend_session_id)?;
+        match self.config.network_prover.get_proof_request(proof_id).await {
+            Ok(Some(request)) => Ok(Self::session_state_from_request(&request)),
+            Ok(None) => Ok(ZkSessionState::NotFound),
+            Err(error) if Self::is_tonic_not_found(&error) => Ok(ZkSessionState::NotFound),
+            Err(error) => Err(backend_error!("failed to poll network proof request: {error:#}")),
+        }
     }
 
     async fn cancel(&self, backend_session_id: &str) -> Result<(), ZkProverError> {
@@ -547,7 +613,7 @@ impl ZkProver for NetworkZkProver {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use sp1_sdk::network::proto::auction_types;
+    use sp1_sdk::{SP1Proof, SP1PublicValues, network::proto::auction_types};
 
     use super::*;
 
@@ -586,8 +652,6 @@ mod tests {
 
     #[test]
     fn classify_download_status_maps_all_session_states() {
-        use sp1_sdk::{SP1Proof, SP1PublicValues};
-
         let sample_proof = SP1ProofWithPublicValues {
             proof: SP1Proof::Plonk(Default::default()),
             public_values: SP1PublicValues::new(),
@@ -626,5 +690,67 @@ mod tests {
             Err(ZkProverError::BackendSessionNotFound { ref backend_session_id })
                 if backend_session_id == "net-1"
         ));
+    }
+
+    #[test]
+    fn session_state_from_request_maps_fulfillment_status() {
+        let request = ProofRequest {
+            fulfillment_status: FulfillmentStatus::Fulfilled.into(),
+            execution_status: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            NetworkZkProver::session_state_from_request(&request),
+            ZkSessionState::Completed
+        ));
+
+        let unfulfillable = ProofRequest {
+            fulfillment_status: FulfillmentStatus::Unfulfillable.into(),
+            execution_status: 3,
+            ..Default::default()
+        };
+        assert!(matches!(
+            NetworkZkProver::session_state_from_request(&unfulfillable),
+            ZkSessionState::Failed(ref msg) if msg.contains("execution_status=3")
+        ));
+    }
+
+    #[test]
+    fn classify_network_download_error_separates_corrupt_missing_and_transient() {
+        let corrupt = anyhow::anyhow!("unexpected EOF").context("Failed to deserialize proof");
+        assert!(matches!(
+            NetworkZkProver::classify_network_download_error("net-1", &corrupt),
+            ZkProverError::Verification { ref backend_session_id, .. }
+                if backend_session_id == "net-1"
+        ));
+
+        let not_found = anyhow::Error::new(tonic::Status::not_found("proof not found"));
+        assert!(matches!(
+            NetworkZkProver::classify_network_download_error("net-1", &not_found),
+            ZkProverError::BackendSessionNotFound { ref backend_session_id }
+                if backend_session_id == "net-1"
+        ));
+
+        for missing in [
+            anyhow::anyhow!("No proof URI provided"),
+            anyhow::anyhow!("Failed to download artifact: HTTP 404 Not Found"),
+            anyhow::anyhow!("Failed to download artifact: HTTP 410 Gone"),
+        ] {
+            assert!(matches!(
+                NetworkZkProver::classify_network_download_error("net-1", &missing),
+                ZkProverError::BackendDownloadFailed { ref backend_session_id, .. }
+                    if backend_session_id == "net-1"
+            ));
+        }
+
+        for transient in [
+            anyhow::anyhow!("Failed to download artifact: HTTP 503 Service Unavailable"),
+            anyhow::Error::new(tonic::Status::unavailable("network overloaded")),
+        ] {
+            assert!(matches!(
+                NetworkZkProver::classify_network_download_error("net-1", &transient),
+                ZkProverError::Backend(_)
+            ));
+        }
     }
 }

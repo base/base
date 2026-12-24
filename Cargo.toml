@@ -467,8 +467,10 @@ aws-sdk-elasticloadbalancingv2 = { version = "1.109.0", default-features = false
 
 # SP1 v6.10.0 (Hypercube) — used by crates/proof/zk
 sp1-verifier = "=6.10.0"
+slop-algebra = "=6.10.0"
 sp1-prover-types = "=6.10.0"
 sp1-sdk = { version = "=6.10.0" }
+sp1-recursion-executor = "=6.10.0"
 sp1-cluster-utils = { git = "https://github.com/succinctlabs/sp1-cluster", tag = "v2.9.0" }
 sp1-cluster-common = { git = "https://github.com/succinctlabs/sp1-cluster", tag = "v2.9.0" }
 sp1-cluster-artifact = { git = "https://github.com/succinctlabs/sp1-cluster", tag = "v2.9.0" }

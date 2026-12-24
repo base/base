@@ -31,11 +31,13 @@ alloy-sol-types.workspace = true
 alloy-primitives.workspace = true
 
 # sp1
+slop-algebra.workspace = true
 sp1-verifier.workspace = true
 sp1-prover-types.workspace = true
 sp1-cluster-utils.workspace = true
 sp1-cluster-common.workspace = true
 sp1-cluster-artifact.workspace = true
+sp1-recursion-executor.workspace = true
 sp1-sdk = { workspace = true, features = ["network", "blocking", "profiling"] }
 
 # crypto
@@ -60,6 +62,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 
 # observability
 tracing.workspace = true
+metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 chrono.workspace = true
@@ -72,4 +75,4 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
 [features]
 default = [ "metrics" ]
 # Declared so `base_metrics::timed!`/`time!` enable real timers in this crate.
-metrics = [ "base-metrics/metrics", "base-proof-host/metrics" ]
+metrics = [ "base-metrics/metrics", "base-proof-host/metrics", "dep:metrics" ]
