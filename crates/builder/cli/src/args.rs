@@ -336,10 +336,12 @@ impl Args {
 
         Ok(BuilderConfig {
             state_provider_metrics: false,
-            execution_limit: ExecutionLimitConfig::new(
-                self.tx_time_limit_ms.map(Duration::from_millis),
-                self.tx_time_limit_dry_run,
-            ),
+            execution_limit: self.tx_time_limit_ms.map(|limit_ms| {
+                ExecutionLimitConfig::new(
+                    Duration::from_millis(limit_ms),
+                    self.tx_time_limit_dry_run,
+                )
+            }),
             da_config: Default::default(),
             gas_limit_config: Default::default(),
             max_uncompressed_block_size: self.max_uncompressed_block_size,
@@ -442,22 +444,22 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unset(&[], None, false)]
-    #[case::limit(&["--builder.tx-time-limit-ms", "40"], Some(40), false)]
+    #[case::unset(&[], None)]
+    #[case::limit(&["--builder.tx-time-limit-ms", "40"], Some((40, false)))]
     #[case::dry_run(
         &["--builder.tx-time-limit-ms", "40", "--builder.tx-time-limit-dry-run"],
-        Some(40),
-        true
+        Some((40, true))
     )]
     fn tx_time_limit_reaches_the_payload_builder(
         #[case] flags: &[&str],
-        #[case] limit_ms: Option<u64>,
-        #[case] dry_run: bool,
+        #[case] expected: Option<(u64, bool)>,
     ) {
         let parsed = CommandParser::try_parse_from(["builder"].iter().chain(flags)).unwrap();
-        let config = convert(parsed.args).payload_builder_config().execution_limit;
-        assert_eq!(config.tx_time_limit, limit_ms.map(Duration::from_millis));
-        assert_eq!(config.dry_run, dry_run);
+        let limit = convert(parsed.args).payload_builder_config().execution_limit;
+        assert_eq!(
+            limit.map(|limit| (limit.tx_time_limit, limit.dry_run)),
+            expected.map(|(limit_ms, dry_run)| (Duration::from_millis(limit_ms), dry_run))
+        );
     }
 
     #[rstest]

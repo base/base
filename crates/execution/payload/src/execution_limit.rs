@@ -84,11 +84,9 @@ impl fmt::Debug for ExecutionClock {
 /// Settings and shared state of the pool transaction execution limit.
 #[derive(Debug, Clone)]
 pub struct ExecutionLimitConfig {
-    /// How long one pool transaction may execute. Execution time is neither limited nor measured
-    /// when unset.
-    pub tx_time_limit: Option<Duration>,
-    /// Whether transactions over the limit are only counted, and still included. Has no effect
-    /// without a limit.
+    /// How long one pool transaction may execute.
+    pub tx_time_limit: Duration,
+    /// Whether transactions over the limit are only counted, and still included.
     pub dry_run: bool,
     /// The time source.
     pub clock: ExecutionClock,
@@ -106,9 +104,9 @@ impl ExecutionLimitConfig {
     /// The end of [`Self::SELECTION_TIME_LIMIT`], in which no transaction may execute, that is
     /// kept for finishing the last one and parking the transactions left over.
     pub const FINISH_RESERVE: Duration = Duration::from_millis(10);
-    /// How long a transaction must have executed to be skipped by later builds if the build's
-    /// cutoff stopped it before its own limit did. Without this, a limit close to or above the
-    /// cutoff would let the same transaction use up every build.
+    /// How long a dropped transaction must have executed to be skipped by later builds, unless its
+    /// own limit is shorter. Without this, a limit close to or above the build's cutoff would let
+    /// the same transaction use up every build.
     pub const COOLDOWN_MIN_TIME: Duration = Duration::from_millis(100);
     /// How long a transaction dropped for executing too long is skipped.
     pub const COOLDOWN_TTL: Duration = Duration::from_secs(2);
@@ -116,19 +114,13 @@ impl ExecutionLimitConfig {
     pub const COOLDOWN_MAX_CAPACITY: u64 = 1_024;
 
     /// Creates a limit that uses the system clock.
-    pub fn new(tx_time_limit: Option<Duration>, dry_run: bool) -> Self {
+    pub fn new(tx_time_limit: Duration, dry_run: bool) -> Self {
         Self {
             tx_time_limit,
             dry_run,
             clock: ExecutionClock::default(),
             cooldown: RejectionCache::new(Self::COOLDOWN_MAX_CAPACITY, Self::COOLDOWN_TTL),
         }
-    }
-}
-
-impl Default for ExecutionLimitConfig {
-    fn default() -> Self {
-        Self::new(None, false)
     }
 }
 
@@ -162,8 +154,6 @@ impl ExecutionLimitOutcome {
 pub struct BuildTimeLimit {
     /// The configured limit.
     pub config: ExecutionLimitConfig,
-    /// How long each transaction may execute.
-    pub tx_time_limit: Duration,
     /// When a one-shot build stops executing transactions.
     pub cutoff: Option<Instant>,
     /// Whether the build was already reported as having reached its cutoff.
@@ -171,15 +161,13 @@ pub struct BuildTimeLimit {
 }
 
 impl BuildTimeLimit {
-    /// Starts the limit for a build whose pool transaction selection begins now, or returns `None`
-    /// if no limit is set. Only a `one_shot` build has a cutoff: other builds are repeated until
-    /// their payload is requested.
-    pub fn start(config: &ExecutionLimitConfig, one_shot: bool) -> Option<Self> {
-        let tx_time_limit = config.tx_time_limit?;
+    /// Starts the limit for a build whose pool transaction selection begins now. Only a `one_shot`
+    /// build has a cutoff: other builds are repeated until their payload is requested.
+    pub fn start(config: &ExecutionLimitConfig, one_shot: bool) -> Self {
         let selection =
             ExecutionLimitConfig::SELECTION_TIME_LIMIT - ExecutionLimitConfig::FINISH_RESERVE;
         let cutoff = one_shot.then(|| config.clock.now() + selection);
-        Some(Self { config: config.clone(), tx_time_limit, cutoff, cutoff_reported: false })
+        Self { config: config.clone(), cutoff, cutoff_reported: false }
     }
 
     /// Whether the build must stop executing transactions. A dry run never must.
@@ -226,26 +214,26 @@ impl BuildTimeLimit {
         if self.cutoff_reached_at(now) {
             return None;
         }
-        let own_deadline = now + self.tx_time_limit;
+        let own_deadline = now + self.config.tx_time_limit;
         // A dry run carries on past its cutoff, which then no longer limits transactions.
         let cutoff = self.cutoff.filter(|cutoff| (now..own_deadline).contains(cutoff));
-        let deadline = cutoff.unwrap_or(own_deadline);
         Some(TxTimeLimit {
             dry_run: self.config.dry_run,
             clock: self.config.clock.clone(),
-            deadline,
+            started: now,
+            deadline: cutoff.unwrap_or(own_deadline),
             at_build_cutoff: cutoff.is_some(),
-            cools_down: cutoff.is_none()
-                || deadline.duration_since(now) >= ExecutionLimitConfig::COOLDOWN_MIN_TIME,
             expired: Arc::new(AtomicBool::new(false)),
             gas_at_clock_read: 0,
         })
     }
 
-    /// Keeps later builds from executing the dropped `tx_hash` for a while, unless it only ran
-    /// briefly before the build's cutoff and may well fit the next build.
+    /// Keeps later builds from executing `tx_hash`, dropped just now, for a while. If it only ran
+    /// briefly before the build's cutoff it may well fit the next build, so it is not skipped.
+    /// The time it really took decides, as one instruction can run far past the cutoff.
     pub fn cool_down(&self, tx_hash: TxHash, limit: &TxTimeLimit) {
-        if limit.cools_down {
+        let elapsed = self.config.clock.now().duration_since(limit.started);
+        if elapsed >= self.config.tx_time_limit.min(ExecutionLimitConfig::COOLDOWN_MIN_TIME) {
             self.config.cooldown.insert(tx_hash);
         }
     }
@@ -280,12 +268,12 @@ pub struct TxTimeLimit {
     pub dry_run: bool,
     /// The time source.
     pub clock: ExecutionClock,
+    /// When the transaction started to execute.
+    pub started: Instant,
     /// When the transaction's time is up.
     pub deadline: Instant,
     /// Whether the deadline is the build's cutoff, which came before the transaction's own limit.
     pub at_build_cutoff: bool,
-    /// Whether later builds skip the transaction for a while if its time runs out.
-    pub cools_down: bool,
     /// Whether the time was found to be up.
     pub expired: Arc<AtomicBool>,
     /// The running frame's remaining gas at the last clock read.

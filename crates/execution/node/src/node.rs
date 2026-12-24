@@ -19,8 +19,7 @@ use base_execution_consensus::BaseBeaconConsensus;
 use base_execution_evm::{BaseEvmConfig, ClearStateHook};
 use base_execution_payload_builder::{
     Attributes, BaseBuiltPayload, BasePayloadBuilderAttributes,
-    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, ExecutionLimitConfig, PayloadPrimitives,
-    RejectionCache,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, PayloadPrimitives, RejectionCache,
     config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig, ResourceMeteringConfig},
 };
 use base_execution_rpc::{
@@ -1106,7 +1105,7 @@ where
                     resource_metering: self.resource_metering,
                     rejection_cache: self.rejection_cache,
                     state_provider_metrics: ctx.config().engine.state_provider_metrics,
-                    execution_limit: ExecutionLimitConfig::default(),
+                    execution_limit: None,
                 },
             )
             .with_payload_ready(self.payload_ready);

@@ -1390,8 +1390,11 @@ where
         // Set when the job is cancelled mid-scan. The loop breaks instead of returning so the
         // per-build validity metrics below are still recorded for scans cut short.
         let mut cancelled = false;
-        let mut time_limit =
-            BuildTimeLimit::start(&self.builder_config.execution_limit, can_finalize_early);
+        let mut time_limit = self
+            .builder_config
+            .execution_limit
+            .as_ref()
+            .map(|limit| BuildTimeLimit::start(limit, can_finalize_early));
         loop {
             if time_limit.as_mut().is_some_and(BuildTimeLimit::cutoff_reached) {
                 break;
@@ -4703,7 +4706,7 @@ mod tests {
                     let millis = clock.millis.fetch_add(clock.tick, Ordering::Relaxed);
                     start + Duration::from_millis(millis)
                 })),
-                ..ExecutionLimitConfig::new(Some(Duration::from_millis(50)), false)
+                ..ExecutionLimitConfig::new(Duration::from_millis(50), false)
             }
         }
     }
@@ -4825,7 +4828,7 @@ mod tests {
         limit: &ExecutionLimitConfig,
     ) -> BasePayloadBuilderCtx<BaseEvmConfig, BaseChainSpec> {
         let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
-        ctx.builder_config.execution_limit = limit.clone();
+        ctx.builder_config.execution_limit = Some(limit.clone());
         ctx
     }
 
@@ -4906,30 +4909,6 @@ mod tests {
         assert_eq!(validated.state.state, built.execution_output.state.state);
     }
 
-    /// Without a limit the clock is never read, so nothing measures or stops a transaction.
-    #[test]
-    fn native_builder_never_reads_the_clock_without_a_time_limit() {
-        let transactions = vec![contract_call(LOOPING_CONTRACT), pool_transaction(0)];
-        let provider = contract_provider(&transactions);
-        let clock = TestClock::ticking(1);
-        let limit = ExecutionLimitConfig { tx_time_limit: None, ..clock.limit() };
-
-        let limited = build_contract_calls(
-            limited_context(&limit),
-            &provider,
-            TestParkableTransactions::new(transactions.clone()),
-        );
-        let unlimited = build_contract_calls(
-            pool_payload_context(DENIM_TIMESTAMP),
-            &provider,
-            TestParkableTransactions::new(transactions),
-        );
-
-        assert_eq!(included_hashes(&limited).len(), 2);
-        assert_same_payload(&limited, &unlimited);
-        assert_eq!(clock.reads(), 0);
-    }
-
     /// Transactions the block must contain run to completion however long they take.
     #[test]
     fn native_builder_never_limits_sequencer_transactions() {
@@ -4941,8 +4920,9 @@ mod tests {
             gas_limit: 1_000_000,
             ..Default::default()
         }));
-        let build = |limit: &ExecutionLimitConfig| {
-            let mut ctx = limited_context(limit);
+        let build = |limit: Option<ExecutionLimitConfig>| {
+            let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+            ctx.builder_config.execution_limit = limit;
             ctx.config.attributes.transactions = vec![
                 WithEncoded::new(deposit.encoded_2718().into(), deposit.clone()),
                 sequencer_attribute_tx(&forced),
@@ -4950,9 +4930,9 @@ mod tests {
             build_contract_calls(ctx, &provider, TestParkableTransactions::new(Vec::new()))
         };
 
-        let limited = build(&TestClock::ticking(100).limit());
+        let limited = build(Some(TestClock::ticking(100).limit()));
         assert_eq!(included_hashes(&limited).len(), 2);
-        assert_same_payload(&limited, &build(&ExecutionLimitConfig::default()));
+        assert_same_payload(&limited, &build(None));
     }
 
     #[test]
@@ -4984,10 +4964,10 @@ mod tests {
         let provider = contract_provider(&transactions);
         let late_hash = *transactions[0].hash();
         let clock = TestClock::default();
-        let limit = clock.limit();
         let fee_recipient = Address::repeat_byte(0xfe);
-        let context = |limit: &ExecutionLimitConfig| {
-            let mut ctx = limited_context(limit);
+        let context = |limit: Option<ExecutionLimitConfig>| {
+            let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+            ctx.builder_config.execution_limit = limit;
             ctx.config.attributes.payload_attributes.suggested_fee_recipient = fee_recipient;
             ctx
         };
@@ -5005,11 +4985,11 @@ mod tests {
         let handle = recorder.handle();
         let limited = metrics::with_local_recorder(&recorder, || {
             Builder::new(|_, _| TestParkableTransactions::new(transactions.clone()))
-                .build(db, &provider, Some(state_root_handle()), context(&limit))
+                .build(db, &provider, Some(state_root_handle()), context(Some(clock.limit())))
                 .expect("payload must build")
         });
         let without = build_contract_calls(
-            context(&ExecutionLimitConfig::default()),
+            context(None),
             &provider,
             TestParkableTransactions::new(transactions[1..].to_vec()),
         );
@@ -5104,7 +5084,7 @@ mod tests {
         let transactions = vec![first.clone(), over_limit.clone()];
         let provider = contract_provider(&transactions);
         let clock = TestClock::ticking(1);
-        let tx_time_limit = Some(Duration::from_millis(limit_ms));
+        let tx_time_limit = Duration::from_millis(limit_ms);
         let limit = ExecutionLimitConfig { tx_time_limit, ..clock.limit() };
         let payload = build_contract_calls(
             limited_context(&limit),
@@ -5167,12 +5147,11 @@ mod tests {
         #[case] limit_ms: u64,
     ) {
         let first = pool_transaction(0);
-        let over_limit = contract_call(READING_CONTRACT);
-        let transactions = vec![first.clone(), over_limit.clone()];
+        let transactions = vec![first.clone(), contract_call(READING_CONTRACT)];
         let provider = contract_provider(&transactions);
         let clock = TestClock::default();
         let limit = ExecutionLimitConfig {
-            tx_time_limit: Some(Duration::from_millis(limit_ms)),
+            tx_time_limit: Duration::from_millis(limit_ms),
             ..clock.limit()
         };
         let db = WatchedDatabase {

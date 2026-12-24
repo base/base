@@ -98,19 +98,19 @@ fn native_build_loop_benches(c: &mut Criterion) {
 }
 
 fn workload_benches(c: &mut Criterion) {
-    let limit = Some(Duration::from_millis(50));
+    let limit = |dry_run| Some(ExecutionLimitConfig::new(Duration::from_millis(50), dry_run));
     let settings = [
-        ("workload", "", None, false),
-        ("time_limit", "/dry_run", limit, true),
-        ("time_limit", "/drop", limit, false),
+        ("workload", "", None),
+        ("time_limit", "/dry_run", limit(true)),
+        ("time_limit", "/drop", limit(false)),
     ];
-    for (name, suffix, tx_time_limit, dry_run) in settings {
+    for (name, suffix, execution_limit) in settings {
         let mut group = c.benchmark_group(format!("native_build_loop/{name}"));
         group.sample_size(30).measurement_time(Duration::from_secs(20));
         for workload in Workload::ALL {
             let (pool, db) = workload.pool();
             let mut ctx = workload.context();
-            ctx.builder_config.execution_limit = ExecutionLimitConfig::new(tx_time_limit, dry_run);
+            ctx.builder_config.execution_limit = execution_limit.clone();
             group.bench_function(format!("{}{suffix}", workload.name()), |b| {
                 b.iter(|| assert_eq!(run_block(&ctx, &pool, &db, 1), workload.transactions()))
             });

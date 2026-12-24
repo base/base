@@ -56,8 +56,8 @@ pub struct BuilderConfig {
     /// driven by reth's `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
 
-    /// Limit on the time one pool transaction may execute. Unset by default.
-    pub execution_limit: ExecutionLimitConfig,
+    /// Limit on the time one pool transaction may execute, which is unlimited when unset.
+    pub execution_limit: Option<ExecutionLimitConfig>,
 }
 
 impl BuilderConfig {
@@ -124,7 +124,7 @@ impl Default for BuilderConfig {
             rejection_cache: RejectionCache::default(),
             manifest_precheck_enabled: true,
             state_provider_metrics: false,
-            execution_limit: ExecutionLimitConfig::default(),
+            execution_limit: None,
         }
     }
 }

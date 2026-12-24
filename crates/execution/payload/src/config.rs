@@ -62,8 +62,8 @@ pub struct BaseBuilderConfig {
     /// label. Adds overhead to every state read, so it follows reth's
     /// `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
-    /// Limit on the time one pool transaction may execute. Unset by default.
-    pub execution_limit: ExecutionLimitConfig,
+    /// Limit on the time one pool transaction may execute, which is unlimited when unset.
+    pub execution_limit: Option<ExecutionLimitConfig>,
 }
 
 impl Default for BaseBuilderConfig {
@@ -78,7 +78,7 @@ impl Default for BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
-            execution_limit: ExecutionLimitConfig::default(),
+            execution_limit: None,
         }
     }
 }
@@ -100,7 +100,7 @@ impl BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
-            execution_limit: ExecutionLimitConfig::default(),
+            execution_limit: None,
         }
     }
 
