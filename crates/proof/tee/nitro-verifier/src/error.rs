@@ -20,6 +20,10 @@ pub enum VerifierError {
     /// Attestation content validation failed (M-02 checks).
     #[error("content validation error: {0}")]
     ContentValidation(String),
+
+    /// `COSE_Sign1` envelope or CBOR payload parsing failed.
+    #[error("COSE parse error: {0}")]
+    CoseParse(String),
 }
 
 /// Convenience result alias for verifier operations.

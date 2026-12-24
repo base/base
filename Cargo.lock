@@ -5499,11 +5499,13 @@ dependencies = [
 name = "base-proof-tee-nitro-verifier"
 version = "0.0.0"
 dependencies = [
+ "ciborium",
  "hex",
  "p384",
  "rstest",
  "serde",
  "serde_bytes",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "x509-parser 0.17.0",
 ]

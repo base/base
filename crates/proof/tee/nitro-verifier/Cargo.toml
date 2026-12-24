@@ -12,11 +12,13 @@ workspace = true
 
 [dependencies]
 # Parsing
+ciborium.workspace = true
 serde_bytes.workspace = true
 x509-parser.workspace = true
 serde = { workspace = true, features = ["derive"] }
 
 # Crypto
+sha2.workspace = true
 p384 = { workspace = true, features = ["ecdsa"] }
 
 # Error
