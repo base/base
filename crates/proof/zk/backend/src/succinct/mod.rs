@@ -5,7 +5,9 @@
 //! under `utils`.
 
 mod provider;
-pub use provider::{OpSuccinctWitnessProvider, RollupConfigHashError, WitnessError};
+pub use provider::{
+    EffectiveRollupConfigError, OpSuccinctWitnessProvider, RollupConfigHashError, WitnessError,
+};
 
 mod builder;
 pub use builder::{
@@ -30,3 +32,9 @@ pub use utils::{
     cluster_setup_keys, cluster_setup_range_key, cluster_setup_vkeys, get_agg_proof_stdin,
     get_range_elf_embedded, get_sp1_stdin,
 };
+
+mod verify;
+pub use verify::{ProofVerificationError, SuccinctProofVerifier, SuccinctVerificationKeys};
+
+mod metrics;
+pub use metrics::ZkBackendMetrics;
