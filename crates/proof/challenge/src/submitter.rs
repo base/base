@@ -66,7 +66,7 @@ impl<T: TxManager> ChallengeSubmitter<T> {
     /// Submits a dispute transaction, short-circuiting with [`TxManagerError::ChannelClosed`]
     /// if `cancel` is already cancelled and suppressing error/latency metrics if the transaction
     /// manager closes due to `cancel` firing mid-send.
-    pub(crate) async fn submit_dispute_with_cancel(
+    pub async fn submit_dispute_with_cancel(
         &self,
         game_address: Address,
         proof_bytes: Bytes,

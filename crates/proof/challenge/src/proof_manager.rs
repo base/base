@@ -1423,7 +1423,7 @@ mod tests {
         });
         let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(
             game,
-            MockGameState::default(),
+            MockGameState { tee_prover: addr(1), ..Default::default() },
         )])));
         let mut manager = TestManager::new(
             OutputValidator::new(Arc::new(MockL2Provider::default())),
@@ -1472,6 +1472,7 @@ mod tests {
         .await
         .expect("cancelling during in-flight corrupt session delete must return immediately");
         assert_eq!(manager.pending_proofs_len(), 1);
+        assert!(cancel.is_cancelled(), "test must enter delete_proof_request before cancelling");
     }
 
     #[test]
