@@ -4495,6 +4495,7 @@ dependencies = [
  "base-common-consensus",
  "base-common-evm",
  "base-common-flz",
+ "base-common-genesis",
  "base-common-l1-fees",
  "base-common-rpc-types-engine",
  "base-execution-base-tx",

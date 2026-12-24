@@ -1942,11 +1942,14 @@ where
                 let validity_spent = validity_clock.is_spent();
                 if validity_spent || time_limit.as_mut().is_some_and(BuildTimeLimit::cutoff_reached)
                 {
-                    let remaining = state_change_effects.affected_transactions.len() - rescanned;
-                    evaluation_counters.increment(
-                        ValidityEvaluationOutcome::RescanBudgetExhausted,
-                        remaining as u64,
-                    );
+                    if validity_spent {
+                        let remaining =
+                            state_change_effects.affected_transactions.len() - rescanned;
+                        evaluation_counters.increment(
+                            ValidityEvaluationOutcome::RescanBudgetExhausted,
+                            remaining as u64,
+                        );
+                    }
                     // They cannot be rescanned in this build. Dropping them keeps later commits
                     // from waking them again and keeps them from becoming dormant although their
                     // predicates may hold now.
@@ -4749,14 +4752,23 @@ mod tests {
     const READING_CONTRACT: Address = Address::repeat_byte(0xc2);
     const UNREADABLE_ACCOUNT: Address = Address::repeat_byte(0xc3);
 
+    /// Creates a contract that runs until it is out of gas, ignores the outcome and succeeds.
+    const CREATING_CONTRACT: Address = Address::repeat_byte(0xc4);
+    const LOOPING_CODE: [u8; 3] = [op::JUMPDEST, op::PUSH0, op::JUMP];
+
     fn contract_call(to: Address) -> BasePooledTransaction {
+        contract_transaction(TxKind::Call(to), Bytes::new())
+    }
+
+    fn contract_transaction(to: TxKind, input: Bytes) -> BasePooledTransaction {
         let envelope = BaseTxEnvelope::Eip1559(
             TxEip1559 {
                 chain_id: 8_453,
                 gas_limit: 1_000_000,
                 max_fee_per_gas: 2_000_000_000,
                 max_priority_fee_per_gas: 1,
-                to: TxKind::Call(to),
+                to,
+                input,
                 ..Default::default()
             }
             .into_signed(Signature::test_signature()),
@@ -4779,8 +4791,14 @@ mod tests {
         let mut reading = vec![op::PUSH20];
         reading.extend(UNREADABLE_ACCOUNT);
         reading.extend([op::BALANCE, op::POP, op::STOP]);
+        // The stored word ends with the init code, at offset 29.
+        let mut creating = vec![op::PUSH3];
+        creating.extend(LOOPING_CODE);
+        creating.extend([op::PUSH0, op::MSTORE, op::PUSH1, 3, op::PUSH1, 29, op::PUSH0]);
+        creating.extend([op::CREATE, op::POP, op::STOP]);
         for (address, code) in [
-            (LOOPING_CONTRACT, vec![op::JUMPDEST, op::PUSH0, op::JUMP]),
+            (LOOPING_CONTRACT, LOOPING_CODE.to_vec()),
+            (CREATING_CONTRACT, creating),
             (CALLING_CONTRACT, calling),
             (READING_CONTRACT, reading),
         ] {
@@ -4833,13 +4851,16 @@ mod tests {
         assert_eq!(output(left), output(right));
     }
 
-    /// A transaction over the limit leaves no trace in the block, whichever call it was in, and
-    /// the block executes to the same result when it is validated.
+    /// A transaction over the limit leaves no trace in the block, whichever call or create it was
+    /// in, and the block executes to the same result when it is validated.
     #[rstest::rstest]
-    #[case::top_level_call(LOOPING_CONTRACT)]
-    #[case::nested_call(CALLING_CONTRACT)]
-    fn native_builder_drops_transaction_over_the_time_limit(#[case] target: Address) {
-        let over_limit = contract_call(target);
+    #[case::top_level_call(contract_call(LOOPING_CONTRACT))]
+    #[case::nested_call(contract_call(CALLING_CONTRACT))]
+    #[case::top_level_create(contract_transaction(TxKind::Create, LOOPING_CODE.into()))]
+    #[case::nested_create(contract_call(CREATING_CONTRACT))]
+    fn native_builder_drops_transaction_over_the_time_limit(
+        #[case] over_limit: BasePooledTransaction,
+    ) {
         let over_limit_hash = *over_limit.hash();
         let others = [0x21, 0x22]
             .map(|to| pool_transaction_to(0, Address::repeat_byte(to), U256::from(7)))
@@ -4988,7 +5009,8 @@ mod tests {
 
     /// Once the time for building is up, the builder neither rechecks the transactions the last
     /// commit woke nor pulls another one. Transactions still parked become dormant only while
-    /// the reserve lasts.
+    /// the reserve lasts. The skipped rechecks do not count against the validity budget.
+    #[cfg(feature = "metrics")]
     #[rstest::rstest]
     #[case::within_the_reserve(195, true)]
     #[case::after_the_reserve(205, false)]
@@ -5021,23 +5043,30 @@ mod tests {
             .advancing_on_commit(clock, elapsed);
         let sealed = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&sealed);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
 
-        let outcome = Builder::new(|_, _| candidates)
-            .with_dormancy(move |_, _, _, cutoff| {
-                Some(DormancyBuild::new(1, ValidityClock::new(cutoff), move |seal| {
-                    record.lock().unwrap().extend(
-                        seal.into_iter().flat_map(|(_, _, parked)| parked).map(|(hash, _)| hash),
-                    );
-                }))
-            })
-            .build(
-                StateProviderDatabase::new((&provider).into_evm_state_provider()),
-                &provider,
-                Some(state_root_handle()),
-                ctx,
-            )
-            .expect("payload must build");
+        let outcome = metrics::with_local_recorder(&recorder, || {
+            Builder::new(|_, _| candidates)
+                .with_dormancy(move |_, _, _, cutoff| {
+                    Some(DormancyBuild::new(1, ValidityClock::new(cutoff), move |seal| {
+                        record.lock().unwrap().extend(
+                            seal.into_iter()
+                                .flat_map(|(_, _, parked)| parked)
+                                .map(|(hash, _)| hash),
+                        );
+                    }))
+                })
+                .build(
+                    StateProviderDatabase::new((&provider).into_evm_state_provider()),
+                    &provider,
+                    Some(state_root_handle()),
+                    ctx,
+                )
+                .expect("payload must build")
+        });
 
+        assert!(!handle.render().contains("rescan_budget_exhausted"));
         assert_eq!(included_hashes(&frozen(outcome)), [trigger_hash]);
         assert_eq!(calls.lock().unwrap().pulled.len(), 3);
         assert_eq!(*sealed.lock().unwrap(), Vec::from_iter(parks.then_some(unaffected_hash)));

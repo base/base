@@ -48,6 +48,7 @@ use std::{
 };
 
 use alloy_primitives::TxHash;
+use base_common_genesis::DenimTimestampSchedule;
 use evm2::{
     AnyError, EvmTypesHost, ExecutionError, Inspector, InspectorConfig, OpcodeSet,
     interpreter::{InstrStop, Interpreter, Message, MessageResult, op},
@@ -100,7 +101,8 @@ impl ExecutionLimitConfig {
     /// How long after the start of pool transaction selection a one-shot build must be done with
     /// selection, including [`Self::FINISH_RESERVE`]. This is the interval between native blocks.
     /// Sealing the block and computing its state root come on top.
-    pub const SELECTION_TIME_LIMIT: Duration = Duration::from_millis(200);
+    pub const SELECTION_TIME_LIMIT: Duration =
+        Duration::from_millis(DenimTimestampSchedule::DENIM_BLOCK_INTERVAL_MILLIS);
     /// The end of [`Self::SELECTION_TIME_LIMIT`], in which no transaction may execute, that is
     /// kept for finishing the last one and parking the transactions left over.
     pub const FINISH_RESERVE: Duration = Duration::from_millis(10);
