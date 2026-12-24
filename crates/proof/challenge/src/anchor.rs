@@ -610,18 +610,9 @@ mod tests {
     use alloy_eips::BlockNumberOrTag;
     use alloy_primitives::B256;
     use base_protocol::OutputRoot;
-    #[cfg(feature = "metrics")]
-    use base_tx_manager::TxManagerError;
     use base_tx_manager::test_utils::MockTxManager;
-    #[cfg(feature = "metrics")]
-    use metrics_util::{
-        MetricKind,
-        debugging::{DebugValue, DebuggingRecorder},
-    };
 
     use super::*;
-    #[cfg(feature = "metrics")]
-    use crate::test_utils::CancellingTxManager;
     use crate::test_utils::{
         MockAggregateVerifier, MockAnchorStateRegistry, MockDisputeGameFactory, MockGameState,
         MockL2Provider, addr, build_test_header_and_account, mock_state,
@@ -1737,38 +1728,27 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn poll_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
-        let run_case = |cancel_mid_send: bool| -> (usize, usize, u64) {
-            let game_a = addr(1);
-            let game_b = addr(2);
+        use base_tx_manager::TxManagerError;
+        use metrics_util::{
+            MetricKind,
+            debugging::{DebugValue, DebuggingRecorder},
+        };
+
+        use crate::test_utils::CancellingTxManager;
+
+        let run_case = |cancel_mid_send: bool| -> (usize, u64) {
+            let game = addr(1);
             let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
             let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
             let l2 = Arc::new(MockL2Provider::default());
             let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
             l2.set_finalized_block(Some(BLOCK_INTERVAL));
-            let extra_data = game_lookup_key(
-                0,
-                ASR_ADDRESS,
-                BLOCK_INTERVAL,
-                INTERMEDIATE_BLOCK_INTERVAL,
-                &[output_root],
-            )
-            .unwrap()
-            .extra_data;
-            factory.insert_uuid_game(1, output_root, extra_data.clone(), game_a);
-            factory.insert_uuid_game(2, output_root, extra_data, game_b);
+            insert_next_game(&factory, ASR_ADDRESS, output_root, game);
 
-            let mut state_a = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
-            state_a.anchor_state_registry = ASR_ADDRESS;
-            let mut state_b = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
-            state_b.anchor_state_registry = ASR_ADDRESS;
-            let verifier = verifier(HashMap::from([(game_a, state_a), (game_b, state_b)]));
-            let mut updater = AnchorUpdater::new(
-                factory as Arc<dyn DisputeGameFactoryClient>,
-                anchor_registry as Arc<dyn AnchorStateRegistryClient>,
-                l2 as Arc<dyn L2Provider>,
-                ASR_ADDRESS,
-                vec![1, 2],
-            );
+            let mut state = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+            state.anchor_state_registry = ASR_ADDRESS;
+            let verifier = verifier(HashMap::from([(game, state)]));
+            let mut updater = updater(factory, anchor_registry, l2);
             let recorder = DebuggingRecorder::new();
             let snapshotter = recorder.snapshotter();
             let cancel = CancellationToken::new();
@@ -1781,14 +1761,18 @@ mod tests {
                     if cancel_mid_send {
                         let tx = CancellingTxManager::new(cancel.clone());
                         let submitter = ChallengeSubmitter::new(tx.clone());
-                        updater.poll(&verifier, &submitter, &cancel).await;
+                        for _ in 0..2 {
+                            updater.poll(&verifier, &submitter, &cancel).await;
+                        }
                         calls = tx.call_count();
                     } else {
                         let (submitter, tx) = submitter(vec![
                             Err(TxManagerError::ChannelClosed),
                             Err(TxManagerError::ChannelClosed),
                         ]);
-                        updater.poll(&verifier, &submitter, &cancel).await;
+                        for _ in 0..2 {
+                            updater.poll(&verifier, &submitter, &cancel).await;
+                        }
                         calls = tx.recorded_calls().len();
                     }
                 });
@@ -1811,17 +1795,15 @@ mod tests {
                     other => panic!("unexpected metric value {other:?}"),
                 })
                 .sum();
-            (calls, verifier.status_read_count(game_b), error_outcomes)
+            (calls, error_outcomes)
         };
 
-        let (cancelled_calls, cancelled_game_b_reads, cancelled_errors) = run_case(true);
-        assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop polling remaining types");
-        assert_eq!(cancelled_game_b_reads, 0, "shutdown ChannelClosed must skip next game type");
+        let (cancelled_calls, cancelled_errors) = run_case(true);
+        assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop subsequent polls");
         assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must suppress anchor error metric");
 
-        let (uncancelled_calls, uncancelled_game_b_reads, uncancelled_errors) = run_case(false);
-        assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue polling types");
-        assert_eq!(uncancelled_game_b_reads, 1);
+        let (uncancelled_calls, uncancelled_errors) = run_case(false);
+        assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue polling");
         assert_eq!(uncancelled_errors, 2, "uncancelled ChannelClosed must record error metrics");
     }
 }

@@ -1325,7 +1325,7 @@ mod tests {
             OutputValidator::new(Arc::new(MockL2Provider::default())),
             prover,
             Arc::new(MockL1::failure("unused")),
-            Arc::clone(&verifier),
+            Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
             Duration::from_secs(60),
             3,
         );
@@ -1421,14 +1421,15 @@ mod tests {
                 ..Default::default()
             }),
         });
+        let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([(
+            game,
+            MockGameState::default(),
+        )])));
         let mut manager = TestManager::new(
             OutputValidator::new(Arc::new(MockL2Provider::default())),
             prover,
             Arc::new(MockL1::failure("unused")),
-            Arc::new(MockAggregateVerifier::new(HashMap::from([(
-                game,
-                MockGameState::default(),
-            )]))),
+            verifier,
             Duration::from_secs(60),
             3,
         );

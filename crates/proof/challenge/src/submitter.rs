@@ -213,12 +213,8 @@ mod tests {
     use base_proof_contracts::l1_origin_too_old_selector;
     use base_proof_submission::KnownRevert;
     use base_tx_manager::{TxManagerError, test_utils::MockTxManager};
-    #[cfg(feature = "metrics")]
-    use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
 
     use super::*;
-    #[cfg(feature = "metrics")]
-    use crate::test_utils::CancellingTxManager;
 
     #[tokio::test]
     async fn submit_dispute_success_returns_tx_hash() {
@@ -314,6 +310,27 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn submit_dispute_channel_closed_skips_error_metrics_only_when_cancelled() {
+        use metrics_util::debugging::{DebuggingRecorder, Snapshotter};
+
+        use crate::test_utils::CancellingTxManager;
+
+        async fn submit_once<T: TxManager>(
+            submitter: &ChallengeSubmitter<T>,
+            intent: DisputeIntent,
+            cancel: &CancellationToken,
+        ) -> ChallengeSubmitError {
+            submitter
+                .submit_dispute_with_cancel(
+                    Address::repeat_byte(0x01),
+                    Bytes::from(vec![0x01]),
+                    DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
+                    intent,
+                    cancel,
+                )
+                .await
+                .unwrap_err()
+        }
+
         let run_case = |pre_cancelled: bool, cancel_mid_send: bool| -> (Vec<String>, usize) {
             let recorder = DebuggingRecorder::new();
             let snapshotter: Snapshotter = recorder.snapshotter();
@@ -330,31 +347,13 @@ mod tests {
                         let err = if cancel_mid_send {
                             let tx = CancellingTxManager::new(cancel.clone());
                             let submitter = ChallengeSubmitter::new(tx.clone());
-                            let err = submitter
-                                .submit_dispute_with_cancel(
-                                    Address::repeat_byte(0x01),
-                                    Bytes::from(vec![0x01]),
-                                    DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
-                                    intent,
-                                    &cancel,
-                                )
-                                .await
-                                .unwrap_err();
+                            let err = submit_once(&submitter, intent, &cancel).await;
                             send_calls += tx.call_count();
                             err
                         } else {
                             let mock = MockTxManager::new(Err(TxManagerError::ChannelClosed));
                             let submitter = ChallengeSubmitter::new(mock.clone());
-                            let err = submitter
-                                .submit_dispute_with_cancel(
-                                    Address::repeat_byte(0x01),
-                                    Bytes::from(vec![0x01]),
-                                    DisputeTarget { invalid_index: 0, expected_root: B256::ZERO },
-                                    intent,
-                                    &cancel,
-                                )
-                                .await
-                                .unwrap_err();
+                            let err = submit_once(&submitter, intent, &cancel).await;
                             send_calls += mock.recorded_calls().len();
                             err
                         };

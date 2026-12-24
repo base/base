@@ -888,8 +888,6 @@ mod tests {
 
     use alloy_primitives::B256;
     use base_proof_contracts::{GameAtIndex, MockDelayedWETHClient};
-    #[cfg(feature = "metrics")]
-    use base_tx_manager::TxManagerError;
     use base_tx_manager::test_utils::MockTxManager;
     use futures::stream::BoxStream;
     #[cfg(feature = "metrics")]
@@ -900,8 +898,6 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    #[cfg(feature = "metrics")]
-    use crate::test_utils::CancellingTxManager;
     use crate::test_utils::{
         MockAggregateVerifier, MockDisputeGameFactory, MockL2Provider, ResolvingTxManager,
         TEST_DISCOVERY_INTERVAL, addr, build_test_header_and_account, mock_state,
@@ -4676,7 +4672,11 @@ mod tests {
     #[cfg(feature = "metrics")]
     #[test]
     fn resolve_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
-        let run_case = |cancel_mid_send: bool| -> (usize, u64, bool) {
+        use base_tx_manager::TxManagerError;
+
+        use crate::test_utils::CancellingTxManager;
+
+        let run_case = |cancel_mid_send: bool| -> (usize, u64, usize) {
             let claim_addr = claim_addr();
             let other = Address::repeat_byte(0xDD);
             let parent = addr(7);
@@ -4704,42 +4704,51 @@ mod tests {
                     if cancel_mid_send {
                         let tx = CancellingTxManager::new(cancel.clone());
                         let submitter = ChallengeSubmitter::new(tx.clone());
-                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
-                            .await
-                            .unwrap();
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
                         calls = tx.call_count();
                     } else {
                         let (submitter, tx) = bond_submitter(vec![
                             Err(TxManagerError::ChannelClosed),
                             Err(TxManagerError::ChannelClosed),
                         ]);
-                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
-                            .await
-                            .unwrap();
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
                         calls = tx.recorded_calls().len();
                     }
                 });
             });
-            (calls, resolve_outcomes(&snapshotter, "error"), mgr.unresolved.contains(&addr(0)))
+            (calls, resolve_outcomes(&snapshotter, "error"), mgr.unresolved.len())
         };
 
         let (cancelled_calls, cancelled_errors, cancelled_unresolved) = run_case(true);
         assert_eq!(cancelled_calls, 1, "shutdown ChannelClosed must stop remaining bond actions");
         assert_eq!(cancelled_errors, 0, "shutdown ChannelClosed must skip resolve error metric");
-        assert!(
-            !cancelled_unresolved,
-            "shutdown ChannelClosed must not mark game unresolved or forget ancestor cache"
+        assert_eq!(
+            cancelled_unresolved,
+            0,
+            "shutdown ChannelClosed must not mark games unresolved or forget ancestor cache"
         );
 
         let (uncancelled_calls, uncancelled_errors, uncancelled_unresolved) = run_case(false);
         assert_eq!(uncancelled_calls, 2, "uncancelled ChannelClosed must continue processing");
         assert_eq!(uncancelled_errors, 2, "uncancelled ChannelClosed must record error metrics");
-        assert!(uncancelled_unresolved, "uncancelled ChannelClosed must mark game unresolved");
+        assert_eq!(uncancelled_unresolved, 2, "uncancelled ChannelClosed must mark unresolved");
     }
 
     #[cfg(feature = "metrics")]
     #[test]
     fn claim_credit_channel_closed_skips_error_metric_and_stops_only_when_cancelled() {
+        use base_tx_manager::TxManagerError;
+
+        use crate::test_utils::CancellingTxManager;
+
         let run_case = |withdraw: bool, cancel_mid_send: bool| -> (usize, u64) {
             let claim_addr = claim_addr();
             let verifier = Arc::new(MockAggregateVerifier::new(HashMap::from([
@@ -4752,8 +4761,7 @@ mod tests {
                     .withf(|&weth| weth == addr(9))
                     .times(1)
                     .returning(|_| Ok(Duration::from_secs(600)));
-                mock.expect_withdrawal_timestamp()
-                    .returning(|_, _, _| Ok(1_999_000_000));
+                mock.expect_withdrawal_timestamp().returning(|_, _, _| Ok(1_999_000_000));
                 Arc::new(mock)
             } else {
                 Arc::new(MockDelayedWETHClient::new())
@@ -4777,18 +4785,22 @@ mod tests {
                     if cancel_mid_send {
                         let tx = CancellingTxManager::new(cancel.clone());
                         let submitter = ChallengeSubmitter::new(tx.clone());
-                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
-                            .await
-                            .unwrap();
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
                         calls = tx.call_count();
                     } else {
                         let (submitter, tx) = bond_submitter(vec![
                             Err(TxManagerError::ChannelClosed),
                             Err(TxManagerError::ChannelClosed),
                         ]);
-                        mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
-                            .await
-                            .unwrap();
+                        for _ in 0..2 {
+                            mgr.discover_claimable_games(&*verifier, &submitter, &cancel)
+                                .await
+                                .unwrap();
+                        }
                         calls = tx.recorded_calls().len();
                     }
                 });
