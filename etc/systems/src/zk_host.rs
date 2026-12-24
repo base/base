@@ -14,7 +14,6 @@ use base_prover_service_protocol::{
     WorkerSubmitProofRequest, WorkerSubmitProofResponse, ZkBackend,
 };
 use eyre::{Result, WrapErr, bail, ensure};
-use tempfile::TempDir;
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -39,8 +38,6 @@ const FIRST_WORKER_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct InProcessZkHost {
     cancel: CancellationToken,
     join: Option<JoinHandle<()>>,
-    /// Keeps OP Succinct L1/L2 config files on disk for the host lifetime.
-    _config_dir: TempDir,
 }
 
 impl std::fmt::Debug for InProcessZkHost {
@@ -56,7 +53,6 @@ impl InProcessZkHost {
     /// worker namespace and host wiring are exercised. Cluster and network
     /// backends are not supported here.
     pub async fn start(stack: &SystemTestStack, prover_service_url: &Url) -> Result<Self> {
-        let config_dir = Self::install_succinct_chain_configs()?;
         let cancel = CancellationToken::new();
         let l2_rpc = stack.l2_rpc_url().wrap_err("failed to read L2 builder RPC URL")?;
         let urls = stack.urls().await.wrap_err("failed to read system test RPC URLs")?;
@@ -85,8 +81,6 @@ impl InProcessZkHost {
             range_gas_limit: RANGE_GAS_LIMIT,
             aggregation_cycle_limit: RANGE_CYCLE_LIMIT,
             aggregation_gas_limit: RANGE_GAS_LIMIT,
-            l1_config_dir: Some(config_dir.path().join("L1")),
-            l2_config_dir: Some(config_dir.path().join("L2")),
         };
         let Some(provers) = config
             .build_until_cancelled(&cancel)
@@ -134,12 +128,7 @@ impl InProcessZkHost {
             .wrap_err("in-process ZK host stopped before the first worker poll")?;
         info!(worker_id = %worker_id, "started in-process ZK host");
 
-        Ok(Self { cancel, join: Some(join), _config_dir: config_dir })
-    }
-
-    /// Temp dir for Succinct L1/L2 configs so the fetcher does not write into the process cwd.
-    fn install_succinct_chain_configs() -> Result<TempDir> {
-        tempfile::tempdir().wrap_err("failed to create succinct config directory")
+        Ok(Self { cancel, join: Some(join) })
     }
 }
 

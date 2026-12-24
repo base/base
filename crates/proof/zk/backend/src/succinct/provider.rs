@@ -99,10 +99,10 @@ pub enum WitnessError {
         #[source]
         source: Box<dyn StdError + Send + Sync>,
     },
-    /// Fetching the latest L1 checkpoint head for aggregation failed.
-    #[error("failed to fetch latest L1 checkpoint head for aggregation")]
-    AggregationL1Head {
-        /// Underlying header fetch error.
+    /// Deserializing public values from a range proof failed.
+    #[error("failed to decode range proof public values")]
+    AggregationPublicValues {
+        /// Underlying deserialization error.
         #[source]
         source: Box<dyn StdError + Send + Sync>,
     },
@@ -257,19 +257,18 @@ impl OpSuccinctWitnessProvider {
     /// Generate aggregation stdin from a completed compressed range proof.
     pub async fn generate_aggregation_witness(
         &self,
-        mut range_proof: SP1ProofWithPublicValues,
+        range_proof: SP1ProofWithPublicValues,
         range_vk: &SP1VerifyingKey,
         prover_address: Address,
     ) -> Result<SP1Stdin, WitnessError> {
-        let boot_info: BootInfoStruct = range_proof.public_values.read();
+        let (boot_info, _): (BootInfoStruct, usize) = bincode::serde::decode_from_slice(
+            range_proof.public_values.as_slice(),
+            bincode::config::legacy(),
+        )
+        .map_err(|source| WitnessError::AggregationPublicValues { source: Box::new(source) })?;
+        let l1_head_hash = boot_info.l1Head;
         let boot_infos = vec![boot_info];
         let proofs = vec![range_proof.proof];
-
-        let header =
-            self.host.fetcher.get_latest_l1_head_in_batch(&boot_infos).await.map_err(|source| {
-                WitnessError::AggregationL1Head { source: source.into_boxed_dyn_error() }
-            })?;
-        let l1_head_hash = header.hash_slow();
 
         let headers =
             self.host.fetcher.get_header_preimages(&boot_infos, l1_head_hash).await.map_err(
@@ -411,14 +410,12 @@ mod tests {
                 l1_beacon_rpc: None,
                 l2_rpc: url.clone(),
                 l2_node_rpc: url.clone(),
-                l1_config_dir: None,
-                l2_config_dir: None,
             },
+            http_client: OPSuccinctDataFetcher::build_http_client().unwrap(),
             l1_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
             l2_provider: Arc::new(ProviderBuilder::default().connect_http(url.clone())),
             rollup_config: None,
-            rollup_config_path: None,
-            l1_config_path: None,
+            l1_config: None,
         };
         OpSuccinctWitnessProvider::new(Arc::new(fetcher), 50, url.to_string(), url.to_string())
     }
@@ -532,6 +529,27 @@ mod tests {
             OpSuccinctWitnessProvider::resolve(&request, 50).unwrap().schedule_l2_block_number,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn aggregation_witness_rejects_malformed_public_values() {
+        let provider = provider();
+        let range_proof = SP1ProofWithPublicValues {
+            proof: sp1_sdk::SP1Proof::Core(Vec::new()),
+            public_values: sp1_sdk::SP1PublicValues::from(&[0xFF, 0x01, 0x02]),
+            sp1_version: String::new(),
+            tee_proof: None,
+        };
+        let (range_vk, _): (SP1VerifyingKey, usize) =
+            bincode::serde::decode_from_slice(&[0u8; 512], bincode::config::legacy())
+                .expect("zero bytes should decode dummy SP1VerifyingKey");
+
+        let err = provider
+            .generate_aggregation_witness(range_proof, &range_vk, Address::ZERO)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, WitnessError::AggregationPublicValues { .. }));
     }
 
     #[test]
