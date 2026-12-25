@@ -428,7 +428,7 @@ mod tests {
     });
 
     #[derive(Debug, Default)]
-    struct RecordingConsumer {
+    pub struct RecordingConsumer {
         seen: Mutex<Vec<LookaheadResult>>,
         progress_at_callback: Option<Arc<LookaheadProgress>>,
         saw_in_flight_at_callback: Mutex<bool>,
