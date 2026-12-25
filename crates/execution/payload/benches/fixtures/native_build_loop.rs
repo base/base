@@ -181,5 +181,6 @@ pub(crate) fn payload_context(rejection_cache: RejectionCache) -> Ctx {
         config: PayloadConfig::new(parent, attributes, payload_id),
         cancel: Default::default(),
         best_payload: None,
+        build_role: Default::default(),
     }
 }
