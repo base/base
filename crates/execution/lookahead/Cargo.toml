@@ -29,6 +29,7 @@ crossbeam-channel.workspace = true
 mockall.workspace = true
 criterion.workspace = true
 base-common-evm.workspace = true
+base-common-chains.workspace = true
 base-execution-evm.workspace = true
 base-common-consensus.workspace = true
 reth-primitives-traits.workspace = true
