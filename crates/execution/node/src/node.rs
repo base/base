@@ -1105,6 +1105,7 @@ where
                     resource_metering: self.resource_metering,
                     rejection_cache: self.rejection_cache,
                     state_provider_metrics: ctx.config().engine.state_provider_metrics,
+                    lookahead: None,
                 },
             )
             .with_payload_ready(self.payload_ready);

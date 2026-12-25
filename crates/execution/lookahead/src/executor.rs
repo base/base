@@ -14,6 +14,8 @@ use std::{
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
+use crate::LookaheadMetrics;
+
 const SLOT_RUNNING: u8 = 0;
 const SLOT_FINISHED: u8 = 1;
 const SLOT_STUCK: u8 = 2;
@@ -78,10 +80,12 @@ pub struct LookaheadSlotGuard {
 impl Drop for LookaheadSlotGuard {
     fn drop(&mut self) {
         let mut idle_slots = self.pool.idle_slots.lock().unwrap_or_else(|e| e.into_inner());
-        if self.state.swap(SLOT_FINISHED, Ordering::AcqRel) == SLOT_STUCK {
-            self.pool.stuck_workers.fetch_sub(1, Ordering::AcqRel);
-        }
         idle_slots.push(self.slot);
+        if self.state.swap(SLOT_FINISHED, Ordering::AcqRel) == SLOT_STUCK {
+            let stuck = self.pool.stuck_workers.fetch_sub(1, Ordering::AcqRel) - 1;
+            // Set under the lock, as in `mark_stuck`, so the gauge ends at the latest count.
+            LookaheadMetrics.set_stuck_workers(stuck);
+        }
     }
 }
 
@@ -143,7 +147,8 @@ impl LookaheadExecutor {
                 .name(name)
                 .spawn(move || {
                     for job in rx {
-                        job();
+                        // The job catches its own panics. This covers returning its slot.
+                        let _ = catch_unwind(AssertUnwindSafe(job));
                     }
                 })
                 .expect("spawn lookahead scout thread");
@@ -220,7 +225,8 @@ impl LookaheadExecutor {
             .compare_exchange(SLOT_RUNNING, SLOT_STUCK, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.inner.stuck_workers.fetch_add(1, Ordering::AcqRel);
+            let stuck = self.inner.stuck_workers.fetch_add(1, Ordering::AcqRel) + 1;
+            LookaheadMetrics.set_stuck_workers(stuck);
             return true;
         }
         false
@@ -257,7 +263,8 @@ impl LookaheadExecutor {
         stuck > 0 && stuck >= self.max_stuck_workers
     }
 
-    fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    /// Returns the message carried by a caught panic.
+    pub fn panic_message(payload: Box<dyn Any + Send>) -> String {
         payload.downcast_ref::<&str>().map_or_else(
             || {
                 payload
@@ -273,7 +280,26 @@ impl LookaheadExecutor {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
     use super::*;
+
+    #[test]
+    fn last_stuck_worker_to_exit_clears_the_gauge() {
+        let pool = Arc::new(LookaheadPoolInner {
+            idle_slots: Mutex::new(Vec::new()),
+            stuck_workers: AtomicUsize::new(1),
+        });
+        let state = Arc::new(AtomicU8::new(SLOT_STUCK));
+        // Local recorders are per thread, so the worker's exit runs on this one.
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            drop(LookaheadSlotGuard { pool: Arc::clone(&pool), slot: 0, state });
+        });
+        assert!(handle.render().contains("base_builder_lookahead_stuck_workers 0"));
+        assert_eq!(*pool.idle_slots.lock().unwrap(), vec![0]);
+    }
 
     #[test]
     fn refuses_spawn_past_stuck_cap_and_reclaims_when_released() {

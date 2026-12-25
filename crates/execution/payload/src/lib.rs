@@ -44,6 +44,17 @@ pub use lookahead_follower::{
     DEFAULT_FOLLOWER_POLL_INTERVAL, LookaheadFollower, LookaheadFollowerDivergence,
     LookaheadFollowerStats, LookaheadFollowerStop,
 };
+mod lookahead_build;
+pub use lookahead_build::{
+    LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot, LookaheadDropCap,
+    LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput,
+    LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts, SlotRecordingTransactions,
+};
+mod lookahead_outcome;
+pub use lookahead_outcome::{
+    DormancyDisposer, DormancyHold, LookaheadScoutResult, LookaheadVerdict, ScoutDormancy,
+    ScoutPublisher, ScoutRun, ScoutRunSnapshot, ScoutRunState,
+};
 
 mod metrics;
 pub use metrics::{

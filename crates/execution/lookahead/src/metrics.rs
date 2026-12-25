@@ -11,7 +11,10 @@ pub enum LookaheadTruncationCause {
     Seal,
     /// The scout exceeded deadline plus stuck grace period and was abandoned.
     Stuck,
-    /// The scout hit the per-build deadline drop cap.
+    /// The scout ended selection because it reached the per-build deadline drop cap.
+    ///
+    /// Includes a cap reached on the last available candidate, because the scout does not look for
+    /// another one. Excludes a scout that its build had already stopped.
     DropCap,
     /// No worker slot was available below `max_stuck_workers`.
     StuckCap,
@@ -77,9 +80,14 @@ impl fmt::Display for LookaheadDivergenceCause {
 pub struct LookaheadMetrics;
 
 impl LookaheadMetrics {
-    /// Records an observe-mode candidate that exceeded policy limits without being dropped.
-    pub fn record_would_drop(&self) {
-        metrics::counter!("base_builder_lookahead_deadline_would_drop_total").increment(1);
+    /// Records `count` observe-mode candidates that exceeded policy limits without being dropped.
+    pub fn record_would_drops(&self, count: u64) {
+        metrics::counter!("base_builder_lookahead_deadline_would_drop_total").increment(count);
+    }
+
+    /// Records an execution cut short because the build ended before its deadline.
+    pub fn record_stopped_execution(&self) {
+        metrics::counter!("base_builder_lookahead_stopped_executions_total").increment(1);
     }
 
     /// Records a deadline drop for the given reason.
@@ -174,6 +182,11 @@ impl LookaheadMetrics {
     pub fn record_dormancy_discard(&self) {
         metrics::counter!("base_builder_lookahead_dormancy_discards_total").increment(1);
     }
+
+    /// Records a build that ran without the dormancy index because an earlier scout still held it.
+    pub fn record_dormancy_held(&self) {
+        metrics::counter!("base_builder_lookahead_dormancy_held_builds_total").increment(1);
+    }
 }
 
 impl LookaheadConsumer for LookaheadMetrics {
@@ -237,7 +250,8 @@ mod tests {
             disposition: LookaheadDisposition::Dropped(LookaheadDropReason::Interrupted),
         };
         metrics.on_result(&result);
-        metrics.record_would_drop();
+        metrics.record_would_drops(2);
+        metrics.record_stopped_execution();
         metrics.record_build(LookaheadBuildPath::Lookahead);
         metrics.record_truncated(LookaheadTruncationCause::DropCap);
         metrics.record_divergence(LookaheadDivergenceCause::GasMismatch);

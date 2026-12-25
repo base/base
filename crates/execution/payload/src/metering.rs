@@ -6,6 +6,7 @@ use alloy_primitives::TxHash;
 use base_bundles::MeterBundleResponse;
 
 /// Trait abstracting resource metering data retrieval and management for the builder.
+#[cfg_attr(test, mockall::automock)]
 pub trait MeteringProvider: Debug + Send + Sync + 'static {
     /// Retrieves the metering data for a given transaction hash.
     ///

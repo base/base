@@ -61,6 +61,8 @@ pub struct BaseBuilderConfig {
     /// label. Adds overhead to every state read, so it follows reth's
     /// `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
+    /// Optional lookahead execution runtime. `None` keeps direct mode completely unchanged.
+    pub lookahead: Option<Arc<crate::LookaheadRuntime>>,
 }
 
 impl Default for BaseBuilderConfig {
@@ -75,6 +77,7 @@ impl Default for BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
+            lookahead: None,
         }
     }
 }
@@ -96,6 +99,7 @@ impl BaseBuilderConfig {
             resource_metering: ResourceMeteringConfig::default(),
             rejection_cache: RejectionCache::default(),
             state_provider_metrics: false,
+            lookahead: None,
         }
     }
 
@@ -486,6 +490,30 @@ impl BuilderStateProvider {
 
         // `InstrumentedStateProvider` must stay outside `CachedStateProvider` so cache hits are
         // timed as well as read-throughs, otherwise a warm cache would look like no improvement.
+        let mut stats = None;
+        if instrument {
+            let instrumented = InstrumentedStateProvider::new(provider, "builder");
+            stats = Some(instrumented.stats());
+            provider = Box::new(instrumented);
+        }
+
+        Self { provider, stats }
+    }
+
+    /// Composes the decorators over `state_provider` with the execution cache in fill-on-miss mode.
+    pub fn new_prewarm<S>(
+        state_provider: S,
+        execution_cache: Option<ExecutionCache>,
+        instrument: bool,
+    ) -> Self
+    where
+        S: StateProvider + Send + 'static,
+    {
+        let mut provider: EvmStateProviderBox = Box::new(state_provider.into_evm_state_provider());
+        if let Some(cache) = execution_cache {
+            provider = Box::new(CachedStateProvider::new_prewarm(provider, cache));
+        }
+
         let mut stats = None;
         if instrument {
             let instrumented = InstrumentedStateProvider::new(provider, "builder");

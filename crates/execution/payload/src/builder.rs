@@ -19,6 +19,10 @@ use base_common_flz::tx_estimated_size_fjord_bytes;
 use base_common_rpc_types_engine::PayloadReady;
 use base_execution_base_tx::IntrinsicGas;
 use base_execution_evm::ClearStateHook;
+use base_execution_lookahead::{
+    DeadlineInspector, DeadlinePolicy, LookaheadAdmission, LookaheadBuildPath, LookaheadChannel,
+    LookaheadMetrics, LookaheadProgress, LookaheadStopHandle,
+};
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
     PredicateContext, UnixMillis, ValidityClock, estimated_da_size::DataAvailabilitySized,
@@ -37,8 +41,8 @@ use reth_basic_payload_builder::{
 };
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{
-    BlockExecutorFactory, BlockExecutorFor, CommitChanges, ConfigureEvm, Database, Evm as _,
-    EvmEnv, OnStateHook,
+    BlockExecutorFactory, BlockExecutorFor, BundleState, CommitChanges, ConfigureEvm, Database,
+    Evm as _, EvmEnv, OnStateHook,
     database::StateProviderDatabase,
     execute::{
         BasicBlockBuilder, BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutor,
@@ -65,9 +69,12 @@ use tracing::{debug, debug_span, info, instrument, trace, warn};
 
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
-    InclusionTracker, MeteringProvider, ParkableBestPayloadTransactions,
+    InclusionTracker, LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot,
+    LookaheadDropCap, LookaheadFollower, LookaheadRuntime, LookaheadScoutError,
+    LookaheadScoutOutput, LookaheadScoutResult, MeteringProvider, ParkableBestPayloadTransactions,
     ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, StateChangeEffects, StateView,
+    PredicateReadRecorder, RejectionCacheMetrics, ResourceMeteringConfig, ScoutBlockBuilder,
+    ScoutPublisher, ScoutRun, SlotRecordingTransactions, StateChangeEffects, StateView,
     ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
     ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
     payload::BaseBuiltPayload,
@@ -319,28 +326,475 @@ where
 }
 
 /// Implementation of the [`PayloadBuilder`] trait for [`BasePayloadBuilder`].
-impl<Pool, Client, Evm, N, Attrs> PayloadBuilder for BasePayloadBuilder<Pool, Client, Evm, Attrs>
-where
+fn apply_post_selection_evictions<Evm, ChainSpec, N, Attrs>(
+    ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+    info: &mut ExecutionInfo,
+    emit_rejection_cache_metrics: bool,
+    evict_permanently_rejected: impl FnOnce(Vec<TxHash>),
+    evict_nonce_too_low: impl FnOnce(Vec<TxHash>),
+) where
+    Evm: ConfigureEvm<
+            Primitives = N,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+        >,
+    ChainSpec: EthChainSpec + Upgrades,
     N: PayloadPrimitives,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: Upgrades> + BlockReader + Clone,
-    Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = N::SignedTx>>,
+    Attrs: Attributes<Transaction = N::SignedTx>,
+{
+    let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
+    if !evicted.is_empty() {
+        info!(
+            target: "payload_builder",
+            count = evicted.len(),
+            "evicting validity transactions their sender cannot pay for",
+        );
+    }
+    if !info.permanently_rejected_txs.is_empty() {
+        let rejected = std::mem::take(&mut info.permanently_rejected_txs);
+        let count = rejected.len();
+        ctx.builder_config.rejection_cache.mark_rejected(&rejected);
+        if emit_rejection_cache_metrics {
+            RejectionCacheMetrics::insertions().increment(count as u64);
+            RejectionCacheMetrics::size()
+                .set(ctx.builder_config.rejection_cache.entry_count() as f64);
+        }
+        MeteringProvider::remove(ctx.builder_config.resource_metering.provider.as_ref(), &rejected);
+        evicted.extend(rejected);
+        info!(
+            target: "payload_builder",
+            count,
+            "evicted permanently rejected transactions from pool",
+        );
+    }
+    if !evicted.is_empty() {
+        evict_permanently_rejected(evicted);
+    }
+    // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
+    if !info.nonce_too_low_txs.is_empty() {
+        let stale = std::mem::take(&mut info.nonce_too_low_txs);
+        let count = stale.len();
+        MeteringProvider::remove(ctx.builder_config.resource_metering.provider.as_ref(), &stale);
+        evict_nonce_too_low(stale);
+        debug!(
+            target: "payload_builder",
+            count,
+            "evicted nonce too low transactions from pool",
+        );
+    }
+}
+
+/// Returns the closure that hands [`BlockBuilder::finish_with_state_root`] the parallel state-root
+/// job's result, or nothing so that the root is computed synchronously.
+fn state_root_from_job<R>(
+    payload_id: PayloadId,
+    state_root_handle: Option<PayloadStateRootHandle>,
+) -> impl FnOnce(
+    &BlockExecutionOutput<R>,
+) -> Result<Option<(B256, reth_trie_common::updates::TrieUpdates)>, BlockExecutionError> {
+    move |_| {
+        Ok(state_root_handle.and_then(|mut task| match task.state_root() {
+            Ok(outcome) => {
+                debug!(
+                    target: "payload_builder",
+                    id = %payload_id,
+                    state_root = ?outcome.state_root,
+                    job = task.name(),
+                    "received state root from state-root job"
+                );
+                Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates)))
+            }
+            Err(error) => {
+                warn!(
+                    target: "payload_builder",
+                    id = %payload_id,
+                    error = %error,
+                    "state-root job failed, falling back to synchronous state root"
+                );
+                None
+            }
+        }))
+    }
+}
+
+fn finalize_payload<Evm, ChainSpec, N, Attrs>(
+    ctx: &BasePayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+    outcome: BlockBuilderOutcome<N>,
+    seal_dormancy: impl FnOnce(B256, &BundleState),
+    info: ExecutionInfo,
+    execution_duration: Duration,
+    build_start: Instant,
+) -> Result<BuildOutcomeKind<BaseBuiltPayload<N>>, PayloadBuilderError>
+where
+    Evm: ConfigureEvm<
+            Primitives = N,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+        >,
+    ChainSpec: EthChainSpec + Upgrades,
+    N: PayloadPrimitives,
+    Attrs: Attributes<Transaction = N::SignedTx>,
+{
+    let BlockBuilderOutcome {
+        execution_result,
+        execution_state,
+        hashed_state,
+        trie_updates,
+        block,
+        block_access_list,
+    } = outcome;
+
+    let sealed_block = Arc::new(block.sealed_block().clone());
+    debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
+    seal_dormancy(sealed_block.hash(), &execution_state);
+
+    let execution_outcome =
+        BlockExecutionOutput { state: execution_state, result: execution_result };
+
+    // create the executed block data
+    let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
+        recovered_block: Arc::new(block),
+        execution_output: Arc::new(execution_outcome),
+        hashed_state: Arc::new(hashed_state),
+        trie_updates: Arc::new(trie_updates),
+    };
+
+    let no_tx_pool = ctx.attributes().no_tx_pool();
+
+    let payload = BaseBuiltPayload::new(
+        ctx.payload_id(),
+        sealed_block,
+        info.total_fees,
+        Some(executed),
+        block_access_list.map(|bal| alloy_rlp::encode(bal).into()),
+    );
+    // `no_tx_pool` builds replay consensus input; the payload-builder cutover also sends one
+    // to the unselected builder for every block. Only the builder that composed the block
+    // records its inclusion.
+    if !no_tx_pool && ctx.build_role.emits_inclusion() {
+        BuilderMetrics::record_inclusion(&info.inclusion);
+        BuilderMetrics::record_native_build(execution_duration, build_start.elapsed());
+    }
+
+    if no_tx_pool || ctx.is_one_shot_building_active() {
+        // if `no_tx_pool` is set only transactions from the payload attributes will be included
+        // in the payload. In other words, the payload is deterministic and we can
+        // freeze it once we've successfully built it.
+        // Denim-active sequencer builds are one-shot, so this payload is also final.
+        Ok(BuildOutcomeKind::Freeze(payload))
+    } else {
+        Ok(BuildOutcomeKind::Better { payload })
+    }
+}
+
+impl<Pool, Client, Evm, N, Attrs> BasePayloadBuilder<Pool, Client, Evm, Attrs>
+where
+    N: PayloadPrimitives + 'static,
+    Client: StateProviderFactory
+        + ChainSpecProvider<ChainSpec: Upgrades>
+        + BlockReader
+        + Clone
+        + 'static,
+    Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = N::SignedTx>> + 'static,
     Evm: ConfigureEvm<
             Primitives = N,
             NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, Client::ChainSpec>,
             BlockExecutorFactory: BlockExecutorFactory<EvmTypes: MeteredGasEvmTypes>,
-        >,
+        > + 'static,
     for<'b> <Evm::BlockExecutorFactory as BlockExecutorFactory>::Executor<'b>: ClearStateHook,
-    Attrs: Attributes<Transaction = N::SignedTx>,
+    Attrs: Attributes<Transaction = N::SignedTx> + 'static,
 {
-    type Attributes = Attrs;
-    type BuiltPayload = BaseBuiltPayload<N>;
-
-    fn try_build(
+    fn try_build_lookahead(
         &self,
-        args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
-    ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
-        let no_tx_pool = args.config.attributes.no_tx_pool();
-        let outcome = self.build_payload(
+        args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
+        runtime: Arc<LookaheadRuntime>,
+        admission: LookaheadAdmission,
+    ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
+        let build_start = Instant::now();
+        let lookahead_config = *runtime.config();
+        let (feed, rx) = LookaheadChannel::bounded(lookahead_config.queue_capacity);
+        let progress = Arc::new(LookaheadProgress::new());
+        let (stop_handle, stop_token) = LookaheadStopHandle::new();
+        let scout_cancel = CancelOnDrop::default();
+        let scout_cancel_for_thread = scout_cancel.clone();
+        let slot = LookaheadCurrentSlot::<Pool::Transaction>::default();
+        let considerations = LookaheadConsiderations::default();
+        let scout_considerations = considerations.clone();
+        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), admission));
+        let worker_run = Arc::clone(&run);
+        let mut publisher =
+            ScoutPublisher::new(Arc::clone(&run), feed.clone(), Arc::clone(&progress));
+
+        let scout_ctx = BasePayloadBuilderCtx {
+            evm_config: self.evm_config.clone(),
+            builder_config: self.config.clone(),
+            chain_spec: self.client.chain_spec(),
+            config: args.config.clone(),
+            cancel: scout_cancel_for_thread,
+            best_payload: None,
+            build_role: BuildRole::Scout,
+        };
+        let scout_pool = self.pool.clone();
+        let scout_client = self.client.clone();
+        let scout_exec_cache = args.execution_cache.as_ref().map(|cache| cache.cache().clone());
+        let scout_state_provider_metrics = self.config.state_provider_metrics;
+        let scout_progress = Arc::clone(&progress);
+        let scout_runtime = Arc::clone(&runtime);
+        let scout_slot = Arc::clone(&slot);
+        let stop_token_for_check = stop_token.clone();
+        let scout_config = lookahead_config;
+        let drop_cap = Arc::new(LookaheadDropCap::new(stop_token.clone()));
+
+        let scout = move || {
+            let scout_start = Instant::now();
+            let run_scout = || -> LookaheadScoutResult {
+                let state_provider = crate::BuilderStateProvider::new_prewarm(
+                    scout_client
+                        .state_by_block_hash(scout_ctx.parent().hash())
+                        .map_err(|err| LookaheadScoutError::Setup(err.to_string()))?,
+                    scout_exec_cache,
+                    scout_state_provider_metrics,
+                );
+                let inspector = DeadlineInspector::new(scout_config.deadline_check_interval_steps)
+                    .with_stop_signal(stop_token_for_check.as_flag());
+                let inner_builder = scout_ctx
+                    .block_builder(StateProviderDatabase::new(state_provider.provider()))
+                    .map_err(|err| LookaheadScoutError::Setup(err.to_string()))?;
+                let policy = DeadlinePolicy::from_config(&scout_config);
+                // Keep initial totals at (0, 0): `enable_feed` activates after sequencer
+                // transactions, matching the follower's pool-only gas parity check.
+                let mut scout_builder = ScoutBlockBuilder::new(
+                    inner_builder,
+                    policy,
+                    vec![Arc::new(LookaheadMetrics)],
+                    Some((feed, stop_token)),
+                    scout_progress,
+                    &scout_config,
+                    Arc::clone(&scout_slot),
+                )
+                .with_inspector(inspector)
+                .with_drop_cap(Arc::clone(&drop_cap));
+                // System calls and deposits feed dormancy and the parent-vs-current account
+                // deltas, as in the direct build.
+                let pre_block_changes = PreBlockChanges::default();
+                let recorder = pre_block_changes.clone();
+                scout_builder.set_state_hook(move |update| recorder.record(&update));
+                if let Err(err) = scout_builder.apply_pre_execution_changes() {
+                    if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
+                        return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
+                    }
+                    return Err(LookaheadScoutError::Execution(err.to_string()));
+                }
+                let mut scout_info = match scout_ctx
+                    .execute_sequencer_transactions(&mut scout_builder)
+                {
+                    Ok(info) => info,
+                    Err(err) => {
+                        if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
+                            return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
+                        }
+                        return Err(LookaheadScoutError::Execution(err.to_string()));
+                    }
+                };
+                let pre_block_changes = pre_block_changes.finish();
+                scout_builder.executor_mut().clear_state_hook();
+                scout_info.account_deltas.record_state_updates(&pre_block_changes);
+                // A stopped scout must not take the index away from the next build.
+                if stop_token_for_check.is_stopped() {
+                    return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
+                }
+                let mut dormancy = if scout_ctx.is_one_shot_building_active() {
+                    scout_runtime.begin_dormancy(|| {
+                        scout_runtime.guard_dormancy(|| {
+                            scout_pool.begin_dormancy_build(
+                                scout_ctx.parent().hash(),
+                                scout_ctx.parent().number().saturating_add(1),
+                                Some(pre_block_changes.as_slice()),
+                                scout_ctx.builder_config.predicate_eval_hard_cutoff,
+                            )
+                        })
+                    })
+                } else {
+                    None
+                };
+                let raw_best = ParkableBestPayloadTransactions::new(
+                    scout_pool.best_transactions_with_attributes_and_parking(
+                        scout_ctx.best_transaction_attributes(scout_builder.evm_env()),
+                        dormancy.as_deref(),
+                    ),
+                );
+                let best_txs = SlotRecordingTransactions::new(raw_best, scout_slot)
+                    .with_considerations(scout_considerations)
+                    .with_drop_cap(drop_cap);
+                scout_builder.enable_feed();
+                let cancelled = match scout_ctx.execute_best_transactions(
+                    &mut scout_info,
+                    &mut scout_builder,
+                    best_txs,
+                    dormancy.as_deref_mut(),
+                ) {
+                    Ok(cancelled) => cancelled.is_some(),
+                    Err(err) => {
+                        if stop_token_for_check.is_stopped() || scout_ctx.cancel.is_cancelled() {
+                            true
+                        } else {
+                            return Err(LookaheadScoutError::Execution(err.to_string()));
+                        }
+                    }
+                };
+                let summary = scout_builder.take_summary();
+                let scout_duration = scout_start.elapsed();
+                // Published before the scout's state is dropped, so the follower need not wait.
+                publisher.publish(Ok(LookaheadScoutOutput {
+                    drops: summary.drops,
+                    would_drops: summary.would_drops,
+                    accepted_count: summary.accepted_count,
+                    cumulative_gas_used: summary.cumulative_gas_used,
+                    cumulative_da_bytes: summary.cumulative_da_bytes,
+                    stopped_at_drop_cap: summary.stopped_at_drop_cap,
+                    permanently_rejected_txs: scout_info.permanently_rejected_txs,
+                    unpayable_validity_txs: scout_info.unpayable_validity_txs,
+                    nonce_too_low_txs: scout_info.nonce_too_low_txs,
+                    dormancy,
+                    cancelled,
+                    scout_duration,
+                }));
+                drop(scout_builder);
+                Ok(LookaheadScoutOutput::cancelled(scout_duration))
+            };
+            let result = run_scout();
+            // Publishes errors and early stops. A completed scout has already published.
+            publisher.publish(result);
+        };
+        let worker = match runtime.try_spawn(move || worker_run.supervise(scout)) {
+            Ok(worker) => {
+                runtime.record_build_path(LookaheadBuildPath::Lookahead);
+                worker
+            }
+            Err(_) => {
+                runtime.cancel_probe(admission);
+                runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                return self.build_no_pool_payload(args);
+            }
+        };
+
+        let stuck_timeout = lookahead_config.stuck_timeout();
+        let mut handle = LookaheadBuildHandle::new(
+            worker,
+            run,
+            stop_handle,
+            scout_cancel,
+            Arc::clone(&progress),
+            stuck_timeout,
+            build_start,
+        );
+
+        let BuildArguments {
+            mut cached_reads,
+            execution_cache,
+            mut state_root_handle,
+            config,
+            cancel,
+            best_payload,
+        } = args;
+        let ctx = BasePayloadBuilderCtx {
+            evm_config: self.evm_config.clone(),
+            // The scout already metered every accepted transaction. Metering them again would
+            // repeat the work and count each decision twice. The provider stays because evictions
+            // on this thread remove their entries from it.
+            builder_config: BaseBuilderConfig {
+                resource_metering: ResourceMeteringConfig {
+                    enabled: false,
+                    ..self.config.resource_metering.clone()
+                },
+                ..self.config.clone()
+            },
+            chain_spec: self.client.chain_spec(),
+            config,
+            cancel,
+            best_payload,
+            build_role: BuildRole::Follower,
+        };
+        tracing::Span::current().record("payload_id", tracing::field::display(ctx.payload_id()));
+        tracing::Span::current().record("parent_num", ctx.parent().number());
+
+        let state_provider = crate::BuilderStateProvider::new(
+            self.client.state_by_block_hash(ctx.parent().hash())?,
+            execution_cache.map(|cache| cache.cache().clone()),
+            self.config.state_provider_metrics,
+        );
+        let state = StateProviderDatabase::new(state_provider.provider());
+        // Execution decorators expose EVM reads; retain a full parent-state view for proofs.
+        let proof_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
+
+        let mut builder = ctx.block_builder(cached_reads.as_db_mut(state))?;
+        if let Some(task) = state_root_handle.as_mut() {
+            let mut hook = task.take_state_hook();
+            builder.set_state_hook(move |update| hook.on_state(update));
+        }
+        builder.apply_pre_execution_changes().map_err(|err| {
+            warn!(target: "payload_builder", %err, "failed to apply pre-execution changes");
+            PayloadBuilderError::Internal(err.into())
+        })?;
+        let mut info = ctx.execute_sequencer_transactions(&mut builder)?;
+        let pre_pool_gas = info.cumulative_gas_used;
+        let mut follower = LookaheadFollower::new(rx, progress, &ctx.cancel, stuck_timeout)
+            .with_considerations(considerations);
+        let cancelled =
+            ctx.execute_best_transactions(&mut info, &mut builder, &mut follower, None)?;
+        let pool_gas = info.cumulative_gas_used.saturating_sub(pre_pool_gas);
+        let gas_divergence = follower.check_gas_parity(pool_gas);
+        let stitched = handle.finish_and_stitch(follower.stats(), gas_divergence, &ctx.cancel);
+        info.unpayable_validity_txs = stitched.unpayable_validity_txs;
+        info.permanently_rejected_txs = stitched.permanently_rejected_txs;
+        info.nonce_too_low_txs = stitched.nonce_too_low_txs;
+        let dormancy = stitched.dormancy;
+        let pool = self.pool.clone();
+        let stale_nonce_pool = self.pool.clone();
+        apply_post_selection_evictions(
+            &ctx,
+            &mut info,
+            !stitched.strict_prefix,
+            |hashes| {
+                let _ = pool.remove_transactions(hashes);
+            },
+            |hashes| {
+                let _ = stale_nonce_pool.prune_transactions(hashes);
+            },
+        );
+        if cancelled.is_some() {
+            drop(builder);
+            return Ok(BuildOutcomeKind::Cancelled.with_cached_reads(cached_reads));
+        }
+        if !ctx.is_one_shot_building_active() && !ctx.is_better_payload(info.total_fees) {
+            drop(builder);
+            return Ok(
+                BuildOutcomeKind::Aborted { fees: info.total_fees }.with_cached_reads(cached_reads)
+            );
+        }
+        let execution_duration = build_start.elapsed();
+        let block_num = ctx.parent().number().saturating_add(1);
+        let state_root = state_root_from_job(ctx.payload_id(), state_root_handle);
+        let block_outcome = debug_span!("finish_payload", block_num)
+            .in_scope(|| builder.finish_with_state_root(proof_provider.as_ref(), state_root))?;
+        let outcome = finalize_payload(
+            &ctx,
+            block_outcome,
+            |block_hash, written| {
+                if let Some(dormancy) = dormancy {
+                    dormancy.seal(block_hash, written);
+                }
+            },
+            info,
+            execution_duration,
+            build_start,
+        )?;
+        Ok(outcome.with_cached_reads(cached_reads))
+    }
+
+    fn build_direct_payload(
+        &self,
+        args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
+    ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
+        self.build_payload(
             args,
             |attrs, dormancy| {
                 // The pool snapshots every store here, so mid-build arrivals wait
@@ -350,9 +804,75 @@ where
                 )
             },
             |parent, block_number, pre_selection, cutoff| {
-                self.pool.begin_dormancy_build(parent, block_number, pre_selection, cutoff)
+                let begin =
+                    || self.pool.begin_dormancy_build(parent, block_number, pre_selection, cutoff);
+                let Some(runtime) = &self.config.lookahead else { return begin() };
+                runtime.begin_dormancy(begin)
             },
-        )?;
+        )
+    }
+
+    fn build_no_pool_payload(
+        &self,
+        args: BuildArguments<Attrs, BaseBuiltPayload<N>>,
+    ) -> Result<BuildOutcome<BaseBuiltPayload<N>>, PayloadBuilderError> {
+        self.build_payload(
+            args,
+            |_, _| {
+                NoopPayloadTransactions::<Arc<ValidPoolTransaction<Pool::Transaction>>>::default()
+            },
+            |_, _, _, _| None,
+        )
+    }
+}
+
+impl<Pool, Client, Evm, N, Attrs> PayloadBuilder for BasePayloadBuilder<Pool, Client, Evm, Attrs>
+where
+    N: PayloadPrimitives + 'static,
+    Client: StateProviderFactory
+        + ChainSpecProvider<ChainSpec: Upgrades>
+        + BlockReader
+        + Clone
+        + 'static,
+    Pool: ParkableTransactionPool<Transaction: BasePooledTx<Consensus = N::SignedTx>> + 'static,
+    Evm: ConfigureEvm<
+            Primitives = N,
+            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, Client::ChainSpec>,
+            BlockExecutorFactory: BlockExecutorFactory<EvmTypes: MeteredGasEvmTypes>,
+        > + 'static,
+    for<'b> <Evm::BlockExecutorFactory as BlockExecutorFactory>::Executor<'b>: ClearStateHook,
+    Attrs: Attributes<Transaction = N::SignedTx> + 'static,
+{
+    type Attributes = Attrs;
+    type BuiltPayload = BaseBuiltPayload<N>;
+
+    fn try_build(
+        &self,
+        args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
+    ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
+        let no_tx_pool = args.config.attributes.no_tx_pool();
+        let outcome = if !no_tx_pool && let Some(runtime) = self.config.lookahead.clone() {
+            let decision = runtime.decide_path();
+            match decision.path {
+                LookaheadBuildPath::Direct => {
+                    runtime.record_build_path(LookaheadBuildPath::Direct);
+                    self.build_direct_payload(args)?
+                }
+                LookaheadBuildPath::BreakerOpen => {
+                    runtime.record_build_path(LookaheadBuildPath::BreakerOpen);
+                    self.build_direct_payload(args)?
+                }
+                LookaheadBuildPath::NoWorker => {
+                    runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                    self.build_no_pool_payload(args)?
+                }
+                LookaheadBuildPath::Lookahead => {
+                    self.try_build_lookahead(args, runtime, decision.admission)?
+                }
+            }
+        } else {
+            self.build_direct_payload(args)?
+        };
         if !no_tx_pool && let BuildOutcome::Freeze(payload) = &outcome {
             // The payload is fully assembled, including its state root. Reth may still be
             // installing this result into the job; on_missing_payload awaits that same build.
@@ -559,52 +1079,13 @@ impl<Txs> Builder<'_, Txs> {
                 best_txs,
                 dormancy.as_mut(),
             )?;
-            let mut evicted = std::mem::take(&mut info.unpayable_validity_txs);
-            if !evicted.is_empty() {
-                info!(
-                    target: "payload_builder",
-                    count = evicted.len(),
-                    "evicting validity transactions their sender cannot pay for",
-                );
-            }
-            if !info.permanently_rejected_txs.is_empty() {
-                let rejected = std::mem::take(&mut info.permanently_rejected_txs);
-                let count = rejected.len();
-                ctx.builder_config.rejection_cache.mark_rejected(&rejected);
-                if ctx.build_role.emits_selection() {
-                    RejectionCacheMetrics::insertions().increment(count as u64);
-                    RejectionCacheMetrics::size()
-                        .set(ctx.builder_config.rejection_cache.entry_count() as f64);
-                }
-                MeteringProvider::remove(
-                    ctx.builder_config.resource_metering.provider.as_ref(),
-                    &rejected,
-                );
-                evicted.extend(rejected);
-                info!(
-                    target: "payload_builder",
-                    count,
-                    "evicted permanently rejected transactions from pool",
-                );
-            }
-            if !evicted.is_empty() {
-                evict_permanently_rejected(evicted);
-            }
-            // Not cached: a reorg can lower the sender's nonce and make the transaction valid again.
-            if !info.nonce_too_low_txs.is_empty() {
-                let stale = std::mem::take(&mut info.nonce_too_low_txs);
-                let count = stale.len();
-                MeteringProvider::remove(
-                    ctx.builder_config.resource_metering.provider.as_ref(),
-                    &stale,
-                );
-                evict_nonce_too_low(stale);
-                debug!(
-                    target: "payload_builder",
-                    count,
-                    "evicted nonce too low transactions from pool",
-                );
-            }
+            apply_post_selection_evictions(
+                &ctx,
+                &mut info,
+                ctx.build_role.emits_selection(),
+                evict_permanently_rejected,
+                evict_nonce_too_low,
+            );
             if cancelled.is_some() {
                 return Ok(BuildOutcomeKind::Cancelled);
             }
@@ -616,88 +1097,24 @@ impl<Txs> Builder<'_, Txs> {
             }
         }
         let execution_duration = build_start.elapsed();
-
         let block_num = ctx.parent().number().saturating_add(1);
         // Finishing drops the executor and its state hook, which closes the update stream so the
         // parallel state-root task can finish before its root is requested.
-        let state_root = |_: &BlockExecutionOutput<N::Receipt>| {
-            Ok::<_, BlockExecutionError>(state_root_handle.and_then(|mut task| {
-                match task.state_root() {
-                    Ok(outcome) => {
-                        debug!(
-                            target: "payload_builder",
-                            id = %ctx.payload_id(),
-                            state_root = ?outcome.state_root,
-                            job = task.name(),
-                            "received state root from state-root job"
-                        );
-                        Some((outcome.state_root, Arc::unwrap_or_clone(outcome.trie_updates)))
-                    }
-                    Err(error) => {
-                        warn!(
-                            target: "payload_builder",
-                            id = %ctx.payload_id(),
-                            error = %error,
-                            "state-root job failed, falling back to synchronous state root"
-                        );
-                        None
-                    }
-                }
-            }))
-        };
-        let BlockBuilderOutcome {
-            execution_result,
-            execution_state,
-            hashed_state,
-            trie_updates,
-            block,
-            block_access_list,
-        } = debug_span!("finish_payload", block_num)
+        let state_root = state_root_from_job(ctx.payload_id(), state_root_handle);
+        let outcome = debug_span!("finish_payload", block_num)
             .in_scope(|| builder.finish_with_state_root(state_provider, state_root))?;
-
-        let sealed_block = Arc::new(block.sealed_block().clone());
-        debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
-        if let Some(dormancy) = dormancy {
-            dormancy.seal(sealed_block.hash(), &execution_state);
-        }
-
-        let execution_outcome =
-            BlockExecutionOutput { state: execution_state, result: execution_result };
-
-        // create the executed block data
-        let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
-            recovered_block: Arc::new(block),
-            execution_output: Arc::new(execution_outcome),
-            hashed_state: Arc::new(hashed_state),
-            trie_updates: Arc::new(trie_updates),
-        };
-
-        let no_tx_pool = ctx.attributes().no_tx_pool();
-
-        let payload = BaseBuiltPayload::new(
-            ctx.payload_id(),
-            sealed_block,
-            info.total_fees,
-            Some(executed),
-            block_access_list.map(|bal| alloy_rlp::encode(bal).into()),
-        );
-        // `no_tx_pool` builds replay consensus input; the payload-builder cutover also sends one
-        // to the unselected builder for every block. Only the builder that composed the block
-        // records its inclusion.
-        if !no_tx_pool && ctx.build_role.emits_inclusion() {
-            BuilderMetrics::record_inclusion(&info.inclusion);
-            BuilderMetrics::record_native_build(execution_duration, build_start.elapsed());
-        }
-
-        if no_tx_pool || ctx.is_one_shot_building_active() {
-            // if `no_tx_pool` is set only transactions from the payload attributes will be included
-            // in the payload. In other words, the payload is deterministic and we can
-            // freeze it once we've successfully built it.
-            // Denim-active sequencer builds are one-shot, so this payload is also final.
-            Ok(BuildOutcomeKind::Freeze(payload))
-        } else {
-            Ok(BuildOutcomeKind::Better { payload })
-        }
+        finalize_payload(
+            &ctx,
+            outcome,
+            |block_hash, written| {
+                if let Some(dormancy) = dormancy {
+                    dormancy.seal(block_hash, written);
+                }
+            },
+            info,
+            execution_duration,
+            build_start,
+        )
     }
 
     /// Builds the payload and returns its [`ExecutionWitness`] based on the state after execution.
@@ -1370,12 +1787,21 @@ where
         // charges the validity transactions it pulls from the pool, and once the clock is spent
         // it offers none and wakes none, at no cost per transaction left in the pool.
         let validity_clock = dormancy.as_ref().map_or_else(
-            || ValidityClock::new(self.builder_config.predicate_eval_hard_cutoff),
+            || {
+                // The follower replays scout-accepted transactions without a second cutoff clock.
+                let cutoff = if matches!(self.build_role, BuildRole::Follower) {
+                    Duration::MAX
+                } else {
+                    self.builder_config.predicate_eval_hard_cutoff
+                };
+                ValidityClock::new(cutoff)
+            },
             |dormancy| dormancy.clock(),
         );
         best_txs.set_validity_clock(validity_clock.clone());
         let mut predicate_bucket_wakeups = 0;
         let mut validity_consideration_index = 0_u64;
+        let pre_pool_gas = info.cumulative_gas_used;
         let mut validity_candidates_evaluated = 0_u64;
         let mut validity_candidates_deferred = 0_u64;
         let mut predicate_eval_cutoff_hit = false;
@@ -1472,6 +1898,10 @@ where
             // separate `BUILDER_CONSIDERED`.
             if has_validity_predicates {
                 validity_consideration_index += 1;
+                match best_txs.consideration_index() {
+                    Some(index) => validity_consideration_index = index,
+                    None => best_txs.set_consideration_index(validity_consideration_index),
+                }
             }
 
             // Reached only for an iterator that ignores the clock.
@@ -1940,6 +2370,7 @@ where
             }
 
             best_txs.mark_current_committed();
+            best_txs.check_committed_gas(info.cumulative_gas_used.saturating_sub(pre_pool_gas));
             let predicates_need_rescan = !state_change_effects.affected_transactions.is_empty();
             let predicate_rescan_start = Instant::now();
             for (rescanned, parked_hash) in
@@ -2117,16 +2548,21 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::{HashMap, VecDeque},
+        collections::{BTreeMap, HashMap, VecDeque},
         mem::ManuallyDrop,
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::{Duration, Instant},
     };
 
     use alloy_consensus::{
-        Header, Sealed, SignableTransaction, Transaction, TxEip1559, transaction::Recovered,
+        BlockHeader, Header, Sealed, SignableTransaction, Transaction, TxEip1559,
+        transaction::Recovered,
     };
     use alloy_eips::eip2718::Encodable2718;
+    use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{
         Address, B64, B256, Bytes, Signature, StorageKey, TxHash, TxKind, U256,
     };
@@ -2138,14 +2574,25 @@ mod tests {
     use base_common_evm::{BaseTime, L1Block};
     use base_execution_chainspec::{BaseChainSpec, BaseChainSpecBuilder};
     use base_execution_evm::BaseEvmConfig;
-    use base_execution_txpool::{
-        BasePooledTransaction, BasePooledTx, DormancyBuild, UnixMillis, ValidityClock,
-        ValidityOperator, ValidityPredicate, WatchManifest,
+    use base_execution_lookahead::{
+        AcceptedTx, DeadlineInspector, DeadlinePolicy, LookaheadAdmission, LookaheadChannel,
+        LookaheadConfig, LookaheadMetrics, LookaheadMode, LookaheadProgress, LookaheadStopHandle,
     };
+    use base_execution_txpool::{
+        BaseL1BlockInfo, BaseOrdering, BasePooledTransaction, BasePooledTx, BaseTransactionPool,
+        BaseTransactionValidator, DormancyBuild, ParkableBestTransactions, ParkableTransactionPool,
+        UnixMillis, ValidityClock, ValidityOperator, ValidityPredicate, WatchManifest,
+    };
+    use base_node_core::BaseNode;
     use base_observability_events::{TransactionEventCapture, TransactionEventType};
+    use base_test_utils::build_test_genesis_everest;
     use evm2::evm::TxStateChanges;
-    use reth_basic_payload_builder::{BuildOutcomeKind, PayloadConfig};
-    use reth_chainspec::ChainSpec;
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use reth_basic_payload_builder::{
+        BuildArguments, BuildOutcome, BuildOutcomeKind, PayloadBuilder, PayloadConfig,
+    };
+    use reth_chainspec::{ChainSpec, EthChainSpec};
+    use reth_db_common::init::init_genesis;
     use reth_ethereum_forks::ForkCondition;
     use reth_evm::{Evm as _, database::StateProviderDatabase, execute::BlockBuilder};
     use reth_payload_builder::PayloadId;
@@ -2153,12 +2600,17 @@ mod tests {
     use reth_primitives_traits::{SealedHeader, SignedTransaction, WithEncoded};
     use reth_provider::{
         noop::NoopProvider,
-        test_utils::{ExtendedAccount, MockEthProvider},
+        providers::BlockchainProvider,
+        test_utils::{
+            ExtendedAccount, MockEthProvider, create_test_provider_factory_with_node_types,
+        },
     };
     use reth_storage_api::StateProvider;
     use reth_tasks::CancelOnDrop;
     use reth_transaction_pool::{
-        PoolTransaction, TransactionOrigin, ValidPoolTransaction, identifier::TransactionId,
+        Pool, PoolConfig, PoolTransaction, TransactionOrigin, TransactionPool,
+        ValidPoolTransaction, blobstore::InMemoryBlobStore, identifier::TransactionId,
+        validate::EthTransactionValidatorBuilder,
     };
     use reth_trie_common::{HashedPostState, updates::TrieUpdates};
     use reth_trie_parallel::state_root_task::{
@@ -2169,10 +2621,16 @@ mod tests {
     use super::{BasePayloadBuilder, PayloadReady, broadcast};
     use super::{BasePayloadBuilderCtx, BuildRole, Builder, ExecutionInfo};
     use crate::{
-        BasePayloadBuilderAttributes, MeteringProvider, NoopMeteringProvider,
-        ParkablePayloadTransactions, ResourceMeteringConfig, ResourceMeteringDimension,
-        ResourceMeteringOperation, ResourceMeteringSchedule, SharedMeteringProvider,
-        config::BaseBuilderConfig, payload::EthPayloadBuilderAttributes,
+        BasePayloadBuilderAttributes, LookaheadBuildHandle, LookaheadConsiderations,
+        LookaheadDropCap, LookaheadFollower, LookaheadFollowerDivergence, LookaheadFollowerStop,
+        LookaheadRuntime, LookaheadScoutOutput, MeteringProvider, NoopMeteringProvider,
+        ParkableBestPayloadTransactions, ParkablePayloadTransactions, ResourceMeteringConfig,
+        ResourceMeteringDimension, ResourceMeteringOperation, ResourceMeteringSchedule,
+        ScoutBlockBuilder, ScoutRun, SharedMeteringProvider, SlotRecordingTransactions,
+        config::BaseBuilderConfig,
+        metering::MockMeteringProvider,
+        payload::EthPayloadBuilderAttributes,
+        test_utils::{PooledCandidate, ScriptedLookaheadPool},
     };
 
     fn state_root_handle() -> PayloadStateRootHandle {
@@ -2579,8 +3037,6 @@ mod tests {
             encoded_len,
         )
     }
-
-    type PooledCandidate = Arc<ValidPoolTransaction<BasePooledTransaction>>;
 
     fn pooled_candidate(transaction: BasePooledTransaction) -> PooledCandidate {
         Arc::new(ValidPoolTransaction {
@@ -4785,5 +5241,730 @@ mod tests {
             "the cache hit must be timed as well as the read-through; recording only the \
              read-through would hide the benefit of a warm cache"
         );
+    }
+
+    /// Storage slot 0 is set to 1 by any call.
+    const STORE_CONTRACT_CODE: [u8; 6] = [0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
+    const STORE_CONTRACT: Address = Address::repeat_byte(0x99);
+    const ACTIVE_SENDER: Address = Address::repeat_byte(0x41);
+    const OTHER_SENDER: Address = Address::repeat_byte(0x42);
+    /// Its account nonce is already 1, so its nonce 0 transaction is stale.
+    const STALE_SENDER: Address = Address::repeat_byte(0x43);
+
+    fn lookahead_chain_spec() -> Arc<BaseChainSpec> {
+        let funded = |nonce| GenesisAccount {
+            balance: U256::from(10_000_000_000_000_000_000_u128),
+            nonce: Some(nonce),
+            ..Default::default()
+        };
+        let genesis = Genesis {
+            gas_limit: 30_000_000,
+            alloc: BTreeMap::from([
+                (ACTIVE_SENDER, funded(0)),
+                (OTHER_SENDER, funded(0)),
+                (STALE_SENDER, funded(1)),
+                (
+                    STORE_CONTRACT,
+                    GenesisAccount {
+                        nonce: Some(1),
+                        code: Some(Bytes::from_static(&STORE_CONTRACT_CODE)),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    Predeploys::BASE_TIME,
+                    GenesisAccount {
+                        code: Some(BaseTime::proxy_bytecode()),
+                        storage: Some(BTreeMap::from([(
+                            B256::from(BaseTime::ADMIN_SLOT.to_be_bytes::<32>()),
+                            Predeploys::PROXY_ADMIN.into_word(),
+                        )])),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        Arc::new(
+            BaseChainSpecBuilder::base_mainnet()
+                .genesis(genesis)
+                .with_fork(BaseUpgrade::Denim, ForkCondition::Timestamp(DENIM_TIMESTAMP))
+                .build(),
+        )
+    }
+
+    /// Builder over a database holding the genesis state trie, so builds compute real roots.
+    fn lookahead_builder<P>(
+        chain_spec: &Arc<BaseChainSpec>,
+        pool: &P,
+        config: BaseBuilderConfig,
+    ) -> impl PayloadBuilder<
+        Attributes = BasePayloadBuilderAttributes<BaseTxEnvelope>,
+        BuiltPayload = crate::BaseBuiltPayload<BasePrimitives>,
+    > + use<P>
+    where
+        P: ParkableTransactionPool<Transaction = BasePooledTransaction> + 'static,
+    {
+        let factory =
+            create_test_provider_factory_with_node_types::<BaseNode>(Arc::clone(chain_spec));
+        init_genesis(&factory).expect("genesis must initialize");
+        super::BasePayloadBuilder::with_builder_config(
+            pool.clone(),
+            BlockchainProvider::new(factory).expect("provider must open"),
+            BaseEvmConfig::<_, BasePrimitives>::base(Arc::clone(chain_spec)),
+            config,
+        )
+    }
+
+    fn lookahead_args(
+        chain_spec: &BaseChainSpec,
+        timestamp: u64,
+    ) -> BuildArguments<
+        BasePayloadBuilderAttributes<BaseTxEnvelope>,
+        crate::BaseBuiltPayload<BasePrimitives>,
+    > {
+        let parent = Arc::new(SealedHeader::new(
+            chain_spec.genesis_header().clone(),
+            chain_spec.genesis_hash(),
+        ));
+        let payload_id = PayloadId::new([0; 8]);
+        let attributes = BasePayloadBuilderAttributes::<BaseTxEnvelope> {
+            payload_attributes: EthPayloadBuilderAttributes {
+                id: payload_id,
+                parent: parent.hash(),
+                timestamp,
+                parent_beacon_block_root: Some(B256::ZERO),
+                ..Default::default()
+            },
+            gas_limit: Some(parent.gas_limit),
+            ..Default::default()
+        };
+        BuildArguments {
+            cached_reads: Default::default(),
+            execution_cache: None,
+            state_root_handle: None,
+            config: PayloadConfig::new(parent, attributes, payload_id),
+            cancel: CancelOnDrop::default(),
+            best_payload: None,
+        }
+    }
+
+    fn observe_runtime() -> Arc<LookaheadRuntime> {
+        Arc::new(LookaheadRuntime::new(LookaheadConfig {
+            mode: LookaheadMode::Observe,
+            deadline: Duration::from_secs(5),
+            breaker_failures: 1,
+            ..LookaheadConfig::default()
+        }))
+    }
+
+    fn observe_config(runtime: &Arc<LookaheadRuntime>) -> BaseBuilderConfig {
+        BaseBuilderConfig { lookahead: Some(Arc::clone(runtime)), ..Default::default() }
+    }
+
+    fn call_from(sender: Address, nonce: u64, to: Address) -> PooledCandidate {
+        let transaction = pool_transaction_to(nonce, to, U256::ZERO);
+        let encoded_len = transaction.encoded_length();
+        pooled_candidate(BasePooledTransaction::new(
+            Recovered::new_unchecked(transaction.into_consensus().into_inner(), sender),
+            encoded_len,
+        ))
+    }
+
+    /// Two dependent transactions and one independent one, all includable.
+    fn includable_candidates() -> Vec<PooledCandidate> {
+        vec![
+            pooled_candidate(pool_transaction_from(ACTIVE_SENDER, 0, U256::from(1))),
+            call_from(ACTIVE_SENDER, 1, STORE_CONTRACT),
+            pooled_candidate(pool_transaction_from(OTHER_SENDER, 0, U256::from(2))),
+        ]
+    }
+
+    fn scripted_pool(txs: Vec<PooledCandidate>) -> ScriptedLookaheadPool {
+        let pool = ScriptedLookaheadPool::default();
+        pool.set_txs(txs);
+        pool.enable_dormancy();
+        pool
+    }
+
+    fn built_payload(
+        outcome: BuildOutcome<crate::BaseBuiltPayload<BasePrimitives>>,
+    ) -> crate::BaseBuiltPayload<BasePrimitives> {
+        match outcome {
+            BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => payload,
+            other => panic!("expected built payload, got {other:?}"),
+        }
+    }
+
+    fn block_hashes(payload: &crate::BaseBuiltPayload<BasePrimitives>) -> Vec<TxHash> {
+        payload.block().body().transactions.iter().map(|tx| tx.tx_hash()).collect()
+    }
+
+    /// Builds `txs` in direct mode, as the reference for a lookahead build.
+    fn direct_payload(
+        chain_spec: &Arc<BaseChainSpec>,
+        timestamp: u64,
+        txs: Vec<PooledCandidate>,
+    ) -> crate::BaseBuiltPayload<BasePrimitives> {
+        let builder =
+            lookahead_builder(chain_spec, &scripted_pool(txs), BaseBuilderConfig::default());
+        built_payload(
+            builder.try_build(lookahead_args(chain_spec, timestamp)).expect("direct build"),
+        )
+    }
+
+    /// Waits until every scout worker has exited and released the dormancy index.
+    fn wait_until_settled(runtime: &LookaheadRuntime) {
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while runtime.running_scouts() > 0 {
+            assert!(Instant::now() < give_up, "scout worker must exit");
+            std::thread::yield_now();
+        }
+        while runtime.scout_holds_dormancy() {
+            assert!(Instant::now() < give_up, "dormancy index must be released");
+            std::thread::yield_now();
+        }
+    }
+
+    fn rendered_counter(rendered: &str, name: &str) -> u64 {
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    #[rstest::rstest]
+    #[case::before_denim(DENIM_TIMESTAMP - 1, false)]
+    #[case::after_denim(DENIM_TIMESTAMP, true)]
+    fn lookahead_observe_build_matches_direct_build(
+        #[case] timestamp: u64,
+        #[case] seals_dormancy: bool,
+    ) {
+        let chain_spec = lookahead_chain_spec();
+        let stale = pooled_candidate(pool_transaction_from(STALE_SENDER, 0, U256::from(3)));
+        let mut txs = includable_candidates();
+        let includable: Vec<_> = txs.iter().map(|tx| *tx.hash()).collect();
+        txs.insert(1, Arc::clone(&stale));
+
+        let direct_pool = scripted_pool(txs.clone());
+        let direct = built_payload(
+            lookahead_builder(&chain_spec, &direct_pool, BaseBuilderConfig::default())
+                .try_build(lookahead_args(&chain_spec, timestamp))
+                .expect("direct build"),
+        );
+
+        let runtime = observe_runtime();
+        let observe_pool = scripted_pool(txs);
+        let observed = built_payload(
+            lookahead_builder(&chain_spec, &observe_pool, observe_config(&runtime))
+                .try_build(lookahead_args(&chain_spec, timestamp))
+                .expect("observe build"),
+        );
+        wait_until_settled(&runtime);
+
+        assert_eq!(block_hashes(&observed), includable);
+        assert_ne!(
+            observed.block().header().state_root(),
+            chain_spec.genesis_header().state_root(),
+            "the build must compute a new state root"
+        );
+        assert_eq!(observed.block().header().state_root(), direct.block().header().state_root());
+        assert_eq!(observed.block().hash(), direct.block().hash());
+        assert_eq!(observed.fees(), direct.fees());
+
+        assert_eq!(direct_pool.pruned(), vec![*stale.hash()]);
+        assert_eq!(observe_pool.pruned(), direct_pool.pruned());
+        assert_eq!(observe_pool.removed(), direct_pool.removed());
+        let sealed = seals_dormancy.then(|| observed.block().hash());
+        assert_eq!(direct_pool.dormancy_sealed(), sealed);
+        assert_eq!(observe_pool.dormancy_sealed(), sealed);
+        assert!(!observe_pool.dormancy_dropped());
+        assert!(!runtime.is_breaker_open());
+    }
+
+    /// A transaction whose tip sets its place in the production pool's order.
+    fn tipped_transaction(
+        sender: Address,
+        nonce: u64,
+        max_priority_fee_per_gas: u128,
+        to: Address,
+        value: U256,
+    ) -> BasePooledTransaction {
+        let envelope = BaseTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 8_453,
+                nonce,
+                gas_limit: 100_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas,
+                to: TxKind::Call(to),
+                value,
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let encoded_len = envelope.encode_2718_len();
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+    }
+
+    /// Admits `txs` to a production pool, whose view of every sender has funds and the
+    /// transaction's nonce. The returned runtime drives validation and must outlive the pool.
+    fn production_pool(
+        txs: Vec<BasePooledTransaction>,
+    ) -> (
+        impl ParkableTransactionPool<Transaction = BasePooledTransaction> + 'static,
+        tokio::runtime::Runtime,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().expect("validation runtime");
+        let pool = runtime.block_on(async {
+            let mut genesis = build_test_genesis_everest();
+            genesis.config.chain_id = 8_453;
+            let chain_spec = Arc::new(BaseChainSpec::from_genesis(genesis));
+            let client = MockEthProvider::<BasePrimitives>::new()
+                .with_chain_spec(Arc::clone(&chain_spec))
+                .with_genesis_block();
+            let blob_store = InMemoryBlobStore::default();
+            let evm_config = BaseEvmConfig::<_, BasePrimitives>::base(chain_spec);
+            let validator = EthTransactionValidatorBuilder::new(client.clone(), evm_config)
+                .no_shanghai()
+                .no_cancun()
+                .build_with_tasks(reth_tasks::Runtime::test(), blob_store.clone())
+                .map(|inner| {
+                    let validator = BaseTransactionValidator::with_block_info(
+                        inner,
+                        BaseL1BlockInfo::default(),
+                    );
+                    let header = Header { timestamp: 1_700_000_000, ..Default::default() };
+                    validator.update_l1_block_info::<_, TxEip1559>(&header, &[]);
+                    validator
+                });
+            let ordering = BaseOrdering::default();
+            let pool = BaseTransactionPool::new(
+                Pool::new(validator, ordering.clone(), blob_store, PoolConfig::default()),
+                ordering,
+            );
+            for tx in txs {
+                client.add_account(
+                    tx.sender(),
+                    ExtendedAccount::new(tx.nonce(), U256::from(u128::MAX)),
+                );
+                pool.add_transaction(TransactionOrigin::External, tx)
+                    .await
+                    .expect("admit transaction");
+            }
+            pool
+        });
+        (pool, runtime)
+    }
+
+    /// Unlike the scripted pool, the production pool orders transactions itself, parks and wakes
+    /// validity transactions, and withholds them once the validity budget is spent.
+    #[rstest::rstest]
+    #[case::within_budget(Duration::MAX, true)]
+    #[case::budget_spent(Duration::from_nanos(1), false)]
+    fn lookahead_observe_build_matches_direct_build_with_production_pool(
+        #[case] validity_budget: Duration,
+        #[case] wakes: bool,
+    ) {
+        let watched = Address::repeat_byte(0x44);
+        // Funded in the pool's view of the state but not in the parent block.
+        let unfunded =
+            tipped_transaction(Address::repeat_byte(0x45), 0, 40, STORE_CONTRACT, U256::ZERO);
+        // First seen before the watched balance matches, so it is parked until `trigger` commits.
+        let gated = tipped_transaction(STALE_SENDER, 1, 30, STORE_CONTRACT, U256::ZERO)
+            .with_validity_predicates(vec![
+                ValidityPredicate::BlockNumber {
+                    op: ValidityOperator::LessThanOrEqual,
+                    value: U256::from(1_000),
+                },
+                ValidityPredicate::Balance {
+                    address: watched,
+                    op: ValidityOperator::Equal,
+                    value: U256::ONE,
+                },
+            ]);
+        let trigger = tipped_transaction(ACTIVE_SENDER, 0, 20, watched, U256::ONE);
+        let last = tipped_transaction(OTHER_SENDER, 0, 10, STORE_CONTRACT, U256::ZERO);
+        let mut expected = vec![*trigger.hash()];
+        expected.extend(wakes.then_some(*gated.hash()));
+        expected.push(*last.hash());
+
+        let chain_spec = lookahead_chain_spec();
+        let build = |lookahead: Option<Arc<LookaheadRuntime>>| {
+            let (pool, _validation) = production_pool(vec![
+                last.clone(),
+                trigger.clone(),
+                gated.clone(),
+                unfunded.clone(),
+            ]);
+            let config = BaseBuilderConfig {
+                lookahead,
+                predicate_eval_hard_cutoff: validity_budget,
+                ..Default::default()
+            };
+            built_payload(
+                lookahead_builder(&chain_spec, &pool, config)
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("build from the production pool"),
+            )
+        };
+
+        let direct = build(None);
+        assert_eq!(block_hashes(&direct), expected);
+        let runtime = observe_runtime();
+        let observed = build(Some(Arc::clone(&runtime)));
+        wait_until_settled(&runtime);
+        assert_eq!(block_hashes(&observed), expected);
+        assert_eq!(observed.block().hash(), direct.block().hash());
+        assert_eq!(runtime.dormancy_discards(), 0, "the build sealed the index");
+        assert!(!runtime.is_breaker_open());
+    }
+
+    /// Every candidate exceeds a 1 ns deadline, so the first one reaches the cap of one drop.
+    /// The cap is not reported as the cause if the build had already stopped the scout.
+    #[rstest::rstest]
+    #[case::cap_ends_selection(false)]
+    #[case::build_already_stopped_scout(true)]
+    fn scout_stops_selecting_at_drop_cap_and_counts_each_drop_once(#[case] stopped: bool) {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_nanos(1),
+            deadline_min_gas_limit: u64::MAX,
+            max_drops_per_build: 1,
+            ..LookaheadConfig::default()
+        };
+        let senders = [ACTIVE_SENDER, OTHER_SENDER, STALE_SENDER];
+        let txs = senders.map(|sender| pool_transaction_from(sender, 0, U256::ZERO));
+        let first = *txs[0].hash();
+        let calls = Arc::new(Mutex::new(IteratorCalls::default()));
+        let candidates = TestParkableTransactions::new(txs.into()).observed(Arc::clone(&calls));
+
+        let provider = funded_provider(&senders);
+        let ctx = pool_payload_context(DENIM_TIMESTAMP);
+        let slot = Arc::new(Mutex::new(None));
+        let (stop_handle, stop_token) = LookaheadStopHandle::new();
+        if stopped {
+            stop_handle.stop();
+        }
+        let drop_cap = Arc::new(LookaheadDropCap::new(stop_token));
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            let mut builder = ScoutBlockBuilder::new(
+                ctx.block_builder(StateProviderDatabase::new(
+                    (&provider).into_evm_state_provider(),
+                ))
+                .expect("block builder"),
+                DeadlinePolicy::from_config(&config),
+                vec![Arc::new(LookaheadMetrics)],
+                None,
+                Arc::new(LookaheadProgress::new()),
+                &config,
+                Arc::clone(&slot),
+            )
+            .with_inspector(DeadlineInspector::new(1))
+            .with_drop_cap(Arc::clone(&drop_cap));
+            builder.apply_pre_execution_changes().expect("pre-execution changes");
+            builder.enable_feed();
+            let mut info = ExecutionInfo::default();
+            ctx.execute_best_transactions(
+                &mut info,
+                &mut builder,
+                SlotRecordingTransactions::new(candidates, slot).with_drop_cap(drop_cap),
+                None,
+            )
+            .expect("selection");
+            let summary = builder.take_summary();
+            assert_eq!(calls.lock().unwrap().pulled, vec![first], "selection stops at the cap");
+            assert_eq!(summary.drops.len(), 1);
+            assert_eq!(summary.accepted_count, 0);
+            assert_eq!(summary.stopped_at_drop_cap, !stopped);
+
+            // Stitching the published drops must not count them again.
+            let runtime = observe_runtime();
+            let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), LookaheadAdmission::default()));
+            let worker = runtime.try_spawn(|| ()).ok().expect("spawn scout");
+            run.publish(Ok(LookaheadScoutOutput {
+                drops: summary.drops,
+                stopped_at_drop_cap: summary.stopped_at_drop_cap,
+                cancelled: false,
+                ..LookaheadScoutOutput::cancelled(Duration::ZERO)
+            }));
+            let mut handle = LookaheadBuildHandle::new(
+                worker,
+                run,
+                LookaheadStopHandle::new().0,
+                CancelOnDrop::default(),
+                Arc::new(LookaheadProgress::new()),
+                None,
+                Instant::now(),
+            );
+            let stitched =
+                handle.finish_and_stitch(&Default::default(), None, &CancelOnDrop::default());
+            assert_eq!(stitched.drops.len(), 1);
+        });
+        let rendered = metrics_handle.render();
+        assert_eq!(
+            rendered_counter(
+                &rendered,
+                "base_builder_lookahead_deadline_drops_total{reason=\"overran\"} "
+            ),
+            1
+        );
+        assert_eq!(
+            rendered_counter(
+                &rendered,
+                "base_builder_lookahead_truncated_builds_total{cause=\"drop_cap\"} "
+            ),
+            u64::from(!stopped)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::returns(false)]
+    #[case::panics(true)]
+    fn lookahead_stitches_published_result_before_scout_job_returns(#[case] panics: bool) {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = observe_runtime();
+        let pool = scripted_pool(includable_candidates());
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        // Holds the scout after it published its result and closed the feed.
+        let exit = pool.gate_scout_exit(panics);
+
+        let payload = built_payload(
+            builder.try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP)).expect("observe build"),
+        );
+        assert_eq!(block_hashes(&payload).len(), 3);
+        assert_eq!(pool.dormancy_sealed(), Some(payload.block().hash()));
+        assert_eq!(runtime.running_scouts(), 1, "the job has not returned yet");
+        assert!(!runtime.is_breaker_open());
+
+        exit.wait_started();
+        exit.release();
+        wait_until_settled(&runtime);
+        // No later build runs, so the worker itself must have recorded the panic.
+        assert_eq!(runtime.is_breaker_open(), panics, "a late panic must reach the breaker");
+        assert!(!pool.dormancy_dropped());
+        assert_eq!(runtime.dormancy_discards(), 0);
+    }
+
+    #[test]
+    fn lookahead_seal_builds_scout_prefix_without_waiting_on_scout() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = observe_runtime();
+        let txs = includable_candidates();
+        let pool = scripted_pool(txs.clone());
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        let blocked = pool.gate_iterator(1, false);
+        let args = lookahead_args(&chain_spec, DENIM_TIMESTAMP);
+        // Kept until the build is done, because dropping any clone cancels the job.
+        let seal = args.cancel.clone();
+
+        let payload = {
+            let outcome = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    blocked.wait_started();
+                    seal.request_finalization();
+                });
+                builder.try_build(args).expect("sealed build")
+            });
+            let payload = built_payload(outcome);
+            assert_eq!(runtime.running_scouts(), 1, "sealed while the scout was blocked");
+            assert!(pool.dormancy_sealed().is_none());
+
+            // The blocked scout still owns the index, so the next build runs without it.
+            let next = built_payload(
+                builder
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("build while the index is held"),
+            );
+            assert_eq!(block_hashes(&next).len(), txs.len());
+            assert_eq!(runtime.dormancy_held_builds(), 1);
+            assert!(!pool.dormancy_dropped());
+
+            blocked.release();
+            wait_until_settled(&runtime);
+            payload
+        };
+        drop(seal);
+
+        let included = block_hashes(&payload);
+        assert!(included.len() <= 1, "only the first transaction was accepted");
+        let prefix = txs[..included.len()].to_vec();
+        let direct = direct_payload(&chain_spec, DENIM_TIMESTAMP, prefix);
+        assert_eq!(payload.block().hash(), direct.block().hash());
+        assert!(pool.dormancy_dropped());
+        assert!(pool.dormancy_sealed().is_none());
+        assert!(pool.removed().is_empty());
+        assert!(!runtime.is_breaker_open(), "a seal is not a worker failure");
+        assert_eq!(runtime.dormancy_discards(), 1);
+    }
+
+    #[test]
+    fn lookahead_cancel_returns_without_waiting_on_scout() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = observe_runtime();
+        let stale = pooled_candidate(pool_transaction_from(STALE_SENDER, 0, U256::from(3)));
+        let mut txs = includable_candidates();
+        txs.insert(0, stale);
+        let pool = scripted_pool(txs);
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        let blocked = pool.gate_iterator(2, false);
+        let args = lookahead_args(&chain_spec, DENIM_TIMESTAMP);
+        let cancel = args.cancel.clone();
+
+        let outcome = std::thread::scope(|scope| {
+            let blocked = &blocked;
+            scope.spawn(move || {
+                blocked.wait_started();
+                drop(cancel);
+            });
+            builder.try_build(args).expect("cancelled build")
+        });
+        assert!(matches!(outcome, BuildOutcome::Cancelled));
+        assert_eq!(runtime.running_scouts(), 1, "cancelled while the scout was blocked");
+
+        blocked.release();
+        wait_until_settled(&runtime);
+        assert!(pool.dormancy_dropped());
+        assert!(pool.dormancy_sealed().is_none());
+        assert!(pool.pruned().is_empty(), "a cancelled build must not evict");
+        assert!(!runtime.is_breaker_open());
+    }
+
+    #[test]
+    fn lookahead_scout_panic_builds_accepted_prefix_and_opens_breaker() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = observe_runtime();
+        let txs = includable_candidates();
+        let pool = scripted_pool(txs.clone());
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        pool.gate_iterator(1, true).release();
+
+        let payload = built_payload(
+            builder
+                .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                .expect("build must survive a scout panic"),
+        );
+        wait_until_settled(&runtime);
+
+        let direct = direct_payload(&chain_spec, DENIM_TIMESTAMP, txs[..1].to_vec());
+        assert_eq!(payload.block().hash(), direct.block().hash());
+        assert!(pool.dormancy_dropped());
+        assert!(pool.dormancy_sealed().is_none());
+        assert!(runtime.is_breaker_open());
+    }
+
+    #[test]
+    fn lookahead_meters_each_transaction_once_and_evicts_rejected() {
+        let chain_spec = lookahead_chain_spec();
+        let mut txs = includable_candidates();
+        let rejected = pooled_candidate(pool_transaction_from(STALE_SENDER, 1, U256::from(4)));
+        let rejected_hash = *rejected.hash();
+        txs.push(rejected);
+
+        let build = |lookahead: Option<Arc<LookaheadRuntime>>| {
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&lookups);
+            let mut provider = MockMeteringProvider::new();
+            provider.expect_get().returning(move |tx_hash| {
+                counted.fetch_add(1, Ordering::Relaxed);
+                (*tx_hash == rejected_hash).then(|| Arc::new(meter_for(*tx_hash, 2_000_000)))
+            });
+            provider
+                .expect_remove()
+                .withf(move |hashes: &[TxHash]| hashes == [rejected_hash])
+                .times(1)
+                .return_const(());
+            let pool = scripted_pool(txs.clone());
+            let config = BaseBuilderConfig { lookahead, ..Default::default() }
+                .with_resource_metering(metering_config(
+                    cpu_schedule(10_000_000, Some(1_000_000), false),
+                    Arc::new(provider),
+                ));
+            let payload = built_payload(
+                lookahead_builder(&chain_spec, &pool, config)
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("metered build"),
+            );
+            assert_eq!(pool.removed(), vec![rejected_hash]);
+            (payload.block().hash(), lookups.load(Ordering::Relaxed))
+        };
+
+        let direct = build(None);
+        let runtime = observe_runtime();
+        let observed = build(Some(Arc::clone(&runtime)));
+        wait_until_settled(&runtime);
+        assert_eq!(observed, direct);
+    }
+
+    #[test]
+    fn lookahead_follower_stops_before_executing_past_gas_mismatch() {
+        let first = pooled_candidate(pool_transaction_from(ACTIVE_SENDER, 0, U256::from(1)));
+        let second = pooled_candidate(pool_transaction_from(ACTIVE_SENDER, 1, U256::from(1)));
+        let (feed, rx) = LookaheadChannel::bounded(4);
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        for (position, tx, cumulative_gas_used) in [(0, first, 20_999), (1, second, 42_000)] {
+            feed.send_accepted_with_stop(
+                AcceptedTx { tx, position, cumulative_gas_used, cumulative_da_bytes: 0 },
+                &stop_token,
+            )
+            .expect("queue accepted transaction");
+        }
+        let progress = Arc::new(LookaheadProgress::new());
+        progress.mark_finished();
+        drop(feed);
+
+        let mut ctx = pool_payload_context(DENIM_TIMESTAMP);
+        ctx.build_role = BuildRole::Follower;
+        let provider = funded_provider(&[ACTIVE_SENDER]);
+        let mut builder = ctx
+            .block_builder(StateProviderDatabase::new((&provider).into_evm_state_provider()))
+            .expect("builder");
+        builder.apply_pre_execution_changes().expect("pre-execution changes");
+        let mut info = ctx.execute_sequencer_transactions(&mut builder).expect("sequencer txs");
+        let mut follower: LookaheadFollower<'_, BasePooledTransaction> =
+            LookaheadFollower::new(rx, progress, &ctx.cancel, None);
+        ctx.execute_best_transactions(&mut info, &mut builder, &mut follower, None)
+            .expect("follower build loop");
+
+        assert_eq!(info.cumulative_gas_used, 21_000, "the second transaction must not execute");
+        assert_eq!(follower.stats().yielded, 1);
+        assert_eq!(
+            follower.stats().stop_reason,
+            Some(LookaheadFollowerStop::Diverged(LookaheadFollowerDivergence::GasMismatch))
+        );
+    }
+
+    #[test]
+    fn scout_consideration_index_reaches_follower() {
+        let tx = pooled_candidate(pool_transaction_from(ACTIVE_SENDER, 0, U256::ZERO));
+        let considerations = LookaheadConsiderations::default();
+        let pool = scripted_pool(vec![Arc::clone(&tx)]);
+        let mut scout = SlotRecordingTransactions::new(
+            ParkableBestPayloadTransactions::new(Box::new(pool.scripted_best())
+                as Box<dyn ParkableBestTransactions<BasePooledTransaction>>),
+            Arc::new(Mutex::new(None)),
+        )
+        .with_considerations(considerations.clone());
+        assert!(scout.next(()).is_some());
+        scout.set_consideration_index(7);
+
+        let (feed, rx) = LookaheadChannel::bounded(1);
+        let (_stop, stop_token) = LookaheadStopHandle::new();
+        feed.send_accepted_with_stop(
+            AcceptedTx { tx, position: 0, cumulative_gas_used: 21_000, cumulative_da_bytes: 0 },
+            &stop_token,
+        )
+        .expect("queue accepted transaction");
+        let cancel = CancelOnDrop::default();
+        let mut follower: LookaheadFollower<'_, BasePooledTransaction> =
+            LookaheadFollower::new(rx, Arc::new(LookaheadProgress::new()), &cancel, None)
+                .with_considerations(considerations);
+        let mut borrowed = &mut follower;
+        assert_eq!(ParkablePayloadTransactions::consideration_index(&borrowed), None);
+        assert!(PayloadTransactions::next(&mut borrowed, ()).is_some());
+        assert_eq!(ParkablePayloadTransactions::consideration_index(&borrowed), Some(7));
     }
 }

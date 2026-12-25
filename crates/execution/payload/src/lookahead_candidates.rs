@@ -103,6 +103,18 @@ where
     fn set_validity_clock(&mut self, clock: ValidityClock) {
         self.inner.set_validity_clock(clock);
     }
+
+    fn set_consideration_index(&mut self, index: u64) {
+        self.inner.set_consideration_index(index);
+    }
+
+    fn consideration_index(&self) -> Option<u64> {
+        self.inner.consideration_index()
+    }
+
+    fn check_committed_gas(&mut self, cumulative_gas: u64) {
+        self.inner.check_committed_gas(cumulative_gas);
+    }
 }
 
 #[cfg(test)]

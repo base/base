@@ -11,8 +11,8 @@ use reth_evm::{
 
 use crate::{
     AcceptedTx, DeadlineInspector, LookaheadAccessStats, LookaheadConfig, LookaheadConsumer,
-    LookaheadDisposition, LookaheadDrop, LookaheadDropReason, LookaheadFeed, LookaheadMode,
-    LookaheadPolicy, LookaheadProgress, LookaheadProgressGuard, LookaheadResult,
+    LookaheadDisposition, LookaheadDrop, LookaheadDropReason, LookaheadFeed, LookaheadMetrics,
+    LookaheadMode, LookaheadPolicy, LookaheadProgress, LookaheadProgressGuard, LookaheadResult,
     LookaheadStopToken, LookaheadTxStatus, LookaheadVerdict, SharedDeadlineInspector,
 };
 
@@ -128,7 +128,9 @@ where
     /// commit so dropped candidates leave the scout's state unchanged.
     ///
     /// Returns any feed-delivery error via `Err` only after reverting nothing on the scout; callers
-    /// can stop selecting when the follower disconnects.
+    /// can stop selecting when the follower disconnects. A candidate cut short by the stop signal
+    /// before its deadline also returns `Err`. It is not a policy decision, so it is neither
+    /// committed, counted as a drop or would-drop, nor shown to consumers.
     pub fn execute_candidate<X, F>(
         &mut self,
         tx: X,
@@ -153,12 +155,14 @@ where
         // commit condition (which may take pool locks), feed delivery, or consumer callbacks.
         let progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
         let progress = &self.progress;
+        // Taken before the deadline is armed, so an execution interrupted at the deadline always
+        // measures at least that long.
+        let tx_start = Instant::now();
         if let Some(inspector) = &self.inspector {
             inspector.0.borrow_mut().arm(limits);
         }
         let inspector = &self.inspector;
 
-        let tx_start = Instant::now();
         let policy = &self.policy;
         let mode = self.mode;
         let wants_storage_slot_stats = self.wants_storage_slot_stats;
@@ -169,6 +173,7 @@ where
         let mut captured_result: Option<LookaheadResult> = None;
         let mut drop_reason: Option<LookaheadDropReason> = None;
         let mut would_drop = false;
+        let mut stopped = false;
 
         let exec_result = self.inner.execute_transaction_with_commit_condition(tx, |res, state| {
             let evm_duration = tx_start.elapsed();
@@ -178,6 +183,10 @@ where
             progress.clear();
             let interrupted =
                 inspector.as_ref().is_some_and(|inspector| inspector.0.borrow().was_interrupted());
+            if interrupted && limits.deadline.is_none_or(|deadline| evm_duration < deadline) {
+                stopped = true;
+                return CommitChanges::No;
+            }
 
             let status = if res.status {
                 LookaheadTxStatus::Success
@@ -236,6 +245,10 @@ where
 
         let outcome = exec_result?;
         let total_duration = tx_start.elapsed();
+        if stopped {
+            LookaheadMetrics.record_stopped_execution();
+            return Err(BlockExecutionError::msg("lookahead scout stopped during execution"));
+        }
 
         if would_drop {
             self.would_drops = self.would_drops.saturating_add(1);
@@ -386,6 +399,7 @@ mod tests {
         bytecode::Bytecode,
         evm::{AccountInfo, InMemoryDB},
     };
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use reth_evm::{BlockExecutorFor, ConfigureEvm};
     use reth_primitives_traits::SealedHeader;
 
@@ -517,6 +531,7 @@ mod tests {
         assert_eq!(outcome, LookaheadExecOutcome::Dropped(LookaheadDropReason::Interrupted));
         assert_eq!(adapter.accepted_count(), 0);
         assert_eq!(adapter.drops().len(), 1);
+        assert!(adapter.drops()[0].evm_duration >= config.deadline);
         assert!(rx.is_empty());
         assert_eq!(progress.current(), None);
 
@@ -535,6 +550,50 @@ mod tests {
             LookaheadDisposition::Dropped(LookaheadDropReason::Interrupted)
         );
         assert_eq!(seen[0].position, None);
+    }
+
+    #[test]
+    fn execution_cut_short_by_stop_is_not_a_deadline_drop() {
+        for mode in [LookaheadMode::Observe, LookaheadMode::Enforce] {
+            let (stop, stop_token) = LookaheadStopHandle::new();
+            let inner = make_builder(&STORE_THEN_LOOP);
+            let inspector = DeadlineInspector::new(16).with_stop_signal(stop_token.as_flag());
+            let config = LookaheadConfig {
+                mode,
+                deadline: Duration::from_secs(60),
+                ..LookaheadConfig::default()
+            };
+            let consumer = Arc::new(RecordingConsumer::default());
+            let (feed, rx) = LookaheadChannel::bounded::<u64>(4);
+            let mut adapter = LookaheadBlockBuilder::new(
+                inner,
+                DeadlinePolicy::from_config(&config),
+                vec![Arc::clone(&consumer) as Arc<dyn LookaheadConsumer>],
+                Some((feed, stop_token)),
+                Arc::new(LookaheadProgress::new()),
+                &config,
+            )
+            .with_inspector(inspector);
+            stop.stop();
+
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let (tx, meta) = make_tx(0, 10_000_000);
+            metrics::with_local_recorder(&recorder, || {
+                adapter
+                    .execute_candidate(tx, meta, Some(1), |_, _| CommitChanges::Yes)
+                    .expect_err("the scout was stopped");
+            });
+            assert!(
+                handle.render().contains("base_builder_lookahead_stopped_executions_total 1"),
+                "{mode:?}"
+            );
+            assert_eq!(adapter.drops().len(), 0);
+            assert_eq!(adapter.would_drops(), 0);
+            assert_eq!(adapter.accepted_count(), 0);
+            assert!(rx.is_empty());
+            assert!(consumer.seen.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
