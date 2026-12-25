@@ -4453,10 +4453,16 @@ dependencies = [
 name = "base-execution-lookahead"
 version = "0.0.0"
 dependencies = [
+ "alloy-consensus 2.8.0",
  "alloy-primitives",
+ "base-common-consensus",
+ "base-common-evm",
+ "base-execution-chainspec",
+ "base-execution-evm",
  "criterion",
+ "evm2",
  "mockall",
- "revm",
+ "reth-evm",
  "thiserror 2.0.21",
 ]
 

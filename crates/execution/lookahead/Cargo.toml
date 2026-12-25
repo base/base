@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # ethereum
-revm.workspace = true
+evm2 = { workspace = true, features = ["std"] }
 alloy-primitives.workspace = true
 
 # misc
@@ -21,7 +21,12 @@ thiserror.workspace = true
 [dev-dependencies]
 mockall.workspace = true
 criterion.workspace = true
-revm = { workspace = true, features = ["std"] }
+reth-evm.workspace = true
+base-common-evm.workspace = true
+base-execution-evm.workspace = true
+base-common-consensus.workspace = true
+base-execution-chainspec.workspace = true
+alloy-consensus = { workspace = true, features = ["std"] }
 
 [[bench]]
 name = "deadline_inspector"

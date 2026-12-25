@@ -11,4 +11,4 @@ In lookahead execution, a worker thread selects and executes candidate transacti
 - `consumer`: `LookaheadConsumer` observer interface.
 - `config`: `LookaheadMode`, `LookaheadConfig`, and named default constants.
 - `deadline`: `DeadlinePolicy` enforcing a per-transaction wall-clock execution deadline.
-- `inspector`: `DeadlineInspector` halting worker-side EVM execution when a deadline or stop signal fires. Checks run every `check_interval_steps` steps (default 64) and at call/create boundaries; a single long opcode or precompile call is not interrupted mid-operation, so there is no fixed upper time bound on overshoot.
+- `inspector`: `DeadlineInspector` halting worker-side EVM execution when a deadline or stop signal fires, and `SharedDeadlineInspector`, the handle that arms it while the EVM owns it. It steps only `JUMPDEST`, state accesses and instructions whose work grows with their operands. It checks every `check_interval_steps` of those (default 64) and at call/create boundaries; a single long opcode or precompile call is not interrupted mid-operation, so there is no fixed upper time bound on overshoot.

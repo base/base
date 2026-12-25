@@ -16,7 +16,7 @@ mod deadline;
 pub use deadline::DeadlinePolicy;
 
 mod inspector;
-pub use inspector::DeadlineInspector;
+pub use inspector::{DeadlineInspector, SharedDeadlineInspector};
 
 mod policy;
 pub use policy::{AcceptAllPolicy, LookaheadLimits, LookaheadPolicy, LookaheadVerdict};
