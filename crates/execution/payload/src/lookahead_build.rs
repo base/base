@@ -17,9 +17,10 @@ use alloy_primitives::{Address, TxHash};
 use base_execution_lookahead::{
     DeadlineInspector, LookaheadAdmission, LookaheadBlockBuilder, LookaheadBreaker,
     LookaheadBreakerDecision, LookaheadBreakerPermit, LookaheadBuildPath, LookaheadConfig,
-    LookaheadConsumer, LookaheadDrop, LookaheadExecutor, LookaheadFailureKind, LookaheadFeed,
-    LookaheadMetrics, LookaheadPolicy, LookaheadProgress, LookaheadStopHandle, LookaheadStopToken,
-    LookaheadTruncationCause, LookaheadTxMeta, LookaheadWorkerHandle,
+    LookaheadConfigError, LookaheadConsumer, LookaheadDrop, LookaheadExecutor,
+    LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadPolicy, LookaheadProgress,
+    LookaheadStopHandle, LookaheadStopToken, LookaheadTruncationCause, LookaheadTxMeta,
+    LookaheadWorkerHandle,
 };
 use base_execution_txpool::{BasePooledTx, DormancyBuild, ValidityClock};
 use evm2::evm::TxStateChanges;
@@ -66,20 +67,24 @@ pub struct LookaheadRuntime {
 
 impl LookaheadRuntime {
     /// Creates a new lookahead runtime and spawns its scout worker threads.
-    pub fn new(config: LookaheadConfig) -> Self {
+    ///
+    /// Every construction path goes through this check, so an invalid or unsupported
+    /// configuration never reaches a build.
+    pub fn new(config: LookaheadConfig) -> Result<Self, LookaheadConfigError> {
+        config.validate()?;
         let executor = Arc::new(LookaheadExecutor::new(config.max_stuck_workers));
         let breaker = Mutex::new(LookaheadBreaker::new(
             config.breaker_failures,
             config.breaker_cooloff_builds,
         ));
-        Self {
+        Ok(Self {
             config,
             executor,
             breaker,
             metrics: LookaheadMetrics,
             disposer: DormancyDisposer::new(),
             dormancy_held_builds: AtomicU64::new(0),
-        }
+        })
     }
 
     /// Returns the immutable lookahead configuration.
@@ -934,8 +939,39 @@ mod tests {
     }
 
     #[test]
+    fn runtime_rejects_invalid_and_unsupported_configs() {
+        let observe =
+            LookaheadConfig { mode: LookaheadMode::Observe, ..LookaheadConfig::default() };
+        for (config, expected) in [
+            (
+                LookaheadConfig { mode: LookaheadMode::Enforce, ..observe },
+                LookaheadConfigError::EnforceUnsupported,
+            ),
+            (
+                LookaheadConfig { deadline_check_interval_steps: 0, ..observe },
+                LookaheadConfigError::ZeroDeadlineCheckIntervalSteps,
+            ),
+            (
+                LookaheadConfig { queue_capacity: 0, ..observe },
+                LookaheadConfigError::ZeroQueueCapacity,
+            ),
+            (
+                LookaheadConfig { breaker_failures: 0, ..observe },
+                LookaheadConfigError::ZeroBreakerFailures,
+            ),
+            (
+                LookaheadConfig { max_stuck_workers: 0, ..observe },
+                LookaheadConfigError::ZeroMaxStuckWorkers,
+            ),
+        ] {
+            assert_eq!(LookaheadRuntime::new(config).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn runtime_returns_direct_when_mode_is_off() {
-        let runtime = LookaheadRuntime::new(LookaheadConfig::default());
+        let runtime =
+            LookaheadRuntime::new(LookaheadConfig::default()).expect("valid lookahead config");
         assert!(!runtime.is_enabled());
         assert_eq!(runtime.decide_path().path, LookaheadBuildPath::Direct);
         assert!(!runtime.is_breaker_open());
@@ -951,13 +987,14 @@ mod tests {
         breaker_failures: usize,
         breaker_cooloff_builds: u64,
     ) -> Arc<LookaheadRuntime> {
-        Arc::new(LookaheadRuntime::new(LookaheadConfig {
+        let config = LookaheadConfig {
             mode: LookaheadMode::Observe,
             max_stuck_workers,
             breaker_failures,
             breaker_cooloff_builds,
             ..LookaheadConfig::default()
-        }))
+        };
+        Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"))
     }
 
     /// Records the failure of a build that no test follows.
@@ -1069,7 +1106,8 @@ mod tests {
             breaker_cooloff_builds: 1,
             max_stuck_workers: 1,
             ..LookaheadConfig::default()
-        });
+        })
+        .expect("valid lookahead config");
         let first = runtime.decide_path();
         assert_eq!(first.path, LookaheadBuildPath::Lookahead);
         assert!(!runtime.record_failure(first.admission, LookaheadFailureKind::Panic));

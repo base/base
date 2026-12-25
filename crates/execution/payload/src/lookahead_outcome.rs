@@ -378,8 +378,9 @@ mod tests {
     use super::*;
 
     fn scout_run() -> Arc<ScoutRun> {
-        let runtime = Arc::new(LookaheadRuntime::new(LookaheadConfig::default()));
-        Arc::new(ScoutRun::new(runtime, LookaheadAdmission::default()))
+        let runtime =
+            LookaheadRuntime::new(LookaheadConfig::default()).expect("valid lookahead config");
+        Arc::new(ScoutRun::new(Arc::new(runtime), LookaheadAdmission::default()))
     }
 
     #[test]

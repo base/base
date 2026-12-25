@@ -3,8 +3,14 @@
 use core::time::Duration;
 use std::sync::Arc;
 
-pub use base_execution_payload_builder::DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD;
 use base_execution_payload_builder::config::{BaseBuilderConfig, BaseDAConfig, GasLimitConfig};
+pub use base_execution_payload_builder::{
+    DEFAULT_BREAKER_COOLOFF_BUILDS, DEFAULT_BREAKER_FAILURES,
+    DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS, DEFAULT_DEADLINE_MIN_GAS_LIMIT,
+    DEFAULT_LOOKAHEAD_DEADLINE_MS, DEFAULT_MAX_DROPS_PER_BUILD, DEFAULT_MAX_STUCK_WORKERS,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, DEFAULT_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
+    LookaheadConfig, LookaheadConfigError, LookaheadMode, LookaheadRuntime,
+};
 
 use crate::{
     BuilderMetrics, NoopMeteringProvider, RejectionCache, ResourceMeteringConfig,
@@ -55,6 +61,10 @@ pub struct BuilderConfig {
     /// IO from the engine's validation-path IO. Adds overhead to every state read, so this is
     /// driven by reth's `--engine.state-provider-metrics` and stays off by default.
     pub state_provider_metrics: bool,
+
+    /// Optional lookahead execution configuration. `None` or [`LookaheadMode::Off`] keeps the
+    /// direct build path unchanged.
+    pub lookahead: Option<LookaheadConfig>,
 }
 
 impl BuilderConfig {
@@ -62,8 +72,10 @@ impl BuilderConfig {
     ///
     /// The rejection cache and metering provider are shared by reference so the build loop and
     /// the `meterBundle` and `insertValidatedTransaction` RPC paths observe the same state.
-    pub fn payload_builder_config(&self) -> BaseBuilderConfig {
-        BaseBuilderConfig {
+    ///
+    /// Fails when the lookahead configuration is invalid or its mode is unsupported.
+    pub fn payload_builder_config(&self) -> Result<BaseBuilderConfig, LookaheadConfigError> {
+        Ok(BaseBuilderConfig {
             da_config: self.da_config.clone(),
             gas_limit_config: self.gas_limit_config.clone(),
             max_uncompressed_block_size: self.max_uncompressed_block_size,
@@ -73,8 +85,13 @@ impl BuilderConfig {
             resource_metering: self.resource_metering.clone(),
             rejection_cache: self.rejection_cache.clone(),
             state_provider_metrics: self.state_provider_metrics,
-            lookahead: None,
-        }
+            lookahead: self
+                .lookahead
+                .filter(LookaheadConfig::is_enabled)
+                .map(LookaheadRuntime::new)
+                .transpose()?
+                .map(Arc::new),
+        })
     }
 
     /// Records startup resource-metering configuration metrics once the node's
@@ -99,6 +116,7 @@ impl core::fmt::Debug for BuilderConfig {
             .field("rejection_cache_size", &self.rejection_cache.entry_count())
             .field("manifest_precheck_enabled", &self.manifest_precheck_enabled)
             .field("state_provider_metrics", &self.state_provider_metrics)
+            .field("lookahead", &self.lookahead)
             .finish()
     }
 }
@@ -120,6 +138,7 @@ impl Default for BuilderConfig {
             rejection_cache: RejectionCache::default(),
             manifest_precheck_enabled: true,
             state_provider_metrics: false,
+            lookahead: None,
         }
     }
 }
@@ -154,13 +173,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn payload_builder_config_rejects_invalid_lookahead() {
+        for (lookahead, expected) in [
+            (
+                LookaheadConfig { mode: LookaheadMode::Enforce, ..LookaheadConfig::default() },
+                LookaheadConfigError::EnforceUnsupported,
+            ),
+            (
+                LookaheadConfig {
+                    mode: LookaheadMode::Observe,
+                    queue_capacity: 0,
+                    ..LookaheadConfig::default()
+                },
+                LookaheadConfigError::ZeroQueueCapacity,
+            ),
+        ] {
+            let config = BuilderConfig { lookahead: Some(lookahead), ..Default::default() };
+            assert_eq!(config.payload_builder_config().unwrap_err(), expected);
+        }
+    }
+
+    #[test]
     fn payload_builder_config_shares_metering_provider_and_rejection_cache() {
         let builder_config = BuilderConfig::default();
         let hash = TxHash::repeat_byte(0x11);
         builder_config.rejection_cache.insert(hash);
         let provider = Arc::clone(&builder_config.metering_provider);
 
-        let native = builder_config.payload_builder_config();
+        let native = builder_config.payload_builder_config().expect("valid config");
         assert!(native.rejection_cache.contains_key(&hash));
         assert!(!native.resource_metering.enabled);
         assert!(native.resource_metering.schedule.is_empty());
@@ -193,7 +233,7 @@ mod tests {
             provider: Arc::clone(&provider),
         };
 
-        let native = builder_config.payload_builder_config();
+        let native = builder_config.payload_builder_config().expect("valid config");
         assert!(native.resource_metering.enabled);
         assert!(native.resource_metering.is_active());
         assert_eq!(native.resource_metering.schedule.dimensions.len(), 1);

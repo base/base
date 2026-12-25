@@ -65,7 +65,7 @@ where
                 pool,
                 ctx.provider().clone(),
                 evm_config,
-                builder_config.payload_builder_config(),
+                builder_config.payload_builder_config()?,
             )
             .with_payload_ready(self.payload_ready);
 

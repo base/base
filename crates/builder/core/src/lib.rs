@@ -8,7 +8,13 @@
 #![cfg_attr(not(test), allow(unused_crate_dependencies))]
 
 mod config;
-pub use config::{BuilderConfig, DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD};
+pub use config::{
+    BuilderConfig, DEFAULT_BREAKER_COOLOFF_BUILDS, DEFAULT_BREAKER_FAILURES,
+    DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS, DEFAULT_DEADLINE_MIN_GAS_LIMIT,
+    DEFAULT_LOOKAHEAD_DEADLINE_MS, DEFAULT_MAX_DROPS_PER_BUILD, DEFAULT_MAX_STUCK_WORKERS,
+    DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, DEFAULT_QUEUE_CAPACITY, DEFAULT_STUCK_GRACE_MS,
+    LookaheadConfig, LookaheadConfigError, LookaheadMode, LookaheadRuntime,
+};
 
 mod metrics;
 pub use metrics::BuilderMetrics;
