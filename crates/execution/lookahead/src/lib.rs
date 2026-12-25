@@ -12,6 +12,12 @@ pub use config::{
 mod consumer;
 pub use consumer::LookaheadConsumer;
 
+mod deadline;
+pub use deadline::DeadlinePolicy;
+
+mod inspector;
+pub use inspector::{DeadlineInspector, SharedDeadlineInspector};
+
 mod policy;
 pub use policy::{AcceptAllPolicy, LookaheadLimits, LookaheadPolicy, LookaheadVerdict};
 
