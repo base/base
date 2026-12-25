@@ -448,7 +448,8 @@ is pointed at and talks to the same prover-service.
 | `BASE_CHALLENGER_L2_ETH_RPC` | Yes | L2 archive RPC for canonical output roots |
 | `BASE_CHALLENGER_ZK_RPC_URL` | Yes | Live prover-service JSON-RPC, used in `real` mode only (not the fork); replaced by the mock's URL in `mock` mode |
 | `BASE_CHALLENGER_DISPUTE_GAME_FACTORY_ADDR` | Yes | `DisputeGameFactory` on L1 |
-| `BASE_CHALLENGER_GAME_TYPE` | Yes | `AggregateVerifier` game type |
+| `BASE_CHALLENGER_GAME_TYPE` | Yes | Comma-separated `AggregateVerifier` game type IDs (e.g. `621` or `621,622`) |
+| `CHALLENGER_E2E_GAME_TYPE` | No | Optional single game type from `BASE_CHALLENGER_GAME_TYPE` to restrict E2E candidate selection to (required in `real` mode when configured types use different `ZK_AGGREGATE_HASH` values) |
 | `BASE_CHALLENGER_ANCHOR_STATE_REGISTRY_ADDR` | Yes | `AnchorStateRegistry` on L1; read to find the scanner's lower bound |
 | `CHALLENGER_E2E_ANVIL_PORT` | No (default `18545`) | Fork port; not 8545, which the production challenger reserves for its signer sidecar |
 | `CHALLENGER_E2E_PROVER` | No (default `mock`) | `mock` for the in-pod prover and mock verifiers, `real` for the live prover-service |

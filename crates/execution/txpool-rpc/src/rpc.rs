@@ -1,6 +1,6 @@
 //! RPC implementation for transaction submission, status queries, and pool management.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use alloy_consensus::{BlockHeader, Typed2718};
 use alloy_primitives::{Address, Bytes, Signature, TxHash, U64, U128, U256};
@@ -17,11 +17,9 @@ use base_execution_txpool::{
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
-use jsonrpsee::{
-    core::{RpcResult, async_trait, client::ClientT},
-    http_client::{HttpClient, HttpClientBuilder},
+use jsonrpsee_reth::{
+    core::RpcResult,
     proc_macros::rpc,
-    rpc_params,
     types::{ErrorCode, ErrorObjectOwned},
 };
 use reth_chainspec::ChainSpecProvider;
@@ -55,6 +53,12 @@ const LEGACY_BLOCK_INTERVAL_MILLIS: u64 = 2_000;
 /// finds no idle one, so this cap also bounds the connections it holds. Calls over the cap fail
 /// immediately with a server-busy error rather than queuing without a deadline.
 const MAX_CONCURRENT_STATUS_REQUESTS: usize = 64;
+
+/// Request timeout for `base_transactionStatus` queries forwarded to the sequencer.
+///
+/// Matches jsonrpsee's default 60s HTTP request timeout so a stalled sequencer cannot hold all
+/// [`MAX_CONCURRENT_STATUS_REQUESTS`] permits indefinitely.
+const SEQUENCER_STATUS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The status of a transaction.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -128,7 +132,7 @@ pub trait AdminTxPoolApi {
 /// Implementation of the Base transaction pool RPC APIs.
 #[derive(Debug, Clone)]
 pub struct TransactionStatusApiImpl<Pool: TransactionPool> {
-    sequencer_client: Option<HttpClient>,
+    sequencer_client: Option<SequencerClient>,
     sequencer_permits: Arc<Semaphore>,
     pool: Pool,
 }
@@ -419,7 +423,7 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let sequencer_client = if let Some(ref url) = sequencer_url {
             debug!("fetching transaction status from sequencer");
-            Some(HttpClientBuilder::default().build(url)?)
+            Some(SequencerClient::new_http(url, Vec::new(), Some(SEQUENCER_STATUS_TIMEOUT))?)
         } else {
             debug!("fetching transaction status from local transaction pool");
             None
@@ -433,7 +437,6 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiImpl<Pool> {
     }
 }
 
-#[async_trait]
 impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
     for TransactionStatusApiImpl<Pool>
 {
@@ -446,21 +449,17 @@ impl<Pool: TransactionPool + 'static> TransactionStatusApiServer
         let Ok(_permit) = self.sequencer_permits.try_acquire() else {
             return Err(ErrorCode::ServerIsBusy.into());
         };
-        sequencer_client
-            .request::<TransactionStatusResponse, _>("base_transactionStatus", rpc_params![tx_hash])
-            .await
-            .map_err(|e| {
-                warn!(tx_hash = %tx_hash, error = %e, "failed to fetch transaction status");
-                ErrorObjectOwned::owned(
-                    ErrorCode::InternalError.code(),
-                    format!("failed to fetch transaction status: {e}"),
-                    None::<()>,
-                )
-            })
+        sequencer_client.request("base_transactionStatus", (tx_hash,)).await.map_err(|e| {
+            warn!(tx_hash = %tx_hash, error = %e, "failed to fetch transaction status");
+            ErrorObjectOwned::owned(
+                ErrorCode::InternalError.code(),
+                "failed to fetch transaction status",
+                None::<()>,
+            )
+        })
     }
 }
 
-#[async_trait]
 impl<Provider> SendRawTransactionValidityApiServer for SendRawTransactionValidityApiImpl<Provider>
 where
     Provider: BlockReaderIdExt + ChainSpecProvider<ChainSpec: Upgrades> + 'static,
@@ -615,7 +614,6 @@ impl<Pool: TransactionPool + 'static> AdminTxPoolApiImpl<Pool> {
     }
 }
 
-#[async_trait]
 impl<Pool: TransactionPool + 'static> AdminTxPoolApiServer for AdminTxPoolApiImpl<Pool> {
     async fn drop_sender_transactions(&self, sender: Address) -> RpcResult<Vec<TxHash>> {
         let removed = self.pool.remove_transactions_by_sender(sender);
@@ -665,7 +663,7 @@ mod tests {
     };
     use base_test_utils::build_test_genesis_everest;
     use httpmock::prelude::*;
-    use jsonrpsee::{
+    use jsonrpsee_reth::{
         RpcModule,
         server::{Server, ServerConfig, ServerHandle},
     };
@@ -1762,7 +1760,7 @@ mod tests {
             let mut module = RpcModule::new(Arc::clone(&upstream));
             module.register_async_method(
                 "base_transactionStatus",
-                |params, upstream, _| async move {
+                |params, upstream| async move {
                     upstream.in_flight.fetch_add(1, Ordering::SeqCst);
                     let failing = params.one::<TxHash>()? == Self::FAILING_TX;
                     let gate = if failing { &upstream.release_failing } else { &upstream.release };
@@ -1922,8 +1920,8 @@ mod tests {
         let rpc = TransactionStatusApiImpl::new(Some(sequencer.base_url()), testing_pool())
             .expect("should be able to init rpc");
 
-        let status = rpc.transaction_status(tx).await;
-        assert!(status.is_err());
+        let err = rpc.transaction_status(tx).await.expect_err("500 response should fail");
+        assert!(!err.message().contains(&sequencer.base_url()));
 
         mock.assert();
 
@@ -2269,7 +2267,7 @@ mod tests {
     /// Sends `base_sendRawTransactionValidity` for `raw` through `module` and returns the
     /// JSON-RPC response.
     async fn submit_validity(
-        module: &jsonrpsee::RpcModule<SendRawTransactionValidityApiImpl<IngressClient>>,
+        module: &jsonrpsee_reth::RpcModule<SendRawTransactionValidityApiImpl<IngressClient>>,
         raw: Bytes,
     ) -> serde_json::Value {
         let (raw, options) = validity_request(raw);
@@ -2281,7 +2279,7 @@ mod tests {
         }))
         .unwrap();
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-        serde_json::from_str(response.get()).unwrap()
+        serde_json::from_str(&response).unwrap()
     }
 
     /// Submits through `base_sendRawTransactionValidity`, backed by the shared insertion sender,

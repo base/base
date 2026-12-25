@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 tracing.workspace = true
-jsonrpsee.workspace = true
+jsonrpsee-reth = { workspace = true, features = ["macros", "server"] }
 base-bundles.workspace = true
 alloy-primitives.workspace = true
 base-node-runner.workspace = true

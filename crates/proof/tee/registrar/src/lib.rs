@@ -2,7 +2,11 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
 mod crl;
-pub use crl::{CertCrlInfo, CrlCheckResult, CrlError, check_chain_against_crls};
+pub use crl::{
+    CRL_CACHE_TTL, CertCrlInfo, CrlCache, CrlCacheEntry, CrlCacheKey, CrlCheckResult, CrlClient,
+    CrlError, CrlErrorKind, CrlWatermark, MAX_CRL_CLOCK_SKEW_SECS, MAX_CRL_RESPONSE_BYTES,
+    VerifiedCrl,
+};
 
 mod discovery;
 pub use discovery::AwsTargetGroupDiscovery;

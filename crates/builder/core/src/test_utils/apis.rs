@@ -2,14 +2,12 @@ use core::{future::Future, marker::PhantomData};
 
 use alloy_eips::{BlockNumberOrTag, eip7685::Requests};
 use alloy_primitives::B256;
+use alloy_provider::IpcConnect;
+use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadStatus};
 use base_common_rpc_types_engine::BaseExecutionPayloadV4;
-use base_execution_rpc::BaseEngineApiClient;
 use base_node_core::BaseEngineTypes;
-use jsonrpsee::{
-    core::{RpcResult, client::SubscriptionClientT},
-    proc_macros::rpc,
-};
+use jsonrpsee_reth::{core::RpcResult, proc_macros::rpc};
 use reth_node_api::{EngineTypes, PayloadTypes};
 use reth_payload_builder::PayloadId;
 use reth_rpc_layer::{AuthClientLayer, JwtSecret};
@@ -30,30 +28,19 @@ pub enum Address {
 /// Abstraction over RPC transport protocols (IPC, HTTP) for Engine API clients.
 pub trait Protocol {
     /// Creates a new JSON-RPC client connected via this protocol.
-    fn client(
-        jwt: JwtSecret,
-        address: Address,
-    ) -> impl Future<Output = impl SubscriptionClientT + Send + Sync + Unpin + 'static>;
+    fn client(jwt: JwtSecret, address: Address) -> impl Future<Output = RpcClient>;
 }
 
 /// HTTP transport protocol marker.
 #[derive(Debug)]
 pub struct Http;
 impl Protocol for Http {
-    async fn client(
-        jwt: JwtSecret,
-        address: Address,
-    ) -> impl SubscriptionClientT + Send + Sync + Unpin + 'static {
+    async fn client(jwt: JwtSecret, address: Address) -> RpcClient {
         let Address::Http(url) = address else {
             unreachable!();
         };
 
-        let secret_layer = AuthClientLayer::new(jwt);
-        let middleware = tower::ServiceBuilder::default().layer(secret_layer);
-        jsonrpsee::http_client::HttpClientBuilder::default()
-            .set_http_middleware(middleware)
-            .build(url)
-            .expect("Failed to create http client")
+        ClientBuilder::default().layer(AuthClientLayer::new(jwt)).http(url)
     }
 }
 
@@ -64,12 +51,12 @@ impl Protocol for Ipc {
     async fn client(
         _: JwtSecret, // ipc does not use JWT
         address: Address,
-    ) -> impl SubscriptionClientT + Send + Sync + Unpin + 'static {
+    ) -> RpcClient {
         let Address::Ipc(path) = address else {
             unreachable!();
         };
-        reth_ipc::client::IpcClientBuilder::default()
-            .build(&path)
+        ClientBuilder::default()
+            .ipc(IpcConnect::new(path))
             .await
             .expect("Failed to create ipc client")
     }
@@ -84,7 +71,7 @@ pub struct EngineApi<P: Protocol = Ipc> {
 }
 
 impl<P: Protocol> EngineApi<P> {
-    async fn client(&self) -> impl SubscriptionClientT + Send + Sync + Unpin + 'static {
+    async fn client(&self) -> RpcClient {
         P::client(self.jwt_secret, self.address.clone()).await
     }
 }
@@ -163,8 +150,7 @@ impl<P: Protocol> EngineApi<P> {
         payload_id: PayloadId,
     ) -> eyre::Result<<BaseEngineTypes as EngineTypes>::ExecutionPayloadEnvelopeV4> {
         debug!(payload_id = %payload_id, timestamp = %chrono::Utc::now(), "Fetching payload");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::get_payload_v4(&self.client().await, payload_id)
-            .await?)
+        Ok(self.client().await.request("engine_getPayloadV4", (payload_id,)).await?)
     }
 
     /// Fetches an execution payload by its identifier via `engine_getPayloadV5`, required from
@@ -174,8 +160,7 @@ impl<P: Protocol> EngineApi<P> {
         payload_id: PayloadId,
     ) -> eyre::Result<<BaseEngineTypes as EngineTypes>::ExecutionPayloadEnvelopeV5> {
         debug!(payload_id = %payload_id, timestamp = %chrono::Utc::now(), "Fetching payload (v5)");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::get_payload_v5(&self.client().await, payload_id)
-            .await?)
+        Ok(self.client().await.request("engine_getPayloadV5", (payload_id,)).await?)
     }
 
     /// Submits a new execution payload for validation.
@@ -187,14 +172,14 @@ impl<P: Protocol> EngineApi<P> {
         execution_requests: Requests,
     ) -> eyre::Result<PayloadStatus> {
         debug!(timestamp = %chrono::Utc::now(), "Submitting new payload");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::new_payload_v4(
-            &self.client().await,
-            payload,
-            versioned_hashes,
-            parent_beacon_block_root,
-            execution_requests,
-        )
-        .await?)
+        Ok(self
+            .client()
+            .await
+            .request(
+                "engine_newPayloadV4",
+                (payload, versioned_hashes, parent_beacon_block_root, execution_requests),
+            )
+            .await?)
     }
 
     /// Sends a forkchoice update, optionally triggering a new payload build.
@@ -205,21 +190,26 @@ impl<P: Protocol> EngineApi<P> {
         payload_attributes: Option<<BaseEngineTypes as PayloadTypes>::PayloadAttributes>,
     ) -> eyre::Result<ForkchoiceUpdated> {
         debug!(timestamp = %chrono::Utc::now(), "Updating forkchoice");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::fork_choice_updated_v3(
-            &self.client().await,
-            ForkchoiceState {
-                head_block_hash: new_head,
-                safe_block_hash: current_head,
-                finalized_block_hash: current_head,
-            },
-            payload_attributes,
-        )
-        .await?)
+        Ok(self
+            .client()
+            .await
+            .request(
+                "engine_forkchoiceUpdatedV3",
+                (
+                    ForkchoiceState {
+                        head_block_hash: new_head,
+                        safe_block_hash: current_head,
+                        finalized_block_hash: current_head,
+                    },
+                    payload_attributes,
+                ),
+            )
+            .await?)
     }
 }
 
 /// JSON-RPC interface for block queries used in tests.
-#[rpc(server, client, namespace = "eth")]
+#[rpc(server, namespace = "eth")]
 pub trait BlockApi {
     /// Returns a block by number or tag, optionally including full transactions.
     #[method(name = "getBlockByNumber")]

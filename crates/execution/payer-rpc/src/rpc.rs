@@ -5,8 +5,8 @@ use std::fmt;
 use alloy_consensus::BlockHeader;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_execution_rpc::SequencerClient;
-use jsonrpsee::{
-    core::{RpcResult, async_trait},
+use jsonrpsee_reth::{
+    core::RpcResult,
     proc_macros::rpc,
     types::{ErrorCode, ErrorObjectOwned},
 };
@@ -126,7 +126,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Provider, State> PayerApiServer for PayerApiImpl<Provider, State>
 where
     Provider: BlockReaderIdExt + ChainSpecProvider + Clone + Send + Sync + 'static,
@@ -235,7 +234,7 @@ mod tests {
         let request =
             format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{param}]}}"#);
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
-        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         let error = &response["error"];
         (error["code"].as_i64().unwrap(), error["message"].as_str().unwrap().to_owned())
     }

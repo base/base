@@ -71,6 +71,7 @@ tower = { workspace = true, features = ["util"] }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 jsonrpsee = { workspace = true, features = ["server"] }
+jsonrpsee-reth = { workspace = true, features = ["server"] }
 
 [[bench]]
 name = "zstd_latency"

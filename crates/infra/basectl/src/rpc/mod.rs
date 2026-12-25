@@ -15,8 +15,7 @@ mod conductor;
 pub use conductor::{
     ConductorClusterSnapshot, ConductorControl, ConductorFanoutAction, ConductorFanoutReport,
     ConductorNodeFailure, ConductorNodeStatus, ConductorPollUpdate, PausedPeers,
-    conductor_pause_all_nodes, conductor_pause_node, conductor_resume_all_nodes,
-    conductor_resume_node, restart_conductor_node, run_conductor_poller, transfer_conductor_leader,
+    restart_conductor_node, run_conductor_poller,
 };
 
 mod connection;
@@ -57,9 +56,9 @@ pub use prover::{ProofProposeRequest, ProofsClient};
 
 mod rollup;
 pub use rollup::{
-    LatestProposal, ProofsSnapshot, SyncStatusReport, ValidatorNodeStatus, fetch_safe_and_latest,
-    fetch_sync_status, run_proofs_poller, run_rollup_config_poller, run_safe_head_poller,
-    run_validator_poller,
+    LatestProposal, NodeChainStatus, ProofsSnapshot, SyncStatusReport, ValidatorNodeStatus,
+    fetch_safe_and_latest, fetch_sync_status, run_proofs_poller, run_rollup_config_poller,
+    run_safe_head_poller, run_validator_poller,
 };
 
 mod submit;

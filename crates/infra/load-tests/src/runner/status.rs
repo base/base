@@ -7,7 +7,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use tracing_indicatif::{IndicatifWriter, writer::Stderr};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{BaselineError, Result};
+use crate::{BaselineError, Result, SetupProgress};
 
 /// Bounded lifecycle stage shown in progress output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -288,13 +288,7 @@ impl LoadTestDisplay {
     /// Creates a setup progress bar managed by the same footer as tracing output.
     pub fn progress_bar(&self, total: u64, prefix: &str) -> ProgressBar {
         let progress = self.multi_progress.insert_before(&self.header, ProgressBar::new(total));
-        progress.set_style(
-            ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-                .expect("valid template")
-                .progress_chars("█▓░"),
-        );
-        progress.set_prefix(prefix.to_string());
-        progress
+        SetupProgress::styled(progress, prefix)
     }
 }
 

@@ -204,6 +204,27 @@ impl BlockHandler {
             return Err(BlockInvalidError::Signer { expected: block_signer, received: msg_signer });
         }
 
+        // CHECK: Short-circuit already-seen blocks and over-limit heights before expensive
+        // payload conversion and header hashing, now that the unsafe block signer is verified.
+        if let Some(seen_hashes_at_height) = self.seen_hashes.get(&envelope.payload.block_number())
+        {
+            // CHECK: If the block has already been seen, ignore it without penalty even when
+            // [`Self::MAX_BLOCKS_TO_KEEP`] distinct blocks have already been seen for this height.
+            if seen_hashes_at_height.contains(&envelope.payload.block_hash()) {
+                return Err(BlockInvalidError::BlockSeen {
+                    block_hash: envelope.payload.block_hash(),
+                });
+            }
+
+            // CHECK: If [`Self::MAX_BLOCKS_TO_KEEP`] different blocks have already been received
+            // for the same height, reject the block.
+            if seen_hashes_at_height.len() >= Self::MAX_BLOCKS_TO_KEEP {
+                return Err(BlockInvalidError::TooManyBlocks {
+                    height: envelope.payload.block_number(),
+                });
+            }
+        }
+
         // CHECK: Ensure the block hash is valid.
         let expected = envelope.payload.block_hash();
         let mut block: Block<BaseTxEnvelope> = envelope.payload.clone().try_into_block()?;
@@ -233,25 +254,6 @@ impl BlockHandler {
             block.header.number,
             block.header.timestamp,
         )?;
-
-        if let Some(seen_hashes_at_height) =
-            self.seen_hashes.get_mut(&envelope.payload.block_number())
-        {
-            // CHECK: If [`Self::MAX_BLOCKS_TO_KEEP`] different blocks have already been received
-            // for the same height, reject the block.
-            if seen_hashes_at_height.len() >= Self::MAX_BLOCKS_TO_KEEP {
-                return Err(BlockInvalidError::TooManyBlocks {
-                    height: envelope.payload.block_number(),
-                });
-            }
-
-            // CHECK: If the block has already been seen, ignore it.
-            if seen_hashes_at_height.contains(&envelope.payload.block_hash()) {
-                return Err(BlockInvalidError::BlockSeen {
-                    block_hash: envelope.payload.block_hash(),
-                });
-            }
-        }
 
         self.record_seen(envelope.payload.block_number(), envelope.payload.block_hash());
 
@@ -343,7 +345,7 @@ pub(crate) mod tests {
     use alloy_chains::Chain;
     use alloy_consensus::{Block, EMPTY_OMMER_ROOT_HASH, Signed, TxEip1559};
     use alloy_eips::{eip2718::Encodable2718, eip4895::Withdrawal};
-    use alloy_primitives::{Address, B256, Bytes, Signature};
+    use alloy_primitives::{Address, B256, Bytes, Signature, U256, uint};
     use alloy_rlp::BufMut;
     use alloy_rpc_types_engine::{ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3};
     use arbitrary::{Arbitrary, Unstructured};
@@ -516,6 +518,10 @@ pub(crate) mod tests {
     #[case::already_seen(1, |envelope: &mut NetworkPayloadEnvelope, handler: &mut BlockHandler| {
         assert!(handler.block_valid(envelope).is_ok());
     }, |result: &Result<(), BlockInvalidError>| matches!(result, Err(BlockInvalidError::BlockSeen { .. })))]
+    #[case::already_seen_precedes_payload_validation(1, |envelope: &mut NetworkPayloadEnvelope, handler: &mut BlockHandler| {
+        assert!(handler.block_valid(envelope).is_ok());
+        envelope.payload.as_v1_mut().transactions = vec![Bytes::from_static(&[0xff])];
+    }, |result: &Result<(), BlockInvalidError>| matches!(result, Err(BlockInvalidError::BlockSeen { .. })))]
     #[case::invalid_signature(1, |envelope: &mut NetworkPayloadEnvelope, _: &mut BlockHandler| {
         let mut signature_bytes = envelope.signature.as_bytes();
         signature_bytes[0] = !signature_bytes[0];
@@ -651,6 +657,68 @@ pub(crate) mod tests {
         assert!(matches!(
             handler.block_valid(next_payloads.last().unwrap()),
             Err(BlockInvalidError::TooManyBlocks { .. })
+        ));
+
+        // Already-seen blocks at a full height are ignored as duplicates rather than rejected.
+        assert!(matches!(
+            handler.block_valid(&envelope),
+            Err(BlockInvalidError::BlockSeen { block_hash })
+                if block_hash == envelope.payload.block_hash()
+        ));
+    }
+
+    #[test]
+    fn test_high_s_twin_short_circuits_at_block_seen() {
+        const SECP256K1_N: U256 =
+            uint!(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141_U256);
+
+        let block = v4_valid_block();
+        let payload =
+            BaseExecutionPayload::V4(BaseExecutionPayloadV4::from_v3_with_withdrawals_root(
+                ExecutionPayloadV3::from_block_slow(&block),
+                block.header.withdrawals_root.unwrap(),
+            ));
+        let low_s = Signature::test_signature().normalized_s();
+        assert!(low_s.normalize_s().is_none());
+        let high_s = Signature::new(low_s.r(), SECP256K1_N - low_s.s(), !low_s.v());
+        assert!(high_s.normalize_s().is_some());
+
+        let low_wire = NetworkPayloadEnvelope {
+            payload: payload.clone(),
+            signature: low_s,
+            payload_hash: PayloadHash(B256::ZERO),
+            parent_beacon_block_root: block.header.parent_beacon_block_root,
+        }
+        .encode_v4()
+        .unwrap();
+        let decoded_low = NetworkPayloadEnvelope::decode_v4(&low_wire).unwrap();
+
+        let high_wire = NetworkPayloadEnvelope {
+            payload,
+            signature: high_s,
+            payload_hash: PayloadHash(B256::ZERO),
+            parent_beacon_block_root: block.header.parent_beacon_block_root,
+        }
+        .encode_v4()
+        .unwrap();
+        let decoded_high = NetworkPayloadEnvelope::decode_v4(&high_wire).unwrap();
+        assert_eq!(decoded_low.payload_hash, decoded_high.payload_hash);
+
+        let msg = decoded_low.payload_hash.signature_message(8453);
+        let signer = decoded_low.signature.recover_address_from_prehash(&msg).unwrap();
+        assert_eq!(decoded_high.signature.recover_address_from_prehash(&msg).unwrap(), signer);
+
+        let (_, unsafe_signer) = tokio::sync::watch::channel(signer);
+        let mut handler = BlockHandler::new(
+            RollupConfig { l2_chain_id: Chain::base_mainnet(), ..Default::default() },
+            unsafe_signer,
+        );
+
+        assert!(handler.block_valid(&decoded_low).is_ok());
+        assert!(matches!(
+            handler.block_valid(&decoded_high),
+            Err(BlockInvalidError::BlockSeen { block_hash })
+                if block_hash == decoded_low.payload.block_hash()
         ));
     }
 
