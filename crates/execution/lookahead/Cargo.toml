@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Core types, deadline policy, inspector, block builder adapter, session, and feed for lookahead execution."
+description = "Core types, deadline policy, inspector, block builder adapter, session, feed, executor, breaker, and metrics for lookahead execution."
 
 [lints]
 workspace = true
@@ -17,6 +17,9 @@ alloy-primitives.workspace = true
 
 # reth
 reth-evm.workspace = true
+
+# metrics
+metrics.workspace = true
 
 # misc
 thiserror.workspace = true

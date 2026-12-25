@@ -4463,6 +4463,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "evm2",
+ "metrics",
  "mockall",
  "reth-evm",
  "reth-primitives-traits",

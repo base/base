@@ -3,6 +3,12 @@
 mod block_builder;
 pub use block_builder::{LookaheadBlockBuilder, LookaheadExecOutcome, LookaheadTxMeta};
 
+mod breaker;
+pub use breaker::{
+    BreakerState, DEFAULT_BREAKER_WINDOW_BUILDS, LookaheadBreaker, LookaheadBreakerDecision,
+    LookaheadBreakerPermit, LookaheadFailureKind,
+};
+
 mod config;
 pub use config::{
     DEFAULT_BREAKER_COOLOFF_BUILDS, DEFAULT_BREAKER_FAILURES,
@@ -18,11 +24,20 @@ pub use consumer::LookaheadConsumer;
 mod deadline;
 pub use deadline::DeadlinePolicy;
 
+mod executor;
+pub use executor::{
+    LookaheadBuildPath, LookaheadExecutor, LookaheadPoolInner, LookaheadSlotGuard,
+    LookaheadWorkerFailure, LookaheadWorkerHandle,
+};
+
 mod feed;
 pub use feed::{AcceptedTx, FeedSendError, LookaheadChannel, LookaheadFeed, LookaheadReceiver};
 
 mod inspector;
 pub use inspector::{DeadlineInspector, SharedDeadlineInspector};
+
+mod metrics;
+pub use metrics::{LookaheadDivergenceCause, LookaheadMetrics, LookaheadTruncationCause};
 
 mod policy;
 pub use policy::{AcceptAllPolicy, LookaheadLimits, LookaheadPolicy, LookaheadVerdict};
