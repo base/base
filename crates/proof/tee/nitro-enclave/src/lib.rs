@@ -15,6 +15,9 @@ pub use crypto::{Ecdsa, Signing};
 mod nsm;
 pub use nsm::NsmSession;
 
+mod stats;
+pub use stats::{ConnectionGuard, EnclaveStats, ProveJobGuard, StatsCollector};
+
 mod protocol;
 pub use protocol::{EnclaveFailure, EnclaveRequest, EnclaveResponse};
 

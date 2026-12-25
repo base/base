@@ -6,8 +6,8 @@
 //!
 //! The enshrined precompile logic (b20, policy, nonce, tx-context) is written
 //! against these types instead of naming an engine directly, so the same logic
-//! serves every execution engine. The per-engine conversions live next to each
-//! engine's provider (`revm_compat` for revm) and are exact, field-for-field
+//! stays decoupled from the underlying EVM crate. The EVM2 conversions live in
+//! `evm2_compat` next to `Evm2PrecompileStorageProvider` and are exact, field-for-field
 //! mirrors of the engine types.
 
 use alloc::{string::String, vec::Vec};
@@ -183,9 +183,8 @@ pub enum PrecompileError {
 
 /// Rich precompile execution output with gas accounting and status support.
 ///
-/// Field-for-field mirror of `revm`'s `PrecompileOutput`, including the
-/// EIP-8037 state-gas accounting fields, so every engine rebuilds the same
-/// frame gas from it.
+/// Engine-neutral precompile output, including the EIP-8037 state-gas accounting
+/// fields, so `evm2` can rebuild the exact frame gas from it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PrecompileOutput {
     /// Status of the precompile execution.

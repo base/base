@@ -13,6 +13,9 @@ use std::{
 use alloy_primitives::{Address, B256};
 use base_proof_contracts::TEEProverRegistryClient;
 use jsonrpsee::core::async_trait;
+use tokio::sync::Notify;
+
+type ValidityGate = (Arc<Notify>, Arc<Notify>);
 
 /// Scripted reads for one registry method, shared across mock clones.
 #[derive(Debug)]
@@ -52,6 +55,7 @@ pub struct MockRegistry {
     pub call_count: Arc<AtomicUsize>,
     /// Whether image hash reads wait forever.
     pub image_hash_should_stall: Arc<AtomicBool>,
+    validity_gate: Arc<Mutex<Option<ValidityGate>>>,
 }
 
 impl MockRegistry {
@@ -92,6 +96,11 @@ impl MockRegistry {
     pub fn image_hash_calls(&self) -> Vec<Address> {
         self.image_hash_calls.lock().unwrap().clone()
     }
+
+    /// Pause the next `is_valid_signer` call after notifying `entered` until `release` fires.
+    pub fn set_validity_gate(&self, entered: Arc<Notify>, release: Arc<Notify>) {
+        *self.validity_gate.lock().unwrap() = Some((entered, release));
+    }
 }
 
 #[async_trait]
@@ -109,6 +118,11 @@ impl TEEProverRegistryClient for MockRegistry {
         signer: Address,
     ) -> Result<bool, base_proof_contracts::ContractError> {
         self.call_count.fetch_add(1, Ordering::Relaxed);
+        let gate = self.validity_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         self.validity.lock().unwrap().get(signer)
     }
 

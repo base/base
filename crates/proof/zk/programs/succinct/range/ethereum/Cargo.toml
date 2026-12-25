@@ -19,7 +19,7 @@ base-proof-preimage.workspace = true
 sp1-zkvm.workspace = true
 
 # Declared to enable the SP1 crypto features set in the guest workspace.
-revm-precompile.workspace = true
+evm2.workspace = true
 alloy-primitives.workspace = true
 
 # base-succinct

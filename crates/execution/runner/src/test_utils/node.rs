@@ -1,6 +1,13 @@
 //! Local node setup with Base Sepolia chainspec
 
-use std::{any::Any, fmt, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_provider::RootProvider;
 use alloy_rpc_client::RpcClient;
@@ -27,6 +34,16 @@ use crate::{
 /// Convenience alias for the local blockchain provider type.
 pub type LocalNodeProvider = BaseProvider;
 
+/// Drop guard that removes the local node's temporary datadir only after the node, database
+/// handles, and background runtime have been dropped.
+struct DbDirGuard(PathBuf);
+
+impl Drop for DbDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Handle to a launched local node along with the resources required to keep it alive.
 pub struct LocalNode {
     /// HTTP API address of the local node.
@@ -38,6 +55,37 @@ pub struct LocalNode {
     _node_exit_future: NodeExitFuture,
     _node: Box<dyn Any + Sync + Send>,
     _runtime: Runtime,
+    // Must remain the last field so Rust drops the datadir only after `_node` and `_runtime`
+    // have closed MDBX, RocksDB, and background tasks.
+    _db_dir: DbDirGuard,
+}
+
+impl LocalNode {
+    /// How long [`Drop`] waits for in-flight persistence before removing the datadir.
+    const PERSISTENCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How often [`Drop`] checks whether persistence has caught up.
+    const PERSISTENCE_DRAIN_POLL: Duration = Duration::from_millis(10);
+
+    /// Whether every canonical block has been persisted to the datadir.
+    fn persistence_caught_up(&self) -> bool {
+        let state = self.provider.canonical_in_memory_state();
+        let canonical = state.get_canonical_block_number();
+        state
+            .get_persisted_num_hash()
+            .map_or(canonical == 0, |persisted| persisted.number >= canonical)
+    }
+}
+
+impl Drop for LocalNode {
+    fn drop(&mut self) {
+        // The engine persists canonical blocks on its own thread (the harness sets a zero
+        // persistence threshold). Wait for persistence to catch up before the node, runtime, and
+        // `_db_dir` guard are torn down.
+        let deadline = Instant::now() + Self::PERSISTENCE_DRAIN_TIMEOUT;
+        while !self.persistence_caught_up() && Instant::now() < deadline {
+            std::thread::sleep(Self::PERSISTENCE_DRAIN_POLL);
+        }
+    }
 }
 
 impl fmt::Debug for LocalNode {
@@ -77,7 +125,7 @@ impl LocalNode {
 
         let mut rpc_args =
             RpcServerArgs::default().with_unused_ports().with_http().with_auth_ipc().with_ws();
-        rpc_args.auth_ipc_path = unique_ipc_path;
+        rpc_args.auth_ipc_path = Some(unique_ipc_path);
         // HTTP and WS share a port, so both serve the same modules; `debug` adds the
         // `debug_executePayload` extension.
         rpc_args.http_api = Some("eth,net,web3,debug".parse()?);
@@ -136,7 +184,7 @@ impl LocalNode {
             .ws_local_addr()
             .ok_or_else(|| eyre::eyre!("Failed to get websocket api address"))?;
 
-        let engine_ipc_path = node_config.rpc.auth_ipc_path;
+        let engine_ipc_path = node_config.rpc.auth_ipc_path().to_owned();
         let provider = node_handle.provider().clone();
 
         Ok(Self {
@@ -147,6 +195,7 @@ impl LocalNode {
             _node_exit_future: node_exit_future,
             _node: Box::new(node_handle),
             _runtime: exec,
+            _db_dir: DbDirGuard(db_path),
         })
     }
 

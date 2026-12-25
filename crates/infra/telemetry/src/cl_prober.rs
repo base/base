@@ -22,36 +22,10 @@ use tokio::{
 };
 use tracing::debug;
 
+use crate::probe::{ProbeOutcome, ProbeResult};
+
 /// Maximum time allowed for one complete consensus-layer reachability probe.
 pub const LIBP2P_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Stable outcome returned by a consensus-layer libp2p reachability probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Libp2pProbeOutcome {
-    /// TCP, the Noise handshake, and stream multiplexer negotiation all
-    /// completed against the expected peer identity. A node that closes the
-    /// connection right after it is established (e.g. at peer capacity) is
-    /// still reachable; its probe omits the client version.
-    Reachable,
-    /// The TCP connection could not be established.
-    ConnectionFailed,
-    /// The overall probe deadline elapsed.
-    TimedOut,
-    /// TCP connected, but the Noise handshake or peer identity check failed.
-    HandshakeFailed,
-}
-
-impl fmt::Display for Libp2pProbeOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Reachable => "reachable",
-            Self::ConnectionFailed => "connection_failed",
-            Self::TimedOut => "timed_out",
-            Self::HandshakeFailed => "handshake_failed",
-        })
-    }
-}
 
 /// Protocol stage reached by a consensus-layer libp2p reachability probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,11 +70,11 @@ pub enum Libp2pProbeError {
 
 impl Libp2pProbeError {
     /// Returns the stable outcome for this failure.
-    pub const fn outcome(&self) -> Libp2pProbeOutcome {
+    pub const fn outcome(&self) -> ProbeOutcome {
         match self {
-            Self::Tcp(_) => Libp2pProbeOutcome::ConnectionFailed,
-            Self::Noise(_) | Self::Dial(_) => Libp2pProbeOutcome::HandshakeFailed,
-            Self::TimedOut(_) => Libp2pProbeOutcome::TimedOut,
+            Self::Tcp(_) => ProbeOutcome::ConnectionFailed,
+            Self::Noise(_) | Self::Dial(_) => ProbeOutcome::HandshakeFailed,
+            Self::TimedOut(_) => ProbeOutcome::TimedOut,
         }
     }
 
@@ -123,25 +97,12 @@ pub struct Libp2pProbeTarget {
     pub peer_id: PeerId,
 }
 
-/// Result produced by a consensus-layer libp2p probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Libp2pProbeResult {
-    /// Stable probe outcome.
-    pub outcome: Libp2pProbeOutcome,
-    /// Protocol stage reached by the probe.
-    pub stage: Libp2pProbeStage,
-    /// Total probe duration.
-    pub elapsed: Duration,
-    /// Agent version returned by the remote libp2p identify exchange.
-    pub client_version: Option<String>,
-}
-
 /// Interface used by the HTTP route to execute consensus-layer probes.
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ClReachabilityProber: fmt::Debug + Send + Sync {
     /// Probes one consensus-layer target.
-    async fn probe(&self, target: Libp2pProbeTarget) -> Libp2pProbeResult;
+    async fn probe(&self, target: Libp2pProbeTarget) -> ProbeResult<Libp2pProbeStage>;
 }
 
 /// Process-local consensus-layer libp2p prober.
@@ -241,11 +202,11 @@ impl Libp2pProber {
 
 #[async_trait]
 impl ClReachabilityProber for Libp2pProber {
-    async fn probe(&self, target: Libp2pProbeTarget) -> Libp2pProbeResult {
+    async fn probe(&self, target: Libp2pProbeTarget) -> ProbeResult<Libp2pProbeStage> {
         let started = Instant::now();
         match self.try_probe(target, started + self.timeout).await {
-            Ok(client_version) => Libp2pProbeResult {
-                outcome: Libp2pProbeOutcome::Reachable,
+            Ok(client_version) => ProbeResult {
+                outcome: ProbeOutcome::Reachable,
                 stage: Libp2pProbeStage::Identify,
                 elapsed: started.elapsed(),
                 client_version,
@@ -257,7 +218,7 @@ impl ClReachabilityProber for Libp2pProber {
                     stage = %error.stage(),
                     "cl reachability probe failed"
                 );
-                Libp2pProbeResult {
+                ProbeResult {
                     outcome: error.outcome(),
                     stage: error.stage(),
                     elapsed: started.elapsed(),
@@ -279,9 +240,8 @@ mod tests {
     };
     use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
-    use super::{
-        ClReachabilityProber, Libp2pProbeOutcome, Libp2pProbeStage, Libp2pProbeTarget, Libp2pProber,
-    };
+    use super::{ClReachabilityProber, Libp2pProbeStage, Libp2pProbeTarget, Libp2pProber};
+    use crate::probe::ProbeOutcome;
 
     const TEST_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -332,7 +292,7 @@ mod tests {
 
         let result = Libp2pProber::ephemeral().probe(Libp2pProbeTarget { address, peer_id }).await;
 
-        assert_eq!(result.outcome, Libp2pProbeOutcome::Reachable);
+        assert_eq!(result.outcome, ProbeOutcome::Reachable);
         assert_eq!(result.stage, Libp2pProbeStage::Identify);
         assert_eq!(result.client_version.as_deref(), Some("test-peer/1.0"));
         server.abort();
@@ -347,7 +307,7 @@ mod tests {
             .probe(Libp2pProbeTarget { address, peer_id: other_peer_id })
             .await;
 
-        assert_eq!(result.outcome, Libp2pProbeOutcome::HandshakeFailed);
+        assert_eq!(result.outcome, ProbeOutcome::HandshakeFailed);
         assert_eq!(result.stage, Libp2pProbeStage::SecurityHandshake);
         assert_eq!(result.client_version, None);
         server.abort();
@@ -367,7 +327,7 @@ mod tests {
 
         let result = Libp2pProber::ephemeral().probe(Libp2pProbeTarget { address, peer_id }).await;
 
-        assert_eq!(result.outcome, Libp2pProbeOutcome::HandshakeFailed);
+        assert_eq!(result.outcome, ProbeOutcome::HandshakeFailed);
         assert_eq!(result.stage, Libp2pProbeStage::SecurityHandshake);
         server.abort();
     }
@@ -381,7 +341,7 @@ mod tests {
 
         let result = Libp2pProber::ephemeral().probe(Libp2pProbeTarget { address, peer_id }).await;
 
-        assert_eq!(result.outcome, Libp2pProbeOutcome::ConnectionFailed);
+        assert_eq!(result.outcome, ProbeOutcome::ConnectionFailed);
         assert_eq!(result.stage, Libp2pProbeStage::TcpConnect);
         assert_eq!(result.client_version, None);
     }
@@ -411,7 +371,7 @@ mod tests {
         accepted_rx.await.unwrap();
         let result = probe.await.unwrap();
 
-        assert_eq!(result.outcome, Libp2pProbeOutcome::TimedOut);
+        assert_eq!(result.outcome, ProbeOutcome::TimedOut);
         assert_eq!(result.stage, Libp2pProbeStage::SecurityHandshake);
         server.abort();
     }

@@ -17,9 +17,6 @@ pub use proposal::{ECDSA_SIGNATURE_LENGTH, PROOF_JOURNAL_BASE_LENGTH, ProofJourn
 mod proof_encoder;
 pub use proof_encoder::{CryptoError, PROOF_TYPE_TEE, PROOF_TYPE_ZK, ProofEncoder};
 
-mod prover;
-pub use prover::ProverBackend;
-
 #[cfg(any(feature = "rpc-server", feature = "rpc-client"))]
 mod rpc;
 #[cfg(feature = "rpc-client")]

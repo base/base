@@ -561,13 +561,14 @@ mod tests {
         );
         let manager_handle = manager.handle();
 
+        let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+        block.set_block_number(2);
         let chain = Arc::new(Chain::<EthPrimitives>::new(
-            vec![RecoveredBlock::default()],
+            vec![block],
             Default::default(),
             Default::default(),
         ));
-        let manager_notification =
-            ExExNotification::ChainReorged { old: Arc::clone(&chain), new: chain };
+        let manager_notification = ExExNotification::ChainCommitted { new: chain };
         for _ in 0..MANAGER_CAPACITY {
             manager_handle
                 .send(ExExNotificationSource::Pipeline, manager_notification.clone())

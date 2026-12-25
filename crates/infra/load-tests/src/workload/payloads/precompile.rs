@@ -2,27 +2,25 @@ use alloy_network::TransactionBuilder;
 use alloy_primitives::{Address, Bytes};
 use alloy_rpc_types::TransactionRequest;
 use async_trait::async_trait;
-use revm::precompile::{PrecompileId, PrecompileSpecId};
+use evm2::precompiles::PrecompileId;
 
 use super::Payload;
 use crate::workload::SeededRng;
 
-fn precompile_address(id: &PrecompileId) -> Address {
-    id.precompile(PrecompileSpecId::CANCUN).map(|p| *p.address()).unwrap_or_else(|| {
-        let byte = match id {
-            PrecompileId::Sha256 => 0x02,
-            PrecompileId::Ripemd160 => 0x03,
-            PrecompileId::Identity => 0x04,
-            PrecompileId::ModExp => 0x05,
-            PrecompileId::Bn254Add => 0x06,
-            PrecompileId::Bn254Mul => 0x07,
-            PrecompileId::Bn254Pairing => 0x08,
-            PrecompileId::Blake2F => 0x09,
-            PrecompileId::KzgPointEvaluation => 0x0a,
-            _ => 0x01,
-        };
-        Address::with_last_byte(byte)
-    })
+const fn precompile_address(id: &PrecompileId) -> Address {
+    let byte = match id {
+        PrecompileId::Sha256 => 0x02,
+        PrecompileId::Ripemd160 => 0x03,
+        PrecompileId::Identity => 0x04,
+        PrecompileId::ModExp => 0x05,
+        PrecompileId::Bn254Add => 0x06,
+        PrecompileId::Bn254Mul => 0x07,
+        PrecompileId::Bn254Pairing => 0x08,
+        PrecompileId::Blake2F => 0x09,
+        PrecompileId::KzgPointEvaluation => 0x0a,
+        _ => 0x01,
+    };
+    Address::with_last_byte(byte)
 }
 
 /// Generates transactions that call EVM precompiled contracts.

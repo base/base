@@ -119,7 +119,7 @@ async fn snapshot_plan_fetches_only_manifest(
                 "file": "state.tar.zst",
                 "size": 73,
                 "output_files": [{
-                    "path": "mdbx.dat",
+                    "path": "db/mdbx.dat",
                     "size": 211,
                     "blake3": "0000000000000000000000000000000000000000000000000000000000000000"
                 }]
@@ -140,11 +140,19 @@ async fn snapshot_plan_fetches_only_manifest(
                 "total_blocks": 15_000_000,
                 "chunk_sizes": vec![11; 30],
                 "chunk_files": (0..30).map(|i| format!("{component}-{i}.tar.zst")).collect::<Vec<_>>(),
-                "chunk_output_files": (0..30).map(|i| vec![json!({
-                    "path": format!("static_files/{component}-{i}"),
-                    "size": 13,
-                    "blake3": "0".repeat(64),
-                })]).collect::<Vec<_>>(),
+                "chunk_output_files": (0..30).map(|i| {
+                    let start = i * 500_000;
+                    let end = start + 499_999;
+                    let base = format!("static_files/static_file_{component}_{start}_{end}");
+                    ["", ".conf", ".off"]
+                        .into_iter()
+                        .map(|ext| json!({
+                            "path": format!("{base}{ext}"),
+                            "size": 13,
+                            "blake3": "0".repeat(64),
+                        }))
+                        .collect::<Vec<_>>()
+                }).collect::<Vec<_>>(),
             });
         }
         manifest["components"]["rocksdb_indices"] = json!({

@@ -1,17 +1,17 @@
 //! Integration tests for the challenger [`Driver`] loop.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{Address, B256, Bytes};
 use base_challenger::{
     AnchorUpdater, BondManager, BondManagerConfig, ChallengeSubmitter, ChallengerProofAdapter,
-    DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator,
+    DisputeProofManager, Driver, DriverComponents, GameScanner, OutputValidator, RetryBackoffKind,
     test_utils::{
         CaptureEvents, DEFAULT_L1_HEAD, DEFAULT_TEE_PROVER, MockAggregateVerifier,
         MockDisputeGameFactory, MockGameState, MockL1, MockL2Provider, MockZkProofProvider,
@@ -21,7 +21,7 @@ use base_challenger::{
 };
 use base_proof_contracts::{
     AggregateVerifierClient, DisputeGameFactoryClient, DisputeKind, GameStatus,
-    decode_dispute_calldata, invalid_proof_selector,
+    MockDelayedWETHClient, decode_dispute_calldata, invalid_proof_selector,
 };
 use base_proof_primitives::Proposal;
 use base_proof_rpc::L1Provider;
@@ -117,6 +117,7 @@ fn test_driver_with_timeout(
         Arc::clone(&factory),
         Arc::clone(&verifier) as Arc<dyn AggregateVerifierClient>,
         Arc::clone(&anchor_registry),
+        vec![1],
     );
     let validator = OutputValidator::new(Arc::clone(&l2_provider));
     let submitter = ChallengeSubmitter::new(tx_manager);
@@ -134,7 +135,7 @@ fn test_driver_with_timeout(
             anchor_registry,
             l2_provider as Arc<dyn base_proof_rpc::L2Provider>,
             Address::repeat_byte(0xAA),
-            1,
+            vec![1],
         ),
         poll_interval: Duration::from_millis(10),
         max_proof_duration,
@@ -685,12 +686,351 @@ async fn test_step_proof_exceeds_max_retries() {
         assert!(tx.recorded_calls().is_empty());
     }
 
-    // Prevent rediscovery so the exhausted attempt's removal is observable.
-    factory.games.lock().unwrap().clear();
+    // Exhausting retries drops the attempt and puts the game into retry backoff.
     driver.step().await.unwrap();
     assert_zk_requests(&zk, 1 + max_retries as usize);
     assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+    assert!(driver.proof_manager.is_backed_off(addr(0)));
     assert!(tx.recorded_calls().is_empty());
+
+    // Another step while in backoff stays idle without re-requesting the prover.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, 1 + max_retries as usize);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+}
+
+#[tokio::test]
+async fn test_step_backed_off_attempt_does_not_starve_bond_manager() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let claim_addr = Address::repeat_byte(0xAA);
+    let mut resolvable = mock_state(GameStatus::InProgress, claim_addr, 100);
+    resolvable.bond_recipient = Address::repeat_byte(0xDD);
+    resolvable.game_over = true;
+    verifier.update_game(addr(1), resolvable);
+    let bond_factory = Arc::new(MockDisputeGameFactory::new(vec![factory_game(1, 0)]));
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = MockTxManager::with_responses(vec![Ok(MockTxManager::receipt_with_status(
+        true,
+        DEFAULT_TX_HASH,
+    ))]);
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        Arc::clone(&l2),
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx.clone(),
+    );
+    driver.bond_manager = Some(BondManager::new(
+        BondManagerConfig {
+            claim_addresses: vec![claim_addr],
+            lookback_duration: Duration::MAX,
+            discovery_interval: TEST_DISCOVERY_INTERVAL,
+            metrics_enabled: false,
+            anchor_state_registry: Address::ZERO,
+        },
+        bond_factory,
+        Arc::new(MockDelayedWETHClient::new()),
+        l2 as Arc<dyn base_proof_rpc::L2Provider>,
+        TokioRuntime::new(),
+    ));
+
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=max_retries {
+        driver.step().await.unwrap();
+    }
+    assert!(tx.recorded_calls().is_empty(), "bond manager must yield while retries are active");
+
+    // Exhausting retries puts addr(0) into backoff, unblocking BondManager for addr(1).
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+    let calls = tx.recorded_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].to, Some(addr(1)));
+}
+
+#[tokio::test]
+async fn test_step_backoff_expiry_retries_tee_first_and_recovers() {
+    let (_l2, _factory, root_15, root_20) = base_game_mocks();
+    let prover = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = tee_driver(&prover, &factory, &tx);
+
+    // Step 1 starts TEE; step 2 falls back to ZK; steps 3..=6 exhaust ZK retries into backoff.
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..(max_retries + 3) {
+        driver.step().await.unwrap();
+    }
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+    assert!(tx.recorded_calls().is_empty());
+
+    // Expire backoff deterministically and bring TEE back online.
+    driver.proof_manager.expire_backoff(addr(0));
+    {
+        let mut state = prover.state.lock().unwrap();
+        state.proof_status = ProofStatus::Succeeded;
+        state.result = Some(ApiProofResult::Tee(TeeProofResult {
+            aggregate_proposal: tee_proposal(root_20, root_15),
+            intermediate_roots: vec![],
+            tee_kind: TeeKind::AwsNitro,
+            tee_signer: Address::ZERO,
+        }));
+    }
+
+    // Step after expiry rediscovers the game, retries TEE-first, and nullifies via TEE.
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+    assert!(matches!(
+        prover.state.lock().unwrap().prove_block_range_log.last().unwrap().proof.request,
+        ProofRequestKind::Tee(_)
+    ));
+
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Nullify)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert!(driver.proof_manager.retry_backoff(addr(0)).is_none());
+}
+
+#[tokio::test]
+async fn test_step_repeated_exhaustion_runs_single_probe_and_doubles_backoff() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx,
+    );
+
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=(max_retries + 1) {
+        driver.step().await.unwrap();
+    }
+    let initial_requests = 1 + max_retries as usize;
+    assert_zk_requests(&zk, initial_requests);
+    let first_backoff = driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(first_backoff.backoff_count, 1);
+
+    // Expire cooldown: the probe must run only one ZK attempt (zero retries) and double backoff.
+    driver.proof_manager.expire_backoff(addr(0));
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, initial_requests + 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    let before_second = std::time::Instant::now();
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, initial_requests + 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    let second_backoff = driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(second_backoff.backoff_count, 2);
+    assert!(
+        second_backoff.retry_at.saturating_duration_since(before_second)
+            >= DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_RETRY_BACKOFF
+                * 2
+    );
+}
+
+#[tokio::test]
+async fn test_step_failed_initiation_after_backoff_expiry_reenters_backoff() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx,
+    );
+
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=(max_retries + 1) {
+        driver.step().await.unwrap();
+    }
+    let initial_requests = 1 + max_retries as usize;
+    assert_eq!(driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 1);
+
+    // Expire backoff while prover-service refuses new requests: initiation fails and advances backoff.
+    driver.proof_manager.expire_backoff(addr(0));
+    zk.state
+        .lock()
+        .unwrap()
+        .prove_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, initial_requests + 1);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert!(driver.proof_manager.is_backed_off(addr(0)));
+    assert_eq!(driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 2);
+
+    // Next step while backed off does not hammer prove_block_range.
+    driver.step().await.unwrap();
+    assert_zk_requests(&zk, initial_requests + 1);
+}
+
+#[tokio::test]
+async fn test_step_revalidation_finding_game_valid_clears_backoff() {
+    let (l2, factory, root_15, root_20) = base_game_mocks();
+    let verifier = single_game_verifier(MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        intermediate_output_roots: vec![root_15, BOGUS_ROOT],
+        ..game_state(20)
+    });
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx,
+    );
+
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=(max_retries + 1) {
+        driver.step().await.unwrap();
+    }
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+
+    // Expire backoff and make the game's roots match L2 (simulating L2 reorg/revalidation).
+    driver.proof_manager.expire_backoff(addr(0));
+    {
+        let mut games = verifier.games.lock().unwrap();
+        let game = games.get_mut(&addr(0)).unwrap();
+        game.game_info.root_claim = root_20;
+        game.intermediate_output_roots = vec![root_15, root_20];
+    }
+    driver.step().await.unwrap();
+
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 0);
+    assert!(driver.proof_manager.retry_backoff(addr(0)).is_none());
+}
+
+#[tokio::test]
+async fn test_step_revalidation_finding_zk_challenge_legitimate_clears_backoff() {
+    let (l2, factory, root_15, root_20) = base_game_mocks();
+    let verifier = single_game_verifier(MockGameState {
+        tee_prover: DEFAULT_TEE_PROVER,
+        zk_prover: ZK_PROVER_ADDR,
+        countered_index: 2,
+        intermediate_output_roots: vec![root_15, root_20],
+        ..game_state_with_claim(20, root_20)
+    });
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        Arc::clone(&verifier),
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx,
+    );
+
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=(max_retries + 1) {
+        driver.step().await.unwrap();
+    }
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+
+    // Expire backoff and make the challenged root diverge from L2 so the ZK challenge is legitimate.
+    driver.proof_manager.expire_backoff(addr(0));
+    {
+        let mut games = verifier.games.lock().unwrap();
+        let game = games.get_mut(&addr(0)).unwrap();
+        game.intermediate_output_roots = vec![root_15, BOGUS_ROOT];
+    }
+    driver.step().await.unwrap();
+
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 0);
+    assert!(driver.proof_manager.retry_backoff(addr(0)).is_none());
+}
+
+#[tokio::test]
+async fn test_step_scan_omission_preserves_backoff_and_prunes_after_missed_scans() {
+    let (l2, factory, verifier) = invalid_game_mocks();
+    let zk = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Failed,
+            ..Default::default()
+        }),
+    });
+    let tx = default_tx_manager();
+    let mut driver = test_driver(
+        Arc::<MockDisputeGameFactory>::clone(&factory),
+        verifier,
+        l2,
+        Arc::<MockZkProofProvider>::clone(&zk),
+        tx,
+    );
+
+    let max_retries = DisputeProofManager::<MockL2Provider, MockZkProofProvider>::MAX_PROOF_RETRIES;
+    for _ in 0..=(max_retries + 1) {
+        driver.step().await.unwrap();
+    }
+    assert_eq!(driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 1);
+
+    // Expire backoff and start the probe.
+    driver.proof_manager.expire_backoff(addr(0));
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 1);
+
+    // Omit the game from the scan while the probe runs and fails: backoff_count must advance to 2.
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(driver.proof_manager.retry_backoff(addr(0)).unwrap().backoff_count, 2);
+    assert_eq!(driver.proof_manager.retry_backoff(addr(0)).unwrap().missed_scans, 1);
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 1);
+
+    // Sustained absence (resolved onchain) prunes the entry after BACKOFF_PRUNE_MISSED_SCANS scans.
+    let threshold =
+        DisputeProofManager::<MockL2Provider, MockZkProofProvider>::BACKOFF_PRUNE_MISSED_SCANS;
+    for _ in 2..threshold {
+        driver.step().await.unwrap();
+        assert!(driver.proof_manager.retry_backoff(addr(0)).is_some());
+    }
+    driver.step().await.unwrap();
+    assert!(driver.proof_manager.retry_backoff(addr(0)).is_none());
+    assert_eq!(driver.proof_manager.backed_off_games_len(), 0);
 }
 
 // ── Retry-exhausted proof session recovery ────────────────────────────────
@@ -1791,7 +2131,6 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     driver.bond_manager = Some(BondManager::new(
         BondManagerConfig {
             claim_addresses: vec![claim_addr],
-            l1_rpc_url: "http://localhost:8545".parse().unwrap(),
             // Covers the fixed creation timestamps of the mock factory's games.
             lookback_duration: Duration::MAX,
             discovery_interval: TEST_DISCOVERY_INTERVAL,
@@ -1799,6 +2138,7 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
             anchor_state_registry: Address::ZERO,
         },
         bond_factory,
+        Arc::new(MockDelayedWETHClient::new()),
         l2 as Arc<dyn base_proof_rpc::L2Provider>,
         TokioRuntime::new(),
     ));
@@ -1830,4 +2170,272 @@ async fn test_step_skips_bond_claiming_while_proof_is_pending_and_caps_one_tx_pe
     let calls = tx.recorded_calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[2].to, Some(addr(2)));
+}
+
+fn valid_plonk_receipt() -> Vec<u8> {
+    SnarkReceiptFixture::plonk_receipt_bytes([0x5a, 0x09, 0x3a, 0x2f], "cafe")
+}
+
+struct CorruptZkHarness {
+    driver: Driver<MockL2Provider, MockZkProofProvider, MockTxManager>,
+    factory: Arc<MockDisputeGameFactory>,
+    zk: Arc<MockZkProofProvider>,
+    tx: MockTxManager,
+}
+
+impl CorruptZkHarness {
+    fn new(state: MockZkProofState) -> Self {
+        let (l2, factory, verifier) = invalid_game_mocks();
+        let zk = Arc::new(MockZkProofProvider { state: Mutex::new(state) });
+        let tx = default_tx_manager();
+        let driver = test_driver(
+            Arc::<MockDisputeGameFactory>::clone(&factory),
+            verifier,
+            l2,
+            Arc::clone(&zk),
+            tx.clone(),
+        );
+        Self { driver, factory, zk, tx }
+    }
+}
+
+#[tokio::test]
+async fn test_step_zk_decode_error_deletes_corrupt_session_with_guards_and_reproves() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        proof_after_delete: Some(valid_plonk_receipt()),
+        generation: Some(12),
+        delete_error_codes: VecDeque::from([ProverServiceClientError::ERROR_UNAVAILABLE]),
+        ..Default::default()
+    });
+
+    // Step 1 initiates the ZK session.
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 1);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Step 2 polls corrupt bytes; delete hits UNAVAILABLE and must not call prove_block_range yet.
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 1);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Step 3 retries delete with Succeeded + generation guards, succeeds, and reproves.
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+    let expected_delete = DeleteProofRequest {
+        session_id: zk_session(),
+        expected_status: Some(ProofStatus::Succeeded),
+        expected_generation: Some(12),
+    };
+    assert_eq!(
+        h.zk.state.lock().unwrap().delete_requests,
+        vec![expected_delete.clone(), expected_delete],
+    );
+    assert!(h.tx.recorded_calls().is_empty());
+
+    // Step 4 polls the freshly generated valid receipt and submits the challenge.
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_session_backs_off_on_repeat_and_recovers_after_prover_fix() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        generation: Some(4),
+        ..Default::default()
+    });
+
+    // Step 1 initiates; step 2 deletes corrupt session and reproves; step 3 polls corrupt bytes again.
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+
+    // Second corrupt payload backs off instead of permanently ignoring the game.
+    let before_first_backoff = Instant::now();
+    h.driver.step().await.unwrap();
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+    assert_eq!(h.driver.proof_manager.ignored_games_len(), 0);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert_eq!(h.driver.proof_manager.backed_off_games_len(), 1);
+    let first_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(first_backoff.kind, RetryBackoffKind::CorruptZk);
+    assert_eq!(first_backoff.backoff_count, 1);
+    assert!(
+        first_backoff.retry_at
+            >= before_first_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+    );
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+    assert!(h.tx.recorded_calls().is_empty());
+
+    // Subsequent steps during backoff stay idle and do not pay for another SNARK proof.
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+
+    // Expire backoff while the prover is still broken: probe resets once, hits corrupt again, doubles backoff.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.driver.step().await.unwrap();
+    assert_zk_requests(&h.zk, 3);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 2);
+    assert_zk_requests(&h.zk, 4);
+    let before_second_backoff = Instant::now();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    let second_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(second_backoff.kind, RetryBackoffKind::CorruptZk);
+    assert_eq!(second_backoff.backoff_count, 2);
+    assert!(
+        second_backoff.retry_at
+            >= before_second_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+                    * 2
+    );
+    assert!(!h.driver.proof_manager.is_ignored(addr(0)));
+
+    // A transient prove_block_range error on probe keeps the CorruptZk schedule and count (2)
+    // while re-arming at the initial corrupt-ZK interval (15m) instead of escalating to 1h or 30s.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.zk.state
+        .lock()
+        .unwrap()
+        .prove_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    let before_probe_error_backoff = Instant::now();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    let probe_error_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(probe_error_backoff.kind, RetryBackoffKind::CorruptZk);
+    assert_eq!(probe_error_backoff.backoff_count, 2);
+    assert!(
+        probe_error_backoff.retry_at
+            >= before_probe_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+    );
+    assert!(
+        probe_error_backoff.retry_at
+            < before_probe_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+                    * 2
+    );
+
+    // A transient delete error during a zero-retry probe (DropReason::RetriesExhausted) uses the
+    // same 15m CorruptZk re-arm without escalating backoff_count.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.zk.state
+        .lock()
+        .unwrap()
+        .delete_error_codes
+        .push_back(ProverServiceClientError::ERROR_UNAVAILABLE);
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    let before_delete_error_backoff = Instant::now();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    let delete_error_backoff = h.driver.proof_manager.retry_backoff(addr(0)).unwrap();
+    assert_eq!(delete_error_backoff.kind, RetryBackoffKind::CorruptZk);
+    assert_eq!(delete_error_backoff.backoff_count, 2);
+    assert!(
+        delete_error_backoff.retry_at
+            >= before_delete_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+    );
+    assert!(
+        delete_error_backoff.retry_at
+            < before_delete_error_backoff
+                + DisputeProofManager::<MockL2Provider, MockZkProofProvider>::INITIAL_CORRUPT_ZK_BACKOFF
+                    * 2
+    );
+
+    // Prover is fixed: next backoff expiry deletes the stale corrupt row, reproves, and submits.
+    h.driver.proof_manager.expire_backoff(addr(0));
+    h.zk.state.lock().unwrap().proof_after_delete = Some(valid_plonk_receipt());
+    h.driver.step().await.unwrap();
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 4);
+
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+    assert!(h.driver.proof_manager.retry_backoff(addr(0)).is_none());
+}
+
+#[tokio::test]
+async fn test_step_zk_corrupt_delete_failed_precondition_replays_peer_session() {
+    let mut h = CorruptZkHarness::new(MockZkProofState {
+        proof_status: ProofStatus::Succeeded,
+        proof: vec![0xDE, 0xAD],
+        generation: Some(8),
+        delete_error_codes: VecDeque::from([ProverServiceClientError::ERROR_FAILED_PRECONDITION]),
+        ..Default::default()
+    });
+
+    h.driver.step().await.unwrap();
+    // FAILED_PRECONDITION means a peer already replaced the corrupt session, so prove_block_range replays.
+    h.driver.step().await.unwrap();
+    assert_eq!(h.zk.state.lock().unwrap().delete_requests.len(), 1);
+    assert_zk_requests(&h.zk, 2);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 1);
+
+    // Peer's replacement session now returns a valid proof.
+    complete_zk_proof(&h.zk);
+    h.factory.games.lock().unwrap().clear();
+    h.driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&h.tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(h.driver.proof_manager.pending_proofs_len(), 0);
+}
+
+#[tokio::test]
+async fn test_step_tee_fallback_to_corrupt_zk_session_deletes_and_recovers() {
+    let prover = Arc::new(MockZkProofProvider {
+        state: Mutex::new(MockZkProofState {
+            proof_status: ProofStatus::Succeeded,
+            proof: vec![0xDE, 0xAD],
+            proof_after_delete: Some(valid_plonk_receipt()),
+            generation: Some(21),
+            ..Default::default()
+        }),
+    });
+    let factory = single_game_factory();
+    let tx = default_tx_manager();
+    let mut driver = tee_driver(&prover, &factory, &tx);
+
+    // Step 1 starts TEE; step 2 gets wrong-variant result (SnarkPlonk) and falls back to ZK.
+    driver.step().await.unwrap();
+    driver.step().await.unwrap();
+    assert_eq!(prover.state.lock().unwrap().delete_requests.len(), 0);
+    assert!(matches!(
+        prover.state.lock().unwrap().prove_block_range_log.last().unwrap().proof.request,
+        ProofRequestKind::SnarkPlonk(_)
+    ));
+
+    // Step 3 polls corrupt ZK bytes, deletes the ZK session with guards, and reproves.
+    driver.step().await.unwrap();
+    assert_eq!(
+        prover.state.lock().unwrap().delete_requests,
+        vec![DeleteProofRequest {
+            session_id: zk_session(),
+            expected_status: Some(ProofStatus::Succeeded),
+            expected_generation: Some(21),
+        }],
+    );
+
+    // Step 4 polls the valid replacement ZK receipt and submits the challenge.
+    factory.games.lock().unwrap().clear();
+    driver.step().await.unwrap();
+    assert_eq!(sent_disputes(&tx), vec![(addr(0), DisputeKind::Challenge)]);
+    assert_eq!(driver.proof_manager.pending_proofs_len(), 0);
 }
