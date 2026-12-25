@@ -4,14 +4,12 @@ use core::ops::Bound::{Excluded, Included};
 use std::collections::BTreeMap;
 
 use alloy_primitives::{
-    Address, TxHash, U256,
+    Address, KECCAK256_EMPTY, TxHash, U256,
     map::{AddressMap, B256Map, B256Set, HashMap, U256Map, U256Set},
 };
-use revm::{
-    Database,
-    database::{BundleState, TransitionState},
-    state::EvmState,
-};
+use evm2::evm::{AccountChanges, AccountInfo, Database};
+use reth_evm::BundleState;
+use reth_execution_types::StateUpdate;
 
 use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
 
@@ -224,69 +222,97 @@ impl<T> ParkedPredicateIndex<T> {
         Some(entry.transaction)
     }
 
-    /// Returns parked transactions and index-bucket wakeups triggered by `state`.
-    pub fn affected_by_state(&self, state: &EvmState) -> StateChangeEffects {
+    /// Returns parked transactions and index-bucket wakeups triggered by `changes`, one
+    /// transaction's account changes.
+    pub fn affected_by_state<'a>(
+        &self,
+        changes: impl IntoIterator<Item = AccountChanges<'a>>,
+    ) -> StateChangeEffects {
         let mut effects = StateChangeEffects::default();
-        for (address, account) in state {
-            let destroyed = account.is_selfdestructed();
+        for account in changes {
+            let destroyed = account.selfdestructed;
             // An account created in this transaction had no storage before it, so destroying it
             // cannot change a storage predicate. EIP-6780 only destroys such accounts.
-            let storage_destroyed = destroyed && !account.is_created();
+            let storage_destroyed = destroyed && !account.created;
             // Deleted accounts read as nonce and balance zero, regardless of the retained account
             // info. An account the EVM keeps with a balance is no longer marked as destroyed.
             let (new_nonce, new_balance) = if destroyed {
                 (0, U256::ZERO)
             } else {
-                (account.info.nonce, account.info.balance)
+                account.current.map_or((0, U256::ZERO), |info| (info.nonce, info.balance))
             };
             self.wake_account(
                 &mut effects,
-                *address,
+                account.address,
                 AccountChange {
-                    old_nonce: account.original_info().nonce,
+                    old_nonce: account.original.map_or(0, |info| info.nonce),
                     new_nonce,
-                    old_balance: account.original_info().balance,
+                    old_balance: account.original.map_or(U256::ZERO, |info| info.balance),
                     new_balance,
                     storage_destroyed,
                 },
                 account
                     .storage
-                    .iter()
-                    .filter(|(_, value)| !destroyed && value.is_changed())
-                    .map(|(slot, value)| (*slot, value.original_value(), value.present_value())),
+                    .changed_slots()
+                    .filter(|_| !destroyed)
+                    .map(|(slot, value)| (*slot, value.original, value.current)),
             );
         }
         effects
     }
 
-    /// Returns parked transactions and index-bucket wakeups triggered by the net changes a
-    /// [`TransitionState`] holds relative to the state it started from.
+    /// Returns parked transactions and index-bucket wakeups triggered by the net changes of
+    /// `updates`, consecutive commits applied on top of one state.
     ///
     /// Builders use it for writes made outside the selection loop, such as pre-execution system
-    /// calls and deposits, which never pass through [`Self::affected_by_state`].
-    pub fn affected_by_transitions(&self, transitions: &TransitionState) -> StateChangeEffects {
+    /// calls and deposits, which never pass through [`Self::affected_by_state`]. A location
+    /// changed and later restored by these commits wakes nothing.
+    pub fn affected_by_updates(&self, updates: &[StateUpdate]) -> StateChangeEffects {
+        let mut net = AddressMap::<NetAccountChange<'_>>::default();
+        for account in updates.iter().flat_map(|update| &update.accounts) {
+            let change = net.entry(account.address).or_insert_with(|| NetAccountChange {
+                original: account.original.as_ref(),
+                current: None,
+                storage_destroyed: false,
+                storage: U256Map::default(),
+            });
+            change.current = account.current.as_ref();
+            if account.wiped || account.current.is_none() {
+                change.storage_destroyed = true;
+                for (_, present) in change.storage.values_mut() {
+                    *present = U256::ZERO;
+                }
+            }
+            for (key, slot) in &account.storage {
+                change
+                    .storage
+                    .entry(*key)
+                    .or_insert((slot.previous_or_original_value, slot.present_value))
+                    .1 = slot.present_value;
+            }
+        }
+
         let mut effects = StateChangeEffects::default();
-        for (address, transition) in &transitions.transitions {
-            let old = transition.previous_info.as_ref();
-            let new = transition.info.as_ref();
+        for (address, change) in net {
             self.wake_account(
                 &mut effects,
-                *address,
+                address,
                 AccountChange {
-                    old_nonce: old.map_or(0, |info| info.nonce),
-                    new_nonce: new.map_or(0, |info| info.nonce),
-                    old_balance: old.map_or(U256::ZERO, |info| info.balance),
-                    new_balance: new.map_or(U256::ZERO, |info| info.balance),
+                    old_nonce: change.original.map_or(0, |info| info.nonce),
+                    new_nonce: change.current.map_or(0, |info| info.nonce),
+                    old_balance: change.original.map_or(U256::ZERO, |info| info.balance),
+                    new_balance: change.current.map_or(U256::ZERO, |info| info.balance),
                     // Storage can exist only on an account that had code or a nonce before.
-                    storage_destroyed: (transition.storage_was_destroyed
-                        || transition.status.was_destroyed())
-                        && old.is_some_and(|info| !info.has_no_code_and_nonce()),
+                    storage_destroyed: change.storage_destroyed
+                        && change.original.is_some_and(|info| {
+                            info.nonce != 0 || info.code_hash != KECCAK256_EMPTY
+                        }),
                 },
-                transition
+                change
                     .storage
-                    .iter()
-                    .filter(|(_, slot)| slot.is_changed())
-                    .map(|(key, slot)| (*key, slot.previous_or_original_value, slot.present_value)),
+                    .into_iter()
+                    .filter(|(_, (original, present))| original != present)
+                    .map(|(key, (original, present))| (key, original, present)),
             );
         }
         effects
@@ -312,7 +338,9 @@ impl<T> ParkedPredicateIndex<T> {
                     new_balance: new.map_or(U256::ZERO, |info| info.balance),
                     // Storage can exist only on an account that had code or a nonce before.
                     storage_destroyed: account.status.was_destroyed()
-                        && old.is_some_and(|info| !info.has_no_code_and_nonce()),
+                        && old.is_some_and(|info| {
+                            info.nonce != 0 || info.code_hash != KECCAK256_EMPTY
+                        }),
                 },
                 account
                     .storage
@@ -432,6 +460,16 @@ impl<T> ParkedPredicateIndex<T> {
         bucket.extend_affected(old, new, &mut effects.affected_transactions);
         effects.woken_buckets += 1;
     }
+}
+
+/// One account's net change across consecutive [`StateUpdate`]s: the account and slot values
+/// before the first update and after the last.
+#[derive(Debug)]
+struct NetAccountChange<'a> {
+    original: Option<&'a AccountInfo>,
+    current: Option<&'a AccountInfo>,
+    storage_destroyed: bool,
+    storage: U256Map<(U256, U256)>,
 }
 
 /// Account fields that validity predicates read, before and after a state change.
@@ -685,26 +723,26 @@ pub struct StateChangeEffects {
     pub woken_buckets: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils {
     //! Hand-rolled evaluation database for a single ordered log spanning account and
     //! storage reads, including reads that fail. Separate method mocks cannot express
-    //! this cross-method log.
+    //! this cross-method log. Also builds transaction account changes, whose evm2 overlay
+    //! types are produced only by execution.
 
     use alloy_primitives::{Address, B256, U256};
-    use revm::{
-        Database,
-        database::InMemoryDB,
-        database_interface::DBErrorMarker,
-        state::{AccountInfo, Bytecode},
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{
+            AccountChanges, AccountInfo, Database, InMemoryDB, StorageOverlay, StorageSlot, Tracked,
+        },
+        interpreter::Word,
     };
 
     /// A scripted account or storage read failure.
     #[derive(Debug, PartialEq, Eq, thiserror::Error)]
     #[error("scripted state read failure")]
     pub struct ReadError;
-
-    impl DBErrorMarker for ReadError {}
 
     /// In-memory state with ordered account/slot reads and optional error injection.
     #[derive(Debug, Default)]
@@ -720,28 +758,111 @@ pub mod test_utils {
     impl Database for RecordingDatabase {
         type Error = ReadError;
 
-        fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-            self.reads.push((address, None));
+        fn get_account(&mut self, address: &Address) -> Result<Option<AccountInfo>, Self::Error> {
+            self.reads.push((*address, None));
             if self.fail_on == Some(self.reads.len()) {
                 return Err(ReadError);
             }
-            Ok(self.inner.basic(address).unwrap())
+            Ok(self.inner.get_account(address).unwrap())
         }
 
-        fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Self::Error> {
-            self.reads.push((address, Some(slot)));
+        fn get_storage(&mut self, address: &Address, slot: &Word) -> Result<Word, Self::Error> {
+            self.reads.push((*address, Some(*slot)));
             if self.fail_on == Some(self.reads.len()) {
                 return Err(ReadError);
             }
-            Ok(self.inner.storage(address, slot).unwrap())
+            Ok(self.inner.get_storage(address, slot).unwrap())
         }
 
-        fn code_by_hash(&mut self, _: B256) -> Result<Bytecode, Self::Error> {
+        fn get_code_by_hash(&mut self, _: &B256) -> Result<Bytecode, Self::Error> {
             panic!("validity predicates must not load bytecode");
         }
 
-        fn block_hash(&mut self, _: u64) -> Result<B256, Self::Error> {
+        fn get_block_hash(&mut self, _: &Word) -> Result<B256, Self::Error> {
             panic!("validity predicates must not load block hashes");
+        }
+    }
+
+    /// One account's changes in a transaction, owned so tests can lend them as
+    /// [`AccountChanges`].
+    #[derive(Debug, Clone, Default)]
+    pub struct ChangedAccount {
+        /// Account at the start of the transaction.
+        pub original: AccountInfo,
+        /// Account after the transaction.
+        pub current: AccountInfo,
+        /// Whether the transaction created the account.
+        pub created: bool,
+        /// Whether the transaction touched the account.
+        pub touched: bool,
+        /// Whether the transaction selfdestructed the account.
+        pub selfdestructed: bool,
+        /// Storage slots the transaction loaded or wrote.
+        pub storage: StorageOverlay,
+    }
+
+    impl ChangedAccount {
+        /// An account whose balance changed from `old` to `new`.
+        pub fn balance(old: u64, new: u64) -> Self {
+            Self {
+                original: AccountInfo::default().with_balance(U256::from(old)),
+                current: AccountInfo::default().with_balance(U256::from(new)),
+                ..Default::default()
+            }
+        }
+
+        /// An account whose nonce changed from `old` to `new`.
+        pub fn nonce(old: u64, new: u64) -> Self {
+            Self {
+                original: AccountInfo::default().with_nonce(old),
+                current: AccountInfo::default().with_nonce(new),
+                ..Default::default()
+            }
+        }
+
+        /// Adds `slot`, holding `original` at the start of the transaction and `present` after.
+        pub fn with_slot(mut self, slot: U256, original: U256, present: U256) -> Self {
+            self.storage.slots.insert(
+                slot,
+                StorageSlot {
+                    value: Tracked::from_parts(original, present),
+                    is_warm: false,
+                    _non_exhaustive: (),
+                },
+            );
+            self
+        }
+
+        /// Marks the account created.
+        pub const fn created(mut self) -> Self {
+            self.created = true;
+            self
+        }
+
+        /// Marks the account touched.
+        pub const fn touched(mut self) -> Self {
+            self.touched = true;
+            self
+        }
+
+        /// Marks the account selfdestructed.
+        pub const fn selfdestructed(mut self) -> Self {
+            self.selfdestructed = true;
+            self
+        }
+
+        /// Lends these changes as the account at `address`.
+        pub fn changes(&self, address: Address) -> AccountChanges<'_> {
+            AccountChanges {
+                address,
+                original: Some(&self.original),
+                current: (!self.selfdestructed).then_some(&self.current),
+                created: self.created,
+                selfdestructed: self.selfdestructed,
+                touched: self.touched,
+                code: None,
+                storage: &self.storage,
+            }
         }
     }
 }
@@ -749,19 +870,15 @@ pub mod test_utils {
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, B256, U256, map::B256Set};
-    use revm::{
-        database::{
-            AccountStatus, BundleAccount, BundleState, InMemoryDB, TransitionAccount,
-            TransitionState, states::StorageSlot,
-        },
-        state::{Account, AccountInfo, EvmState, EvmStorageSlot},
-    };
+    use evm2::evm::{AccountInfo, InMemoryDB};
+    use reth_execution_types::{AccountUpdate, StateUpdate};
+    use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
     use rstest::rstest;
 
     use super::{
         MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex, StateChangeEffects,
         ValidityPredicateEvaluation, ValidityPredicateKey,
-        test_utils::{ReadError, RecordingDatabase},
+        test_utils::{ChangedAccount, ReadError, RecordingDatabase},
     };
     use crate::{PredicateContext, ValidityConditions, ValidityOperator, ValidityPredicate};
 
@@ -782,22 +899,6 @@ mod tests {
             op,
             value: U256::from(value),
         }
-    }
-
-    fn changed_balance(address: Address, old: u64, new: u64) -> EvmState {
-        let mut account = Account::default();
-        account.info.balance = U256::from(new);
-        account.original_info_mut().balance = U256::from(old);
-        EvmState::from_iter([(address, account)])
-    }
-
-    fn changed_storage(address: Address, old: u64, new: u64) -> EvmState {
-        let mut account = Account::default();
-        account.storage.insert(
-            U256::from(7),
-            EvmStorageSlot::new_changed(U256::from(old), U256::from(new), Default::default()),
-        );
-        EvmState::from_iter([(address, account)])
     }
 
     #[test]
@@ -849,22 +950,21 @@ mod tests {
             assert!(conditions.contains(predicate));
             assert_eq!(db.reads, expected_reads[..=index]);
             match index {
-                0 => db.inner.insert_account_info(
-                    first,
-                    AccountInfo { balance: U256::ONE, ..Default::default() },
-                ),
-                1 => db.inner.insert_account_info(
-                    second,
-                    AccountInfo { balance: U256::from(2), ..Default::default() },
-                ),
-                2 => db.inner.insert_account_info(
-                    nonce_address,
-                    AccountInfo { nonce: 3, ..Default::default() },
-                ),
-                _ => db
+                0 => db
                     .inner
-                    .insert_account_storage(storage_address, U256::from(7), U256::from(0x104))
-                    .unwrap(),
+                    .insert_account_info(&first, AccountInfo::default().with_balance(U256::ONE)),
+                1 => db.inner.insert_account_info(
+                    &second,
+                    AccountInfo::default().with_balance(U256::from(2)),
+                ),
+                2 => db
+                    .inner
+                    .insert_account_info(&nonce_address, AccountInfo::default().with_nonce(3)),
+                _ => db.inner.insert_account_storage(
+                    &storage_address,
+                    &U256::from(7),
+                    &U256::from(0x104),
+                ),
             }
         }
         db.reads.clear();
@@ -992,15 +1092,12 @@ mod tests {
             ];
             let predicates = ValidityConditions::new(predicates.to_vec());
             let mut db = InMemoryDB::default();
-            db.insert_account_info(
-                address,
-                AccountInfo { nonce: initial_nonce, ..Default::default() },
-            );
+            db.insert_account_info(&address, AccountInfo::default().with_nonce(initial_nonce));
             assert_eq!(
                 ValidityPredicateEvaluation::evaluate(&predicates, &mut db, &context).unwrap(),
                 ValidityPredicateEvaluation::Matched,
             );
-            db.insert_account_info(address, AccountInfo { nonce: 4, ..Default::default() });
+            db.insert_account_info(&address, AccountInfo::default().with_nonce(4));
             assert_eq!(
                 ValidityPredicateEvaluation::evaluate(&predicates, &mut db, &context).unwrap(),
                 ValidityPredicateEvaluation::Unsatisfied {
@@ -1040,11 +1137,9 @@ mod tests {
                     value: U256::ONE,
                 },
             );
-            let mut account = Account::default();
-            account.info.nonce = 1;
-            account.mark_selfdestruct();
+            let account = ChangedAccount::nonce(0, 1).selfdestructed();
             assert_eq!(
-                index.affected_by_state(&EvmState::from_iter([(address, account)])),
+                index.affected_by_state([account.changes(address)]),
                 StateChangeEffects::default(),
             );
         }
@@ -1066,14 +1161,11 @@ mod tests {
                 },
             );
             assert_eq!(
-                index.affected_by_state(&changed_balance(address, 9, 10)),
+                index.affected_by_state([ChangedAccount::balance(9, 10).changes(address)]),
                 StateChangeEffects::default(),
             );
-            let mut account = Account::default();
-            account.original_info_mut().nonce = 9;
-            account.info.nonce = 10;
             assert_eq!(
-                index.affected_by_state(&EvmState::from_iter([(address, account)])),
+                index.affected_by_state([ChangedAccount::nonce(9, 10).changes(address)]),
                 StateChangeEffects { affected_transactions: vec![hash], woken_buckets: 1 },
             );
             assert_eq!(index.remove(hash), Some(()));
@@ -1095,12 +1187,9 @@ mod tests {
         ] {
             let mut index = ParkedPredicateIndex::new(1);
             index.park(hash, (), ValidityPredicate::Nonce { address, op, value: U256::from(10) });
-            let mut account = Account::default();
-            account.original_info_mut().nonce = old;
-            account.info.nonce = new;
             assert_eq!(
                 index
-                    .affected_by_state(&EvmState::from_iter([(address, account)]))
+                    .affected_by_state([ChangedAccount::nonce(old, new).changes(address)])
                     .affected_transactions,
                 vec![hash],
             );
@@ -1122,20 +1211,13 @@ mod tests {
             (),
             ValidityPredicate::Nonce { address, op: ValidityOperator::Equal, value: U256::from(5) },
         );
-        let mut account = Account::default();
-        account.original_info_mut().nonce = 9;
-        account.info.nonce = 10;
+        let account = ChangedAccount::nonce(9, 10);
         assert!(
-            index
-                .affected_by_state(&EvmState::from_iter([(address, account.clone())]))
-                .affected_transactions
-                .is_empty()
+            index.affected_by_state([account.changes(address)]).affected_transactions.is_empty()
         );
-        account.mark_selfdestruct();
+        let account = account.selfdestructed();
         assert_eq!(
-            index
-                .affected_by_state(&EvmState::from_iter([(address, account)]))
-                .affected_transactions,
+            index.affected_by_state([account.changes(address)]).affected_transactions,
             vec![hash],
         );
     }
@@ -1155,12 +1237,19 @@ mod tests {
         }
         assert!(
             index
-                .affected_by_state(&changed_storage(address, 1, 2))
+                .affected_by_state([ChangedAccount::default()
+                    .with_slot(U256::from(7), U256::from(1), U256::from(2))
+                    .changes(address)])
                 .affected_transactions
                 .is_empty()
         );
         assert_eq!(
-            index.affected_by_state(&changed_storage(address, 2, 3)).affected_transactions.len(),
+            index
+                .affected_by_state([ChangedAccount::default()
+                    .with_slot(U256::from(7), U256::from(2), U256::from(3))
+                    .changes(address)])
+                .affected_transactions
+                .len(),
             usize::from(members)
         );
     }
@@ -1171,14 +1260,9 @@ mod tests {
         let hash = B256::with_last_byte(1);
         let mut index = ParkedPredicateIndex::new(threshold);
         index.park(hash, (), balance(address, ValidityOperator::Equal, 0));
-        let mut account = Account::default();
-        account.original_info_mut().balance = U256::ONE;
-        account.info.balance = U256::ONE;
-        account.mark_selfdestruct();
+        let account = ChangedAccount { selfdestructed: true, ..ChangedAccount::balance(1, 1) };
         assert_eq!(
-            index
-                .affected_by_state(&EvmState::from_iter([(address, account)]))
-                .affected_transactions,
+            index.affected_by_state([account.changes(address)]).affected_transactions,
             vec![hash],
         );
     }
@@ -1192,11 +1276,9 @@ mod tests {
             (),
             balance(address, ValidityOperator::GreaterThanOrEqual, 1),
         );
-        let mut account = Account::default();
-        account.info.balance = U256::from(5);
-        account.mark_selfdestruct();
+        let account = ChangedAccount { selfdestructed: true, ..ChangedAccount::balance(0, 5) };
         assert_eq!(
-            index.affected_by_state(&EvmState::from_iter([(address, account)])),
+            index.affected_by_state([account.changes(address)]),
             StateChangeEffects::default(),
         );
     }
@@ -1209,7 +1291,7 @@ mod tests {
         for hash in hashes {
             index.park(hash, (), balance(address, ValidityOperator::GreaterThan, 10));
         }
-        let effects = index.affected_by_state(&changed_balance(address, 1, 2));
+        let effects = index.affected_by_state([ChangedAccount::balance(1, 2).changes(address)]);
         assert_eq!(effects.woken_buckets, 1);
         assert_eq!(
             effects.affected_transactions.into_iter().collect::<B256Set>(),
@@ -1227,16 +1309,20 @@ mod tests {
         index.park(second, (), balance(address, ValidityOperator::GreaterThanOrEqual, 20));
         assert!(
             index
-                .affected_by_state(&changed_balance(address, 1, 9))
+                .affected_by_state([ChangedAccount::balance(1, 9).changes(address)])
                 .affected_transactions
                 .is_empty()
         );
         assert_eq!(
-            index.affected_by_state(&changed_balance(address, 9, 12)).affected_transactions,
+            index
+                .affected_by_state([ChangedAccount::balance(9, 12).changes(address)])
+                .affected_transactions,
             vec![first]
         );
         assert_eq!(
-            index.affected_by_state(&changed_balance(address, 12, 25)).affected_transactions,
+            index
+                .affected_by_state([ChangedAccount::balance(12, 25).changes(address)])
+                .affected_transactions,
             vec![second]
         );
     }
@@ -1252,7 +1338,9 @@ mod tests {
             let mut index = ParkedPredicateIndex::new(1);
             index.park(hash, (), balance(address, op, 10));
             assert_eq!(
-                index.affected_by_state(&changed_balance(address, old, new)).affected_transactions,
+                index
+                    .affected_by_state([ChangedAccount::balance(old, new).changes(address)])
+                    .affected_transactions,
                 vec![hash]
             );
         }
@@ -1268,14 +1356,22 @@ mod tests {
         let mut index = ParkedPredicateIndex::new(1);
         index.park(equal, (), storage(address, mask, ValidityOperator::Equal, 10));
         assert_eq!(
-            index.affected_by_state(&changed_storage(address, 0x109, 0x20a)).affected_transactions,
+            index
+                .affected_by_state([ChangedAccount::default()
+                    .with_slot(U256::from(7), U256::from(0x109), U256::from(0x20a))
+                    .changes(address)])
+                .affected_transactions,
             vec![equal]
         );
 
         let mut index = ParkedPredicateIndex::new(1);
         index.park(not_equal, (), storage(address, mask, ValidityOperator::NotEqual, 10));
         assert_eq!(
-            index.affected_by_state(&changed_storage(address, 0x10a, 0x20b)).affected_transactions,
+            index
+                .affected_by_state([ChangedAccount::default()
+                    .with_slot(U256::from(7), U256::from(0x10a), U256::from(0x20b))
+                    .changes(address)])
+                .affected_transactions,
             vec![not_equal]
         );
     }
@@ -1289,13 +1385,13 @@ mod tests {
         assert!(index.reindex(hash, balance(address, ValidityOperator::GreaterThan, 20)));
         assert!(
             index
-                .affected_by_state(&changed_balance(address, 9, 11))
+                .affected_by_state([ChangedAccount::balance(9, 11).changes(address)])
                 .affected_transactions
                 .is_empty()
         );
         assert_eq!(index.remove(hash), Some(7));
         assert_eq!(
-            index.affected_by_state(&changed_balance(address, 19, 21)),
+            index.affected_by_state([ChangedAccount::balance(19, 21).changes(address)]),
             StateChangeEffects::default()
         );
     }
@@ -1317,7 +1413,7 @@ mod tests {
         assert_eq!(index.bucket_stats(), (1, 1));
         assert!(
             index
-                .affected_by_state(&changed_balance(address, 0, 1))
+                .affected_by_state([ChangedAccount::balance(0, 1).changes(address)])
                 .affected_transactions
                 .is_empty()
         );
@@ -1343,7 +1439,11 @@ mod tests {
         let overflowed = hashes[MAX_ORDERED_BUCKET_MASKS];
         let woken = |index: &ParkedPredicateIndex<()>, new: u64| {
             B256Set::from_iter(
-                index.affected_by_state(&changed_storage(address, 0, new)).affected_transactions,
+                index
+                    .affected_by_state([ChangedAccount::default()
+                        .with_slot(U256::from(7), U256::ZERO, U256::from(new))
+                        .changes(address)])
+                    .affected_transactions,
             )
         };
 
@@ -1411,35 +1511,33 @@ mod tests {
 
     #[rstest]
     #[case::state(None)]
-    #[case::destroyed_storage(Some((true, AccountStatus::Changed, nonce_only())))]
-    #[case::destroyed_status(Some((false, AccountStatus::Destroyed, nonce_only())))]
-    #[case::destroyed_code_only(Some((false, AccountStatus::Destroyed, code_only())))]
-    #[case::destroyed_again(Some((false, AccountStatus::DestroyedAgain, nonce_only())))]
-    #[case::destroyed_changed(Some((true, AccountStatus::DestroyedChanged, nonce_only())))]
+    #[case::destroyed_storage(Some((true, true, nonce_only())))]
+    #[case::destroyed_status(Some((false, false, code_only())))]
     fn destroyed_accounts_wake_only_their_own_storage_blockers(
         #[values(1, 32)] threshold: usize,
-        #[case] transition: Option<(bool, AccountStatus, AccountInfo)>,
+        #[case] update: Option<(bool, bool, AccountInfo)>,
     ) {
         let destroyed = Address::with_last_byte(1);
         let other = Address::with_last_byte(2);
         let hashes = |bytes: &[u8]| bytes.iter().copied().map(B256::with_last_byte).collect();
         let destroy = |index: &ParkedPredicateIndex<()>| -> B256Set {
-            let effects = match &transition {
+            let effects = match &update {
                 None => {
-                    let mut account = Account::default();
-                    account.mark_selfdestruct();
-                    index.affected_by_state(&EvmState::from_iter([(destroyed, account)]))
+                    let account = ChangedAccount::default().selfdestructed();
+                    index.affected_by_state([account.changes(destroyed)])
                 }
-                Some((storage_was_destroyed, status, previous_info)) => index
-                    .affected_by_transitions(&TransitionState::single(
-                        destroyed,
-                        TransitionAccount {
-                            status: *status,
-                            storage_was_destroyed: *storage_was_destroyed,
-                            previous_info: Some(previous_info.clone()),
-                            ..Default::default()
-                        },
-                    )),
+                Some((wiped, keep_current, original)) => {
+                    index.affected_by_updates(&[StateUpdate {
+                        accounts: vec![AccountUpdate {
+                            address: destroyed,
+                            original: Some(original.clone()),
+                            current: keep_current.then(AccountInfo::default),
+                            created: false,
+                            wiped: *wiped,
+                            storage: Vec::new(),
+                        }],
+                    }])
+                }
             };
             effects.affected_transactions.into_iter().collect()
         };
@@ -1469,7 +1567,7 @@ mod tests {
     #[rstest]
     #[case::state(None)]
     #[case::new_account(Some(None))]
-    #[case::funded_account(Some(Some(AccountInfo::from_balance(U256::from(1)))))]
+    #[case::funded_account(Some(Some(AccountInfo::default().with_balance(U256::from(1)))))]
     fn accounts_created_and_destroyed_in_one_change_wake_no_storage_blockers(
         #[values(1, 32)] threshold: usize,
         #[case] previous_info: Option<Option<AccountInfo>>,
@@ -1490,25 +1588,24 @@ mod tests {
         let effects = previous_info.map_or_else(
             || {
                 // The transaction wrote slot 0 before destroying the account it created.
-                let mut account = Account::default();
-                account.mark_created();
-                account.mark_selfdestruct();
-                account.storage.insert(
+                let account = ChangedAccount::default().created().selfdestructed().with_slot(
                     U256::ZERO,
-                    EvmStorageSlot::new_changed(U256::ZERO, U256::from(11), Default::default()),
+                    U256::ZERO,
+                    U256::from(11),
                 );
-                index.affected_by_state(&EvmState::from_iter([(address, account)]))
+                index.affected_by_state([account.changes(address)])
             },
             |previous_info| {
-                index.affected_by_transitions(&TransitionState::single(
-                    address,
-                    TransitionAccount {
-                        status: AccountStatus::Destroyed,
-                        storage_was_destroyed: true,
-                        previous_info,
-                        ..Default::default()
-                    },
-                ))
+                index.affected_by_updates(&[StateUpdate {
+                    accounts: vec![AccountUpdate {
+                        address,
+                        original: previous_info,
+                        current: None,
+                        created: true,
+                        wiped: true,
+                        storage: Vec::new(),
+                    }],
+                }])
             },
         );
         assert_eq!(effects, StateChangeEffects::default());
@@ -1516,7 +1613,7 @@ mod tests {
 
     #[rstest]
     #[case::new_account(None)]
-    #[case::funded_account(Some(AccountInfo::from_balance(U256::from(1))))]
+    #[case::funded_account(Some(AccountInfo::default().with_balance(U256::from(1))))]
     fn recreated_accounts_wake_only_their_written_storage_blockers(
         #[values(1, 32)] threshold: usize,
         #[case] previous_info: Option<AccountInfo>,
@@ -1535,19 +1632,16 @@ mod tests {
         }
 
         // Pre-execution destroyed the account, then re-created it and wrote slot 0.
-        let effects = index.affected_by_transitions(&TransitionState::single(
-            address,
-            TransitionAccount {
-                status: AccountStatus::DestroyedChanged,
-                storage_was_destroyed: true,
-                previous_info,
-                info: Some(AccountInfo { nonce: 1, ..Default::default() }),
-                storage: [(U256::ZERO, StorageSlot::new_changed(U256::ZERO, U256::from(11)))]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            },
-        ));
+        let effects = index.affected_by_updates(&[StateUpdate {
+            accounts: vec![AccountUpdate {
+                address,
+                original: previous_info,
+                current: Some(AccountInfo { nonce: 1, ..Default::default() }),
+                created: false,
+                wiped: true,
+                storage: vec![(U256::ZERO, StorageSlot::new_changed(U256::ZERO, U256::from(11)))],
+            }],
+        }]);
         assert_eq!(effects.affected_transactions, vec![B256::with_last_byte(0)]);
     }
 
@@ -1623,16 +1717,24 @@ mod tests {
         address: Address,
     ) -> Vec<B256> {
         let effects = match scan {
-            Scan::Commit => index.affected_by_state(&changed_storage(address, 0, 1)),
-            Scan::PreSelection => index.affected_by_transitions(&TransitionState::single(
-                address,
-                TransitionAccount {
-                    storage: [(U256::from(7), StorageSlot::new_changed(U256::ZERO, U256::from(1)))]
-                        .into_iter()
-                        .collect(),
-                    ..Default::default()
-                },
-            )),
+            Scan::Commit => {
+                let account =
+                    ChangedAccount::default().with_slot(U256::from(7), U256::ZERO, U256::from(1));
+                index.affected_by_state([account.changes(address)])
+            }
+            Scan::PreSelection => index.affected_by_updates(&[StateUpdate {
+                accounts: vec![AccountUpdate {
+                    address,
+                    original: Some(AccountInfo::default()),
+                    current: Some(AccountInfo::default()),
+                    created: false,
+                    wiped: false,
+                    storage: vec![(
+                        U256::from(7),
+                        StorageSlot::new_changed(U256::ZERO, U256::from(1)),
+                    )],
+                }],
+            }]),
             Scan::Block => index.affected_by_bundle(&block_wrote(
                 address,
                 Some(AccountInfo::default()),
@@ -1741,5 +1843,49 @@ mod tests {
 
         let woken: B256Set = effects.affected_transactions.into_iter().collect();
         assert_eq!(woken, [0, 1].into_iter().map(B256::with_last_byte).collect::<B256Set>());
+    }
+
+    #[test]
+    fn affected_by_updates_clears_pre_wipe_slot_writes_on_new_account() {
+        let address = Address::repeat_byte(0xAA);
+        let mut index = ParkedPredicateIndex::new(16);
+        index.park(
+            B256::with_last_byte(1),
+            (),
+            ValidityPredicate::Storage {
+                address,
+                slot: U256::ZERO,
+                mask: U256::MAX,
+                op: ValidityOperator::Equal,
+                value: U256::from(11),
+            },
+        );
+
+        let effects = index.affected_by_updates(&[
+            StateUpdate {
+                accounts: vec![AccountUpdate {
+                    address,
+                    original: None,
+                    current: Some(AccountInfo { nonce: 1, ..Default::default() }),
+                    created: true,
+                    wiped: false,
+                    storage: vec![(
+                        U256::ZERO,
+                        StorageSlot::new_changed(U256::ZERO, U256::from(11)),
+                    )],
+                }],
+            },
+            StateUpdate {
+                accounts: vec![AccountUpdate {
+                    address,
+                    original: Some(AccountInfo { nonce: 1, ..Default::default() }),
+                    current: None,
+                    created: false,
+                    wiped: true,
+                    storage: vec![],
+                }],
+            },
+        ]);
+        assert!(effects.affected_transactions.is_empty());
     }
 }

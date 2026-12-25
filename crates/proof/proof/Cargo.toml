@@ -34,10 +34,6 @@ alloy-primitives.workspace = true
 base-common-consensus.workspace = true
 base-common-rpc-types-engine.workspace = true
 
-# Execution
-alloy-evm.workspace = true
-base-common-evm.workspace = true
-
 # General
 lru.workspace = true
 spin.workspace = true
@@ -68,7 +64,6 @@ std = [
 	"alloy-consensus/std",
 	"alloy-eips/kzg",
 	"alloy-eips/std",
-	"alloy-evm/std",
 	"alloy-genesis/std",
 	"alloy-primitives/std",
 	"alloy-rlp/std",
@@ -77,7 +72,6 @@ std = [
 	"ark-ff/std",
 	"base-common-chains/std",
 	"base-common-consensus/std",
-	"base-common-evm/std",
 	"base-common-genesis/std",
 	"base-common-rpc-types-engine/std",
 	"base-proof-driver/std",
@@ -95,7 +89,7 @@ std = [
 	"tracing/std",
 ]
 # Base transactions without Tokio. Off in guests until Everest; do not pair with `metrics`.
-evm-std = [ "base-common-evm/std" ]
+evm-std = [ "base-proof-executor/evm-std" ]
 # Builds blst, linked through c-kzg under `std`, in portable mode: it picks CPU instructions
 # at run time instead of probing the build machine's CPU.
 portable = [ "c-kzg?/portable" ]

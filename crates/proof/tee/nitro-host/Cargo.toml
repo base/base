@@ -13,9 +13,9 @@ workspace = true
 [dependencies]
 # base
 base-health.workspace = true
+base-metrics.workspace = true
 base-proof-host.workspace = true
 base-proof-worker.workspace = true
-base-proof-preimage.workspace = true
 base-proof-contracts.workspace = true
 base-prover-service-client.workspace = true
 base-prover-service-protocol.workspace = true
@@ -30,7 +30,7 @@ k256 = { workspace = true, features = ["ecdsa"] }
 # async
 tokio-util.workspace = true
 async-trait.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "io-util", "net"] }
+tokio = { workspace = true, features = ["rt", "time", "io-util", "net", "sync", "macros"] }
 
 # misc
 url.workspace = true
@@ -41,13 +41,17 @@ tracing.workspace = true
 thiserror.workspace = true
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
 
+# `metrics` feature
+metrics = { workspace = true, optional = true }
+
 [dev-dependencies]
 alloy-genesis.workspace = true
 reqwest = { workspace = true, default-features = true }
 base-proof-worker = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 base-common-genesis = { workspace = true, features = ["serde", "std"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 
 [features]
-metrics = [ "base-proof-host/metrics" ]
+metrics = [ "base-metrics/metrics", "base-proof-host/metrics", "dep:metrics" ]

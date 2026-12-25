@@ -22,7 +22,7 @@ base-trusted-proxy.workspace = true
 anyhow = { workspace = true, features = ["std"] }
 tracing = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
-secp256k1 = { workspace = true, features = ["rand"] }
+secp256k1-reth = { workspace = true, features = ["rand"] }
 serde = { workspace = true, features = ["derive", "std"] }
 enr = { workspace = true, features = ["k256", "ed25519"] }
 base-health = { workspace = true, features = ["axum-server"] }

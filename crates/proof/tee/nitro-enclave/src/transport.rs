@@ -38,6 +38,12 @@ pub enum TransportError {
 /// 28 `KiB` — comfortably below the ~32384-byte linear SKB threshold
 const MAX_WRITE_SIZE: usize = 28 * 1024;
 
+/// Number of [`MAX_WRITE_SIZE`] chunks written before yielding to the Tokio scheduler.
+///
+/// Yielding every 32 chunks (`896 KiB`) lets a concurrent reader on the same stream observe an
+/// early enclave rejection (`Busy` or `InvalidRequest`) before the host uploads a multi-MiB frame.
+const YIELD_EVERY_CHUNKS: usize = 32;
+
 /// Length-prefixed bincode codec over `AsyncRead`/`AsyncWrite`.
 ///
 /// Wire format: `[8B big-endian length][bincode payload]`
@@ -93,8 +99,13 @@ impl Frame {
         writer: &mut (impl AsyncWriteExt + Unpin),
         data: &[u8],
     ) -> TransportResult<()> {
-        for chunk in data.chunks(MAX_WRITE_SIZE) {
+        let chunks = data.chunks(MAX_WRITE_SIZE);
+        let total = chunks.len();
+        for (index, chunk) in chunks.enumerate() {
             writer.write_all(chunk).await?;
+            if index + 1 < total && (index + 1).is_multiple_of(YIELD_EVERY_CHUNKS) {
+                tokio::task::yield_now().await;
+            }
         }
         Ok(())
     }
@@ -102,6 +113,11 @@ impl Frame {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+
     use super::*;
 
     #[tokio::test]
@@ -114,5 +130,35 @@ mod tests {
         assert_eq!(wire[..8], (payload_len as u64).to_be_bytes());
         let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
         assert_eq!(decoded, value);
+    }
+
+    #[tokio::test]
+    async fn frame_write_yields_mid_upload_and_skips_trailing_yield() {
+        let exact_boundary = vec![0xAB_u8; YIELD_EVERY_CHUNKS * MAX_WRITE_SIZE - 16];
+        let mut wire = Vec::new();
+        {
+            let mut write = Box::pin(Frame::write(&mut wire, &exact_boundary));
+            let first_poll = poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+            assert!(
+                matches!(first_poll, Poll::Ready(Ok(()))),
+                "a frame with exactly {YIELD_EVERY_CHUNKS} chunks must not yield after its final chunk"
+            );
+        }
+        let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(decoded, exact_boundary);
+
+        let multi_window = vec![0xCD_u8; YIELD_EVERY_CHUNKS * MAX_WRITE_SIZE];
+        let mut wire = Vec::new();
+        {
+            let mut write = Box::pin(Frame::write(&mut wire, &multi_window));
+            let first_poll = poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "a frame spanning more than {YIELD_EVERY_CHUNKS} chunks must yield on an always-ready writer"
+            );
+            write.await.unwrap();
+        }
+        let decoded: Vec<u8> = Frame::read(&mut wire.as_slice()).await.unwrap();
+        assert_eq!(decoded, multi_window);
     }
 }

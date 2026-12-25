@@ -1,18 +1,18 @@
 //! Chain preparation context and shared helpers for payload `prepare` / `teardown`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alloy_network::{EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionRequest;
 use alloy_sol_types::{SolCall, sol};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use tracing::{trace, warn};
 use url::Url;
 
 use crate::{
-    BaselineError, Result,
+    BaselineError, Result, SetupProgress,
     rpc::{BaseFeeExt, QueryProvider, RpcResultExt, create_wallet_provider},
     workload::AccountPool,
 };
@@ -156,14 +156,7 @@ pub struct ChainPrepContext<'a> {
 impl ChainPrepContext<'_> {
     /// Creates a progress bar for prep phases.
     pub fn progress_bar(&self, total: u64, prefix: &str) -> ProgressBar {
-        let pb = ProgressBar::new(total);
-        pb.set_style(
-            ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-                .expect("valid template")
-                .progress_chars("█▓░"),
-        );
-        pb.set_prefix(prefix.to_string());
-        pb
+        SetupProgress::styled(ProgressBar::new(total), prefix)
     }
 }
 
@@ -242,17 +235,12 @@ pub(crate) async fn await_token_balances(
     pending_accounts: &mut Vec<(Address, Address)>,
     target_balance: U256,
     pb: &ProgressBar,
-) -> Result<usize> {
-    let timeout = Duration::from_secs(60);
-    let poll_interval = Duration::from_millis(500);
-    let start = Instant::now();
-    let mut settled = 0usize;
-
-    while !pending_accounts.is_empty() && start.elapsed() < timeout {
-        tokio::time::sleep(poll_interval).await;
-
-        let mut still_pending = Vec::new();
-        for (token, sender) in pending_accounts.drain(..) {
+) -> Result<()> {
+    SetupProgress::await_settled(
+        pending_accounts,
+        pb,
+        "token balances did not reach target",
+        |(token, sender)| async move {
             let call_data = encode_erc20_balance_of(sender);
             match client
                 .call(TransactionRequest::default().with_to(token).with_input(call_data).into())
@@ -261,35 +249,17 @@ pub(crate) async fn await_token_balances(
             {
                 Ok(bytes) if U256::from_be_slice(bytes.as_ref()) >= target_balance => {
                     trace!(token = %token, sender = %sender, "token balance settled");
-                    settled += 1;
-                    pb.inc(1);
+                    true
                 }
-                Ok(_) => {
-                    still_pending.push((token, sender));
-                }
+                Ok(_) => false,
                 Err(e) => {
-                    warn!(
-                        token = %token,
-                        sender = %sender,
-                        error = %e,
-                        "failed to check token balance"
-                    );
-                    still_pending.push((token, sender));
+                    warn!(token = %token, sender = %sender, error = %e, "failed to check token balance");
+                    false
                 }
             }
-        }
-        *pending_accounts = still_pending;
-    }
-
-    if !pending_accounts.is_empty() {
-        let sample: Vec<_> = pending_accounts.iter().take(3).copied().collect();
-        return Err(BaselineError::Transaction(format!(
-            "{} token balances did not reach target within timeout; sample: {sample:?}",
-            pending_accounts.len(),
-        )));
-    }
-
-    Ok(settled)
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

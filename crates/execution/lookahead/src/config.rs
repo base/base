@@ -126,7 +126,7 @@ pub enum LookaheadConfigError {
     #[error("max_stuck_workers must be greater than zero")]
     ZeroMaxStuckWorkers,
     /// Enforce mode is not wired into payload building yet.
-    #[error("lookahead enforce mode is not supported yet; use `off` or `observe`")]
+    #[error("lookahead enforcement is not supported yet; only a dry run is")]
     EnforceUnsupported,
 }
 

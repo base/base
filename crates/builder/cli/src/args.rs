@@ -20,7 +20,6 @@ use base_observability_events::{
     DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_FILES, DEFAULT_QUEUE_CAPACITY, TransactionEventProducer,
     TransactionEventWriterConfig,
 };
-use clap::builder::{PossibleValuesParser, TypedValueParser};
 use eyre::WrapErr;
 use tracing::{info, warn};
 use url::Url;
@@ -240,18 +239,17 @@ pub struct Args {
     #[command(flatten)]
     pub transaction_events: TransactionEventsArgs,
 
-    /// Lookahead execution mode (`off` or `observe`). Defaults to `off` (direct path).
-    #[arg(
-        long = "builder.lookahead-mode",
-        default_value_t = LookaheadMode::Off,
-        ignore_case = true,
-        value_parser = PossibleValuesParser::new(["off", "observe"])
-            .try_map(|mode| mode.parse::<LookaheadMode>())
-    )]
-    pub lookahead_mode: LookaheadMode,
+    /// Turns lookahead execution on: a scout thread executes pool transactions ahead of the block
+    /// builder and leaves out those over the deadline. Off by default.
+    #[arg(long = "builder.lookahead")]
+    pub lookahead: bool,
 
-    /// Per-transaction execution deadline in milliseconds for the lookahead scout. Observe mode
-    /// only counts candidates that exceed it. Zero disables the deadline policy and the stuck-scout
+    /// Only count transactions over the lookahead deadline, and still include them.
+    #[arg(long = "builder.lookahead-dry-run", requires = "lookahead")]
+    pub lookahead_dry_run: bool,
+
+    /// Per-transaction execution deadline in milliseconds for the lookahead scout. A dry run only
+    /// counts candidates that exceed it. Zero disables the deadline policy and the stuck-scout
     /// timeout, so a build follows the scout until it finishes or the payload is sealed.
     #[arg(long = "builder.lookahead-deadline-ms", default_value_t = DEFAULT_LOOKAHEAD_DEADLINE_MS)]
     pub lookahead_deadline_ms: u64,
@@ -265,7 +263,7 @@ pub struct Args {
     pub lookahead_deadline_check_interval_steps: u32,
 
     /// Minimum transaction gas limit for interrupting execution at the deadline (`0` covers all).
-    /// Applies to enforce mode only; observe mode never interrupts execution.
+    /// A dry run never interrupts execution.
     #[arg(
         long = "builder.lookahead-deadline-min-gas-limit",
         default_value_t = DEFAULT_DEADLINE_MIN_GAS_LIMIT
@@ -288,8 +286,7 @@ pub struct Args {
     pub lookahead_max_stuck_workers: usize,
 
     /// Maximum deadline drops per build before the scout stops selecting further candidates.
-    /// Applies to enforce mode only, where it must be at least `1`; observe mode never drops
-    /// candidates.
+    /// Must be at least `1` outside a dry run; a dry run never drops candidates.
     #[arg(
         long = "builder.lookahead-max-drops-per-build",
         default_value_t = DEFAULT_MAX_DROPS_PER_BUILD
@@ -357,7 +354,8 @@ impl Default for Args {
             rejection_cache_max_capacity: 100_000,
             rejection_cache_ttl_secs: 1800,
             manifest_precheck_enabled: true,
-            lookahead_mode: LookaheadMode::Off,
+            lookahead: false,
+            lookahead_dry_run: false,
             lookahead_deadline_ms: DEFAULT_LOOKAHEAD_DEADLINE_MS,
             lookahead_deadline_check_interval_steps: DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS,
             lookahead_deadline_min_gas_limit: DEFAULT_DEADLINE_MIN_GAS_LIMIT,
@@ -430,7 +428,11 @@ impl Args {
             manifest_precheck_enabled: self.manifest_precheck_enabled,
             lookahead: {
                 let cfg = LookaheadConfig {
-                    mode: self.lookahead_mode,
+                    mode: match (self.lookahead, self.lookahead_dry_run) {
+                        (false, _) => LookaheadMode::Off,
+                        (true, true) => LookaheadMode::Observe,
+                        (true, false) => LookaheadMode::Enforce,
+                    },
                     deadline: Duration::from_millis(self.lookahead_deadline_ms),
                     deadline_check_interval_steps: self.lookahead_deadline_check_interval_steps,
                     deadline_min_gas_limit: self.lookahead_deadline_min_gas_limit,
@@ -660,7 +662,8 @@ mod tests {
     fn lookahead_flags_default_to_off_and_none() {
         let parsed = CommandParser::try_parse_from(["builder"]).unwrap();
         for args in [parsed.args, Args::default()] {
-            assert_eq!(args.lookahead_mode, LookaheadMode::Off);
+            assert!(!args.lookahead);
+            assert!(!args.lookahead_dry_run);
             assert!(convert(args).lookahead.is_none());
         }
     }
@@ -669,8 +672,8 @@ mod tests {
     fn lookahead_flags_map_when_enabled_and_reject_zero_bounds() {
         let parsed = CommandParser::try_parse_from([
             "builder",
-            "--builder.lookahead-mode",
-            "observe",
+            "--builder.lookahead",
+            "--builder.lookahead-dry-run",
             "--builder.lookahead-deadline-ms",
             "75",
             "--builder.lookahead-deadline-check-interval-steps",
@@ -714,16 +717,20 @@ mod tests {
     }
 
     #[test]
-    fn lookahead_enforce_mode_is_rejected_until_supported() {
-        let err = CommandParser::try_parse_from(["builder", "--builder.lookahead-mode", "enforce"])
-            .expect_err("enforce mode is not an accepted flag value")
+    fn lookahead_dry_run_requires_lookahead() {
+        let err = CommandParser::try_parse_from(["builder", "--builder.lookahead-dry-run"])
+            .expect_err("dry run alone must be rejected")
             .to_string();
-        assert!(err.contains("[possible values: off, observe]"), "{err}");
+        assert!(err.contains("--builder.lookahead"), "{err}");
+    }
 
-        let args = Args { lookahead_mode: LookaheadMode::Enforce, ..Default::default() };
-        let err = args
+    #[test]
+    fn lookahead_without_dry_run_is_rejected_until_supported() {
+        let parsed = CommandParser::try_parse_from(["builder", "--builder.lookahead"]).unwrap();
+        let err = parsed
+            .args
             .into_builder_config(Arc::new(NoopMeteringProvider))
-            .expect_err("enforce mode must be rejected for programmatic arguments");
+            .expect_err("enforcement is not supported yet");
         assert_eq!(
             err.downcast_ref::<LookaheadConfigError>(),
             Some(&LookaheadConfigError::EnforceUnsupported)

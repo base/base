@@ -70,10 +70,21 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=${SCCACHE_CACHE_ID},target=/sccache,sharing=locked \
+    VERGEN_GIT_SHA=0000000000000000000000000000000000000000 \
+    VERGEN_GIT_DESCRIBE=unknown-g0000000 \
+    VERGEN_GIT_DIRTY=false \
     cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${CARGO_CHEF_ARGS} ${CARGO_FEATURES}
 
 FROM rust-deps AS source
 COPY --from=workspace-source /app/ /app/
+# `.git/` is excluded from the Docker build context, so pass git metadata via build args
+# for `reth-node-version-build` (`smolgen`) in `bin/{base,node,builder}/build.rs`.
+ARG VERGEN_GIT_SHA=0000000000000000000000000000000000000000
+ARG VERGEN_GIT_DESCRIBE=unknown-g0000000
+ARG VERGEN_GIT_DIRTY=false
+ENV VERGEN_GIT_SHA=${VERGEN_GIT_SHA}
+ENV VERGEN_GIT_DESCRIBE=${VERGEN_GIT_DESCRIBE}
+ENV VERGEN_GIT_DIRTY=${VERGEN_GIT_DIRTY}
 
 FROM source AS base-image-builder
 ARG PROFILE=release

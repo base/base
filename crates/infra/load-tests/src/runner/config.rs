@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use alloy_primitives::{Address, U256};
 use base_execution_txpool::ValidityOperator;
-use revm::precompile::PrecompileId;
+use evm2::precompiles::PrecompileId;
 use url::Url;
 
 use crate::{

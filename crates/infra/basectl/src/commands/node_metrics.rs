@@ -49,21 +49,21 @@ impl NodeMetricsJson {
             sequencer_active: status.and_then(|status| status.sequencer_active),
             sequencer_healthy: status.and_then(|status| status.sequencer_healthy),
             conductor_paused: status.and_then(|status| status.conductor_paused),
-            unsafe_l2_block: status.and_then(|status| status.unsafe_l2_block),
+            unsafe_l2_block: status.and_then(|status| status.chain.unsafe_l2_block),
             unsafe_l2_hash: status
-                .and_then(|status| status.unsafe_l2_hash)
+                .and_then(|status| status.chain.unsafe_l2_hash)
                 .map(|hash| hash.to_string()),
-            safe_l2_block: status.and_then(|status| status.safe_l2_block),
+            safe_l2_block: status.and_then(|status| status.chain.safe_l2_block),
             safe_l2_hash: status
-                .and_then(|status| status.safe_l2_hash)
+                .and_then(|status| status.chain.safe_l2_hash)
                 .map(|hash| hash.to_string()),
-            finalized_l2_block: status.and_then(|status| status.finalized_l2_block),
-            current_l1_block: status.and_then(|status| status.current_l1_block),
-            head_l1_block: status.and_then(|status| status.head_l1_block),
-            cl_peer_count: status.and_then(|status| status.cl_peer_count),
-            el_block: status.and_then(|status| status.el_block),
-            el_syncing: status.and_then(|status| status.el_syncing),
-            el_peer_count: status.and_then(|status| status.el_peer_count),
+            finalized_l2_block: status.and_then(|status| status.chain.finalized_l2_block),
+            current_l1_block: status.and_then(|status| status.chain.current_l1_block),
+            head_l1_block: status.and_then(|status| status.chain.head_l1_block),
+            cl_peer_count: status.and_then(|status| status.chain.cl_peer_count),
+            el_block: status.and_then(|status| status.chain.el_block),
+            el_syncing: status.and_then(|status| status.chain.el_syncing),
+            el_peer_count: status.and_then(|status| status.chain.el_peer_count),
         }
     }
 }

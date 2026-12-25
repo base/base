@@ -13,26 +13,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use alloy_evm::{
-    Evm,
-    block::{BlockExecutionError, BlockExecutor, CommitChanges, GasOutput},
-};
 use alloy_primitives::{Address, TxHash};
 use base_execution_lookahead::{
-    LookaheadAdmission, LookaheadBlockBuilder, LookaheadBreaker, LookaheadBreakerDecision,
-    LookaheadBreakerPermit, LookaheadBuildPath, LookaheadConfig, LookaheadConfigError,
-    LookaheadConsumer, LookaheadDrop, LookaheadExecutor, LookaheadFailureKind, LookaheadFeed,
-    LookaheadMetrics, LookaheadPolicy, LookaheadProgress, LookaheadStopHandle, LookaheadStopToken,
-    LookaheadTruncationCause, LookaheadTxMeta, LookaheadWorkerHandle,
+    DeadlineInspector, LookaheadAdmission, LookaheadBlockBuilder, LookaheadBreaker,
+    LookaheadBreakerDecision, LookaheadBreakerPermit, LookaheadBuildPath, LookaheadConfig,
+    LookaheadConfigError, LookaheadConsumer, LookaheadDrop, LookaheadExecutor,
+    LookaheadFailureKind, LookaheadFeed, LookaheadMetrics, LookaheadPolicy, LookaheadProgress,
+    LookaheadStopHandle, LookaheadStopToken, LookaheadTruncationCause, LookaheadTxMeta,
+    LookaheadWorkerHandle,
 };
 use base_execution_txpool::{BasePooledTx, DormancyBuild, ValidityClock};
-use reth_evm::execute::{BlockBuilder, BlockBuilderOutcome, ExecutorTx};
+use evm2::evm::TxStateChanges;
+use reth_evm::{
+    BlockExecutionError, BlockExecutor, CommitChanges, Evm, ExecutorTx, GasOutput,
+    execute::{BlockBuilder, BlockBuilderOutcome},
+};
+use reth_execution_types::{BlockExecutionOutput, StateUpdate};
 use reth_payload_util::PayloadTransactions;
+use reth_primitives_traits::NodePrimitives;
 use reth_storage_api::StateProvider;
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
 use reth_trie_common::updates::TrieUpdates;
-use revm::state::EvmState;
 use tracing::{debug, warn};
 
 use crate::{
@@ -698,7 +700,7 @@ where
         self.inner.discard_parked(transaction_hash)
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, state: TxStateChanges<'_>) -> bool {
         self.inner.wake_by_state(state)
     }
 
@@ -762,6 +764,17 @@ where
         }
     }
 
+    /// Installs `inspector` on the inner builder's EVM; see
+    /// [`LookaheadBlockBuilder::with_inspector`].
+    #[must_use]
+    pub fn with_inspector(mut self, inspector: DeadlineInspector) -> Self
+    where
+        B: BlockBuilder,
+    {
+        self.adapter = self.adapter.with_inspector(inspector);
+        self
+    }
+
     /// Marks `drop_cap` reached once policy drops reach the per-build cap.
     pub fn with_drop_cap(mut self, drop_cap: Arc<LookaheadDropCap>) -> Self {
         self.drop_cap = Some(drop_cap);
@@ -813,13 +826,16 @@ pub struct ScoutSummaryParts {
 impl<B, P, T> BlockBuilder for ScoutBlockBuilder<B, P, T>
 where
     B: BlockBuilder,
-    <B::Executor as BlockExecutor>::Evm:
-        Evm<Inspector: base_execution_lookahead::LookaheadInspectorControl>,
     P: LookaheadPolicy,
     T: PoolTransaction + BasePooledTx,
 {
     type Primitives = B::Primitives;
     type Executor = B::Executor;
+    type EvmEnv = B::EvmEnv;
+
+    fn evm_env(&self) -> &Self::EvmEnv {
+        self.adapter.inner().evm_env()
+    }
 
     fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
         self.adapter.inner_mut().apply_pre_execution_changes()
@@ -828,7 +844,10 @@ where
     fn execute_transaction_with_commit_condition(
         &mut self,
         tx: impl ExecutorTx<Self::Executor>,
-        f: impl FnOnce(&<Self::Executor as BlockExecutor>::Result) -> CommitChanges,
+        f: impl FnOnce(
+            &evm2::TxResult<<<Self::Executor as BlockExecutor>::Evm as Evm>::EvmTypes>,
+            TxStateChanges<'_>,
+        ) -> CommitChanges,
     ) -> Result<Option<GasOutput>, BlockExecutionError> {
         if !self.feed_active {
             return self.adapter.inner_mut().execute_transaction_with_commit_condition(tx, f);
@@ -863,12 +882,29 @@ where
         }
     }
 
-    fn finish(
+    fn execute_transaction_with_result_closure(
+        &mut self,
+        tx: impl ExecutorTx<Self::Executor>,
+        f: impl FnOnce(&<Self::Executor as BlockExecutor>::TransactionResultWithState),
+    ) -> Result<GasOutput, BlockExecutionError> {
+        self.adapter.inner_mut().execute_transaction_with_result_closure(tx, f)
+    }
+
+    fn finish_with_state_root(
         self,
         state_provider: impl StateProvider,
-        state_root_precomputed: Option<(alloy_primitives::B256, TrieUpdates)>,
+        state_root: impl FnOnce(
+            &BlockExecutionOutput<<Self::Primitives as NodePrimitives>::Receipt>,
+        ) -> Result<
+            Option<(alloy_primitives::B256, TrieUpdates)>,
+            BlockExecutionError,
+        >,
     ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
-        self.adapter.into_inner().finish(state_provider, state_root_precomputed)
+        self.adapter.into_inner().finish_with_state_root(state_provider, state_root)
+    }
+
+    fn set_state_hook(&mut self, hook: impl FnMut(StateUpdate) + Send + 'static) -> bool {
+        self.adapter.inner_mut().set_state_hook(hook)
     }
 
     fn executor_mut(&mut self) -> &mut Self::Executor {

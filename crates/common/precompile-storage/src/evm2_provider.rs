@@ -1,9 +1,8 @@
 //! Production evm2-backed [`PrecompileStorageProvider`].
 //!
 //! [`Evm2PrecompileStorageProvider`] borrows the running evm2 [`Evm`] host for one native
-//! precompile call and implements [`PrecompileStorageProvider`] against its state journal, with
-//! the same gas accounting as the revm-backed
-//! [`EvmPrecompileStorageProvider`](crate::EvmPrecompileStorageProvider).
+//! precompile call and implements [`PrecompileStorageProvider`] against its state journal with
+//! Osaka storage gas accounting.
 
 use alloc::{borrow::Cow, string::ToString};
 use core::fmt::Display;
@@ -92,15 +91,31 @@ impl<T: EvmTypes> Evm2PrecompileStorageProvider<'_, '_, T> {
         BasePrecompileError::Fatal(error.to_string())
     }
 
-    /// Loads (and warms) `address` without charging gas.
-    fn load_account(&mut self, address: Address, load_code: bool) -> Result<AccountLoad> {
-        Host::<T>::load_account(self.evm, &address, load_code, false).map_err(Self::host_failure)
+    /// Loads (and warms) `address` without charging gas, optionally skipping a cold load.
+    fn load_account(
+        &mut self,
+        address: Address,
+        load_code: bool,
+        skip_cold_load: bool,
+    ) -> Result<AccountLoad> {
+        Host::<T>::load_account(self.evm, &address, load_code, skip_cold_load).map_err(Into::into)
     }
 
-    /// Code hash of a loaded account, reporting accounts without code as [`KECCAK256_EMPTY`].
-    ///
-    /// evm2 reports a zero code hash for accounts absent from state, where revm reports the empty
-    /// code hash.
+    /// Admits an account read under Everest read-admission rules, charging warm gas first and
+    /// skipping any cold database read that exceeds remaining gas.
+    fn read_account(&mut self, address: Address, load_code: bool) -> Result<AccountLoad> {
+        self.deduct_gas(self.gas_params.get(GasId::WarmStorageReadCost))?;
+        let cold_cost = self.gas_params.cold_account_additional_cost();
+        let skip_cold = self.gas.remaining() < cold_cost;
+        let account = self.load_account(address, load_code, skip_cold)?;
+        if account.is_cold {
+            self.deduct_gas(cold_cost)?;
+        }
+        Ok(account)
+    }
+
+    /// Code hash of a loaded account, normalizing absent accounts' zero code hash to
+    /// [`KECCAK256_EMPTY`].
     fn code_hash(account: &AccountLoad) -> B256 {
         if account.code_hash.is_zero() { KECCAK256_EMPTY } else { account.code_hash }
     }
@@ -160,9 +175,11 @@ where
             self.gas_params.get(GasId::CodeDepositCost).saturating_mul(code_len as u64),
         )?;
 
-        // Charge CREATE-equivalent costs whenever code lands on an account without code, even a
-        // prefunded one (see `EvmPrecompileStorageProvider::set_code`).
-        let account = self.load_account(address, false)?;
+        // Charge CREATE equivalent costs whenever code is written to an account that had no code,
+        // regardless of its balance. A prefunded account (balance > 0, no code) passes the
+        // factory's collision check (which only rejects accounts that already have code), but
+        // must still pay G_create and the keccak hash cost.
+        let account = self.load_account(address, false, false)?;
         if Self::code_hash(&account) == KECCAK256_EMPTY {
             self.deduct_gas(self.gas_params.get(GasId::Create))?;
             let num_words = code_len.div_ceil(32) as u64;
@@ -184,8 +201,13 @@ where
         address: Address,
         f: &mut dyn FnMut(&AccountInfo),
     ) -> Result<()> {
-        let account = self.load_account(address, false)?;
-        self.charge_account_access(account.is_cold)?;
+        let account = if self.storage_features.read_admission_enabled() {
+            self.read_account(address, false)?
+        } else {
+            let account = self.load_account(address, false, false)?;
+            self.charge_account_access(account.is_cold)?;
+            account
+        };
         f(&AccountInfo {
             balance: account.balance,
             nonce: account.nonce,
@@ -195,7 +217,14 @@ where
     }
 
     fn with_account_code(&mut self, address: Address, f: &mut dyn FnMut(&Bytecode)) -> Result<()> {
-        let account = self.load_account(address, true)?;
+        if self.storage_features.read_admission_enabled() {
+            let account = self.read_account(address, true)?;
+            let code = Bytecode::from(&account.code);
+            validate_loaded_code_presence(account.code_hash, &code)?;
+            f(&code);
+            return Ok(());
+        }
+        let account = self.load_account(address, true, false)?;
         let code = Bytecode::from(&account.code);
         validate_loaded_code_presence(account.code_hash, &code)?;
         self.charge_account_access(account.is_cold)?;
@@ -205,11 +234,24 @@ where
 
     fn sload(&mut self, address: Address, key: U256) -> Result<U256> {
         self.atomically(|this| {
-            // revm loads (and warms) the account before reading a slot; mirror it so later
-            // account reads see the same warm state on both engines.
-            this.load_account(address, false)?;
-            let slot =
-                Host::<T>::sload(this.evm, &address, &key, false).map_err(Self::host_failure)?;
+            if this.storage_features.read_admission_enabled() {
+                this.deduct_gas(this.gas_params.get(GasId::WarmStorageReadCost))?;
+                let cold_cost = this.gas_params.get(GasId::ColdStorageAdditionalCost);
+                let skip_cold = this.gas.remaining() < cold_cost;
+                // A storage access has one cold surcharge, determined by the slot, not its
+                // account. Use the same affordability gate for prerequisite account metadata,
+                // warming the account so later account reads see consistent warmth.
+                this.load_account(address, false, skip_cold)?;
+                let slot = Host::<T>::sload(this.evm, &address, &key, skip_cold)?;
+                if slot.is_cold {
+                    this.deduct_gas(cold_cost)?;
+                }
+                return Ok(slot.value);
+            }
+            // Load and warm the account before reading a slot so later account reads see
+            // consistent warmth.
+            this.load_account(address, false, false)?;
+            let slot = Host::<T>::sload(this.evm, &address, &key, false)?;
 
             this.deduct_gas(this.gas_params.get(GasId::WarmStorageReadCost))?;
             if slot.is_cold {
@@ -232,22 +274,25 @@ where
         if self.is_static {
             return Err(BasePrecompileError::StaticCallViolation);
         }
-        // EIP-2200 stipend sentry: see `EvmPrecompileStorageProvider::sstore`.
+        // EIP-2200: if remaining gas is at or below the call stipend (2300), halt with
+        // out-of-gas. This is the reentrancy sentry that Solidity's `.transfer()` relies on:
+        // forwarding only 2300 gas guarantees the recipient cannot perform state-changing
+        // SSTOREs. Without this guard, a warm-dirty rewrite (~200 gas) would succeed where
+        // the EVM SSTORE opcode would have halted, breaking the 2300-gas invariant.
         if self.gas.remaining() <= self.gas_params.get(GasId::CallStipend) {
             return Err(BasePrecompileError::OutOfGas);
         }
         self.atomically(|this| {
-            this.load_account(address, false)?;
-            // revm's sstore materializes and touches the account (EIP-161); evm2's host sstore
-            // does neither. Inside `atomically`, an out-of-gas revert also undoes both.
+            this.load_account(address, false, false)?;
+            // Materialize and touch the account (EIP-161) since evm2's host sstore does neither.
+            // Inside `atomically`, an out-of-gas revert also undoes both.
             {
                 let mut account =
                     this.evm.state_mut().account(&address).map_err(Self::host_failure)?;
                 account.get_or_insert();
                 account.touch();
             }
-            let store = Host::<T>::sstore(this.evm, &address, &key, &value, false)
-                .map_err(Self::host_failure)?;
+            let store = Host::<T>::sstore(this.evm, &address, &key, &value, false)?;
 
             this.deduct_gas(this.gas_params.get(GasId::SstoreStatic))?;
             this.deduct_gas(this.gas_params.sstore_dynamic_gas(true, &store))?;
@@ -353,27 +398,26 @@ where
 
 #[cfg(test)]
 mod tests {
+    use alloc::sync::Arc;
+    use core::{
+        error::Error,
+        fmt,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
     use alloy_consensus::transaction::Recovered;
-    #[cfg(feature = "revm")]
-    use alloy_evm::{EvmInternals, eth::EthEvmContext, precompiles::PrecompileInput};
     use alloy_primitives::{Bytes, b256, keccak256};
     use evm2::{
         BaseEvmTypes, Precompiles, SpecId, Version,
+        bytecode::Bytecode as Evm2Bytecode,
         env::BlockEnv,
         ethereum::TxEnvelope,
-        evm::InMemoryDB,
+        evm::{Database as Evm2Database, Db as Evm2Db, InMemoryDB},
         interpreter::MessageKind,
         registry::{TxRegistry, handler},
     };
-    #[cfg(feature = "revm")]
-    use revm::{
-        context_interface::cfg::GasParams as RevmGasParams, database::InMemoryDB as RevmDb,
-        primitives::hardfork::SpecId as RevmSpecId, state::AccountInfo as RevmAccountInfo,
-    };
 
     use super::*;
-    #[cfg(feature = "revm")]
-    use crate::EvmPrecompileStorageProvider;
     use crate::StorageCtx;
 
     /// An existing empty account (no nonce, balance or code) with one stored slot: the EIP-161
@@ -448,35 +492,10 @@ mod tests {
         executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched)
     }
 
-    /// An sstore touches its account, so EIP-161 clears an empty one, as revm does.
+    /// An sstore touches its account, so EIP-161 clears an empty one.
     #[test]
     fn sstore_touches_the_account() {
         assert!(evm2_sstore_touched(GAS), "an sstore must touch its account");
-    }
-
-    #[cfg(feature = "revm")]
-    #[test]
-    fn sstore_touches_the_account_like_revm() {
-        let mut db = RevmDb::default();
-        db.insert_account_info(ADDR, RevmAccountInfo::default());
-        db.insert_account_storage(ADDR, SLOT, U256::from(5)).unwrap();
-        let mut ctx = EthEvmContext::new(db, RevmSpecId::OSAKA);
-        let input = PrecompileInput {
-            data: &[],
-            gas: GAS,
-            reservoir: 0,
-            caller: Address::ZERO,
-            value: U256::ZERO,
-            target_address: Address::ZERO,
-            is_static: false,
-            bytecode_address: Address::ZERO,
-            internals: EvmInternals::from_context(&mut ctx),
-        };
-        EvmPrecompileStorageProvider::new(input, RevmGasParams::new_spec(RevmSpecId::OSAKA))
-            .sstore(ADDR, SLOT, U256::ZERO)
-            .unwrap();
-        let revm = ctx.journaled_state.inner.state[&ADDR].is_touched();
-        assert_eq!(evm2_sstore_touched(GAS), revm);
     }
 
     /// An sstore that runs out of gas rolls back its write and the account and slot warming.
@@ -659,7 +678,7 @@ mod tests {
     }
 
     /// An sstore to an absent account materializes and touches it so EIP-161 finalization wipes
-    /// the written slot instead of persisting orphan storage, matching revm.
+    /// the written slot instead of persisting orphan storage.
     #[test]
     fn sstore_on_absent_account_does_not_persist_orphan_storage() {
         let registry = TxRegistry::new().with_handler(
@@ -744,6 +763,355 @@ mod tests {
                 executed.changes().account_changes_for(&ADDR).is_some_and(|a| a.touched),
                 "set_code must touch the account"
             );
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Reads {
+        metadata: usize,
+        storage: usize,
+        code: usize,
+    }
+
+    #[derive(Debug, Default)]
+    struct AtomicReads {
+        metadata: AtomicUsize,
+        storage: AtomicUsize,
+        code: AtomicUsize,
+    }
+
+    impl AtomicReads {
+        fn snapshot(&self) -> Reads {
+            Reads {
+                metadata: self.metadata.load(Ordering::Relaxed),
+                storage: self.storage.load(Ordering::Relaxed),
+                code: self.code.load(Ordering::Relaxed),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixtureDbError;
+
+    impl fmt::Display for FixtureDbError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("fixture database failure")
+        }
+    }
+
+    impl Error for FixtureDbError {}
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Read {
+        Info,
+        Slot,
+        Code,
+    }
+
+    impl Read {
+        const ADDRESS: Address = Address::repeat_byte(0x35);
+        const KEY: U256 = U256::ONE;
+        const ALL: [Self; 3] = [Self::Info, Self::Slot, Self::Code];
+
+        fn run(
+            self,
+            storage: &mut impl PrecompileStorageProvider,
+        ) -> core::result::Result<(), BasePrecompileError> {
+            match self {
+                Self::Slot => assert_eq!(storage.sload(Self::ADDRESS, Self::KEY)?, U256::from(17)),
+                Self::Info => {
+                    let mut nonce = None;
+                    storage
+                        .with_account_info(Self::ADDRESS, &mut |info| nonce = Some(info.nonce))?;
+                    assert_eq!(nonce, Some(7));
+                }
+                Self::Code => {
+                    let mut len = None;
+                    storage.with_account_code(Self::ADDRESS, &mut |code| len = Some(code.len()))?;
+                    assert_eq!(len, Some(1));
+                }
+            }
+            Ok(())
+        }
+
+        fn cold_cost(self, params: &GasParams) -> u64 {
+            params.get(GasId::WarmStorageReadCost)
+                + match self {
+                    Self::Slot => params.get(GasId::ColdStorageAdditionalCost),
+                    Self::Info | Self::Code => params.cold_account_additional_cost(),
+                }
+        }
+    }
+
+    // External `Database` traits are not mockable with our internal automock attribute. Track
+    // metadata, slot, and code independently so materializing a warm account isn't a slot read.
+    #[derive(Debug)]
+    struct CountingDb {
+        reads: Arc<AtomicReads>,
+        code_hash: B256,
+        code: Bytes,
+        nonce: u64,
+        fail: Option<Read>,
+    }
+
+    impl Default for CountingDb {
+        fn default() -> Self {
+            let code = Bytes::from_static(&[0x00]);
+            Self {
+                reads: Arc::new(AtomicReads::default()),
+                code_hash: keccak256(&code),
+                code,
+                nonce: 7,
+                fail: None,
+            }
+        }
+    }
+
+    impl CountingDb {
+        fn check(&self, read: Read) -> core::result::Result<(), FixtureDbError> {
+            if self.fail == Some(read) {
+                return Err(FixtureDbError);
+            }
+            Ok(())
+        }
+    }
+
+    impl Evm2Database for CountingDb {
+        type Error = FixtureDbError;
+
+        fn get_account(
+            &mut self,
+            _: &Address,
+        ) -> core::result::Result<Option<evm2::AccountInfo>, Self::Error> {
+            self.reads.metadata.fetch_add(1, Ordering::Relaxed);
+            self.check(Read::Info)?;
+            Ok(Some(evm2::AccountInfo {
+                code: None,
+                code_hash: self.code_hash,
+                nonce: self.nonce,
+                ..Default::default()
+            }))
+        }
+
+        fn get_storage(
+            &mut self,
+            _: &Address,
+            _: &U256,
+        ) -> core::result::Result<U256, Self::Error> {
+            self.reads.storage.fetch_add(1, Ordering::Relaxed);
+            self.check(Read::Slot)?;
+            Ok(U256::from(17))
+        }
+
+        fn get_code_by_hash(
+            &mut self,
+            _: &B256,
+        ) -> core::result::Result<Evm2Bytecode, Self::Error> {
+            self.reads.code.fetch_add(1, Ordering::Relaxed);
+            self.check(Read::Code)?;
+            Ok(Evm2Bytecode::new_legacy(self.code.clone()))
+        }
+
+        fn get_block_hash(&mut self, _: &U256) -> core::result::Result<B256, Self::Error> {
+            unreachable!("state reads don't access block headers")
+        }
+    }
+
+    fn evm2_with_db<D: Evm2Database + 'static>(db: D) -> Evm<'static, BaseEvmTypes> {
+        Evm::new(
+            SpecId::OSAKA,
+            BlockEnv::<BaseEvmTypes>::default(),
+            TxRegistry::new(),
+            Evm2Db::new(db),
+            Precompiles::base(SpecId::OSAKA),
+        )
+    }
+
+    fn everest_provider<'e, 'db>(
+        evm: &'e mut Evm<'db, BaseEvmTypes>,
+        gas_limit: u64,
+    ) -> Evm2PrecompileStorageProvider<'e, 'db, BaseEvmTypes> {
+        let message = Message::<BaseEvmTypes> { gas_limit, ..Default::default() };
+        Evm2PrecompileStorageProvider::new(
+            evm,
+            &message,
+            gas_limit,
+            &Version::base(SpecId::OSAKA).gas_params,
+            StorageFeatures::Everest,
+        )
+    }
+
+    #[test]
+    fn everest_read_boundaries_and_backend_reads() {
+        let params = &Version::base(SpecId::OSAKA).gas_params;
+        let warm = params.get(GasId::WarmStorageReadCost);
+        for read in Read::ALL {
+            let cold = read.cold_cost(params);
+            for access_listed in [false, true] {
+                for gas in [warm - 1, warm, cold - 1, cold] {
+                    let db = CountingDb::default();
+                    let reads = Arc::clone(&db.reads);
+                    let mut evm = evm2_with_db(db);
+                    if access_listed {
+                        evm.state_mut().prewarm_storage(&Read::ADDRESS, [Read::KEY]);
+                    }
+                    let price = if access_listed { warm } else { cold };
+                    let admitted = gas >= price;
+                    if admitted {
+                        let mut p = everest_provider(&mut evm, gas);
+                        read.run(&mut p).unwrap();
+                        assert_eq!(p.gas_used(), price);
+                    } else {
+                        assert_eq!(
+                            read.run(&mut everest_provider(&mut evm, gas)),
+                            Err(BasePrecompileError::OutOfGas)
+                        );
+                    }
+                    assert_eq!(
+                        reads.snapshot(),
+                        Reads {
+                            metadata: usize::from(admitted),
+                            storage: usize::from(admitted && read == Read::Slot),
+                            code: usize::from(admitted && read == Read::Code),
+                        },
+                        "{read:?} access_listed={access_listed} gas={gas}"
+                    );
+                    if !access_listed && !admitted {
+                        let account = Host::<BaseEvmTypes>::load_account(
+                            &mut evm,
+                            &Read::ADDRESS,
+                            false,
+                            false,
+                        )
+                        .unwrap();
+                        assert!(
+                            account.is_cold,
+                            "OOG {read:?} at gas={gas} must not leave the account warm"
+                        );
+                        if read == Read::Slot {
+                            let slot = Host::<BaseEvmTypes>::sload(
+                                &mut evm,
+                                &Read::ADDRESS,
+                                &Read::KEY,
+                                false,
+                            )
+                            .unwrap();
+                            assert!(
+                                slot.is_cold,
+                                "OOG sload at gas={gas} must not leave the slot warm"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn everest_under_gassed_cold_reads_return_oog_without_touching_failing_db_or_missing_code() {
+        let params = &Version::base(SpecId::OSAKA).gas_params;
+        let warm = params.get(GasId::WarmStorageReadCost);
+        for read in Read::ALL {
+            let cold = read.cold_cost(params);
+            for gas in [warm - 1, warm, cold - 1] {
+                let db = CountingDb { fail: Some(read), ..Default::default() };
+                let reads = Arc::clone(&db.reads);
+                let mut evm = evm2_with_db(db);
+                assert_eq!(
+                    read.run(&mut everest_provider(&mut evm, gas)),
+                    Err(BasePrecompileError::OutOfGas),
+                    "{read:?} at gas={gas} must return OutOfGas instead of Fatal"
+                );
+                assert_eq!(reads.snapshot(), Reads::default());
+            }
+        }
+
+        // Missing bytecode for a non-empty code hash must also halt OutOfGas when under-gassed.
+        let cold_code = Read::Code.cold_cost(params);
+        for gas in [warm - 1, warm, cold_code - 1] {
+            let db = CountingDb { code: Bytes::new(), ..Default::default() };
+            let reads = Arc::clone(&db.reads);
+            let mut evm = evm2_with_db(db);
+            assert_eq!(
+                Read::Code.run(&mut everest_provider(&mut evm, gas)),
+                Err(BasePrecompileError::OutOfGas)
+            );
+            assert_eq!(reads.snapshot(), Reads::default());
+        }
+    }
+
+    #[test]
+    fn everest_warm_account_can_materialize_without_loading_a_refused_cold_slot() {
+        let db = CountingDb::default();
+        let reads = Arc::clone(&db.reads);
+        let mut evm = evm2_with_db(db);
+        evm.state_mut().prewarm(&Read::ADDRESS);
+        let warm = Version::base(SpecId::OSAKA).gas_params.get(GasId::WarmStorageReadCost);
+        assert_eq!(
+            Read::Slot.run(&mut everest_provider(&mut evm, warm)),
+            Err(BasePrecompileError::OutOfGas)
+        );
+        assert_eq!(reads.snapshot(), Reads { metadata: 1, storage: 0, code: 0 });
+        Read::Info.run(&mut everest_provider(&mut evm, warm)).unwrap();
+    }
+
+    #[test]
+    fn everest_reverted_reads_retry_at_the_cold_price() {
+        let params = &Version::base(SpecId::OSAKA).gas_params;
+        let warm = params.get(GasId::WarmStorageReadCost);
+        for read in Read::ALL {
+            let cold = read.cold_cost(params);
+            let mut evm = evm2_with_db(CountingDb::default());
+            {
+                let mut p = everest_provider(&mut evm, cold + warm);
+                p.checkpoint();
+                p.checkpoint();
+                read.run(&mut p).unwrap();
+                p.checkpoint_commit();
+                read.run(&mut p).unwrap();
+                assert_eq!(p.gas_used(), cold + warm);
+                p.checkpoint_revert();
+            }
+            assert_eq!(
+                read.run(&mut everest_provider(&mut evm, cold - 1)),
+                Err(BasePrecompileError::OutOfGas)
+            );
+            let mut retry = everest_provider(&mut evm, cold);
+            read.run(&mut retry).unwrap();
+            assert_eq!(retry.gas_used(), cold);
+        }
+    }
+
+    #[test]
+    fn everest_admitted_database_and_code_integrity_errors_remain_fatal() {
+        for read in Read::ALL {
+            let db = CountingDb { fail: Some(read), ..Default::default() };
+            let mut evm = evm2_with_db(db);
+            assert!(matches!(
+                read.run(&mut everest_provider(&mut evm, 10_000)),
+                Err(BasePrecompileError::Fatal(_))
+            ));
+        }
+        let db = CountingDb { code: Bytes::new(), ..Default::default() };
+        let mut evm = evm2_with_db(db);
+        assert!(matches!(
+            Read::Code.run(&mut everest_provider(&mut evm, 10_000)),
+            Err(BasePrecompileError::Fatal(_))
+        ));
+    }
+
+    #[test]
+    fn everest_empty_code_hash_does_not_fetch_bytecode() {
+        for code_hash in [KECCAK256_EMPTY, B256::ZERO] {
+            let db = CountingDb { code_hash, code: Bytes::new(), ..Default::default() };
+            let reads = Arc::clone(&db.reads);
+            let mut evm = evm2_with_db(db);
+            let mut empty = false;
+            everest_provider(&mut evm, 10_000)
+                .with_account_code(Read::ADDRESS, &mut |code| empty = code.is_empty())
+                .unwrap();
+            assert!(empty);
+            assert_eq!(reads.snapshot(), Reads { metadata: 1, storage: 0, code: 0 });
         }
     }
 }

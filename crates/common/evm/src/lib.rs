@@ -1,77 +1,59 @@
 #![doc = include_str!("../README.md")]
-#![cfg_attr(not(test), warn(unused_crate_dependencies))]
-#![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
 
-pub use base_common_genesis::{BaseFeature, BaseUpgrade};
+pub use base_common_genesis::BaseFeature;
 
 mod spec;
 pub use spec::BaseSpecId;
 
-mod result;
-pub use result::BaseHaltReason;
+mod canyon;
+pub use canyon::Canyon;
 
-mod l1block;
-pub use l1block::L1BlockInfo;
+mod everest;
+pub use everest::Everest;
 
 mod base_time;
 pub use base_time::{BaseTime, BaseTimeTransitionError};
 
 mod transaction;
-pub use transaction::{
-    BASE_TRANSACTION_TYPE, BaseTransaction, BaseTransactionBuilder, BaseTransactionError, BaseTxTr,
-    BuildError, DEPOSIT_TRANSACTION_TYPE, DepositTransactionParts, TxBaseExecutionMode,
-    TxBaseTransactionParts,
-};
+pub use transaction::{BaseTxEnvelope, TxBaseEnv, TxBaseSimulation, TxBaseSimulationMode};
 
 mod handler;
-pub use handler::{BaseHandler, IsTxError};
+pub use handler::BaseTxHandlerHooks;
 
 mod precompiles;
+
 pub use base_common_precompiles::BerylPrecompileMetricsObserver;
-pub use precompiles::BasePrecompiles;
 
-mod api;
-pub use api::{BaseContext, BaseContextTr, BaseError, Builder, DefaultBase};
+mod l1_block;
+pub use l1_block::L1Block;
 
-mod evm;
-pub use evm::BaseEvm;
+mod executor;
+pub use executor::{
+    BaseBlockExecutionCtx, BaseBlockExecutor, BaseExecutedTx, BaseTxSimulationInBlock,
+    BlockExecutionResult, BlockGasLimitExceeded, CumulativeGasOverflow, DaFootprintAboveGasLimit,
+    PreExecutionError,
+};
 
 #[cfg(feature = "std")]
 mod base_tx;
 #[cfg(feature = "std")]
-pub use base_execution_base_tx::TxBaseOutcome;
-#[cfg(feature = "std")]
-pub use base_tx::{RevmCallHost, TxBaseExecutor};
+pub use base_tx::{Evm2CallHost, TxBaseHandler, TxBasePrepared, TxBaseSettlement};
 
-mod base_tx_committed_phases;
-pub use base_tx_committed_phases::TxBaseCommittedPhases;
+mod registry;
 
-mod metered_gas;
-pub use metered_gas::MeteredGas;
+pub use base_common_base_tx::{IntrinsicGas, TxBaseGasSchedule};
 
-mod factory;
-pub use factory::BaseEvmFactory;
+mod nonce_manager;
+pub use nonce_manager::{NonceManager, NonceOverflow};
 
-mod tx_env;
-pub use tx_env::BaseTxEnv;
+mod transition;
+pub use transition::{BaseBlockState, BaseForkActivations, IrregularStateChange};
 
-mod error;
-pub use error::BaseBlockExecutionError;
+mod types;
+pub use types::{BaseEvmExt, BaseEvmTypes, BaseTxResultExt, MeteredGasEvmTypes, MeteredGasReport};
 
-mod receipt_builder;
-pub use receipt_builder::{AlloyReceiptBuilder, BaseReceiptBuilder};
-
-mod canyon;
-pub use canyon::ensure_create2_deployer;
-
-mod everest;
-pub use everest::ensure_base_tx_system_accounts;
-
-mod executor;
-pub use executor::{
-    BaseBlockExecutionCtx, BaseBlockExecutor, BaseBlockExecutorFactory, BaseTxResult,
-    SimulationEncoding,
-};
+#[cfg(feature = "reth")]
+mod reth;

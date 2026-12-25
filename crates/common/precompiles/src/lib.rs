@@ -7,23 +7,13 @@ extern crate alloc;
 
 mod macros;
 
-#[cfg(feature = "revm")]
-mod provider;
-#[cfg(feature = "revm")]
-pub use provider::BasePrecompiles;
-
-#[cfg(feature = "revm")]
-mod lookup;
-#[cfg(feature = "revm")]
-pub use lookup::{BerylLookup, BerylLookupWithObserver};
-
 #[cfg(feature = "evm2")]
 mod evm2_precompiles;
 #[cfg(feature = "evm2")]
 pub use evm2_precompiles::{BaseEvm2Precompiles, BaseNativePrecompile};
 
 mod spec;
-pub use spec::{BasePrecompileSpec, UpgradeGatedStorageFeatures};
+pub use spec::UpgradeGatedStorageFeatures;
 
 mod activation;
 pub use activation::{
@@ -32,20 +22,21 @@ pub use activation::{
 };
 
 mod bn254_pair;
-#[cfg(feature = "revm")]
-pub use bn254_pair::{GRANITE, JOVIAN, run_pair_granite, run_pair_jovian};
-pub use bn254_pair::{GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
+pub use bn254_pair::{BN254_PAIR_ADDRESS, GRANITE_MAX_INPUT_SIZE, JOVIAN_MAX_INPUT_SIZE};
+#[cfg(feature = "evm2")]
+pub use bn254_pair::{granite_bn254_pair, jovian_bn254_pair, run_pair_granite, run_pair_jovian};
 
 mod bls12_381;
-#[cfg(feature = "revm")]
 pub use bls12_381::{
-    ISTHMUS_G1_MSM, ISTHMUS_G2_MSM, ISTHMUS_PAIRING, JOVIAN_G1_MSM, JOVIAN_G2_MSM, JOVIAN_PAIRING,
-    run_isthmus_g1_msm, run_isthmus_g2_msm, run_isthmus_pairing, run_jovian_g1_msm,
-    run_jovian_g2_msm, run_jovian_pairing,
-};
-pub use bls12_381::{
+    BLS12_G1_MSM_ADDRESS, BLS12_G2_MSM_ADDRESS, BLS12_PAIRING_ADDRESS,
     ISTHMUS_G1_MSM_MAX_INPUT_SIZE, ISTHMUS_G2_MSM_MAX_INPUT_SIZE, ISTHMUS_PAIRING_MAX_INPUT_SIZE,
     JOVIAN_G1_MSM_MAX_INPUT_SIZE, JOVIAN_G2_MSM_MAX_INPUT_SIZE, JOVIAN_PAIRING_MAX_INPUT_SIZE,
+};
+#[cfg(feature = "evm2")]
+pub use bls12_381::{
+    isthmus_g1_msm, isthmus_g2_msm, isthmus_pairing, jovian_g1_msm, jovian_g2_msm, jovian_pairing,
+    run_isthmus_g1_msm, run_isthmus_g2_msm, run_isthmus_pairing, run_jovian_g1_msm,
+    run_jovian_g2_msm, run_jovian_pairing,
 };
 
 mod common;
@@ -72,8 +63,8 @@ pub use calldata_gas::{CALLDATA_WORD_GAS, CalldataGas};
 mod metrics;
 pub use metrics::{
     PRECOMPILE_CALL_BASE_GAS, PrecompileAuxiliaryMetrics, PrecompileCallMetric,
-    PrecompileCallOutcome, PrecompileCallRecorder, PrecompileCallStatus, PrecompileCallTimer,
-    PrecompileErrorClassifier, PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
+    PrecompileCallOutcome, PrecompileCallRecorder, PrecompileCallStatus, PrecompileErrorClassifier,
+    PrecompileErrorKind, PrecompileMetricLabels, PrecompileSelector,
 };
 
 mod b20_asset;
