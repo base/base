@@ -10,7 +10,7 @@ use reth_eth_wire::{
     HelloMessage, UnauthedP2PStream,
     errors::{P2PHandshakeError, P2PStreamError},
 };
-use secp256k1::{PublicKey, Secp256k1, SecretKey};
+use secp256k1_reth::{PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
@@ -18,35 +18,10 @@ use tokio::{
 };
 use tracing::debug;
 
+use crate::probe::{ProbeOutcome, ProbeResult};
+
 /// Maximum time allowed for one complete reachability probe.
 pub const RLPX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Stable outcome returned by an `RLPx` reachability probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RlpxProbeOutcome {
-    /// TCP and ECIES completed, and the peer answered the devp2p Hello
-    /// exchange, either with its own Hello or with an authenticated
-    /// Disconnect (e.g. at peer capacity).
-    Reachable,
-    /// The TCP connection could not be established.
-    ConnectionFailed,
-    /// The overall probe deadline elapsed.
-    TimedOut,
-    /// TCP connected, but ECIES or devp2p Hello failed.
-    HandshakeFailed,
-}
-
-impl fmt::Display for RlpxProbeOutcome {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Reachable => "reachable",
-            Self::ConnectionFailed => "connection_failed",
-            Self::TimedOut => "timed_out",
-            Self::HandshakeFailed => "handshake_failed",
-        })
-    }
-}
 
 /// Protocol stage reached by an `RLPx` reachability probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,11 +64,11 @@ pub enum RlpxProbeError {
 
 impl RlpxProbeError {
     /// Returns the stable outcome for this failure.
-    pub const fn outcome(&self) -> RlpxProbeOutcome {
+    pub const fn outcome(&self) -> ProbeOutcome {
         match self {
-            Self::Tcp(_) => RlpxProbeOutcome::ConnectionFailed,
-            Self::Ecies(_) | Self::Rlpx(_) => RlpxProbeOutcome::HandshakeFailed,
-            Self::TimedOut(_) => RlpxProbeOutcome::TimedOut,
+            Self::Tcp(_) => ProbeOutcome::ConnectionFailed,
+            Self::Ecies(_) | Self::Rlpx(_) => ProbeOutcome::HandshakeFailed,
+            Self::TimedOut(_) => ProbeOutcome::TimedOut,
         }
     }
 
@@ -117,25 +92,12 @@ pub struct RlpxProbeTarget {
     pub node_id: B512,
 }
 
-/// Result produced by an execution-layer `RLPx` probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RlpxProbeResult {
-    /// Stable probe outcome.
-    pub outcome: RlpxProbeOutcome,
-    /// Protocol stage reached by the probe.
-    pub stage: RlpxProbeStage,
-    /// Total probe duration.
-    pub elapsed: Duration,
-    /// Client version returned by the remote devp2p Hello.
-    pub client_version: Option<String>,
-}
-
 /// Interface used by the HTTP route to execute reachability probes.
 #[cfg_attr(test, mockall::automock)]
 #[async_trait]
 pub trait ReachabilityProber: fmt::Debug + Send + Sync {
     /// Probes one execution-layer target.
-    async fn probe(&self, target: RlpxProbeTarget) -> RlpxProbeResult;
+    async fn probe(&self, target: RlpxProbeTarget) -> ProbeResult<RlpxProbeStage>;
 }
 
 /// Process-local execution-layer `RLPx` prober.
@@ -155,9 +117,8 @@ impl fmt::Debug for RlpxProber {
 impl RlpxProber {
     /// Creates a prober with a fresh ephemeral node identity.
     pub fn ephemeral() -> Self {
-        let secret_key = SecretKey::new(&mut secp256k1::rand::thread_rng());
-        let secp = Secp256k1::signing_only();
-        let public_key = PublicKey::from_secret_key(&secp, &secret_key);
+        let secret_key = SecretKey::new(&mut secp256k1_reth::rand::rng());
+        let public_key = PublicKey::from_secret_key(&secret_key);
         let local_node_id = B512::from_slice(&public_key.serialize_uncompressed()[1..]);
 
         Self { secret_key, local_node_id, timeout: RLPX_PROBE_TIMEOUT }
@@ -218,11 +179,11 @@ impl RlpxProber {
 
 #[async_trait]
 impl ReachabilityProber for RlpxProber {
-    async fn probe(&self, target: RlpxProbeTarget) -> RlpxProbeResult {
+    async fn probe(&self, target: RlpxProbeTarget) -> ProbeResult<RlpxProbeStage> {
         let started = Instant::now();
         match self.try_probe(target, started + self.timeout).await {
-            Ok(client_version) => RlpxProbeResult {
-                outcome: RlpxProbeOutcome::Reachable,
+            Ok(client_version) => ProbeResult {
+                outcome: ProbeOutcome::Reachable,
                 stage: RlpxProbeStage::Devp2pHello,
                 elapsed: started.elapsed(),
                 client_version,
@@ -234,7 +195,7 @@ impl ReachabilityProber for RlpxProber {
                     stage = %error.stage(),
                     "reachability probe failed"
                 );
-                RlpxProbeResult {
+                ProbeResult {
                     outcome: error.outcome(),
                     stage: error.stage(),
                     elapsed: started.elapsed(),
@@ -252,20 +213,19 @@ mod tests {
     use alloy_primitives::B512;
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire::{DisconnectReason, HelloMessage, UnauthedP2PStream};
-    use secp256k1::{PublicKey, Secp256k1, SecretKey};
+    use secp256k1_reth::{PublicKey, SecretKey};
     use tokio::{net::TcpListener, sync::oneshot, time::Instant};
 
     use super::{
-        RLPX_PROBE_TIMEOUT, ReachabilityProber, RlpxProbeOutcome, RlpxProbeStage, RlpxProbeTarget,
-        RlpxProber,
+        RLPX_PROBE_TIMEOUT, ReachabilityProber, RlpxProbeStage, RlpxProbeTarget, RlpxProber,
     };
+    use crate::probe::ProbeOutcome;
 
     const TEST_TIMEOUT: Duration = Duration::from_millis(100);
 
     fn node_identity() -> (SecretKey, B512) {
-        let secret = SecretKey::new(&mut secp256k1::rand::thread_rng());
-        let secp = Secp256k1::signing_only();
-        let public = PublicKey::from_secret_key(&secp, &secret);
+        let secret = SecretKey::new(&mut secp256k1_reth::rand::rng());
+        let public = PublicKey::from_secret_key(&secret);
         let id = B512::from_slice(&public.serialize_uncompressed()[1..]);
         (secret, id)
     }
@@ -287,7 +247,7 @@ mod tests {
         let result =
             RlpxProber::ephemeral().probe(RlpxProbeTarget { address, node_id: remote_id }).await;
 
-        assert_eq!(result.outcome, RlpxProbeOutcome::Reachable);
+        assert_eq!(result.outcome, ProbeOutcome::Reachable);
         assert_eq!(result.stage, RlpxProbeStage::Devp2pHello);
         assert_eq!(result.client_version.as_deref(), Some("test-peer/1.0"));
         server.await.unwrap();
@@ -311,7 +271,7 @@ mod tests {
         let result =
             RlpxProber::ephemeral().probe(RlpxProbeTarget { address, node_id: remote_id }).await;
 
-        assert_eq!(result.outcome, RlpxProbeOutcome::Reachable);
+        assert_eq!(result.outcome, ProbeOutcome::Reachable);
         assert_eq!(result.stage, RlpxProbeStage::Devp2pHello);
         assert_eq!(result.client_version, None);
         server.await.unwrap();
@@ -330,7 +290,7 @@ mod tests {
         let result =
             RlpxProber::ephemeral().probe(RlpxProbeTarget { address, node_id: remote_id }).await;
 
-        assert_eq!(result.outcome, RlpxProbeOutcome::HandshakeFailed);
+        assert_eq!(result.outcome, ProbeOutcome::HandshakeFailed);
         assert_eq!(result.stage, RlpxProbeStage::EncryptedHandshake);
         server.await.unwrap();
     }
@@ -354,7 +314,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert_eq!(error.outcome(), RlpxProbeOutcome::HandshakeFailed);
+        assert_eq!(error.outcome(), ProbeOutcome::HandshakeFailed);
         assert_eq!(error.stage(), RlpxProbeStage::Devp2pHello);
         assert!(error.source().is_some());
         server.await.unwrap();
@@ -383,7 +343,7 @@ mod tests {
         accepted_rx.await.unwrap();
         let result = probe.await.unwrap();
 
-        assert_eq!(result.outcome, RlpxProbeOutcome::TimedOut);
+        assert_eq!(result.outcome, ProbeOutcome::TimedOut);
         assert_eq!(result.stage, RlpxProbeStage::EncryptedHandshake);
         server.abort();
     }
@@ -410,7 +370,7 @@ mod tests {
         authenticated_rx.await.unwrap();
         let result = probe.await.unwrap();
 
-        assert_eq!(result.outcome, RlpxProbeOutcome::TimedOut);
+        assert_eq!(result.outcome, ProbeOutcome::TimedOut);
         assert_eq!(result.stage, RlpxProbeStage::Devp2pHello);
         server.abort();
     }
@@ -424,7 +384,7 @@ mod tests {
         let result =
             RlpxProber::ephemeral().probe(RlpxProbeTarget { address, node_id: B512::ZERO }).await;
 
-        assert_eq!(result.outcome, RlpxProbeOutcome::ConnectionFailed);
+        assert_eq!(result.outcome, ProbeOutcome::ConnectionFailed);
         assert_eq!(result.stage, RlpxProbeStage::TcpConnect);
         assert_eq!(result.client_version, None);
     }

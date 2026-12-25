@@ -91,7 +91,10 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_execution_payload_builder::BasePayloadTypes;
     use base_execution_txpool::BasePooledTransaction;
-    use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
+    use reth_chain_state::{
+        CanonicalInMemoryStateWriter, ChainInfoHeaders, ExecutedBlock, InMemoryState,
+        NewCanonicalChain,
+    };
     use reth_execution_types::{BlockExecutionOutput, BlockExecutionResult};
     use reth_network_api::noop::NoopNetwork;
     use reth_node_api::{NodeTypes, NodeTypesWithDB, NodeTypesWithDBAdapter};
@@ -245,6 +248,7 @@ mod tests {
         topic_two: B256,
     ) -> (
         TestProvider,
+        CanonicalInMemoryStateWriter<BasePrimitives>,
         Arc<BaseChainSpec>,
         ExecutedBlock<BasePrimitives>,
         ExecutedBlock<BasePrimitives>,
@@ -265,17 +269,23 @@ mod tests {
         let block_two =
             make_executed_block(2, block_one.recovered_block().hash(), emitter, topic_two);
 
-        let provider = BlockchainProvider::with_latest(
+        let (_, in_memory_writer) = InMemoryState::new();
+        let mut in_memory_writer = CanonicalInMemoryStateWriter::new(
+            ChainInfoHeaders {
+                canonical_head: block_one.recovered_block().clone_sealed_header(),
+                safe: None,
+                finalized: None,
+            },
+            in_memory_writer,
+        );
+        in_memory_writer.update_chain(NewCanonicalChain::Commit { new: vec![block_one.clone()] });
+        in_memory_writer.set_pending_block(block_two.clone());
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
             factory,
-            block_one.recovered_block().clone_sealed_header(),
-        )
-        .expect("provider should initialize");
-        let in_memory = provider.canonical_in_memory_state();
-        in_memory.update_chain(NewCanonicalChain::Commit { new: vec![block_one.clone()] });
-        in_memory.set_canonical_head(block_one.recovered_block().clone_sealed_header());
-        in_memory.set_pending_block(block_two.clone());
+            in_memory_writer.canonical_in_memory_state().clone(),
+        );
 
-        (provider, chain_spec, block_one, block_two)
+        (provider, in_memory_writer, chain_spec, block_one, block_two)
     }
 
     #[tokio::test]
@@ -284,7 +294,7 @@ mod tests {
         let topic_one = B256::with_last_byte(1);
         let topic_two = B256::with_last_byte(2);
 
-        let (provider, chain_spec, _, block_two) =
+        let (provider, mut in_memory_writer, chain_spec, _, block_two) =
             setup_provider_with_canonical_and_pending(emitter, topic_one, topic_two);
         let (api, filter) =
             build_api_and_filter(provider.clone(), chain_spec, PendingBlockKind::Full);
@@ -307,9 +317,7 @@ mod tests {
         assert_eq!(logs, expected_pending_logs);
 
         // Once block 2 is promoted and no pending block is held, pending falls back to latest.
-        let in_memory = provider.canonical_in_memory_state();
-        in_memory.update_chain(NewCanonicalChain::Commit { new: vec![block_two.clone()] });
-        in_memory.set_canonical_head(block_two.recovered_block().clone_sealed_header());
+        in_memory_writer.update_chain(NewCanonicalChain::Commit { new: vec![block_two.clone()] });
 
         let fallback = api.local_pending_block().await.unwrap().unwrap();
         assert_eq!(fallback.block.hash(), block_two_hash);
@@ -321,7 +329,7 @@ mod tests {
         let topic_one = B256::with_last_byte(1);
         let topic_two = B256::with_last_byte(2);
 
-        let (provider, chain_spec, block_one, _block_two) =
+        let (provider, _in_memory_writer, chain_spec, block_one, _block_two) =
             setup_provider_with_canonical_and_pending(emitter, topic_one, topic_two);
         let (api, filter) = build_api_and_filter(provider, chain_spec, PendingBlockKind::None);
 

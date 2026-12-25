@@ -48,5 +48,8 @@ tracing.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 base-proof-tee-nitro-enclave.workspace = true
 
+[dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
 [features]
 local = [ "dep:base-proof-tee-nitro-enclave" ]

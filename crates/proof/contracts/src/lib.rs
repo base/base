@@ -22,6 +22,8 @@ pub use aggregate_verifier::{
 };
 
 mod delayed_weth;
+#[cfg(feature = "test-utils")]
+pub use delayed_weth::MockDelayedWETHClient;
 pub use delayed_weth::{DelayedWETHClient, DelayedWETHContractClient};
 
 mod anchor_state_registry;
@@ -59,3 +61,6 @@ pub use cert_manager::{
 
 mod error;
 pub use error::ContractError;
+
+#[cfg(test)]
+pub mod test_utils;

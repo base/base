@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, time::Duration};
+use std::collections::VecDeque;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -14,8 +14,8 @@ use crate::{
     },
     output::{
         COLOR_BASE_BLUE, COLOR_BURN, COLOR_GROWTH, COLOR_ROW_HIGHLIGHTED, COLOR_ROW_SELECTED,
-        Format, L1BlocksTableParams, build_gas_bar, render_da_backlog_bar, render_l1_blocks_table,
-        table_rows_to_build,
+        Format, L1BlocksTableParams, L2DaBlocksTableParams, build_gas_bar, render_da_backlog_bar,
+        render_l1_blocks_table, render_l2_da_blocks_table, table_rows_to_build,
     },
     rpc::{BlockDaInfo, ConnectionMode},
     tui::{Browser, Clipboard, Keybinding, Toast},
@@ -575,77 +575,20 @@ fn render_stats_panel(f: &mut Frame<'_>, area: Rect, resources: &Resources) {
 }
 
 fn render_da_panel(f: &mut Frame<'_>, area: Rect, resources: &Resources, view: &CommandCenterView) {
-    let tracker = &resources.da.tracker;
-    let blocks = view.shown_blocks(resources);
-    let is_active = view.focused_panel == Panel::Da;
-    let table_state = &view.da_table_state;
-    let highlighted_block = view.highlighted_block;
-    let blocks_since_pause = view.blocks_since_pause(resources);
-    let border_color = if is_active { Color::Rgb(100, 255, 100) } else { Color::Green };
-
     let mode_label = resources.da.l2_connection_mode.map_or("", ConnectionMode::title_suffix);
-    let block = Block::default()
-        .title(format!(" L2 Blocks (DA↑){mode_label}{} ", paused_label(blocks_since_pause)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color));
-
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let fixed_cols_width = 8 + 5 + 6 + 4;
-    let block_col_width = inner.width.saturating_sub(fixed_cols_width).clamp(4, 10) as usize;
-
-    let header_style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
-    let header = Row::new(vec![
-        Cell::from("Block").style(header_style),
-        Cell::from("Txs").style(header_style),
-        Cell::from("DA").style(header_style),
-        Cell::from("Age").style(header_style),
-    ]);
-
-    let selected_row = table_state.selected();
-
-    let rows: Vec<Row<'_>> = blocks
-        .iter()
-        .take(table_rows_to_build(table_state, inner.height))
-        .enumerate()
-        .map(|(idx, contrib)| {
-            let is_selected = is_active && selected_row == Some(idx);
-            let is_highlighted = highlighted_block == Some(contrib.block_number);
-            let is_safe = contrib.block_number <= tracker.safe_l2_block;
-
-            let style = if is_selected {
-                Style::default().fg(Color::White).bg(COLOR_ROW_SELECTED)
-            } else if is_highlighted {
-                Style::default().fg(Color::White).bg(COLOR_ROW_HIGHLIGHTED)
-            } else {
-                Style::default().fg(Color::White)
-            };
-
-            let block_style = if is_safe {
-                Style::default().fg(Color::DarkGray)
-            } else {
-                Style::default().fg(Format::block_color(contrib.block_number))
-            };
-
-            let tx_str =
-                if contrib.tx_count > 0 { contrib.tx_count.to_string() } else { "-".to_string() };
-
-            Row::new(vec![
-                Cell::from(Format::truncate_block_number(contrib.block_number, block_col_width))
-                    .style(block_style),
-                Cell::from(tx_str),
-                Cell::from(Format::bytes(contrib.da_bytes)),
-                Cell::from(Format::duration(Duration::from_secs(contrib.age_seconds()))),
-            ])
-            .style(style)
-        })
-        .collect();
-
-    let widths =
-        [Constraint::Max(10), Constraint::Length(5), Constraint::Length(8), Constraint::Min(6)];
-    let table = Table::new(rows, widths).header(header);
-    f.render_stateful_widget(table, inner, &mut table_state.clone());
+    let paused = paused_label(view.blocks_since_pause(resources));
+    render_l2_da_blocks_table(
+        f,
+        area,
+        L2DaBlocksTableParams {
+            blocks: view.shown_blocks(resources),
+            safe_l2_block: resources.da.tracker.safe_l2_block,
+            is_active: view.focused_panel == Panel::Da,
+            table_state: &view.da_table_state,
+            title: format!(" L2 Blocks (DA↑){mode_label}{paused} "),
+            highlighted_block: view.highlighted_block,
+        },
+    );
 }
 
 /// Narrowest and widest the gas bar gets as the panel resizes.

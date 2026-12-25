@@ -353,7 +353,7 @@ impl<R: ForwardRequest> DestinationForwarder<R> {
                                     error = %e,
                                     "batch item rejected",
                                 );
-                                if !is_already_imported_rejection(&e) {
+                                if !is_already_imported_rejection(e.message()) {
                                     self.report_failure(tx_hash);
                                 }
                                 err_count += 1;
@@ -528,7 +528,7 @@ mod tests {
 
     use alloy_primitives::{Address, B256, Bytes};
     use base_execution_txpool::{NoExtensions, ValidatedTransaction};
-    use jsonrpsee::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
+    use jsonrpsee_reth::{RpcModule, core::TEN_MB_SIZE_BYTES, server::Server};
     use reth_rpc_layer::DecompressionLayer;
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -630,15 +630,15 @@ mod tests {
         ServiceBuilder::new().layer(DecompressionLayer::new(&["zstd"], TEN_MB_SIZE_BYTES as usize))
     }
 
-    async fn rpc_server() -> (url::Url, Calls, jsonrpsee::server::ServerHandle) {
+    async fn rpc_server() -> (url::Url, Calls, jsonrpsee_reth::server::ServerHandle) {
         let received: Calls = Arc::new(Mutex::new(Vec::new()));
         let mut module = RpcModule::new(Arc::clone(&received));
         for method in ["base_insertValidatedTransaction", "test_removeTransaction"] {
             module
-                .register_method(method, move |params, received, _| {
+                .register_method(method, move |params, received| {
                     let (argument,): (Value,) = params.parse()?;
                     received.lock().unwrap().push((method.to_string(), argument));
-                    Ok::<_, jsonrpsee::types::ErrorObjectOwned>(())
+                    Ok::<_, jsonrpsee_reth::types::ErrorObjectOwned>(())
                 })
                 .unwrap();
         }
@@ -654,28 +654,31 @@ mod tests {
 
     /// A destination serving both insert methods. The batched method records each transaction
     /// under its own name and rejects the one with nonce 1.
-    async fn batch_rpc_server() -> (url::Url, Calls, jsonrpsee::server::ServerHandle) {
+    async fn batch_rpc_server() -> (url::Url, Calls, jsonrpsee_reth::server::ServerHandle) {
         let received: Calls = Arc::default();
         let mut module = RpcModule::new(Arc::clone(&received));
         module
-            .register_method(INSERT_METHOD, |params, received, _| {
+            .register_method(INSERT_METHOD, |params, received| {
                 let (argument,): (Value,) = params.parse()?;
                 received.lock().unwrap().push((INSERT_METHOD.to_string(), argument));
-                Ok::<_, ErrorObjectOwned>(())
+                Ok::<_, jsonrpsee_reth::types::ErrorObjectOwned>(())
             })
             .unwrap();
         module
-            .register_method(INSERT_BATCH_METHOD, |params, received, _| {
+            .register_method(INSERT_BATCH_METHOD, |params, received| {
                 let (transactions,): (Vec<Value>,) = params.parse()?;
                 let mut received = received.lock().unwrap();
-                Ok::<_, ErrorObjectOwned>(
+                Ok::<_, jsonrpsee_reth::types::ErrorObjectOwned>(
                     transactions
                         .into_iter()
                         .map(|tx| {
                             let rejected = tx["raw"] == "0x01";
                             received.push((INSERT_BATCH_METHOD.to_string(), tx));
-                            rejected
-                                .then(|| ErrorObjectOwned::owned(-32000, "rejected", None::<()>))
+                            rejected.then(|| {
+                                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                                    -32000, "rejected", None::<()>,
+                                )
+                            })
                         })
                         .collect::<Vec<_>>(),
                 )
@@ -1064,17 +1067,17 @@ mod tests {
 
     /// A destination that accepts nonce 0, reports nonce 1 as already held and rejects nonce 2,
     /// with the messages the builder's insert RPC uses.
-    async fn rejecting_rpc_server() -> (url::Url, jsonrpsee::server::ServerHandle) {
+    async fn rejecting_rpc_server() -> (url::Url, jsonrpsee_reth::server::ServerHandle) {
         let mut module = RpcModule::new(());
         module
-            .register_method(INSERT_METHOD, |params, _, _| {
+            .register_method(INSERT_METHOD, |params, _| {
                 let (tx,): (Value,) = params.parse()?;
                 let message = match tx["raw"].as_str() {
                     Some("0x01") => "pool rejected transaction: [0x01]: already imported",
                     Some("0x02") => "pool rejected transaction: [0x02]: nonce too low",
                     _ => return Ok(()),
                 };
-                Err(ErrorObjectOwned::owned(-32603, message, None::<()>))
+                Err(jsonrpsee_reth::types::ErrorObjectOwned::owned(-32603, message, None::<()>))
             })
             .unwrap();
         let server = Server::builder()

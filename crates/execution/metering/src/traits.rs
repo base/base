@@ -3,7 +3,7 @@
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use base_bundles::{Bundle, MeterBundleResponse};
-use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+use jsonrpsee_reth::{core::RpcResult, proc_macros::rpc};
 
 use crate::MeterBlockResponse;
 

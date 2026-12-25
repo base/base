@@ -1,18 +1,15 @@
 //! Engine API integration for canonical block production.
-//!
-//! This module provides a typed, type-safe Engine API client based on
-//! reth's `BaseEngineApiClient` trait instead of raw string-based RPC calls.
 
 use std::{fmt, marker::PhantomData, time::Duration};
 
 use alloy_eips::eip7685::Requests;
 use alloy_primitives::B256;
+use alloy_provider::IpcConnect;
+use alloy_rpc_client::{ClientBuilder, RpcClient};
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadId, PayloadStatus};
 use base_common_rpc_types_engine::BaseExecutionPayloadV4;
-use base_execution_rpc::BaseEngineApiClient;
 use base_node_core::BaseEngineTypes;
 use eyre::Result;
-use jsonrpsee::core::client::SubscriptionClientT;
 use reth_node_builder::{EngineTypes, PayloadTypes};
 use reth_rpc_layer::{AuthClientLayer, JwtSecret};
 use reth_tracing::tracing::debug;
@@ -31,13 +28,11 @@ pub enum EngineAddress {
 
 /// Abstraction over HTTP and IPC engine transports so tests can swap easily.
 pub trait EngineProtocol: Send + Sync {
-    /// Build a subscription-capable client for the Engine API.
+    /// Build an RPC client for the Engine API.
     fn client(
         jwt: JwtSecret,
         address: EngineAddress,
-    ) -> impl std::future::Future<
-        Output = impl jsonrpsee::core::client::SubscriptionClientT + Send + Sync + Unpin + 'static,
-    > + Send;
+    ) -> impl std::future::Future<Output = RpcClient> + Send;
 }
 
 /// Implementation of [`EngineProtocol`] that talks to the Engine API over HTTP.
@@ -45,22 +40,12 @@ pub trait EngineProtocol: Send + Sync {
 pub struct HttpEngine;
 
 impl EngineProtocol for HttpEngine {
-    async fn client(
-        jwt: JwtSecret,
-        address: EngineAddress,
-    ) -> impl SubscriptionClientT + Send + Sync + Unpin + 'static {
+    async fn client(jwt: JwtSecret, address: EngineAddress) -> RpcClient {
         let EngineAddress::Http(url) = address else {
             unreachable!();
         };
 
-        let secret_layer = AuthClientLayer::new(jwt);
-        let middleware = tower::ServiceBuilder::default().layer(secret_layer);
-
-        jsonrpsee::http_client::HttpClientBuilder::default()
-            .request_timeout(Duration::from_secs(10))
-            .set_http_middleware(middleware)
-            .build(url)
-            .expect("Failed to create http client")
+        ClientBuilder::default().layer(AuthClientLayer::new(jwt)).http(url)
     }
 }
 
@@ -72,12 +57,12 @@ impl EngineProtocol for IpcEngine {
     async fn client(
         _: JwtSecret, // ipc does not use JWT
         address: EngineAddress,
-    ) -> impl SubscriptionClientT + Send + Sync + Unpin + 'static {
+    ) -> RpcClient {
         let EngineAddress::Ipc(path) = address else {
             unreachable!();
         };
-        reth_ipc::client::IpcClientBuilder::default()
-            .build(&path)
+        ClientBuilder::default()
+            .ipc(IpcConnect::new(path))
             .await
             .expect("Failed to create ipc client")
     }
@@ -116,8 +101,11 @@ impl<P: EngineProtocol> fmt::Debug for EngineApi<P> {
 }
 
 impl<P: EngineProtocol> EngineApi<P> {
-    /// Create a subscription-capable client for the configured Engine endpoint.
-    async fn client(&self) -> impl SubscriptionClientT + Send + Sync + Unpin + 'static + use<P> {
+    /// Per-request timeout for Engine API calls so a hung server fails tests promptly.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Create a client for the configured Engine endpoint.
+    async fn client(&self) -> RpcClient {
         P::client(self.jwt_secret, self.address.clone()).await
     }
 
@@ -127,8 +115,11 @@ impl<P: EngineProtocol> EngineApi<P> {
         payload_id: PayloadId,
     ) -> eyre::Result<<BaseEngineTypes as EngineTypes>::ExecutionPayloadEnvelopeV4> {
         debug!(payload_id = %payload_id, timestamp = %chrono::Utc::now(), "Fetching payload");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::get_payload_v4(&self.client().await, payload_id)
-            .await?)
+        Ok(tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request("engine_getPayloadV4", (payload_id,)),
+        )
+        .await??)
     }
 
     /// Get an Osaka/Azul payload by ID from the Engine API.
@@ -137,8 +128,11 @@ impl<P: EngineProtocol> EngineApi<P> {
         payload_id: PayloadId,
     ) -> eyre::Result<<BaseEngineTypes as EngineTypes>::ExecutionPayloadEnvelopeV5> {
         debug!(payload_id = %payload_id, timestamp = %chrono::Utc::now(), "Fetching payload");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::get_payload_v5(&self.client().await, payload_id)
-            .await?)
+        Ok(tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request("engine_getPayloadV5", (payload_id,)),
+        )
+        .await??)
     }
 
     /// Submit a new payload to the Engine API
@@ -150,14 +144,14 @@ impl<P: EngineProtocol> EngineApi<P> {
         execution_requests: Requests,
     ) -> eyre::Result<PayloadStatus> {
         debug!(timestamp = %chrono::Utc::now(), "Submitting new payload");
-        Ok(BaseEngineApiClient::<BaseEngineTypes>::new_payload_v4(
-            &self.client().await,
-            payload,
-            versioned_hashes,
-            parent_beacon_block_root,
-            execution_requests,
+        Ok(tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request(
+                "engine_newPayloadV4",
+                (payload, versioned_hashes, parent_beacon_block_root, execution_requests),
+            ),
         )
-        .await?)
+        .await??)
     }
 
     /// Update forkchoice on the Engine API
@@ -173,16 +167,21 @@ impl<P: EngineProtocol> EngineApi<P> {
             current_head,
             new_head
         );
-        let result = BaseEngineApiClient::<BaseEngineTypes>::fork_choice_updated_v3(
-            &self.client().await,
-            ForkchoiceState {
-                head_block_hash: new_head,
-                safe_block_hash: current_head,
-                finalized_block_hash: current_head,
-            },
-            payload_attributes,
+        let result = tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            self.client().await.request(
+                "engine_forkchoiceUpdatedV3",
+                (
+                    ForkchoiceState {
+                        head_block_hash: new_head,
+                        safe_block_hash: current_head,
+                        finalized_block_hash: current_head,
+                    },
+                    payload_attributes,
+                ),
+            ),
         )
-        .await;
+        .await?;
 
         match &result {
             Ok(fcu) => debug!(fcu = ?fcu, "Forkchoice updated successfully"),

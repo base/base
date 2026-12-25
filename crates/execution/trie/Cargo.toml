@@ -13,13 +13,12 @@ workspace = true
 [dependencies]
 # reth
 reth-db.workspace = true
-reth-evm.workspace = true
 reth-tasks.workspace = true
 reth-provider.workspace = true
 reth-execution-errors.workspace = true
 reth-primitives-traits.workspace = true
 reth-codecs.workspace = true
-reth-revm = { workspace = true, features = ["witness"] }
+reth-evm = { workspace = true, features = ["witness"] }
 reth-trie = { workspace = true, features = ["serde"] }
 reth-trie-common = { workspace = true, features = ["serde"] }
 reth-trie-db.workspace = true
@@ -59,6 +58,7 @@ static_assertions.workspace = true
 [dev-dependencies]
 alloy-rpc-types-debug.workspace = true
 eyre.workspace = true
+evm2.workspace = true
 rstest.workspace = true
 mockall.workspace = true
 rand_08.workspace = true

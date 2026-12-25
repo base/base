@@ -431,6 +431,7 @@ mod tests {
                 session: Some(BackendSession {
                     backend_session_id: format!("backend-for-{}", request.session_id),
                     state: BackendSessionState::Running,
+                    expected_journal_digest: None,
                 }),
             })
         }
@@ -445,6 +446,7 @@ mod tests {
                 session: BackendSession {
                     backend_session_id: request.backend_session_id,
                     state: request.state,
+                    expected_journal_digest: request.expected_journal_digest,
                 },
             })
         }
@@ -503,6 +505,7 @@ mod tests {
             session_type: SessionType::Stark,
             backend_session_id: "backend-record".to_owned(),
             state: BackendSessionState::Running,
+            expected_journal_digest: None,
         }
     }
 

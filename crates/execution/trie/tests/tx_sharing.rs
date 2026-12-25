@@ -13,10 +13,7 @@
 use std::sync::Arc;
 
 use alloy_eips::{BlockNumHash, NumHash, eip1898::BlockWithParent};
-use alloy_primitives::{
-    Address, B256, U256, keccak256,
-    map::{B256Map, B256Set},
-};
+use alloy_primitives::{Address, B256, U256, keccak256};
 use base_execution_trie::{
     BaseProofsInitialStateStore, BaseProofsStorage, BaseProofsStore, BlockStateDiff,
     RocksdbProofsStorage, provider::BaseProofsStateProviderRef,
@@ -27,8 +24,7 @@ use reth_provider::{
     StorageRootProvider, noop::NoopProvider,
 };
 use reth_trie_common::{
-    ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProofTargets, MultiProofTargetsV2,
-    TrieInput,
+    ExecutionWitnessMode, HashedPostState, HashedStorage, MultiProofTargetsV2, TrieInputSorted,
 };
 use tempfile::TempDir;
 
@@ -94,18 +90,6 @@ fn setup() -> (TempDir, BaseProofsStorage<Arc<RocksdbProofsStorage>>) {
     (dir, BaseProofsStorage::from(store))
 }
 
-/// Builds [`MultiProofTargets`] covering every seeded account and slot so the
-/// overlay paths that take targets actually walk both account and storage
-/// tries multiple times per request.
-fn full_targets() -> MultiProofTargets {
-    let mut targets = B256Map::default();
-    for (address, slots) in seed_layout() {
-        let hashed_slots: B256Set = slots.iter().map(keccak256).collect();
-        targets.insert(keccak256(address), hashed_slots);
-    }
-    MultiProofTargets::from_iter(targets)
-}
-
 /// Builds a [`HashedPostState`] referencing every seeded account and slot.
 ///
 /// We do not actually mutate values — we only need the prefix sets to be
@@ -156,17 +140,7 @@ fn proof_acquires_one_tx_per_call() {
     let (address, slots) = seed_layout().into_iter().next().expect("seed");
 
     assert_tx_acquisitions(&storage, 1, "proof", || {
-        provider.proof(TrieInput::default(), address, &slots).expect("proof");
-    });
-}
-
-#[test]
-fn multiproof_acquires_one_tx_per_call() {
-    let (_dir, storage) = setup();
-    let provider = BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, 0);
-
-    assert_tx_acquisitions(&storage, 1, "multiproof", || {
-        provider.multiproof(TrieInput::default(), full_targets()).expect("multiproof");
+        provider.proof(address, &slots).expect("proof");
     });
 }
 
@@ -188,7 +162,7 @@ fn multiproof_v2_uses_one_snapshot_and_matches_account_proofs() {
     });
     let proof = proof.unwrap();
     for (address, slots) in seed_layout() {
-        let expected = provider.proof(TrieInput::default(), address, &slots).unwrap();
+        let expected = provider.proof(address, &slots).unwrap();
         assert_eq!(proof.account_proof(address, &slots).unwrap(), expected);
     }
 }
@@ -202,13 +176,7 @@ fn witness_reuses_the_execution_state_transaction() {
     assert_tx_acquisitions(&storage, 1, "execution state and witness", || {
         assert!(provider.basic_account(&address).expect("account").is_some());
         assert_eq!(provider.storage(address, slots[0]).expect("storage"), Some(U256::from(42)));
-        provider
-            .witness(
-                TrieInput::from_state(full_post_state()),
-                full_post_state(),
-                ExecutionWitnessMode::default(),
-            )
-            .expect("witness");
+        provider.witness(full_post_state(), ExecutionWitnessMode::default()).expect("witness");
     });
 }
 
@@ -218,9 +186,8 @@ fn witness_keeps_the_parent_snapshot_after_a_block_is_appended() {
     let provider_at =
         |number| BaseProofsStateProviderRef::new(Box::<NoopProvider>::default(), &storage, number);
     let witness = |provider: &BaseProofsStateProviderRef<'_, _>| {
-        let mut nodes = provider
-            .witness(TrieInput::default(), full_post_state(), ExecutionWitnessMode::default())
-            .expect("witness");
+        let mut nodes =
+            provider.witness(full_post_state(), ExecutionWitnessMode::default()).expect("witness");
         nodes.sort_unstable();
         nodes
     };
@@ -269,7 +236,7 @@ fn witness_propagates_a_proof_error_without_replacing_the_snapshot() {
         .insert(hashed_address, HashedStorage::from_iter([(keccak256(slots[0]), U256::from(42))]));
     assert_tx_acquisitions(&storage, 0, "witness error and subsequent valid witness", || {
         let error = parent
-            .witness(TrieInput::default(), invalid_target, ExecutionWitnessMode::default())
+            .witness(invalid_target, ExecutionWitnessMode::default())
             .expect_err("a storage target without an account must fail");
         assert!(
             matches!(&error, ProviderError::TrieWitnessError(message)
@@ -277,7 +244,7 @@ fn witness_propagates_a_proof_error_without_replacing_the_snapshot() {
             "{error}"
         );
         let nodes = parent
-            .witness(TrieInput::default(), full_post_state(), ExecutionWitnessMode::default())
+            .witness(full_post_state(), ExecutionWitnessMode::default())
             .expect("valid witness after proof error");
         assert!(!nodes.is_empty());
     });
@@ -296,15 +263,11 @@ fn state_root_acquires_one_tx_per_call() {
         provider.state_root_with_updates(full_post_state()).expect("state_root_with_updates");
     });
 
-    assert_tx_acquisitions(&storage, 1, "state_root_from_nodes", || {
-        provider
-            .state_root_from_nodes(TrieInput::from_state(full_post_state()))
-            .expect("state_root_from_nodes");
-    });
-
     assert_tx_acquisitions(&storage, 1, "state_root_from_nodes_with_updates", || {
         provider
-            .state_root_from_nodes_with_updates(TrieInput::from_state(full_post_state()))
+            .state_root_from_nodes_with_updates(TrieInputSorted::from_state(
+                full_post_state().into_sorted(),
+            ))
             .expect("state_root_from_nodes_with_updates");
     });
 }
@@ -356,8 +319,8 @@ fn back_to_back_calls_acquire_one_tx_each() {
     let (address, slots) = seed_layout().into_iter().next().expect("seed");
 
     let before = storage.tx_acquisitions();
-    provider.proof(TrieInput::default(), address, &slots).expect("proof 1");
-    provider.proof(TrieInput::default(), address, &slots).expect("proof 2");
+    provider.proof(address, &slots).expect("proof 1");
+    provider.proof(address, &slots).expect("proof 2");
     let delta = storage.tx_acquisitions() - before;
     assert_eq!(delta, 2, "two proof calls should acquire exactly two transactions, got {delta}");
 }
@@ -383,7 +346,7 @@ fn concurrent_calls_acquire_one_tx_per_request() {
                         &storage,
                         0,
                     );
-                    provider.proof(TrieInput::default(), address, &slots).expect("proof")
+                    provider.proof(address, &slots).expect("proof")
                 })
             })
             .collect();

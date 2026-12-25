@@ -1,13 +1,16 @@
 //! Anchor root update management.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::Address;
 use base_proof_contracts::{
     AggregateVerifierClient, AnchorSnapshot, AnchorStateRegistryClient, ContractError,
     DisputeGameFactoryClient, GameLookupKey, GameStatus, encode_set_anchor_state_calldata,
-    game_lookup_blocks, game_lookup_key, resolve_intervals,
+    game_lookup_blocks, game_lookup_key,
 };
 use base_proof_rpc::L2Provider;
 use base_tx_manager::TxManager;
@@ -16,26 +19,50 @@ use tracing::{debug, info, warn};
 
 use crate::{ChallengeSubmitter, ChallengerMetrics, OutputValidator};
 
+/// Outcome of attempting `setAnchorState` for one resolved game candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorUpdateOutcome {
+    /// Candidate was not eligible yet; continue checking remaining game types.
+    Continue,
+    /// Candidate can never update the current anchor; skip it until the anchor changes and continue.
+    SkipGame,
+    /// Stop checking further game types this tick (paused registry or tx attempt failed).
+    Stop,
+    /// Anchor advanced or is already ahead of our snapshot; clear anchor cache and stop the tick.
+    ResetAnchor,
+}
+
 /// Best-effort updater for the `AnchorStateRegistry`.
 pub struct AnchorUpdater {
     factory_client: Arc<dyn DisputeGameFactoryClient>,
     anchor_registry_client: Arc<dyn AnchorStateRegistryClient>,
     output_validator: OutputValidator<dyn L2Provider>,
-    /// Finalized UUID lookup key for the current anchor snapshot.
+    /// Anchor snapshot for which the per-anchor caches below are valid.
+    cached_anchor: Option<AnchorSnapshot>,
+    /// Finalized lookup keys indexed by `(block_interval, intermediate_block_interval)`.
     ///
-    /// Populated only when every L2 checkpoint block was already finalized before its root was
-    /// read and the factory returned a non-zero proxy address. The proxy address itself is never
-    /// cached; every poll resolves it fresh from `DisputeGameFactory.games`.
-    cached_lookup_key: Option<(AnchorSnapshot, GameLookupKey)>,
+    /// Populated only when every L2 checkpoint block was already finalized before its root
+    /// was read and a factory lookup succeeded for this interval pair.
+    finalized_keys: HashMap<(u64, u64), GameLookupKey>,
+    /// Confirmed `(block_interval, intermediate_block_interval)` per game type whose
+    /// finalized factory lookup already succeeded for `cached_anchor`.
+    ///
+    /// Allows subsequent polls to skip interval and L2 reads while still querying
+    /// `DisputeGameFactory.games` fresh so L1 reorgs are observed immediately.
+    confirmed_intervals: HashMap<u32, (u64, u64)>,
+    /// Permanently ineligible or wrong-ASR game proxies already skipped for `cached_anchor`.
+    skipped_games: HashSet<Address>,
+    /// Cached `gameType()` of `cached_anchor.anchor_game`, when non-zero and already read.
+    cached_anchor_game_type: Option<u32>,
     anchor_state_registry_address: Address,
-    game_type: u32,
+    game_types: Vec<u32>,
 }
 
 impl std::fmt::Debug for AnchorUpdater {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AnchorUpdater")
             .field("anchor_state_registry_address", &self.anchor_state_registry_address)
-            .field("game_type", &self.game_type)
+            .field("game_types", &self.game_types)
             .finish_non_exhaustive()
     }
 }
@@ -47,15 +74,47 @@ impl AnchorUpdater {
         anchor_registry_client: Arc<dyn AnchorStateRegistryClient>,
         l2_provider: Arc<dyn L2Provider>,
         anchor_state_registry_address: Address,
-        game_type: u32,
+        game_types: Vec<u32>,
     ) -> Self {
+        let mut seen = HashSet::new();
+        let game_types = game_types.into_iter().filter(|gt| seen.insert(*gt)).collect();
         Self {
             factory_client,
             anchor_registry_client,
             output_validator: OutputValidator::new(l2_provider),
-            cached_lookup_key: None,
+            cached_anchor: None,
+            finalized_keys: HashMap::new(),
+            confirmed_intervals: HashMap::new(),
+            skipped_games: HashSet::new(),
+            cached_anchor_game_type: None,
             anchor_state_registry_address,
-            game_type,
+            game_types,
+        }
+    }
+
+    fn reset_anchor_cache(&mut self, anchor: Option<AnchorSnapshot>) {
+        self.cached_anchor = anchor;
+        self.finalized_keys.clear();
+        self.confirmed_intervals.clear();
+        self.skipped_games.clear();
+        self.cached_anchor_game_type = None;
+    }
+
+    fn confirmed_key(&self, game_type: u32) -> Option<&GameLookupKey> {
+        let intervals = self.confirmed_intervals.get(&game_type)?;
+        self.finalized_keys.get(intervals)
+    }
+
+    fn confirm_key(&mut self, game_type: u32, intervals: (u64, u64), key: GameLookupKey) {
+        self.confirmed_intervals.insert(game_type, intervals);
+        self.finalized_keys.insert(intervals, key);
+    }
+
+    fn invalidate_game_type(&mut self, game_type: u32) {
+        if let Some(intervals) = self.confirmed_intervals.remove(&game_type)
+            && !self.confirmed_intervals.values().any(|&other| other == intervals)
+        {
+            self.finalized_keys.remove(&intervals);
         }
     }
 
@@ -73,33 +132,76 @@ impl AnchorUpdater {
             }
         };
 
-        let Some(game_address) = self.resolve_next_game(verifier_client, anchor).await else {
-            return;
-        };
-
-        match verifier_client.status(game_address).await {
-            Ok(GameStatus::DefenderWins) => {}
-            Ok(GameStatus::InProgress) => {
-                debug!(game = %game_address, "anchor update waiting for next game");
-                return;
-            }
-            Ok(status) => {
-                debug!(
-                    game = %game_address,
-                    status = %status,
-                    "next game cannot update anchor"
-                );
-                self.cached_lookup_key = None;
-                return;
-            }
-            Err(e) => {
-                warn!(game = %game_address, error = %e, "failed to read next game status for anchor update");
-                return;
-            }
+        if self.cached_anchor != Some(anchor) {
+            self.reset_anchor_cache(Some(anchor));
         }
 
-        if self.try_update(game_address, verifier_client, submitter).await {
-            self.cached_lookup_key = None;
+        let parent = if anchor.anchor_game == Address::ZERO {
+            self.anchor_state_registry_address
+        } else {
+            anchor.anchor_game
+        };
+        let mut finalized_l2_block: Option<Option<u64>> = None;
+        let mut tick_keys: HashMap<(u64, u64), Option<GameLookupKey>> = HashMap::new();
+        let game_types = self.game_types.clone();
+
+        for game_type in game_types {
+            let Some(game_address) = self
+                .resolve_next_game(
+                    verifier_client,
+                    anchor,
+                    parent,
+                    game_type,
+                    &mut finalized_l2_block,
+                    &mut tick_keys,
+                )
+                .await
+            else {
+                continue;
+            };
+
+            if self.skipped_games.contains(&game_address) {
+                continue;
+            }
+
+            match verifier_client.status(game_address).await {
+                Ok(GameStatus::DefenderWins) => {}
+                Ok(GameStatus::InProgress) => {
+                    debug!(game_type, game = %game_address, "anchor update waiting for next game");
+                    continue;
+                }
+                Ok(status) => {
+                    debug!(
+                        game_type,
+                        game = %game_address,
+                        status = %status,
+                        "next game cannot update anchor"
+                    );
+                    self.invalidate_game_type(game_type);
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        game_type,
+                        game = %game_address,
+                        error = %e,
+                        "failed to read next game status for anchor update"
+                    );
+                    continue;
+                }
+            }
+
+            match self.try_update(game_address, verifier_client, submitter).await {
+                AnchorUpdateOutcome::Continue => {}
+                AnchorUpdateOutcome::SkipGame => {
+                    self.skipped_games.insert(game_address);
+                }
+                AnchorUpdateOutcome::Stop => break,
+                AnchorUpdateOutcome::ResetAnchor => {
+                    self.reset_anchor_cache(None);
+                    break;
+                }
+            }
         }
     }
 
@@ -107,46 +209,130 @@ impl AnchorUpdater {
         &mut self,
         verifier_client: &dyn AggregateVerifierClient,
         anchor: AnchorSnapshot,
+        parent: Address,
+        game_type: u32,
+        finalized_l2_block: &mut Option<Option<u64>>,
+        tick_keys: &mut HashMap<(u64, u64), Option<GameLookupKey>>,
     ) -> Option<Address> {
-        let parent = if anchor.anchor_game == Address::ZERO {
-            self.anchor_state_registry_address
-        } else {
-            anchor.anchor_game
-        };
+        if let Some(key) = self.confirmed_key(game_type).cloned() {
+            return match self.lookup_game(game_type, &key, parent).await {
+                Ok(Some(address)) => Some(address),
+                Ok(None) => {
+                    self.invalidate_game_type(game_type);
+                    None
+                }
+                Err(_) => None,
+            };
+        }
 
-        let cached_key = self
-            .cached_lookup_key
-            .take()
-            .filter(|(cached_anchor, _)| *cached_anchor == anchor)
-            .map(|(_, key)| key);
-
-        let was_cached = cached_key.is_some();
-        let (key, cache_on_hit) = match cached_key {
+        let intervals = self.resolve_intervals(verifier_client, anchor, game_type).await?;
+        let (key, finalized) = match self.finalized_keys.get(&intervals).cloned() {
             Some(key) => (key, true),
             None => {
-                // Read before computing output roots so a cached entry only covers L2 blocks that
-                // were already finalized when their roots were read, never blocks finalized on a
-                // fork mid-poll.
-                let finalized_l2_block = self.finalized_l2_block().await;
-                let key = self.compute_lookup_key(verifier_client, anchor, parent).await?;
-                let finalized = finalized_l2_block.is_some_and(|head| key.target_block <= head);
+                // Read before computing output roots so a cached entry only covers L2 blocks
+                // that were already finalized when their roots were read, never blocks
+                // finalized on a fork mid-poll.
+                let finalized_head = match *finalized_l2_block {
+                    Some(head) => head,
+                    None => {
+                        let head = self.finalized_l2_block().await;
+                        *finalized_l2_block = Some(head);
+                        head
+                    }
+                };
+                let key = match tick_keys.get(&intervals) {
+                    Some(cached) => cached.clone()?,
+                    None => {
+                        let computed = self.compute_lookup_key(anchor, parent, intervals).await;
+                        tick_keys.insert(intervals, computed.clone());
+                        computed?
+                    }
+                };
+                let finalized = finalized_head.is_some_and(|head| key.target_block <= head);
                 (key, finalized)
             }
         };
 
-        match self.lookup_game(&key, parent).await {
+        match self.lookup_game(game_type, &key, parent).await {
             Ok(Some(address)) => {
-                if cache_on_hit {
-                    self.cached_lookup_key = Some((anchor, key));
+                if finalized {
+                    self.confirm_key(game_type, intervals, key);
                 }
                 Some(address)
             }
-            Ok(None) => None,
-            Err(_) => {
-                if was_cached {
-                    self.cached_lookup_key = Some((anchor, key));
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    async fn resolve_intervals(
+        &mut self,
+        verifier_client: &dyn AggregateVerifierClient,
+        anchor: AnchorSnapshot,
+        game_type: u32,
+    ) -> Option<(u64, u64)> {
+        // Resolved from the anchor block, which is where the next game's range starts:
+        // the verifier switches to a shorter cadence at the Denim activation block, so a
+        // pair cached at startup silently stops matching any game past the boundary.
+        //
+        // Known limitation: this reads the factory's *current* implementation, but the
+        // successor game may already exist and have been created with an older pair. Across a
+        // `setImplementation` that changes the pair the keyed lookup never matches and the
+        // anchor stalls at "next anchor game not found", which a restart no longer clears.
+        // Denim itself does not trigger it (the pair is a function of the starting block,
+        // not of which implementation is current). Fix by scanning the factory from the
+        // anchor index when the keyed lookup misses, if it ever bites.
+        let interval_source = match self.factory_client.game_impls(game_type).await {
+            Ok(Address::ZERO) => {
+                if !self.anchor_matches_game_type(verifier_client, anchor, game_type).await {
+                    debug!(game_type, "skipping anchor lookup for unregistered game type");
+                    return None;
                 }
+                anchor.anchor_game
+            }
+            Ok(address) => address,
+            Err(e) => {
+                warn!(game_type, error = %e, "failed to resolve anchor update implementation");
+                return None;
+            }
+        };
+
+        match verifier_client
+            .read_intervals_for_starting_block(interval_source, anchor.anchor_root.l2_block_number)
+            .await
+        {
+            Ok(intervals) => Some(intervals),
+            Err(e) => {
+                warn!(game_type, error = %e, "failed to resolve anchor update intervals");
                 None
+            }
+        }
+    }
+
+    async fn anchor_matches_game_type(
+        &mut self,
+        verifier_client: &dyn AggregateVerifierClient,
+        anchor: AnchorSnapshot,
+        game_type: u32,
+    ) -> bool {
+        if anchor.anchor_game == Address::ZERO {
+            return false;
+        }
+        if let Some(cached_gt) = self.cached_anchor_game_type {
+            return cached_gt == game_type;
+        }
+        match verifier_client.game_type(anchor.anchor_game).await {
+            Ok(gt) => {
+                self.cached_anchor_game_type = Some(gt);
+                gt == game_type
+            }
+            Err(e) => {
+                warn!(
+                    game_type,
+                    anchor_game = %anchor.anchor_game,
+                    error = %e,
+                    "failed to read anchor game type for retired interval fallback"
+                );
+                false
             }
         }
     }
@@ -167,36 +353,10 @@ impl AnchorUpdater {
 
     async fn compute_lookup_key(
         &self,
-        verifier_client: &dyn AggregateVerifierClient,
         anchor: AnchorSnapshot,
         parent: Address,
+        (block_interval, intermediate_block_interval): (u64, u64),
     ) -> Option<GameLookupKey> {
-        // Resolved from the anchor block, which is where the next game's range starts:
-        // the verifier switches to a shorter cadence at the Denim activation block, so a
-        // pair cached at startup silently stops matching any game past the boundary.
-        //
-        // Known limitation: this reads the factory's *current* implementation, but the
-        // successor game may already exist and have been created with an older pair. Across a
-        // `setImplementation` that changes the pair the keyed lookup never matches and the
-        // anchor stalls at "next anchor game not found", which a restart no longer clears.
-        // Denim itself does not trigger it (the pair is a function of the starting block,
-        // not of which implementation is current). Fix by scanning the factory from the
-        // anchor index when the keyed lookup misses, if it ever bites.
-        let (block_interval, intermediate_block_interval) = match resolve_intervals(
-            self.factory_client.as_ref(),
-            verifier_client,
-            self.game_type,
-            anchor.anchor_root.l2_block_number,
-        )
-        .await
-        {
-            Ok(intervals) => intervals,
-            Err(e) => {
-                warn!(error = %e, "failed to resolve anchor update intervals");
-                return None;
-            }
-        };
-
         let blocks = match game_lookup_blocks(
             anchor.anchor_root.l2_block_number,
             block_interval,
@@ -245,16 +405,14 @@ impl AnchorUpdater {
 
     async fn lookup_game(
         &self,
+        game_type: u32,
         key: &GameLookupKey,
         parent: Address,
     ) -> Result<Option<Address>, ContractError> {
-        match self
-            .factory_client
-            .games(self.game_type, key.root_claim, key.extra_data.clone())
-            .await
-        {
+        match self.factory_client.games(game_type, key.root_claim, key.extra_data.clone()).await {
             Ok(Address::ZERO) => {
                 debug!(
+                    game_type,
                     target_block = key.target_block,
                     parent = %parent,
                     output_root = %key.root_claim,
@@ -265,6 +423,7 @@ impl AnchorUpdater {
             Ok(address) => Ok(Some(address)),
             Err(e) => {
                 warn!(
+                    game_type,
                     target_block = key.target_block,
                     parent = %parent,
                     output_root = %key.root_claim,
@@ -281,12 +440,12 @@ impl AnchorUpdater {
         game_address: Address,
         verifier_client: &dyn AggregateVerifierClient,
         submitter: &ChallengeSubmitter<T>,
-    ) -> bool {
+    ) -> AnchorUpdateOutcome {
         let asr_address = match verifier_client.anchor_state_registry(game_address).await {
             Ok(address) => address,
             Err(e) => {
                 warn!(game = %game_address, error = %e, "failed to read anchor registry for game");
-                return false;
+                return AnchorUpdateOutcome::Continue;
             }
         };
 
@@ -299,18 +458,18 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return false;
+            return AnchorUpdateOutcome::SkipGame;
         }
 
         match verifier_client.is_game_finalized(asr_address, game_address).await {
             Ok(true) => {}
             Ok(false) => {
                 debug!(game = %game_address, asr = %asr_address, "anchor update waiting for finality");
-                return false;
+                return AnchorUpdateOutcome::Continue;
             }
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read game finality for anchor update");
-                return false;
+                return AnchorUpdateOutcome::Continue;
             }
         }
 
@@ -318,7 +477,7 @@ impl AnchorUpdater {
             Ok(preflight) => preflight,
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read anchor preflight");
-                return false;
+                return AnchorUpdateOutcome::Continue;
             }
         };
 
@@ -334,25 +493,27 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return false;
+            return AnchorUpdateOutcome::SkipGame;
         }
 
-        if preflight.paused || !preflight.respected {
+        if preflight.paused {
+            debug!(game = %game_address, asr = %asr_address, "anchor registry is paused");
+            return AnchorUpdateOutcome::Stop;
+        }
+        if !preflight.respected {
             debug!(
                 game = %game_address,
                 asr = %asr_address,
-                paused = preflight.paused,
-                respected = preflight.respected,
-                "anchor update waiting for registry eligibility"
+                "anchor update waiting for respected game type"
             );
-            return false;
+            return AnchorUpdateOutcome::Continue;
         }
 
         let game_info = match verifier_client.game_info(game_address).await {
             Ok(info) => info,
             Err(e) => {
                 warn!(game = %game_address, asr = %asr_address, error = %e, "failed to read game info for anchor update");
-                return false;
+                return AnchorUpdateOutcome::Continue;
             }
         };
 
@@ -366,7 +527,7 @@ impl AnchorUpdater {
             );
             ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_SKIPPED)
                 .increment(1);
-            return false;
+            return AnchorUpdateOutcome::ResetAnchor;
         }
 
         let calldata = encode_set_anchor_state_calldata(game_address);
@@ -383,7 +544,7 @@ impl AnchorUpdater {
                 )
                 .increment(1);
                 ChallengerMetrics::anchor_l2_block_number().set(game_info.l2_block_number as f64);
-                true
+                AnchorUpdateOutcome::ResetAnchor
             }
             Err(e) => {
                 warn!(
@@ -394,7 +555,7 @@ impl AnchorUpdater {
                 );
                 ChallengerMetrics::anchor_update_tx_outcome_total(ChallengerMetrics::STATUS_ERROR)
                     .increment(1);
-                false
+                AnchorUpdateOutcome::Stop
             }
         }
     }
@@ -476,7 +637,7 @@ mod tests {
             anchor_registry as Arc<dyn AnchorStateRegistryClient>,
             l2 as Arc<dyn L2Provider>,
             ASR_ADDRESS,
-            GAME_TYPE,
+            vec![GAME_TYPE],
         )
     }
 
@@ -1090,5 +1251,390 @@ mod tests {
 
         assert!(tx_manager.recorded_calls().is_empty());
         assert_eq!(verifier.game_info_read_count(game), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_falls_through_unregistered_in_progress_and_unrespected_game_types() {
+        let in_progress = addr(1);
+        let unrespected = addr(2);
+        let winner = addr(3);
+        let tx_hash = B256::repeat_byte(0xDD);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        factory.set_game_impl(10, Address::ZERO);
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+        let extra_data = game_lookup_key(
+            0,
+            ASR_ADDRESS,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        factory.insert_uuid_game(11, output_root, extra_data.clone(), in_progress);
+        factory.insert_uuid_game(12, output_root, extra_data.clone(), unrespected);
+        factory.insert_uuid_game(13, output_root, extra_data, winner);
+
+        let mut unrespected_state =
+            mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        unrespected_state.anchor_state_registry = ASR_ADDRESS;
+        unrespected_state.respected = false;
+        let mut winner_state = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        winner_state.anchor_state_registry = ASR_ADDRESS;
+        let verifier = verifier(HashMap::from([
+            (in_progress, mock_state(GameStatus::InProgress, Address::ZERO, BLOCK_INTERVAL)),
+            (unrespected, unrespected_state),
+            (winner, winner_state),
+        ]));
+        let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
+        let mut updater = AnchorUpdater::new(
+            factory as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            Arc::clone(&l2) as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![10, 11, 12, 13, 13],
+        );
+
+        updater.poll(&verifier, &submitter).await;
+        let calls = tx_manager.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(winner));
+        // All active game types share intervals, so L2 output roots are computed once per tick.
+        assert_eq!(l2.proof_request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn poll_advances_retired_game_type_via_anchor_game_intervals() {
+        let anchor_game = addr(10);
+        let next_game = addr(11);
+        let tx_hash = B256::repeat_byte(0xDD);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        factory.set_game_impl(1, Address::ZERO);
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(anchor_game));
+        anchor_registry.snapshot.lock().unwrap().anchor_root.l2_block_number = 100;
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, 200);
+        let extra_data = game_lookup_key(
+            100,
+            anchor_game,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        factory.insert_uuid_game(1, output_root, extra_data, next_game);
+
+        let mut anchor_state = mock_state(GameStatus::DefenderWins, Address::ZERO, 100);
+        anchor_state.game_type = 1;
+        let mut next_state = mock_state(GameStatus::DefenderWins, Address::ZERO, 200);
+        next_state.game_type = 1;
+        next_state.anchor_state_registry = ASR_ADDRESS;
+        let verifier =
+            verifier(HashMap::from([(anchor_game, anchor_state), (next_game, next_state)]));
+        let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
+        let mut updater = AnchorUpdater::new(
+            factory as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            l2 as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1, 2],
+        );
+
+        updater.poll(&verifier, &submitter).await;
+        let calls = tx_manager.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(next_game));
+    }
+
+    #[tokio::test]
+    async fn poll_stops_tick_on_paused_registry() {
+        let paused_game = addr(1);
+        let second_game = addr(2);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        let extra_data = game_lookup_key(
+            0,
+            ASR_ADDRESS,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        factory.insert_uuid_game(1, output_root, extra_data.clone(), paused_game);
+        factory.insert_uuid_game(2, output_root, extra_data, second_game);
+
+        let mut paused_state = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        paused_state.anchor_state_registry = ASR_ADDRESS;
+        paused_state.paused = true;
+        let mut second_state = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        second_state.anchor_state_registry = ASR_ADDRESS;
+        let verifier =
+            verifier(HashMap::from([(paused_game, paused_state), (second_game, second_state)]));
+        let (submitter, tx_manager) = submitter(vec![]);
+        let mut updater = AnchorUpdater::new(
+            factory as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            l2 as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1, 2],
+        );
+
+        updater.poll(&verifier, &submitter).await;
+        assert!(tx_manager.recorded_calls().is_empty());
+        assert_eq!(verifier.status_read_count(second_game), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_reuses_finalized_lookup_key_for_idle_game_type_across_polls() {
+        let active_game = addr(1);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+        let extra_data = game_lookup_key(
+            0,
+            ASR_ADDRESS,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        // Type 2 (active) has an InProgress game; type 1 (idle) has no game at this anchor.
+        factory.insert_uuid_game(2, output_root, extra_data, active_game);
+
+        let verifier = verifier(HashMap::from([(
+            active_game,
+            mock_state(GameStatus::InProgress, Address::ZERO, BLOCK_INTERVAL),
+        )]));
+        let (submitter, tx_manager) = submitter(vec![]);
+        // List the idle type first to verify reuse does not depend on config order.
+        let mut updater = AnchorUpdater::new(
+            factory as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            Arc::clone(&l2) as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1, 2],
+        );
+
+        // Poll 1 computes output roots once and caches the finalized key under active type 2.
+        updater.poll(&verifier, &submitter).await;
+        let headers_after_poll1 = l2.header_request_count();
+        let proofs_after_poll1 = l2.proof_request_count();
+        assert_eq!(proofs_after_poll1, 1);
+
+        // Poll 2 must reuse type 2's confirmed finalized key for idle type 1 with zero L2 RPCs.
+        updater.poll(&verifier, &submitter).await;
+        assert_eq!(l2.header_request_count(), headers_after_poll1);
+        assert_eq!(l2.proof_request_count(), proofs_after_poll1);
+        assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_skips_permanently_ineligible_game_and_advances_later_game_type() {
+        let blacklisted = addr(1);
+        let winner = addr(2);
+        let tx_hash = B256::repeat_byte(0xDD);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+        let extra_data = game_lookup_key(
+            0,
+            ASR_ADDRESS,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        factory.insert_uuid_game(1, output_root, extra_data.clone(), blacklisted);
+        factory.insert_uuid_game(2, output_root, extra_data, winner);
+
+        let mut blacklisted_state =
+            mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        blacklisted_state.anchor_state_registry = ASR_ADDRESS;
+        blacklisted_state.blacklisted = true;
+        let mut winner_state = mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        winner_state.anchor_state_registry = ASR_ADDRESS;
+        let verifier =
+            verifier(HashMap::from([(blacklisted, blacklisted_state), (winner, winner_state)]));
+        let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
+        let mut updater = AnchorUpdater::new(
+            factory as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            l2 as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1, 2],
+        );
+
+        updater.poll(&verifier, &submitter).await;
+        let calls = tx_manager.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(winner));
+    }
+
+    #[tokio::test]
+    async fn poll_caches_skipped_proxy_and_observes_factory_replacement() {
+        let blacklisted = addr(1);
+        let replacement = addr(2);
+        let tx_hash = B256::repeat_byte(0xDD);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+        let extra_data = game_lookup_key(
+            0,
+            ASR_ADDRESS,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        factory.insert_uuid_game(1, output_root, extra_data.clone(), blacklisted);
+
+        let mut blacklisted_state =
+            mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        blacklisted_state.anchor_state_registry = ASR_ADDRESS;
+        blacklisted_state.blacklisted = true;
+        let mut replacement_state =
+            mock_state(GameStatus::DefenderWins, Address::ZERO, BLOCK_INTERVAL);
+        replacement_state.anchor_state_registry = ASR_ADDRESS;
+        let verifier = verifier(HashMap::from([
+            (blacklisted, blacklisted_state),
+            (replacement, replacement_state),
+        ]));
+        let (submitter, tx_manager) = submitter(vec![tx_success(tx_hash)]);
+        let mut updater = AnchorUpdater::new(
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            Arc::clone(&l2) as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1],
+        );
+
+        // Poll 1 observes the finalized blacklisted proxy and skips it.
+        updater.poll(&verifier, &submitter).await;
+        let headers_after_poll1 = l2.header_request_count();
+        assert_eq!(verifier.status_read_count(blacklisted), 1);
+
+        // Poll 2 reuses the confirmed finalized key (0 L2 reads) and skips the blacklisted proxy
+        // without re-reading its status.
+        updater.poll(&verifier, &submitter).await;
+        assert_eq!(l2.header_request_count(), headers_after_poll1);
+        assert_eq!(verifier.status_read_count(blacklisted), 1);
+        assert!(tx_manager.recorded_calls().is_empty());
+
+        // Poll 3: if an L1 reorg replaces the proxy at the same UUID, the updater observes it.
+        factory.insert_uuid_game(1, output_root, extra_data, replacement);
+        updater.poll(&verifier, &submitter).await;
+        let calls = tx_manager.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].tx_data, encode_set_anchor_state_calldata(replacement));
+    }
+
+    #[tokio::test]
+    async fn poll_keeps_shared_finalized_key_when_other_type_resolves_challenger_wins() {
+        let challenger_win = addr(1);
+        let active_game = addr(2);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![]));
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(Address::ZERO));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+        let extra_data = game_lookup_key(
+            0,
+            ASR_ADDRESS,
+            BLOCK_INTERVAL,
+            INTERMEDIATE_BLOCK_INTERVAL,
+            &[output_root],
+        )
+        .unwrap()
+        .extra_data;
+        factory.insert_uuid_game(1, output_root, extra_data.clone(), challenger_win);
+        factory.insert_uuid_game(2, output_root, extra_data, active_game);
+
+        let verifier = verifier(HashMap::from([
+            (challenger_win, mock_state(GameStatus::InProgress, Address::ZERO, BLOCK_INTERVAL)),
+            (active_game, mock_state(GameStatus::InProgress, Address::ZERO, BLOCK_INTERVAL)),
+        ]));
+        let (submitter, tx_manager) = submitter(vec![]);
+        let mut updater = AnchorUpdater::new(
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            Arc::clone(&l2) as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1, 2, 3],
+        );
+
+        // Poll 1: types 1 and 2 confirm the shared finalized key; idle type 3 reuses it.
+        updater.poll(&verifier, &submitter).await;
+        let headers_after_poll1 = l2.header_request_count();
+        let proofs_after_poll1 = l2.proof_request_count();
+
+        // Poll 2: type 1 resolves ChallengerWins, invalidating only type 1.
+        verifier.update_game(
+            challenger_win,
+            mock_state(GameStatus::ChallengerWins, Address::ZERO, BLOCK_INTERVAL),
+        );
+        updater.poll(&verifier, &submitter).await;
+
+        // Poll 3: type 2 still confirms the shared interval key, so no L2 reads recur.
+        updater.poll(&verifier, &submitter).await;
+        assert_eq!(l2.header_request_count(), headers_after_poll1);
+        assert_eq!(l2.proof_request_count(), proofs_after_poll1);
+        assert!(tx_manager.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_skips_unregistered_game_type_without_scanning_factory() {
+        let anchor_game = addr(10);
+        let active_game = addr(11);
+        let factory = Arc::new(MockDisputeGameFactory::new(vec![
+            base_proof_contracts::GameAtIndex { game_type: 1, timestamp: 100, proxy: anchor_game },
+            base_proof_contracts::GameAtIndex { game_type: 1, timestamp: 200, proxy: active_game },
+        ]));
+        factory.set_game_impl(2, Address::ZERO);
+        let anchor_registry = Arc::new(MockAnchorStateRegistry::new(anchor_game));
+        let l2 = Arc::new(MockL2Provider::default());
+        let output_root = insert_l2_block(&l2, BLOCK_INTERVAL);
+        l2.set_finalized_block(Some(BLOCK_INTERVAL));
+        insert_next_game(&factory, anchor_game, output_root, active_game);
+
+        let mut anchor_state = mock_state(GameStatus::DefenderWins, Address::ZERO, 0);
+        anchor_state.game_type = 1;
+        let verifier = verifier(HashMap::from([
+            (anchor_game, anchor_state),
+            (active_game, mock_state(GameStatus::InProgress, Address::ZERO, BLOCK_INTERVAL)),
+        ]));
+        let (submitter, _tx_manager) = submitter(vec![]);
+        let mut updater = AnchorUpdater::new(
+            Arc::clone(&factory) as Arc<dyn DisputeGameFactoryClient>,
+            anchor_registry as Arc<dyn AnchorStateRegistryClient>,
+            Arc::clone(&l2) as Arc<dyn L2Provider>,
+            ASR_ADDRESS,
+            vec![1, 2],
+        );
+
+        updater.poll(&verifier, &submitter).await;
+        factory.push(base_proof_contracts::GameAtIndex {
+            game_type: 1,
+            timestamp: 300,
+            proxy: addr(12),
+        });
+        updater.poll(&verifier, &submitter).await;
+
+        assert_eq!(factory.game_at_index_read_count(), 0);
     }
 }

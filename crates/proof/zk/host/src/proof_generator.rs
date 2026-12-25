@@ -338,10 +338,18 @@ where
             .await
             .map_err(|error| ZkProverError::Session(Box::new(error)))?
         {
-            Some(BackendSession { backend_session_id, state: BackendSessionState::Completed }) => {
+            Some(BackendSession {
+                backend_session_id,
+                state: BackendSessionState::Completed,
+                ..
+            }) => {
                 return Ok(backend_session_id);
             }
-            Some(BackendSession { backend_session_id, state: BackendSessionState::Running }) => {
+            Some(BackendSession {
+                backend_session_id,
+                state: BackendSessionState::Running,
+                ..
+            }) => {
                 info!(
                     session_id = %request.claim.session_id,
                     backend_session_id = %backend_session_id,
@@ -637,8 +645,17 @@ where
     Client: Clone + ProverWorkerProvider + 'static,
 {
     type Error = ProofGeneratorError;
+    type ClaimReservation = ();
 
-    async fn handle_claimed_job(&self, job: ProofJob) -> Result<(), Self::Error> {
+    async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+        Some(())
+    }
+
+    async fn handle_claimed_job(
+        &self,
+        job: ProofJob,
+        (): Self::ClaimReservation,
+    ) -> Result<(), Self::Error> {
         Self::generate_and_submit(self, job).await
     }
 
@@ -808,6 +825,7 @@ mod tests {
                     SessionType::Stark => Some(BackendSession {
                         backend_session_id: RANGE_BACKEND_SESSION_ID.to_owned(),
                         state: BackendSessionState::Running,
+                        expected_journal_digest: None,
                     }),
                     SessionType::Snark => None,
                 };

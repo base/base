@@ -39,6 +39,7 @@ use eyre::eyre;
 use tokio_util::sync::CancellationToken;
 #[cfg(any(target_os = "linux", feature = "local"))]
 use tracing::info;
+use tracing::level_filters::LevelFilter;
 #[cfg(feature = "local")]
 use tracing::warn;
 #[cfg(any(target_os = "linux", feature = "local"))]
@@ -46,6 +47,14 @@ use uuid::Uuid;
 
 base_cli_utils::define_log_args!("BASE_PROVER_NITRO_HOST");
 base_cli_utils::define_metrics_args!("BASE_PROVER_NITRO_HOST", 7300);
+
+/// Tracing target for Enclave link frame debug logs.
+#[cfg(any(target_os = "linux", test))]
+const ENCLAVE_TRANSPORT_LOG_TARGET: &str = "base_proof_tee_nitro_enclave::transport";
+
+/// Tracing filter directive that enables Enclave link frame debug logs.
+#[cfg(any(target_os = "linux", test))]
+const ENCLAVE_TRANSPORT_LOG_DIRECTIVE: &str = "base_proof_tee_nitro_enclave::transport=debug";
 
 /// Nitro TEE prover host binary.
 #[derive(Parser)]
@@ -77,6 +86,29 @@ enum Command {
     /// Claim Nitro TEE jobs from prover-service using in-process local enclave instances.
     #[cfg(feature = "local")]
     Local(LocalArgs),
+}
+
+impl Command {
+    /// Returns additional tracing filter directives enabled by the selected subcommand.
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::missing_const_for_fn))]
+    fn log_directives(
+        &self,
+        global_level: LevelFilter,
+        rust_log: Option<&str>,
+    ) -> &'static [&'static str] {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (global_level, rust_log);
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Server(args)
+                if args.log_enclave_transport
+                    && Cli::should_add_enclave_transport_directive(global_level, rust_log) =>
+            {
+                &[ENCLAVE_TRANSPORT_LOG_DIRECTIVE]
+            }
+            _ => &[],
+        }
+    }
 }
 
 /// Shared arguments for Nitro proving workers.
@@ -182,6 +214,15 @@ struct ServerArgs {
     /// Vsock CID(s) of the enclave(s), comma-separated for multi-enclave mode.
     #[arg(long, env = "VSOCK_CID", value_delimiter = ',')]
     vsock_cid: Vec<u32>,
+
+    /// Enable debug logging for Enclave link frames on the host.
+    #[arg(
+        long,
+        env = "LOG_ENCLAVE_TRANSPORT",
+        action = clap::ArgAction::SetTrue,
+        value_parser = Cli::parse_bool_flag,
+    )]
+    log_enclave_transport: bool,
 }
 
 /// Arguments for claiming and generating Nitro proof jobs.
@@ -247,7 +288,11 @@ impl Cli {
 
         RuntimeManager::new().with_thread_stack_size(8 * 1024 * 1024).run_until_shutdown(
             |cancel| async move {
-                LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
+                let log_config = LogConfig::from(logging);
+                let rust_log = std::env::var("RUST_LOG").ok();
+                let directives =
+                    command.log_directives(log_config.global_level, rust_log.as_deref());
+                log_config.init_with_trace_args(&traces, directives)?;
                 #[cfg(not(any(target_os = "linux", feature = "local")))]
                 let _ = cancel;
 
@@ -259,6 +304,86 @@ impl Cli {
                 }
             },
         )
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Cli {
+    fn parse_bool_flag(value: &str) -> Result<bool, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "false" | "0" | "no" | "off" => Ok(false),
+            "true" | "1" | "yes" | "on" => Ok(true),
+            _ => Err(format!(
+                "invalid boolean value '{value}': expected true/false, 1/0, yes/no, on/off, or empty"
+            )),
+        }
+    }
+
+    /// Returns `true` when [`ENCLAVE_TRANSPORT_LOG_DIRECTIVE`] should be appended for
+    /// `--log-enclave-transport` without overriding an explicit `RUST_LOG` directive for
+    /// the transport target or capping an already `debug`/`trace` filter.
+    fn should_add_enclave_transport_directive(
+        global_level: LevelFilter,
+        rust_log: Option<&str>,
+    ) -> bool {
+        let mut has_valid_directive = false;
+        let mut best_match: Option<(usize, LevelFilter)> = None;
+        let mut record_prefix = |target: &str, level: LevelFilter| {
+            if ENCLAVE_TRANSPORT_LOG_TARGET.starts_with(target)
+                && best_match.is_none_or(|(len, _)| target.len() >= len)
+            {
+                best_match = Some((target.len(), level));
+            }
+        };
+
+        if let Some(spec) = rust_log {
+            for raw in spec.split(',') {
+                let entry = raw.trim();
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Some((target, level_str)) = entry.rsplit_once('=') {
+                    let Ok(level) = level_str.parse::<LevelFilter>() else {
+                        continue;
+                    };
+                    if target.is_empty() {
+                        continue;
+                    }
+                    has_valid_directive = true;
+                    if target.contains('[') {
+                        continue;
+                    }
+                    if target == ENCLAVE_TRANSPORT_LOG_TARGET {
+                        return false;
+                    }
+                    record_prefix(target, level);
+                } else if let Ok(level) = entry.parse::<LevelFilter>() {
+                    has_valid_directive = true;
+                    record_prefix("", level);
+                } else if entry.contains('[') {
+                    has_valid_directive = true;
+                } else if Self::is_valid_target_directive(entry) {
+                    has_valid_directive = true;
+                    if entry == ENCLAVE_TRANSPORT_LOG_TARGET {
+                        return false;
+                    }
+                    record_prefix(entry, LevelFilter::TRACE);
+                }
+            }
+        }
+
+        let effective = if has_valid_directive {
+            best_match.map_or(LevelFilter::OFF, |(_, level)| level)
+        } else {
+            global_level
+        };
+
+        effective < LevelFilter::DEBUG
+    }
+
+    fn is_valid_target_directive(entry: &str) -> bool {
+        !entry.is_empty()
+            && entry.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
     }
 }
 
@@ -450,7 +575,58 @@ enum WorkerTransportMode {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{self, Write},
+        sync::{Arc, Mutex},
+    };
+
+    use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
+
     use super::*;
+
+    #[derive(Debug, Clone, Default)]
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_with_filter(
+        global_level: LevelFilter,
+        rust_log: Option<&str>,
+        enable_transport_flag: bool,
+    ) -> String {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(Arc::clone(&output));
+        let mut filter = EnvFilter::builder()
+            .with_default_directive(global_level.into())
+            .parse_lossy(rust_log.unwrap_or(""));
+        if enable_transport_flag
+            && Cli::should_add_enclave_transport_directive(global_level, rust_log)
+        {
+            filter = filter
+                .add_directive(ENCLAVE_TRANSPORT_LOG_DIRECTIVE.parse().expect("valid directive"));
+        }
+        let subscriber = tracing_subscriber::registry().with(filter).with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            tracing::trace!(target: "base_proof_tee_nitro_enclave::transport", "transport trace");
+            tracing::debug!(target: "base_proof_tee_nitro_enclave::transport", "frame write start");
+            tracing::debug!(target: "base_proof_tee_nitro_host", "unrelated host debug");
+        });
+        String::from_utf8(output.lock().unwrap().clone()).unwrap()
+    }
 
     fn runtime_args(extra: &[&str]) -> Vec<String> {
         [
@@ -470,6 +646,173 @@ mod tests {
         .chain(extra.iter().copied())
         .map(str::to_owned)
         .collect()
+    }
+
+    #[test]
+    fn enclave_transport_directive_respects_rust_log_and_trace_verbosity() {
+        let default_logs = capture_with_filter(LevelFilter::INFO, None, false);
+        assert!(!default_logs.contains("frame write start"), "{default_logs}");
+        assert!(!default_logs.contains("unrelated host debug"), "{default_logs}");
+
+        let enabled_logs = capture_with_filter(LevelFilter::INFO, None, true);
+        assert!(enabled_logs.contains("frame write start"), "{enabled_logs}");
+        assert!(!enabled_logs.contains("transport trace"), "{enabled_logs}");
+        assert!(!enabled_logs.contains("unrelated host debug"), "{enabled_logs}");
+
+        // Explicit RUST_LOG for the transport target takes precedence over the flag.
+        let explicit_off = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee_nitro_enclave::transport=off"),
+            true,
+        );
+        assert!(!explicit_off.contains("frame write start"), "{explicit_off}");
+
+        let explicit_warn = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee_nitro_enclave::transport=warn"),
+            true,
+        );
+        assert!(!explicit_warn.contains("frame write start"), "{explicit_warn}");
+
+        let explicit_trace = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee_nitro_enclave::transport=trace"),
+            true,
+        );
+        assert!(explicit_trace.contains("transport trace"), "{explicit_trace}");
+        assert!(explicit_trace.contains("frame write start"), "{explicit_trace}");
+
+        let explicit_bare_target = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee_nitro_enclave::transport"),
+            true,
+        );
+        assert!(explicit_bare_target.contains("transport trace"), "{explicit_bare_target}");
+
+        // Broader trace settings (verbosity -vvvvv, RUST_LOG=trace, or parent crate=trace)
+        // are not capped down to debug when the flag is enabled.
+        let verbosity_trace = capture_with_filter(LevelFilter::TRACE, None, true);
+        assert!(verbosity_trace.contains("transport trace"), "{verbosity_trace}");
+
+        let global_trace = capture_with_filter(LevelFilter::INFO, Some("trace"), true);
+        assert!(global_trace.contains("transport trace"), "{global_trace}");
+
+        let parent_trace = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee_nitro_enclave=trace"),
+            true,
+        );
+        assert!(parent_trace.contains("transport trace"), "{parent_trace}");
+
+        let prefix_trace =
+            capture_with_filter(LevelFilter::INFO, Some("info,base_proof_tee=trace"), true);
+        assert!(prefix_trace.contains("transport trace"), "{prefix_trace}");
+
+        let reversed_prefix_trace =
+            capture_with_filter(LevelFilter::INFO, Some("base_proof_tee=trace,info"), true);
+        assert!(reversed_prefix_trace.contains("transport trace"), "{reversed_prefix_trace}");
+
+        let narrower_warn_overrides_prefix_trace = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee=trace,base_proof_tee_nitro_enclave=warn"),
+            true,
+        );
+        assert!(
+            narrower_warn_overrides_prefix_trace.contains("frame write start"),
+            "{narrower_warn_overrides_prefix_trace}"
+        );
+
+        // Parent crate set quieter than debug still gets transport=debug when the flag is set.
+        let parent_warn = capture_with_filter(
+            LevelFilter::INFO,
+            Some("info,base_proof_tee_nitro_enclave=warn"),
+            true,
+        );
+        assert!(parent_warn.contains("frame write start"), "{parent_warn}");
+
+        // Unrelated RUST_LOG directive replaces the TRACE default with OFF for other targets,
+        // so the flag still needs to enable transport=debug.
+        let unrelated_rust_log =
+            capture_with_filter(LevelFilter::TRACE, Some("other_crate=warn"), true);
+        assert!(unrelated_rust_log.contains("frame write start"), "{unrelated_rust_log}");
+    }
+
+    #[test]
+    fn parse_bool_flag_accepts_empty_and_boolish_values_and_rejects_typos() {
+        use clap::CommandFactory;
+
+        #[derive(Parser)]
+        struct FlagProbe {
+            #[arg(long, action = clap::ArgAction::SetTrue, value_parser = Cli::parse_bool_flag)]
+            log_enclave_transport: bool,
+        }
+
+        assert!(!FlagProbe::try_parse_from(["probe"]).unwrap().log_enclave_transport);
+        assert!(
+            FlagProbe::try_parse_from(["probe", "--log-enclave-transport"])
+                .unwrap()
+                .log_enclave_transport
+        );
+        assert!(FlagProbe::try_parse_from(["probe", "--log-enclave-transport", "true"]).is_err());
+
+        let parse_value = |raw: &'static str| {
+            FlagProbe::command()
+                .mut_arg("log_enclave_transport", |arg| arg.default_value(raw))
+                .try_get_matches_from(["probe"])
+                .map(|matches| matches.get_flag("log_enclave_transport"))
+        };
+
+        for falsy in ["", "  ", "false", "FALSE", "0", "no", "NO", "off", "OFF"] {
+            assert!(!parse_value(falsy).unwrap(), "expected false for {falsy:?}");
+        }
+        for truthy in ["true", "TRUE", "1", "yes", "YES", "on", "ON", " true "] {
+            assert!(parse_value(truthy).unwrap(), "expected true for {truthy:?}");
+        }
+        for invalid in ["flase", "ture", "2", "maybe"] {
+            let err = parse_value(invalid).expect_err(&format!("expected error for {invalid:?}"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation, "invalid={invalid:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enclave_transport_logging_is_opt_in() {
+        use clap::CommandFactory;
+
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["nitro-host", "server", "--prover-service-endpoint", "http://localhost:8080"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(runtime_args(extra).into_iter().skip(1)),
+            )
+            .unwrap()
+        };
+        let default = parse(&[]);
+        let enabled = parse(&["--log-enclave-transport"]);
+        assert!(default.command.log_directives(LevelFilter::INFO, None).is_empty());
+        assert_eq!(
+            enabled.command.log_directives(LevelFilter::INFO, None),
+            &[ENCLAVE_TRANSPORT_LOG_DIRECTIVE]
+        );
+        assert!(enabled.command.log_directives(LevelFilter::TRACE, None).is_empty());
+        assert!(
+            enabled
+                .command
+                .log_directives(
+                    LevelFilter::INFO,
+                    Some("info,base_proof_tee_nitro_enclave::transport=off")
+                )
+                .is_empty()
+        );
+
+        let server_cmd = Cli::command();
+        let server_sub = server_cmd.find_subcommand("server").expect("server subcommand");
+        let flag = server_sub
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("log-enclave-transport"))
+            .expect("log-enclave-transport arg");
+        assert_eq!(flag.get_env(), Some(std::ffi::OsStr::new("LOG_ENCLAVE_TRANSPORT")));
     }
 
     #[test]

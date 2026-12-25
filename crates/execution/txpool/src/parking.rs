@@ -10,12 +10,13 @@ use alloy_primitives::{
     Address, B256, TxHash, U256,
     map::{HashMap, hash_map::Entry},
 };
+use evm2::evm::TxStateChanges;
+use reth_execution_types::StateUpdate;
 use reth_transaction_pool::{
     BestTransactions, BestTransactionsAttributes, EthPoolTransaction, PoolTransaction,
     TransactionOrdering, TransactionPool, ValidPoolTransaction, error::InvalidPoolTransactionError,
     noop::NoopTransactionPool,
 };
-use revm::{database::TransitionState, state::EvmState};
 
 use crate::{
     BasePooledTx, BestTransactionPriority, DormancyBuild, UnifiedTipOrdering, ValidityClock,
@@ -86,7 +87,7 @@ where
     /// followed by the rest of its lane, and returns whether it offered any. The wake stops once
     /// the build's validity clock allows no more; what it leaves dormant waits for the build's
     /// seal. The default keeps no dormancy index and wakes nothing.
-    fn wake_by_state(&mut self, _state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, _state: TxStateChanges<'_>) -> bool {
         false
     }
 
@@ -103,7 +104,8 @@ pub type WokenLane<T> = (Arc<ValidPoolTransaction<T>>, Vec<Arc<ValidPoolTransact
 
 /// Wakes the dormant transactions a commit that wrote the given state may satisfy, for at most
 /// the given time.
-pub type DormancyWake<T> = Box<dyn Fn(&EvmState, Duration) -> Vec<WokenLane<T>> + Send + Sync>;
+pub type DormancyWake<T> =
+    Box<dyn Fn(TxStateChanges<'_>, Duration) -> Vec<WokenLane<T>> + Send + Sync>;
 
 /// A transaction pool that can create lane-aware parkable best iterators.
 pub trait ParkableTransactionPool: TransactionPool
@@ -135,7 +137,7 @@ where
         &self,
         _parent: B256,
         _block_number: u64,
-        _pre_selection: Option<&TransitionState>,
+        _pre_selection: Option<&[StateUpdate]>,
         _cutoff: Duration,
     ) -> Option<DormancyBuild> {
         None
@@ -513,7 +515,7 @@ where
         }
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, state: TxStateChanges<'_>) -> bool {
         if !self.validity_open() {
             return false;
         }
