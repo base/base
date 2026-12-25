@@ -210,7 +210,7 @@ impl<T: EvmTypesHost> Inspector<T> for DeadlineInspector {
         if !self.interrupted && !self.is_armed() {
             return None;
         }
-        self.should_interrupt().then(|| Self::interrupted_result(message))
+        self.should_interrupt().then(|| Self::interrupted_result::<T>(message))
     }
 
     #[inline]
@@ -232,7 +232,7 @@ impl<T: EvmTypesHost> Inspector<T> for DeadlineInspector {
         if !self.interrupted && !self.is_armed() {
             return None;
         }
-        self.should_interrupt().then(|| Self::interrupted_result(message))
+        self.should_interrupt().then(|| Self::interrupted_result::<T>(message))
     }
 
     #[inline]
