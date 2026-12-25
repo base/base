@@ -122,7 +122,7 @@ pub trait FlushableCache {
 /// Covers the capture path: recording preimages during witness generation.
 /// Backend oracle types that also serve as replay oracles implement
 /// [`CommsClient`] and [`FlushableCache`] independently — those bounds
-/// belong on the consumer that needs replay capabilities (e.g. `ProverBackend::Oracle`),
+/// belong on the consumer that needs replay capabilities,
 /// not on this trait.
 pub trait WitnessOracle: Send + Sync {
     /// Insert a preimage into the oracle under the given key.

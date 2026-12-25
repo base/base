@@ -649,7 +649,7 @@ mod tests {
     };
     use crate::{
         CommandOutcome, ConductorClusterSnapshot, ConductorCommandError, ConductorNodeConfig,
-        ConductorNodeFailure, NodeLookupError,
+        ConductorNodeFailure, NodeChainStatus, NodeLookupError,
     };
 
     fn node(name: &str) -> ConductorNodeConfig {
@@ -675,17 +675,19 @@ mod tests {
             conductor_stopped: Some(false),
             sequencer_healthy: Some(true),
             sequencer_active: Some(leader),
-            unsafe_l2_block: Some(10),
-            unsafe_l2_hash: Some(B256::with_last_byte(1)),
-            safe_l2_block: Some(8),
-            safe_l2_hash: Some(B256::with_last_byte(2)),
-            finalized_l2_block: Some(6),
-            current_l1_block: Some(100),
-            head_l1_block: Some(101),
-            cl_peer_count: Some(3),
-            el_block: Some(10),
-            el_syncing: Some(false),
-            el_peer_count: Some(4),
+            chain: NodeChainStatus {
+                unsafe_l2_block: Some(10),
+                unsafe_l2_hash: Some(B256::with_last_byte(1)),
+                safe_l2_block: Some(8),
+                safe_l2_hash: Some(B256::with_last_byte(2)),
+                finalized_l2_block: Some(6),
+                current_l1_block: Some(100),
+                head_l1_block: Some(101),
+                cl_peer_count: Some(3),
+                el_block: Some(10),
+                el_syncing: Some(false),
+                el_peer_count: Some(4),
+            },
             suffrage: None,
             discovered: false,
         }

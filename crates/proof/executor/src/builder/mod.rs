@@ -1,7 +1,7 @@
 //! Stateless Base block builder implementation.
 
 mod core;
-pub use core::{BlockBuildingOutcome, StatelessL2Builder};
+pub use core::{BlockBuildingOutcome, ProofBlockState, StatelessL2Builder};
 
 mod assemble;
 pub use assemble::compute_receipts_root;

@@ -16,6 +16,10 @@ request limits, timeouts, and error mapping. `EnclaveLinkError` distinguishes
 link failures from Enclave rejections (`EnclaveFailure`). See
 [`../GLOSSARY.md`](../GLOSSARY.md).
 
+`EnclaveRequest::Stats` queries point-in-time `/proc/meminfo` and `/proc/self/status`
+memory counters, active connection counts, and post-decode prove-job counters from the
+enclave (`EnclaveStats`).
+
 ## Precompile backends
 
 The Nitro host and the enclave both re-execute the blocks they prove, and each
@@ -33,8 +37,8 @@ time instead of probing the build machine. The enclave binary does so through
 this crate's `portable` feature, which keeps the enclave image reproducible.
 
 `just check::nitro-precompile-features` fails if the host stops resolving a
-backend the node resolves, if the enclave resolves any `revm-precompile`
-feature other than `std`, or if either binary stops building blst `portable`.
+backend the node resolves, if the enclave selects native EVM2 precompile
+backends, or if either binary stops building blst `portable`.
 
 ## License
 

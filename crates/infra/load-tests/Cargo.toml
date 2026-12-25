@@ -39,7 +39,7 @@ url.workspace = true
 eyre.workspace = true
 rand.workspace = true
 async-trait.workspace = true
-revm.workspace = true
+evm2.workspace = true
 serde.workspace = true
 futures.workspace = true
 tracing.workspace = true
@@ -57,3 +57,4 @@ reqwest = { workspace = true, default-features = true, features = ["json"] }
 alloy-node-bindings.workspace = true
 httpmock.workspace = true
 rstest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

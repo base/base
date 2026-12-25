@@ -1,7 +1,7 @@
 //! Drives a real challenger binary against a throwaway fork of the target L1.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     num::NonZeroU64,
     path::Path,
     sync::Arc,
@@ -102,6 +102,7 @@ struct Candidate {
     /// time.
     index: u64,
     root_count: u64,
+    game_type: u32,
 }
 
 /// How Path 1 landed. Decides which property the settle window below proves.
@@ -328,7 +329,8 @@ impl ChallengerE2e {
             driver_address = %driver.address(),
             quiet_window = ?config.quiet_window,
             dispute_timeout = ?config.dispute_timeout,
-            game_type = config.game_type,
+            game_types = ?config.game_types,
+            target_game_type = ?config.target_game_type,
             driver_commit = config.driver_commit.as_deref().unwrap_or("unknown"),
             "starting scenario"
         );
@@ -633,8 +635,7 @@ impl ChallengerE2e {
         progress.start(Phase::Bonds);
         match Self::won_game(&verifier, challenger.address(), &games).await? {
             Some(game) => {
-                Self::run_bonds(&config, &fork_url, &provider, &verifier, &challenger, game)
-                    .await?;
+                Self::run_bonds(&config, &provider, &verifier, &challenger, game).await?;
                 progress.pass();
                 asserted.push(Phase::Bonds);
             }
@@ -678,7 +679,6 @@ impl ChallengerE2e {
     /// or when the parent becomes resolvable.
     async fn run_bonds(
         config: &Config,
-        fork_url: &Url,
         provider: &RootProvider,
         verifier: &AggregateVerifierContractClient,
         challenger: &PrivateKeySigner,
@@ -772,9 +772,10 @@ impl ChallengerE2e {
 
         progress::step(Phase::Bonds, 3, 4, "ending the DelayedWETH delay early");
         let weth_address = verifier.delayed_weth(game).await?;
-        let weth = DelayedWETHContractClient::new(weth_address, fork_url.clone())?;
-        let delay = weth.delay().await?;
-        let unlocked_at = weth.withdrawal_timestamp(game, challenger.address()).await?;
+        let weth = DelayedWETHContractClient::new(provider.clone());
+        let delay = weth.delay(weth_address).await?;
+        let unlocked_at =
+            weth.withdrawal_timestamp(weth_address, game, challenger.address()).await?;
         let slot = BondStorage::find_withdrawal_slot(
             provider,
             weth_address,
@@ -792,7 +793,7 @@ impl ChallengerE2e {
         )
         .await?;
         ensure!(
-            weth.withdrawal_timestamp(game, challenger.address()).await? == started,
+            weth.withdrawal_timestamp(weth_address, game, challenger.address()).await? == started,
             "patched the DelayedWETH withdrawal of game {game} to start at {started}, but it does \
              not read back"
         );
@@ -1013,22 +1014,51 @@ impl ChallengerE2e {
         // submission. This only keeps selection consistent with the factory: it
         // says nothing about whether the prover-service builds the same program,
         // which is a separate failure with the same symptom.
-        let implementation = factory.game_impls(config.game_type).await?;
-        ensure!(
-            implementation != Address::ZERO,
-            "no AggregateVerifier implementation registered for game type {}",
-            config.game_type
-        );
-        let expected_hash =
-            verifier.zk_aggregate_hash(implementation).await.with_context(|| {
-                format!("failed to read ZK_AGGREGATE_HASH from implementation {implementation}")
-            })?;
-        info!(
-            phase = %Phase::Setup,
-            implementation = %implementation,
-            zk_aggregate_hash = %expected_hash,
-            "read the aggregation program the prover must match"
-        );
+        let selection_types =
+            Self::resolve_selection_game_types(&config.game_types, config.target_game_type)?;
+        let mut expected_hashes = HashMap::new();
+        for &game_type in &selection_types {
+            let implementation = factory.game_impls(game_type).await?;
+            if implementation == Address::ZERO {
+                if config.target_game_type.is_some() {
+                    return Err(eyre!(
+                        "no AggregateVerifier implementation registered for target game type \
+                         {game_type}"
+                    ));
+                }
+                warn!(
+                    phase = %Phase::Setup,
+                    game_type,
+                    "no AggregateVerifier implementation registered for configured game type; \
+                     skipping during E2E selection"
+                );
+                continue;
+            }
+            let expected_hash =
+                verifier.zk_aggregate_hash(implementation).await.with_context(|| {
+                    format!("failed to read ZK_AGGREGATE_HASH from implementation {implementation}")
+                })?;
+            info!(
+                phase = %Phase::Setup,
+                game_type,
+                implementation = %implementation,
+                zk_aggregate_hash = %expected_hash,
+                "read the aggregation program the prover must match"
+            );
+            expected_hashes.insert(game_type, expected_hash);
+        }
+        if expected_hashes.is_empty() {
+            return Err(eyre!(
+                "no AggregateVerifier implementation registered for configured game types \
+                 {selection_types:?}"
+            ));
+        }
+        Self::validate_real_mode_hashes(
+            config.prover,
+            &selection_types,
+            config.target_game_type,
+            &expected_hashes,
+        )?;
 
         let mut stale = 0usize;
         let mut selected = Vec::with_capacity(wanted);
@@ -1039,9 +1069,9 @@ impl ChallengerE2e {
                 info!(anchor_game = %anchor_game, factory_index = index, "reached the anchor");
                 break;
             }
-            if game.game_type != config.game_type {
+            let Some(&expected_hash) = expected_hashes.get(&game.game_type) else {
                 continue;
-            }
+            };
             if verifier.status(game.proxy).await? != GameStatus::InProgress {
                 continue;
             }
@@ -1080,6 +1110,7 @@ impl ChallengerE2e {
             info!(
                 phase = %Phase::Setup,
                 game = %game.proxy,
+                game_type = game.game_type,
                 factory_index = index,
                 root_count,
                 // A, B or C, so a log line says which game it is talking about
@@ -1087,7 +1118,12 @@ impl ChallengerE2e {
                 slot = ["a", "b", "c"].get(selected.len()).copied().unwrap_or("extra"),
                 "selected game"
             );
-            selected.push(Candidate { address: game.proxy, index, root_count });
+            selected.push(Candidate {
+                address: game.proxy,
+                index,
+                root_count,
+                game_type: game.game_type,
+            });
             if selected.len() == wanted {
                 break;
             }
@@ -1100,21 +1136,22 @@ impl ChallengerE2e {
         // run can use, so both are infrastructure failures.
         let error = if stale == 0 {
             eyre!(
-                "need {wanted} in-progress, uncountered games of type {} above the anchor in the \
-                 newest {} factory indices, found {}; the fork source may be behind, the proposer \
-                 may be stalled, or the anchor may have advanced past them",
-                config.game_type,
+                "need {wanted} in-progress, uncountered games of types {:?} above the anchor in \
+                 the newest {} factory indices, found {}; the fork source may be behind, the \
+                 proposer may be stalled, or the anchor may have advanced past them",
+                selection_types,
                 game_count - floor,
                 selected.len()
             )
         } else {
             eyre!(
-                "found {} candidate game(s) pinned to an aggregation program other than the \
-                 implementation's {expected_hash}, and only {} usable; the factory's \
-                 implementation has changed and the proposer has not yet created enough games \
-                 against it. Proving against the older clones would spend a SNARK and then revert \
-                 InvalidProof(), so this run stops here instead",
+                "found {} candidate game(s) pinned to a superseded aggregation program (expected \
+                 hashes {:?}), and only {} usable; the factory's implementation has changed and \
+                 the proposer has not yet created enough games against it. Proving against the \
+                 older clones would spend a SNARK and then revert InvalidProof(), so this run stops \
+                 here instead",
                 stale,
+                expected_hashes,
                 selected.len()
             )
         };
@@ -2542,7 +2579,7 @@ impl ChallengerE2e {
             prover_service_url: config.zk_rpc_url.clone(),
             dispute_game_factory: config.dispute_game_factory_addr,
             game_address: candidate.address,
-            game_type: config.game_type,
+            game_type: candidate.game_type,
             private_key: driver.clone(),
             intent: None,
             zk_backend: ZkBackend::default(),
@@ -2631,6 +2668,41 @@ impl ChallengerE2e {
             }
         }
     }
+
+    fn resolve_selection_game_types(configured: &[u32], target: Option<u32>) -> Result<Vec<u32>> {
+        let mut seen = BTreeSet::new();
+        let deduped: Vec<u32> = configured.iter().copied().filter(|gt| seen.insert(*gt)).collect();
+        ensure!(!deduped.is_empty(), "game-type must contain at least one game type");
+        if let Some(target) = target {
+            ensure!(
+                deduped.contains(&target),
+                "CHALLENGER_E2E_GAME_TYPE ({target}) must be listed in BASE_CHALLENGER_GAME_TYPE \
+                 ({deduped:?})"
+            );
+            return Ok(vec![target]);
+        }
+        Ok(deduped)
+    }
+
+    fn validate_real_mode_hashes(
+        prover: ProverMode,
+        selection_types: &[u32],
+        target: Option<u32>,
+        expected_hashes: &HashMap<u32, B256>,
+    ) -> Result<()> {
+        if prover != ProverMode::Real || target.is_some() {
+            return Ok(());
+        }
+        let unique_hashes: BTreeSet<B256> = expected_hashes.values().copied().collect();
+        if unique_hashes.len() > 1 {
+            return Err(eyre!(
+                "multiple registered game types ({selection_types:?}) resolve to different \
+                 ZK_AGGREGATE_HASH values ({expected_hashes:?}) in real prover mode; set \
+                 CHALLENGER_E2E_GAME_TYPE to select the game type matching the live prover-service"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Exposes the raw revert bytes an error carries, if any.
@@ -2715,6 +2787,54 @@ mod tests {
         let report = format!("{:#}", ChallengerE2e::name_revert(TxManagerError::NonceTooLow));
         assert!(report.contains("nonce too low"), "{report}");
         assert!(!report.contains("reverted with"), "{report}");
+    }
+
+    #[test]
+    fn resolve_selection_game_types_deduplicates_and_enforces_target_membership() {
+        assert_eq!(
+            ChallengerE2e::resolve_selection_game_types(&[621, 622, 621], None).unwrap(),
+            vec![621, 622]
+        );
+        assert_eq!(
+            ChallengerE2e::resolve_selection_game_types(&[621, 622], Some(622)).unwrap(),
+            vec![622]
+        );
+        assert!(ChallengerE2e::resolve_selection_game_types(&[621, 622], Some(999)).is_err());
+        assert!(ChallengerE2e::resolve_selection_game_types(&[], None).is_err());
+    }
+
+    #[test]
+    fn real_mode_allows_multiple_game_types_sharing_one_aggregation_hash() {
+        let hash = B256::repeat_byte(0xAA);
+        let expected = HashMap::from([(621, hash), (622, hash)]);
+        ChallengerE2e::validate_real_mode_hashes(ProverMode::Real, &[621, 622], None, &expected)
+            .unwrap();
+    }
+
+    #[test]
+    fn real_mode_rejects_ambiguous_hashes_without_target() {
+        let expected =
+            HashMap::from([(621, B256::repeat_byte(0xAA)), (622, B256::repeat_byte(0xBB))]);
+        let err = ChallengerE2e::validate_real_mode_hashes(
+            ProverMode::Real,
+            &[621, 622],
+            None,
+            &expected,
+        )
+        .unwrap_err();
+        assert!(
+            !Unavailable::is_infra(&err),
+            "config error must not be marked Unavailable: {err:#}"
+        );
+        assert!(err.to_string().contains("CHALLENGER_E2E_GAME_TYPE"), "{err:#}");
+    }
+
+    #[test]
+    fn mock_mode_allows_different_aggregation_hashes_without_target() {
+        let expected =
+            HashMap::from([(621, B256::repeat_byte(0xAA)), (622, B256::repeat_byte(0xBB))]);
+        ChallengerE2e::validate_real_mode_hashes(ProverMode::Mock, &[621, 622], None, &expected)
+            .unwrap();
     }
 
     #[test]

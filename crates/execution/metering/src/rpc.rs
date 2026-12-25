@@ -7,10 +7,10 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{B256, U256};
 use base_bundles::{Bundle, MeterBundleResponse, ParsedBundle};
 use base_common_consensus::BaseBlock;
-use base_common_evm::L1BlockInfo;
+use base_common_l1_fees::L1FeeParams;
 use base_execution_chainspec::BaseChainSpec;
 use base_execution_evm::extract_l1_info_from_tx;
-use jsonrpsee::core::{RpcResult, async_trait};
+use jsonrpsee_reth::core::RpcResult;
 use reth_provider::{
     BlockReader, BlockReaderIdExt, ChainSpecProvider, HeaderProvider, StateProviderFactory,
 };
@@ -52,7 +52,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Provider> MeteringApiServer for MeteringApiImpl<Provider>
 where
     Provider: StateProviderFactory
@@ -75,15 +74,15 @@ where
             .provider
             .sealed_header_by_number_or_tag(BlockNumberOrTag::Latest)
             .map_err(|e| {
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InternalError.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                     format!("Failed to get canonical block header: {e}"),
                     None::<()>,
                 )
             })?
             .ok_or_else(|| {
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InternalError.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                     "Canonical block not found".to_string(),
                     None::<()>,
                 )
@@ -92,8 +91,8 @@ where
         debug!(canonical_block = header.number, "Using canonical block state for metering");
 
         let parsed_bundle = ParsedBundle::try_from(bundle).map_err(|e| {
-            jsonrpsee::types::ErrorObjectOwned::owned(
-                jsonrpsee::types::ErrorCode::InvalidParams.code(),
+            jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                jsonrpsee_reth::types::ErrorCode::InvalidParams.code(),
                 format!("Failed to parse bundle: {e}"),
                 None::<()>,
             )
@@ -101,8 +100,8 @@ where
 
         let state_provider = self.provider.state_by_block_hash(header.hash()).map_err(|e| {
             error!(error = %e, block_hash = %header.hash(), "Failed to get state provider");
-            jsonrpsee::types::ErrorObjectOwned::owned(
-                jsonrpsee::types::ErrorCode::InternalError.code(),
+            jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                 format!("Failed to get state provider: {e}"),
                 None::<()>,
             )
@@ -128,8 +127,8 @@ where
             } else {
                 info!(error = %e, "Bundle metering failed");
             }
-            jsonrpsee::types::ErrorObjectOwned::owned(
-                jsonrpsee::types::ErrorCode::InternalError.code(),
+            jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                 format!("Bundle metering failed: {e}"),
                 None::<()>,
             )
@@ -176,15 +175,15 @@ where
             .block_by_hash(hash)
             .map_err(|e| {
                 error!(error = %e, "Failed to get block by hash");
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InternalError.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                     format!("Failed to get block: {e}"),
                     None::<()>,
                 )
             })?
             .ok_or_else(|| {
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InvalidParams.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InvalidParams.code(),
                     format!("Block not found: {hash}"),
                     None::<()>,
                 )
@@ -214,15 +213,15 @@ where
             .block_by_number_or_tag(number)
             .map_err(|e| {
                 error!(error = %e, "Failed to get block by number");
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InternalError.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                     format!("Failed to get block: {e}"),
                     None::<()>,
                 )
             })?
             .ok_or_else(|| {
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InvalidParams.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InvalidParams.code(),
                     format!("Block not found: {number:?}"),
                     None::<()>,
                 )
@@ -256,21 +255,21 @@ where
         + 'static,
 {
     /// Get L1 block info from the first transaction of a canonical block.
-    fn get_l1_block_info(&self, block_hash: B256) -> RpcResult<L1BlockInfo> {
+    fn get_l1_block_info(&self, block_hash: B256) -> RpcResult<L1FeeParams> {
         let first_tx = self
             .provider
             .block_by_hash(block_hash)
             .map_err(|e| {
                 error!(error = %e, block_hash = %block_hash, "Failed to get block");
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InternalError.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                     format!("Failed to get block: {e}"),
                     None::<()>,
                 )
             })?
             .ok_or_else(|| {
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InvalidParams.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InvalidParams.code(),
                     format!("Block not found: {block_hash}"),
                     None::<()>,
                 )
@@ -279,8 +278,8 @@ where
             .transactions
             .first()
             .ok_or_else(|| {
-                jsonrpsee::types::ErrorObjectOwned::owned(
-                    jsonrpsee::types::ErrorCode::InvalidParams.code(),
+                jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                    jsonrpsee_reth::types::ErrorCode::InvalidParams.code(),
                     format!("Block has no transactions: {block_hash}"),
                     None::<()>,
                 )
@@ -288,8 +287,8 @@ where
             .clone();
 
         extract_l1_info_from_tx(&first_tx).map_err(|e| {
-            jsonrpsee::types::ErrorObjectOwned::owned(
-                jsonrpsee::types::ErrorCode::InvalidParams.code(),
+            jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                jsonrpsee_reth::types::ErrorCode::InvalidParams.code(),
                 format!("Failed to extract L1 block info from transaction: {e}"),
                 None::<()>,
             )
@@ -300,8 +299,8 @@ where
     fn meter_block_internal(&self, block: &BaseBlock) -> RpcResult<MeterBlockResponse> {
         meter_block(self.provider.clone(), self.provider.chain_spec(), block).map_err(|e| {
             error!(error = %e, "Block metering failed");
-            jsonrpsee::types::ErrorObjectOwned::owned(
-                jsonrpsee::types::ErrorCode::InternalError.code(),
+            jsonrpsee_reth::types::ErrorObjectOwned::owned(
+                jsonrpsee_reth::types::ErrorCode::InternalError.code(),
                 format!("Block metering failed: {e}"),
                 None::<()>,
             )

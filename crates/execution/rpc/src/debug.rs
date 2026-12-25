@@ -6,7 +6,6 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_primitives::B256;
 use alloy_rpc_types_debug::ExecutionWitness;
-use async_trait::async_trait;
 use base_common_chains::Upgrades;
 use base_execution_payload_builder::{
     Attributes, PayloadPrimitives,
@@ -14,11 +13,15 @@ use base_execution_payload_builder::{
 };
 use base_execution_trie::{BaseProofsStorage, BaseProofsStore};
 use base_execution_txpool::BasePooledTransaction;
-use jsonrpsee::proc_macros::rpc;
-use jsonrpsee_core::RpcResult;
-use jsonrpsee_types::error::ErrorObject;
+use evm2::evm::{CacheDB, Db};
+use jsonrpsee_core_reth::RpcResult;
+use jsonrpsee_reth::proc_macros::rpc;
+use jsonrpsee_types_reth::error::ErrorObject;
 use reth_basic_payload_builder::PayloadConfig;
-use reth_evm::{ConfigureEvm, execute::Executor};
+use reth_evm::{
+    ConfigureEvm, database::StateProviderDatabase, execute::Executor,
+    witness::ExecutionWitnessRecord,
+};
 use reth_node_api::{BuildNextEnv, NodePrimitives, PayloadBuilderError};
 use reth_payload_util::NoopPayloadTransactions;
 use reth_primitives_traits::{SealedHeader, TxTy};
@@ -26,7 +29,6 @@ use reth_provider::{
     BlockReaderIdExt, ChainSpecProvider, HeaderProvider, NodePrimitivesProvider, ProviderError,
     ProviderResult, StateProvider, StateProviderFactory,
 };
-use reth_revm::{State, database::StateProviderDatabase, witness::ExecutionWitnessRecord};
 use reth_rpc_api::eth::helpers::FullEthApi;
 use reth_rpc_eth_types::EthApiError;
 use reth_rpc_server_types::{ToRpcResult, result::internal_rpc_err};
@@ -55,8 +57,7 @@ pub struct ProofsSyncStatus {
     latest_hash: Option<B256>,
 }
 
-#[cfg_attr(not(test), rpc(server, namespace = "debug"))]
-#[cfg_attr(test, rpc(server, client, namespace = "debug"))]
+#[rpc(server, namespace = "debug", server_bounds(Attributes: jsonrpsee_reth::core::DeserializeOwned + Send + Sync + 'static))]
 pub trait DebugApiOverride<Attributes> {
     /// Executes a payload and returns the execution witness.
     #[method(name = "executePayload")]
@@ -178,7 +179,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Eth, P, Provider, EvmConfig, Attrs, N> DebugApiOverrideServer<Attrs::RpcPayloadAttributes>
     for DebugApiExt<Eth, P, Provider, EvmConfig, Attrs>
 where
@@ -284,24 +284,26 @@ where
                 .state_provider(Some(BlockId::Number(block.parent_num_hash().number.into())))
                 .await
                 .map_err(EthApiError::from)?;
-            let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
-            let block_executor = this.eth_api.evm_config().executor(db);
-
-            let mut witness = None;
-
-            let mode = ExecutionWitnessMode::default();
-            let _ = block_executor
-                .execute_with_state_closure(&block, |statedb: &State<_>| {
-                    witness = Some(ExecutionWitnessRecord::new(statedb).into_execution_witness(
-                        &state_provider,
-                        self.inner.eth_api.provider(),
-                        block_number,
-                        mode,
-                    ));
-                })
+            let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(
+                (&state_provider).into_evm_state_provider(),
+            )));
+            let output = this
+                .eth_api
+                .evm_config()
+                .executor(&mut db)
+                .execute(&block)
                 .map_err(EthApiError::from)?;
+            let codes = ExecutionWitnessRecord::commit_execution(&mut db, &output.state);
 
-            let witness = witness.unwrap().map_err(EthApiError::from)?;
+            let witness = ExecutionWitnessRecord::new(&db)
+                .with_canonical_codes(codes)
+                .into_execution_witness(
+                    &state_provider,
+                    self.inner.eth_api.provider(),
+                    block_number,
+                    ExecutionWitnessMode::default(),
+                )
+                .map_err(EthApiError::from)?;
 
             Ok(witness)
         })

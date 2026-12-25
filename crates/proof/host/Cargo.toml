@@ -16,6 +16,7 @@ base-common-chains.workspace = true
 base-common-consensus.workspace = true
 base-proof-mpt.workspace = true
 base-common-evm.workspace = true
+base-proof-executor.workspace = true
 base-optimism-rpc.workspace = true
 base-common-network.workspace = true
 base-consensus-providers.workspace = true
@@ -59,6 +60,7 @@ metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
 httpmock.workspace = true
+metrics-util = { workspace = true, features = ["debugging"] }
 tokio = { workspace = true, features = ["net", "test-util"] }
 base-proof-primitives = { workspace = true, features = ["test-utils"] }
 

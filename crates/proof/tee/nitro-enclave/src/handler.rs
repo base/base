@@ -37,6 +37,7 @@ impl EnclaveHandler {
         &self,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> TransportResult<()> {
+        let _conn = self.server.start_connection();
         let request: EnclaveRequest = timeout(REQUEST_READ_TIMEOUT, Frame::read(&mut stream))
             .await
             .map_err(|_| TransportError::Timeout)??;
@@ -90,6 +91,7 @@ impl EnclaveHandler {
                     ))),
                 }
             }
+            EnclaveRequest::Stats => EnclaveResponse::Stats(self.server.stats()),
         }
     }
 }
@@ -130,5 +132,18 @@ mod tests {
         })
         .await;
         assert!(matches!(response, EnclaveResponse::Failure(EnclaveFailure::Attestation(_))));
+    }
+
+    #[tokio::test]
+    async fn stats_request_returns_active_connection_count() {
+        let response = round_trip(EnclaveRequest::Stats).await;
+        match response {
+            EnclaveResponse::Stats(stats) => {
+                assert_eq!(stats.active_connections, 1);
+                assert_eq!(stats.prove_jobs_started, 0);
+                assert_eq!(stats.prove_jobs_finished, 0);
+            }
+            other => panic!("expected Stats response, got {other:?}"),
+        }
     }
 }

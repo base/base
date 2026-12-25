@@ -6,7 +6,7 @@ A `no_std` implementation of a stateless block executor for the Base rollup, bac
 
 Executes Base L2 blocks without maintaining persistent state, using Merkle proof witnesses
 to reconstruct the necessary trie nodes on demand. `StatelessL2Builder` takes payload attributes
-and a `TrieDB` instance, executes transactions via revm, and returns a `BlockBuildingOutcome`
+and a `TrieDB` instance, executes transactions via EVM2, and returns a `BlockBuildingOutcome`
 containing the sealed header, receipts, and verified state root.
 
 ## Usage

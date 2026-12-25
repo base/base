@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 # ethereum
+evm2.workspace = true
 alloy-eips.workspace = true
 alloy-sol-types.workspace = true
 alloy-consensus.workspace = true
@@ -32,14 +33,14 @@ reth-primitives-traits.workspace = true
 base-bundles.workspace = true
 base-common-flz.workspace = true
 base-common-chains.workspace = true
-base-common-evm.workspace = true
 base-common-genesis.workspace = true
+base-common-l1-fees.workspace = true
 base-observability-events.workspace = true
 base-execution-evm.workspace = true
 base-common-precompiles.workspace = true
 base-execution-base-tx.workspace = true
-base-precompile-storage = { workspace = true, features = ["revm"] }
 base-common-consensus = { workspace = true, features = ["reth"] }
+base-precompile-storage = { workspace = true, features = ["evm2"] }
 
 # metrics
 base-metrics.workspace = true
@@ -49,7 +50,6 @@ metrics = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 c-kzg.workspace = true
-revm.workspace = true
 futures.workspace = true
 tracing.workspace = true
 hostname.workspace = true
@@ -60,7 +60,7 @@ parking_lot.workspace = true
 tokio-stream.workspace = true
 moka = { workspace = true, features = ["sync"] }
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
-jsonrpsee = { workspace = true, features = ["http-client", "server", "macros"] }
+jsonrpsee-reth = { workspace = true, features = ["server", "macros"] }
 
 [dev-dependencies]
 rstest.workspace = true
@@ -72,6 +72,7 @@ alloy-signer-local.workspace = true
 reth-tasks.workspace = true
 reth-chain-state.workspace = true
 reth-db-api.workspace = true
+reth-trie-common.workspace = true
 base-test-utils.workspace = true
 base-execution-chainspec.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
@@ -112,13 +113,17 @@ harness = false
 name = "predicate_wake"
 harness = false
 
+[[bench]]
+name = "base_tx_admission"
+harness = false
+
 [features]
 default = [ "metrics" ]
 metrics = [
-	"base-common-evm/metrics",
 	"base-common-precompiles/metrics",
 	"base-metrics/metrics",
 	"base-observability-events/metrics",
 	"dep:metrics",
 	"reth-evm/metrics",
 ]
+test-utils = []

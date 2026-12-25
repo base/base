@@ -29,12 +29,13 @@ alloy-consensus.workspace = true
 alloy-eips.workspace = true
 
 # rpc
-jsonrpsee.workspace = true
+jsonrpsee-reth = { workspace = true, features = ["macros", "server"] }
 
 # misc
 serde_json = { workspace = true, features = ["raw_value"] }
-thiserror = { workspace = true, features = ["std"] }
 tracing.workspace = true
+async-trait.workspace = true
+thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 # base
