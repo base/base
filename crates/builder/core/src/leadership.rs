@@ -134,7 +134,7 @@ impl Drop for SequencerLeadershipProbe {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use jsonrpsee::{
+    use jsonrpsee_reth::{
         server::{Server, ServerHandle},
         types::ErrorObjectOwned,
     };
@@ -152,9 +152,9 @@ mod tests {
     impl FakeConsensusNode {
         async fn start(active: Option<bool>) -> Self {
             let active = Arc::new(Mutex::new(active));
-            let mut module = jsonrpsee::RpcModule::new(Arc::clone(&active));
+            let mut module = jsonrpsee_reth::RpcModule::new(Arc::clone(&active));
             module
-                .register_method("admin_sequencerActive", |_, active, _| {
+                .register_method("admin_sequencerActive", |_, active| {
                     active.lock().unwrap().ok_or_else(|| {
                         ErrorObjectOwned::owned(-32601, "admin API unavailable", None::<()>)
                     })

@@ -23,7 +23,7 @@ mod admission;
 pub use admission::GateBehaviour;
 
 mod behaviour;
-pub use behaviour::{AnonymousDataTransform, Behaviour, BehaviourError};
+pub use behaviour::{AnonymousDataTransform, Behaviour, BehaviourError, BlockTopicTransform};
 
 mod config;
 pub use config::{

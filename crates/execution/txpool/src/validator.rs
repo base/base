@@ -10,13 +10,13 @@ use std::{
 use alloy_consensus::{BlockHeader, Transaction, constants::KECCAK_EMPTY};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{Address, B256, LogData, U256, map::AddressSet};
-use base_common_chains::{BaseFeature, Upgrades};
+use base_common_chains::{BaseFeature, BaseUpgrade, BaseUpgradeExt, Upgrades};
 use base_common_consensus::{
     AccountChange, BaseTimeUpdateTx, TxBaseConstants, TxBaseSigned, TxBaseStructuralError,
     TxBaseStructure, TxBaseTimestampError,
 };
-use base_common_evm::{BaseSpecId, L1BlockInfo};
 use base_common_genesis::DaFootprintGasScalarUpdate;
+use base_common_l1_fees::L1FeeParams;
 use base_common_precompiles::NonceManagerStorage;
 use base_execution_base_tx::{
     DelegationError, FeeCheck, IntrinsicGas, NonceError, NonceMode, NonceValidator, ResolvedSender,
@@ -318,8 +318,8 @@ impl PoolTransactionError for BaseTxPoolError {
 /// Tracks additional infos for the current block.
 #[derive(Debug, Default)]
 pub struct BaseL1BlockInfo {
-    /// The current L1 block info.
-    l1_block_info: RwLock<L1BlockInfo>,
+    /// The L1 fee parameters from the current block's L1 attributes deposit.
+    l1_fee_params: RwLock<L1FeeParams>,
     /// Current block timestamp.
     timestamp: AtomicU64,
     /// Current block timestamp in milliseconds.
@@ -330,6 +330,22 @@ impl BaseL1BlockInfo {
     /// Returns the most recent timestamp
     pub fn timestamp(&self) -> u64 {
         self.timestamp.load(Ordering::Relaxed)
+    }
+
+    /// Returns the fees execution charges `encoded_tx` on top of its gas cost and value at
+    /// `upgrade`: the L1 data fee and, from Isthmus, the operator fee over `gas_limit`.
+    pub fn l1_and_operator_fee(
+        &self,
+        encoded_tx: &[u8],
+        gas_limit: U256,
+        upgrade: BaseUpgrade,
+    ) -> U256 {
+        let params = *self.l1_fee_params.read();
+        let l1_fee = params.calculate_tx_l1_cost(encoded_tx, upgrade);
+        if upgrade < BaseUpgrade::Isthmus {
+            return l1_fee;
+        }
+        l1_fee.saturating_add(params.operator_fee_charge(encoded_tx, gas_limit, upgrade))
     }
 }
 
@@ -525,7 +541,7 @@ where
         if let Some(Ok(l1_block_info)) =
             transactions.first().map(base_execution_evm::extract_l1_info_from_tx)
         {
-            *self.block_info.l1_block_info.write() = l1_block_info;
+            *self.block_info.l1_fee_params.write() = l1_block_info;
         }
     }
 
@@ -825,15 +841,13 @@ where
             signed.tx().max_fee_per_gas,
         );
         let additional_fee = if self.requires_l1_data_gas_fee() {
-            let mut info = self.block_info.l1_block_info.read().clone();
-            let spec_id = BaseSpecId::from_timestamp(self.chain_spec(), now);
-            info.tx_cost(
+            self.block_info.l1_and_operator_fee(
                 &encoded,
                 U256::from(FeeCheck::max_chargeable_gas(
                     signed.tx().gas_limit,
                     intrinsic.payer_auth_cost,
                 )),
-                spec_id,
+                BaseUpgrade::from_timestamp(self.chain_spec(), now),
             )
         } else {
             U256::ZERO
@@ -1055,7 +1069,7 @@ where
         if size > limit {
             return Err(InvalidPoolTransactionError::OversizedData { size, limit });
         }
-        // Cheap shape checks run before the fork gate and signature recovery.
+        // Cheap shape checks run before the fork gate.
         TxBaseStructure::validate(signed).map_err(Self::map_structural_error)?;
 
         // Read the head-block clock up front so a concurrent `on_new_head_block`
@@ -1074,22 +1088,8 @@ where
         signed
             .validate_timestamp(now_ms)
             .map_err(|error| Self::map_timestamp_error(error, signed, now_ms))?;
-        Self::validate_eoa_sender_signature(signed)
-    }
-
-    /// Checks the implicit EOA-path signature is recoverable before admitting it
-    /// to the pool. A named sender's `K1_AUTHENTICATOR || r || s || v` blob is
-    /// checked during authorization.
-    fn validate_eoa_sender_signature(
-        signed: &TxBaseSigned,
-    ) -> Result<(), InvalidPoolTransactionError> {
-        if signed.explicit_sender().is_some() {
-            return Ok(());
-        }
-        signed
-            .recover_eoa_sender()
-            .map_err(|_| Self::base_tx_error("EOA sender signature recovery failed"))?
-            .ok_or_else(|| Self::base_tx_error("EOA sender signature recovery failed"))?;
+        // The EOA sender signature is recovered once, by `ResolvedSender::resolve`
+        // in full validation.
         Ok(())
     }
 
@@ -1190,19 +1190,24 @@ where
             authorities,
         } = outcome
         {
-            let mut l1_block_info = self.block_info.l1_block_info.read().clone();
-
             // Check to ensure tx doesn't exceed the DA footprint limit
             if self
                 .chain_spec()
                 .is_feature_active_at_timestamp(BaseFeature::DaFootprint, self.block_timestamp())
             {
-                let da_footprint = valid_tx.transaction().estimated_da_size().saturating_mul(
-                    l1_block_info
-                        .da_footprint_gas_scalar
-                        .unwrap_or(DaFootprintGasScalarUpdate::DEFAULT_DA_FOOTPRINT_GAS_SCALAR)
-                        as u64,
-                );
+                let da_footprint_gas_scalar: u64 = self
+                    .block_info
+                    .l1_fee_params
+                    .read()
+                    .da_footprint_gas_scalar
+                    .unwrap_or_else(|| {
+                        U256::from(DaFootprintGasScalarUpdate::DEFAULT_DA_FOOTPRINT_GAS_SCALAR)
+                    })
+                    .saturating_to();
+                let da_footprint = valid_tx
+                    .transaction()
+                    .estimated_da_size()
+                    .saturating_mul(da_footprint_gas_scalar);
                 let block_gas_limit = self.inner.block_gas_limit();
                 if da_footprint > block_gas_limit {
                     return TransactionValidationOutcome::Invalid(
@@ -1232,11 +1237,10 @@ where
 
             // Must mirror the execution-side cost in `BaseHandler` (L1 data fee + operator fee
             // post-Isthmus); otherwise operator-fee-underfunded txs get admitted but never execute.
-            let spec_id = BaseSpecId::from_timestamp(self.chain_spec(), self.block_timestamp());
-            let cost_addition = l1_block_info.tx_cost(
+            let cost_addition = self.block_info.l1_and_operator_fee(
                 &encoded,
                 U256::from(valid_tx.transaction().gas_limit()),
-                spec_id,
+                BaseUpgrade::from_timestamp(self.chain_spec(), self.block_timestamp()),
             );
             // Reserve the L1 data and operator fees in `cost()` so the pool's cumulative
             // per-sender balance check covers them too. This check only compares one transaction
@@ -1642,24 +1646,36 @@ mod tests {
     }
 
     /// The call phase cap is a cheap shape check, so it rejects before the fork
-    /// gate and before any signature recovery is attempted.
+    /// gate.
     #[test]
-    fn call_phase_cap_rejects_before_fork_gate_and_signature_recovery() {
+    fn call_phase_cap_rejects_before_fork_gate() {
         let pre_everest = BaseChainSpecBuilder::base_mainnet().cobalt_activated().build();
         let tx = TxBase {
             calls: vec![Vec::new(); TxBaseConstants::MAX_CALL_PHASES_PER_TX + 1],
             ..minimal_valid_eoa_tx()
         };
-        let unrecoverable = TxBaseSigned::new(tx, Bytes::from(vec![0xff; 65]), Bytes::new());
+        let signed = TxBaseSigned::new(tx, Bytes::from(vec![0xff; 65]), Bytes::new());
 
         for validator in
             [build_test_validator(), build_test_validator_with_spec(Arc::new(pre_everest))]
         {
             assert_structural_reason(
-                validator.validate_base_tx_structural(&unrecoverable),
+                validator.validate_base_tx_structural(&signed),
                 "call phase count exceeds maximum",
             );
         }
+    }
+
+    /// An unrecoverable EOA signature passes the stateless checks and is rejected
+    /// by full validation's single sender recovery.
+    #[test]
+    fn unrecoverable_eoa_signature_is_rejected_by_full_validation() {
+        let validator = build_test_validator();
+        let unrecoverable =
+            TxBaseSigned::new(minimal_valid_eoa_tx(), Bytes::from(vec![0xff; 65]), Bytes::new());
+        assert!(validator.validate_base_tx_structural(&unrecoverable).is_ok());
+        let error = validator.validate_base_tx_full(&unrecoverable).unwrap_err();
+        assert!(error.to_string().contains("EOA sender recovery failed"), "{error}");
     }
 
     #[test]
@@ -2048,11 +2064,11 @@ mod tests {
             false,
         )
         .unwrap();
-        let full_additional_cost = l1_block_info.tx_cost(
+        let full_additional_cost = l1_only_cost.saturating_add(l1_block_info.operator_fee_charge(
             &encoded,
             U256::from(gas_limit),
-            BaseSpecId::from_timestamp(Arc::clone(&chain_spec), chain_config.isthmus_timestamp),
-        );
+            BaseUpgrade::from_timestamp(Arc::clone(&chain_spec), chain_config.isthmus_timestamp),
+        ));
         let base_tx_cost = U256::from(envelope.value()).saturating_add(U256::from(
             envelope.max_fee_per_gas().saturating_mul(envelope.gas_limit() as u128),
         ));
@@ -2167,9 +2183,11 @@ mod tests {
         let max_gas = FeeCheck::max_chargeable_gas(signed.tx().gas_limit, 0);
         let gas_charge =
             FeeCheck::max_fee_charge(signed.tx().gas_limit, 0, signed.tx().max_fee_per_gas);
-        let spec_id = BaseSpecId::from_timestamp(&chain_spec, chain_config.isthmus_timestamp);
-        let mut l1_block_info = base_execution_evm::parse_l1_info(&isthmus_data).unwrap();
-        let additional_fees = l1_block_info.tx_cost(&encoded, U256::from(max_gas), spec_id);
+        let upgrade = BaseUpgrade::from_timestamp(&chain_spec, chain_config.isthmus_timestamp);
+        let l1_fee_params = base_execution_evm::parse_l1_info(&isthmus_data).unwrap();
+        let additional_fees = l1_fee_params.calculate_tx_l1_cost(&encoded, upgrade).saturating_add(
+            l1_fee_params.operator_fee_charge(&encoded, U256::from(max_gas), upgrade),
+        );
 
         assert!(!additional_fees.is_zero(), "fixture must charge L1/operator fees");
         assert_eq!(state.payer_max_cost, gas_charge.saturating_add(additional_fees));

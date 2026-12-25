@@ -1,15 +1,28 @@
 //! Conversions between the engine-neutral precompile types and evm2.
 
+use alloc::string::ToString;
+
 use evm2::{
-    PrecompileError as Evm2PrecompileError, PrecompileHalt as Evm2PrecompileHalt,
-    bytecode::Bytecode as Evm2Bytecode, interpreter::GasTracker,
+    HostError, PrecompileError as Evm2PrecompileError, PrecompileHalt as Evm2PrecompileHalt,
+    bytecode::Bytecode as Evm2Bytecode,
+    interpreter::{GasTracker, InstrStop},
     precompile::PrecompileOutput as Evm2PrecompileOutput,
     precompiles::PrecompileResult as Evm2PrecompileResult,
 };
 
-use crate::neutral::{
-    Bytecode, PrecompileError, PrecompileHalt, PrecompileResult, PrecompileStatus,
+use crate::{
+    error::BasePrecompileError,
+    neutral::{Bytecode, PrecompileError, PrecompileHalt, PrecompileResult, PrecompileStatus},
 };
+
+impl From<HostError> for BasePrecompileError {
+    fn from(value: HostError) -> Self {
+        match value {
+            HostError::Halt(InstrStop::OutOfGas) => Self::OutOfGas,
+            other => Self::Fatal(other.to_string()),
+        }
+    }
+}
 
 impl From<&Evm2Bytecode> for Bytecode {
     fn from(value: &Evm2Bytecode) -> Self {
@@ -159,6 +172,18 @@ mod tests {
         let result = Err(PrecompileError::Fatal("db".into())).into_evm2(&mut gas).unwrap_err();
 
         assert!(result.is_fatal());
+    }
+
+    #[test]
+    fn host_error_maps_oog_halt_and_fatal_execution() {
+        assert_eq!(
+            BasePrecompileError::from(HostError::Halt(InstrStop::OutOfGas)),
+            BasePrecompileError::OutOfGas
+        );
+        assert!(matches!(
+            BasePrecompileError::from(HostError::Halt(InstrStop::InvalidFEOpcode)),
+            BasePrecompileError::Fatal(_)
+        ));
     }
 
     #[test]

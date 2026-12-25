@@ -18,6 +18,20 @@ Reth-specific CLI utilities for Base execution layer binaries.
 ```toml
 [dependencies]
 base-reth-cli = { git = "https://github.com/base/base" }
+
+[build-dependencies]
+reth-node-version-build = { git = "https://github.com/paradigmxyz/reth" }
+```
+
+Binaries calling `init_reth!()` must include a `build.rs` that invokes
+`reth_node_version_build::emit_version_metadata()` so the compile-time version environment
+variables are populated.
+
+```rust,ignore
+// build.rs
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    reth_node_version_build::emit_version_metadata()
+}
 ```
 
 ```rust,ignore

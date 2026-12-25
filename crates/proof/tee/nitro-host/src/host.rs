@@ -7,7 +7,10 @@ use base_prover_service_client::ProverWorkerProvider;
 use base_prover_service_protocol::TeeKind;
 use tokio_util::sync::CancellationToken;
 
-use crate::{NitroEnclavePool, ProofGenerator, ProofGeneratorHeartbeatConfig};
+use crate::{
+    DEFAULT_ENCLAVE_STATS_INTERVAL, EnclaveStatsReporter, NitroEnclavePool, ProofGenerator,
+    ProofGeneratorHeartbeatConfig,
+};
 
 /// Runs Nitro TEE proof generation jobs claimed from the prover service.
 #[derive(Debug)]
@@ -62,6 +65,7 @@ where
 {
     /// Runs the host until cancellation is requested.
     pub async fn run_until_cancelled(self, cancel: CancellationToken) {
+        let stats_targets = self.pool.stats_targets();
         let submitter = ProofSubmitter::new(self.client.clone());
         let proof_generator = Arc::new(
             ProofGenerator::new(self.pool, submitter, self.heartbeat)
@@ -69,6 +73,13 @@ where
         );
         let discovery = JobDiscovery::new(self.client, proof_generator, self.discovery);
 
-        discovery.run_until_cancelled(cancel).await;
+        tokio::join!(
+            discovery.run_until_cancelled(cancel.clone()),
+            EnclaveStatsReporter::run_until_cancelled(
+                stats_targets,
+                DEFAULT_ENCLAVE_STATS_INTERVAL,
+                cancel,
+            ),
+        );
     }
 }

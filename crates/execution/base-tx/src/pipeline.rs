@@ -196,8 +196,8 @@ impl TxBaseOutcome {
     ///
     /// The EIP-7623 floor applies to the sender portion ([`Self::metered_gas`]):
     /// a data-heavy transaction whose `calls` execute cheaply still pays
-    /// `sender_floor + payer_auth_cost`. Mirrors revm's `eip7623_check_gas_floor`,
-    /// which compares the floor against the post-refund gas used.
+    /// `sender_floor + payer_auth_cost`, comparing the floor against post-refund
+    /// gas used per EIP-7623.
     ///
     /// Under gas-limit billing (`gas_limit_billing`, from `BaseFeature::GasLimitBilling`) the
     /// charge is the reserved budget instead, [`Self::max_chargeable_gas`]: exactly what prepay

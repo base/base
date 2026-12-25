@@ -4,19 +4,16 @@ use std::net::SocketAddr;
 
 use base_cli_utils::{LogConfig, RuntimeManager, TraceArgs};
 use base_prover_service::{
-    ProverServiceServer, ServerConfig, StatusPoller, WorkerApiConfig, WorkerQueueConfig,
+    ProverService, ProverServiceConfig, ServerConfig, WorkerApiConfig, WorkerQueueConfig,
 };
-use base_prover_service_db::{ClaimProofJob, DatabaseConfig, ProofRequestRepo};
-use base_prover_service_protocol::{
-    ProverRequesterApiServer, ProverWorkerApiServer, RpcBodyLimits,
-};
+use base_prover_service_db::{ClaimProofJob, DatabaseConfig};
+use base_prover_service_protocol::RpcBodyLimits;
 use clap::Parser;
 use eyre::eyre;
-use jsonrpsee::server::{BatchRequestConfig, Server, ServerConfig as JsonRpcServerConfig};
-use tracing::info;
 
 base_cli_utils::define_log_args!("BASE_PROVER_SERVICE");
 base_cli_utils::define_metrics_args!("BASE_PROVER_SERVICE", 7302);
+base_cli_utils::define_health_args!("BASE_PROVER_SERVICE", 8080);
 
 /// Prover service binary.
 #[derive(Parser)]
@@ -32,6 +29,10 @@ pub(crate) struct Cli {
     /// Metrics arguments.
     #[command(flatten)]
     metrics: MetricsArgs,
+
+    /// Health server arguments.
+    #[command(flatten)]
+    health: HealthArgs,
 
     /// `OpenTelemetry` tracing export configuration.
     #[command(flatten)]
@@ -176,170 +177,56 @@ struct ServiceArgs {
 impl Cli {
     /// Run the prover service.
     pub(crate) fn run(self) -> eyre::Result<()> {
-        let Self { args, logging, metrics, traces } = self;
-        base_cli_utils::MetricsConfig::from(metrics).init_with(|| {
-            base_cli_utils::register_version_metrics!();
-            base_prover_service::ProverMetrics::init();
-        })?;
-        RuntimeManager::new().run_until_ctrl_c(async move {
-            LogConfig::from(logging).init_with_trace_args(&traces, &[])?;
-            args.run().await
+        let service_config = self.args.service_config(self.health.socket_addr());
+        service_config.validate()?;
+
+        let metrics_config = base_cli_utils::MetricsConfig::from(self.metrics);
+        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
+
+        RuntimeManager::new().run_until_shutdown(move |cancel| async move {
+            LogConfig::from(self.logging).init_with_trace_args(&self.traces, &[])?;
+            metrics_config.init_with(|| {
+                base_cli_utils::register_version_metrics!();
+                base_prover_service::ProverMetrics::init();
+            })?;
+            ProverService::new(service_config).run(db_config, cancel).await
         })
     }
 }
 
 impl ServiceArgs {
-    /// Runs the prover service.
-    async fn run(self) -> eyre::Result<()> {
-        self.validate_config()?;
-
-        info!("initializing database connection");
-        let db_config = DatabaseConfig::from_env().map_err(|e| eyre!("{e:#}"))?;
-        let pool = db_config.init_pool().await.map_err(|e| eyre!("{e:#}"))?;
-        let repo = ProofRequestRepo::new(pool);
-        info!("database connection initialized");
-
-        let server_config = ServerConfig {
-            max_proof_retries: self.max_proof_retries,
-            worker: WorkerApiConfig::new(
-                self.worker_default_lock_duration_seconds,
-                self.worker_max_lock_duration_seconds,
-                self.worker_max_tee_claim_age_seconds,
-                self.worker_max_zk_claim_age_seconds,
-            ),
-            worker_queue: WorkerQueueConfig {
-                reclaim_attempts: self.worker_queue_reclaim_attempts,
-                reaper_batch_size: self.worker_queue_reaper_batch_size,
-                abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
+    const fn service_config(&self, health_listen_addr: SocketAddr) -> ProverServiceConfig {
+        ProverServiceConfig {
+            requester_rpc_listen_addr: self.requester_rpc_listen_addr,
+            worker_rpc_listen_addr: self.worker_rpc_listen_addr,
+            health_listen_addr,
+            requester_max_request_body_bytes: self.rpc_max_request_body_bytes,
+            requester_max_response_body_bytes: self.rpc_max_response_body_bytes,
+            worker_max_request_body_bytes: self.worker_rpc_max_request_body_bytes,
+            worker_max_response_body_bytes: self.worker_rpc_max_response_body_bytes,
+            status_poller_interval_secs: self.status_poller_interval_secs,
+            stuck_request_timeout_mins: self.stuck_request_timeout_mins,
+            server: ServerConfig {
+                max_proof_retries: self.max_proof_retries,
+                worker: WorkerApiConfig {
+                    default_lock_duration_seconds: self.worker_default_lock_duration_seconds,
+                    max_lock_duration_seconds: self.worker_max_lock_duration_seconds,
+                    max_tee_claim_age_seconds: self.worker_max_tee_claim_age_seconds,
+                    max_zk_claim_age_seconds: self.worker_max_zk_claim_age_seconds,
+                },
+                worker_queue: WorkerQueueConfig {
+                    reclaim_attempts: self.worker_queue_reclaim_attempts,
+                    reaper_batch_size: self.worker_queue_reaper_batch_size,
+                    abandon_cooldown_base_seconds: self.worker_queue_abandon_cooldown_base_seconds,
+                },
             },
-        };
-
-        info!("starting status poller");
-        let status_poller = StatusPoller::new(
-            repo.clone(),
-            self.status_poller_interval_secs,
-            self.stuck_request_timeout_mins,
-            self.max_proof_retries,
-            server_config.worker_queue,
-        );
-        let mut status_handle = tokio::spawn(async move {
-            status_poller.run().await;
-        });
-
-        let prover_server = ProverServiceServer::new(repo, server_config);
-
-        let requester_json_rpc_config = self.requester_json_rpc_config();
-        let worker_json_rpc_config = self.worker_json_rpc_config();
-
-        let requester_rpc_module = ProverRequesterApiServer::into_rpc(prover_server.clone());
-        // SECURITY: This unauthenticated requester API is internal.
-        // Deployments must restrict it to trusted clients on a private network.
-        let requester_rpc_server = Server::builder()
-            .set_config(requester_json_rpc_config)
-            .build(self.requester_rpc_listen_addr)
-            .await
-            .map_err(|e| eyre!("failed to bind requester RPC server: {e}"))?;
-        let requester_local_addr = requester_rpc_server
-            .local_addr()
-            .map_err(|e| eyre!("failed to read requester RPC server address: {e}"))?;
-        info!(
-            addr = %requester_local_addr,
-            max_request_body_bytes = self.rpc_max_request_body_bytes,
-            max_response_body_bytes = self.rpc_max_response_body_bytes,
-            "starting prover requester JSON-RPC service"
-        );
-        let requester_server_handle = requester_rpc_server.start(requester_rpc_module);
-
-        let worker_rpc_module = ProverWorkerApiServer::into_rpc(prover_server);
-        // SECURITY: This unauthenticated worker API is internal.
-        // Deployments must restrict it to trusted workers on a private network.
-        let worker_rpc_server = Server::builder()
-            .set_config(worker_json_rpc_config)
-            .build(self.worker_rpc_listen_addr)
-            .await
-            .map_err(|e| eyre!("failed to bind worker RPC server: {e}"))?;
-        let worker_local_addr = worker_rpc_server
-            .local_addr()
-            .map_err(|e| eyre!("failed to read worker RPC server address: {e}"))?;
-        info!(
-            addr = %worker_local_addr,
-            max_request_body_bytes = self.worker_rpc_max_request_body_bytes,
-            max_response_body_bytes = self.worker_rpc_max_response_body_bytes,
-            "starting prover worker JSON-RPC service"
-        );
-        let worker_server_handle = worker_rpc_server.start(worker_rpc_module);
-
-        let result: eyre::Result<()> = tokio::select! {
-            res = &mut status_handle => match res {
-                Ok(()) => Err(eyre!("status poller exited unexpectedly")),
-                Err(e) => Err(eyre!("status poller panicked: {e}")),
-            },
-            () = requester_server_handle.stopped() => {
-                Err(eyre!("requester RPC server stopped unexpectedly"))
-            },
-            () = worker_server_handle.stopped() => {
-                Err(eyre!("worker RPC server stopped unexpectedly"))
-            },
-        };
-
-        status_handle.abort();
-
-        result
-    }
-
-    fn requester_json_rpc_config(&self) -> JsonRpcServerConfig {
-        JsonRpcServerConfig::builder()
-            .max_request_body_size(self.rpc_max_request_body_bytes)
-            .max_response_body_size(self.rpc_max_response_body_bytes)
-            .set_batch_request_config(BatchRequestConfig::Disabled)
-            .build()
-    }
-
-    fn worker_json_rpc_config(&self) -> JsonRpcServerConfig {
-        JsonRpcServerConfig::builder()
-            .max_request_body_size(self.worker_rpc_max_request_body_bytes)
-            .max_response_body_size(self.worker_rpc_max_response_body_bytes)
-            .set_batch_request_config(BatchRequestConfig::Disabled)
-            .build()
-    }
-
-    fn validate_config(&self) -> eyre::Result<()> {
-        if self.worker_default_lock_duration_seconds > self.worker_max_lock_duration_seconds {
-            eyre::bail!(
-                "WORKER_DEFAULT_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_LOCK_DURATION_SECONDS"
-            );
         }
-
-        if self.worker_max_lock_duration_seconds > self.worker_max_tee_claim_age_seconds {
-            eyre::bail!(
-                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_TEE_CLAIM_AGE_SECONDS"
-            );
-        }
-
-        if self.worker_max_lock_duration_seconds > self.worker_max_zk_claim_age_seconds {
-            eyre::bail!(
-                "WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to \
-                 WORKER_MAX_ZK_CLAIM_AGE_SECONDS"
-            );
-        }
-
-        info!("configuration validated");
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use jsonrpsee::{
-        RpcModule,
-        types::error::{BATCHES_NOT_SUPPORTED_CODE, OVERSIZED_RESPONSE_CODE},
-    };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpStream,
-    };
+    use clap::CommandFactory as _;
 
     use super::*;
 
@@ -351,13 +238,23 @@ mod tests {
         parse(args).expect("flags should parse")
     }
 
+    fn default_health_addr() -> SocketAddr {
+        HealthArgs::default().socket_addr()
+    }
+
     fn validation_error(args: &ServiceArgs) -> String {
-        args.validate_config().expect_err("configuration should be rejected").to_string()
+        args.service_config(default_health_addr())
+            .validate()
+            .expect_err("configuration should be rejected")
+            .to_string()
     }
 
     #[test]
     fn validate_config_accepts_defaults() {
-        parse_valid(&[]).validate_config().expect("default flags should be valid");
+        parse_valid(&[])
+            .service_config(default_health_addr())
+            .validate()
+            .expect("default flags should be valid");
     }
 
     #[test]
@@ -373,7 +270,9 @@ mod tests {
             "600",
         ]);
 
-        args.validate_config().expect("equal bounds should be valid");
+        args.service_config(default_health_addr())
+            .validate()
+            .expect("equal bounds should be valid");
     }
 
     #[test]
@@ -385,13 +284,13 @@ mod tests {
             "3600",
         ]);
 
-        assert!(validation_error(&args).contains("WORKER_DEFAULT_LOCK_DURATION_SECONDS"));
+        assert!(validation_error(&args).contains("default lock duration"));
     }
 
-    /// Each claim-age flag paired with the env var its validation error names.
+    /// Each claim-age flag paired with the phrase its validation error names.
     const CLAIM_AGE_FLAGS: [(&str, &str); 2] = [
-        ("--worker-max-tee-claim-age-seconds", "WORKER_MAX_TEE_CLAIM_AGE_SECONDS"),
-        ("--worker-max-zk-claim-age-seconds", "WORKER_MAX_ZK_CLAIM_AGE_SECONDS"),
+        ("--worker-max-tee-claim-age-seconds", "max TEE claim age"),
+        ("--worker-max-zk-claim-age-seconds", "max ZK claim age"),
     ];
 
     #[test]
@@ -403,13 +302,10 @@ mod tests {
 
     #[test]
     fn validate_config_rejects_max_lock_above_each_claim_age() {
-        for (flag, env) in CLAIM_AGE_FLAGS {
+        for (flag, expected) in CLAIM_AGE_FLAGS {
             let args = parse_valid(&["--worker-max-lock-duration-seconds", "7201", flag, "7200"]);
 
-            assert_eq!(
-                validation_error(&args),
-                format!("WORKER_MAX_LOCK_DURATION_SECONDS must be less than or equal to {env}")
-            );
+            assert!(validation_error(&args).contains(expected));
         }
     }
 
@@ -455,10 +351,13 @@ mod tests {
             "--worker-rpc-max-response-body-bytes",
             "1024",
         ]);
-        assert_eq!(custom.rpc_max_request_body_bytes, 2048);
-        assert_eq!(custom.rpc_max_response_body_bytes, 4096);
-        assert_eq!(custom.worker_rpc_max_request_body_bytes, 8192);
-        assert_eq!(custom.worker_rpc_max_response_body_bytes, 1024);
+        let health_addr: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let cfg = custom.service_config(health_addr);
+        assert_eq!(cfg.health_listen_addr, health_addr);
+        assert_eq!(cfg.requester_max_request_body_bytes, 2048);
+        assert_eq!(cfg.requester_max_response_body_bytes, 4096);
+        assert_eq!(cfg.worker_max_request_body_bytes, 8192);
+        assert_eq!(cfg.worker_max_response_body_bytes, 1024);
 
         for flag in [
             "--rpc-max-request-body-bytes",
@@ -470,104 +369,50 @@ mod tests {
         }
     }
 
-    async fn send_raw_rpc(addr: SocketAddr, body: &str) -> String {
-        let mut stream = TcpStream::connect(addr).await.expect("should connect to RPC server");
-        let request = format!(
-            "POST / HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+    #[test]
+    fn cli_parses_default_and_custom_health_args() {
+        Cli::command().debug_assert();
+
+        let cli = Cli::try_parse_from(["prover-service", "--tracing-otlp-protocol", "http"])
+            .expect("default CLI flags should parse");
+        let expected_default: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        assert_eq!(cli.health.socket_addr(), expected_default);
+        assert_eq!(
+            cli.args.service_config(cli.health.socket_addr()).health_listen_addr,
+            expected_default
         );
-        stream.write_all(request.as_bytes()).await.expect("should write HTTP request");
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await.expect("should read HTTP response");
-        response
+
+        let custom = Cli::try_parse_from([
+            "prover-service",
+            "--tracing-otlp-protocol",
+            "http",
+            "--health.addr",
+            "127.0.0.1",
+            "--health.port",
+            "18080",
+        ])
+        .expect("custom health flags should parse on Cli");
+        let expected_custom: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        assert_eq!(custom.health.socket_addr(), expected_custom);
+        assert_eq!(
+            custom.args.service_config(custom.health.socket_addr()).health_listen_addr,
+            expected_custom
+        );
     }
 
-    fn echo_module() -> RpcModule<()> {
-        let mut module = RpcModule::new(());
-        module
-            .register_method("test_echo", |params, _, _| {
-                let (resp_len, _payload): (usize, String) = params.parse()?;
-                Ok::<String, jsonrpsee::types::ErrorObjectOwned>("x".repeat(resp_len))
-            })
-            .expect("test_echo method should register");
-        module
-    }
-
-    #[tokio::test]
-    async fn requester_and_worker_servers_enforce_asymmetric_limits_and_disable_batches() {
-        let args = parse_valid(&[
-            "--rpc-max-request-body-bytes",
-            "256",
-            "--rpc-max-response-body-bytes",
-            "2048",
-            "--worker-rpc-max-request-body-bytes",
-            "2048",
-            "--worker-rpc-max-response-body-bytes",
-            "256",
-        ]);
-
-        let requester_server = Server::builder()
-            .set_config(args.requester_json_rpc_config())
-            .build("127.0.0.1:0")
-            .await
-            .expect("requester server should bind");
-        let requester_addr = requester_server.local_addr().expect("requester addr");
-        let requester_handle = requester_server.start(echo_module());
-
-        let worker_server = Server::builder()
-            .set_config(args.worker_json_rpc_config())
-            .build("127.0.0.1:0")
-            .await
-            .expect("worker server should bind");
-        let worker_addr = worker_server.local_addr().expect("worker addr");
-        let worker_handle = worker_server.start(echo_module());
-
-        // ~512-byte request body: rejected by requester (256 B cap), accepted by worker (2048 B cap).
-        let large_req = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"test_echo","params":[1,"{}"]}}"#,
-            "a".repeat(512)
-        );
-        let requester_large_req = send_raw_rpc(requester_addr, &large_req).await;
+    #[test]
+    fn cli_rejects_health_port_colliding_with_rpc_port() {
+        let conflict = Cli::try_parse_from([
+            "prover-service",
+            "--tracing-otlp-protocol",
+            "http",
+            "--health.port",
+            "9000",
+        ])
+        .expect("conflicting port flags should parse");
         assert!(
-            requester_large_req.starts_with("HTTP/1.1 413"),
-            "requester should reject oversized request: {requester_large_req}"
+            conflict.args.service_config(conflict.health.socket_addr()).validate().is_err(),
+            "health port colliding with requester RPC port should be rejected"
         );
-        let worker_large_req = send_raw_rpc(worker_addr, &large_req).await;
-        assert!(
-            worker_large_req.starts_with("HTTP/1.1 200")
-                && worker_large_req.contains(r#""result":"x""#),
-            "worker should accept request within its limit: {worker_large_req}"
-        );
-
-        // ~512-byte response body: accepted by requester (2048 B cap), rejected by worker (256 B cap).
-        let large_resp_req = r#"{"jsonrpc":"2.0","id":2,"method":"test_echo","params":[512,""]}"#;
-        let requester_large_resp = send_raw_rpc(requester_addr, large_resp_req).await;
-        assert!(
-            requester_large_resp.starts_with("HTTP/1.1 200")
-                && requester_large_resp.contains(r#""result":""#),
-            "requester should return response within its limit: {requester_large_resp}"
-        );
-        let worker_large_resp = send_raw_rpc(worker_addr, large_resp_req).await;
-        assert!(
-            worker_large_resp.contains(&format!(r#""code":{OVERSIZED_RESPONSE_CODE}"#))
-                && !worker_large_resp.contains(r#""result""#),
-            "worker should reject oversized response: {worker_large_resp}"
-        );
-
-        // Batch requests are disabled on both servers.
-        let batch_req = r#"[{"jsonrpc":"2.0","id":3,"method":"test_echo","params":[1,""]}]"#;
-        for (role, addr) in [("requester", requester_addr), ("worker", worker_addr)] {
-            let resp = send_raw_rpc(addr, batch_req).await;
-            assert!(
-                resp.contains(&format!(r#""code":{BATCHES_NOT_SUPPORTED_CODE}"#))
-                    && !resp.contains(r#""result""#),
-                "{role} server should reject JSON-RPC batch requests: {resp}"
-            );
-        }
-
-        requester_handle.stop().expect("requester server should stop");
-        worker_handle.stop().expect("worker server should stop");
-        requester_handle.stopped().await;
-        worker_handle.stopped().await;
     }
 }

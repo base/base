@@ -22,7 +22,7 @@ use base_execution_lookahead::{
 };
 use base_execution_txpool::DormancyBuild;
 use crossbeam_channel::Sender;
-use revm::database::BundleState;
+use reth_evm::BundleState;
 use tracing::warn;
 
 use crate::{LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput};

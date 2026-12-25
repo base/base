@@ -10,7 +10,7 @@ mod cli;
 pub use cli::{ChallengerArgs, Cli, HealthArgs, LogArgs, MetricsArgs, SignerCli, TxManagerCli};
 
 mod anchor;
-pub use anchor::AnchorUpdater;
+pub use anchor::{AnchorUpdateOutcome, AnchorUpdater};
 
 mod config;
 pub use config::ChallengerConfig;
@@ -21,15 +21,16 @@ pub use driver::{Driver, DriverComponents};
 mod dispute_attempt;
 pub use dispute_attempt::{
     Action, AttemptLimits, AttemptPhase, AttemptProofSource, AttemptReprove, AttemptSource,
-    AttemptUpdate, DisputeAttempt, DisputeIntent, DisputeTarget, DropReason, Event, IgnoreReason,
-    Need, RetryReason, SessionReset, TeeAttempt, TeeSubmissionFailure, ZkAttempt, ZkFallback,
+    AttemptUpdate, CorruptSessionDelete, DisputeAttempt, DisputeIntent, DisputeTarget, DropReason,
+    Event, IgnoreReason, Need, RetryReason, SessionReset, TeeAttempt, TeeSubmissionFailure,
+    ZkAttempt, ZkFallback,
 };
 
 mod attempt_reporter;
 pub use attempt_reporter::AttemptReporter;
 
 mod proof_manager;
-pub use proof_manager::DisputeProofManager;
+pub use proof_manager::{DisputeProofManager, RetryBackoff, RetryBackoffKind};
 
 mod proof_adapter;
 pub use proof_adapter::ChallengerProofAdapter;

@@ -7,11 +7,12 @@ use alloy_sol_types::SolValue;
 use base_common_genesis::BaseUpgrade;
 use base_common_precompiles::{
     Asset, AssetV1, B20AssetStorage, B20AssetToken, B20FactoryStorage, B20TokenRole, B20Variant,
-    BasePrecompiles, IB20, IB20Factory, PolicyRegistryStorage, PolicyVersion, Token,
+    BaseEvm2Precompiles, IB20, IB20Factory, PolicyRegistryStorage, PolicyVersion, Token,
     TokenAccounting,
 };
 use base_precompile_storage::{HashMapStorageProvider, StorageCtx};
 use criterion::{Criterion, criterion_group, criterion_main};
+use evm2::{BaseEvmTypes, SpecId, evm::precompile::PrecompileProvider, precompiles::Precompiles};
 
 struct BaseTokenBenchSetup;
 
@@ -510,13 +511,16 @@ fn base_b20_dynamic_lookup(c: &mut Criterion) {
         ("base_b20_dynamic_lookup_stablecoin", B20Variant::Stablecoin),
     ] {
         c.bench_function(name, |b| {
-            let precompiles = BasePrecompiles::new_with_spec(BaseUpgrade::Cobalt).install();
+            let precompiles = BaseEvm2Precompiles::<BaseEvmTypes>::new(
+                Precompiles::base(SpecId::OSAKA),
+                BaseUpgrade::Cobalt,
+            );
             let (token_address, _) =
                 variant.compute_address(BaseTokenBenchSetup::caller(), B256::repeat_byte(0x26));
 
             b.iter(|| {
                 let token_address = black_box(token_address);
-                let result = precompiles.get(&token_address).is_some();
+                let result = precompiles.contains(&token_address);
                 black_box(result);
             });
         });

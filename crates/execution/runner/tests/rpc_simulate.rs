@@ -6,7 +6,7 @@ use alloy_eips::eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE};
 use alloy_genesis::GenesisAccount;
 use alloy_primitives::{B256, Bytes, U256, bytes, keccak256};
 use base_common_consensus::Predeploys;
-use base_common_evm::L1BlockInfo;
+use base_common_evm::L1Block;
 use base_common_rpc_types::BaseTransactionRequest;
 use base_execution_chainspec::BaseChainSpec;
 use base_node_runner::test_utils::TestHarness;
@@ -143,7 +143,7 @@ async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
         .await?;
     let client = harness.rpc_client()?;
     let mut scalars = [0u8; 32];
-    scalars[L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]
+    scalars[L1Block::DA_FOOTPRINT_GAS_SCALAR_OFFSET..][..2]
         .copy_from_slice(&DA_FOOTPRINT_GAS_SCALAR.to_be_bytes());
     let large_input: Bytes = (0..64u8).flat_map(|i| keccak256([i]).0).collect();
     let call = |input: Bytes| {
@@ -161,7 +161,7 @@ async fn simulation_da_footprint_scales_with_calldata() -> eyre::Result<()> {
         "blockStateCalls": [
             {
                 "stateOverrides": { (Predeploys::L1_BLOCK_INFO.to_string()): { "stateDiff": {
-                    (B256::from(L1BlockInfo::DA_FOOTPRINT_GAS_SCALAR_SLOT).to_string()): B256::from(scalars)
+                    (B256::from(L1Block::OPERATOR_FEE_SCALARS_SLOT).to_string()): B256::from(scalars)
                 } } },
                 "calls": [call(Bytes::new())]
             },
@@ -226,11 +226,12 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
     let passer = Predeploys::L2_TO_L1_MESSAGE_PASSER;
     let slot = |byte| B256::with_last_byte(byte);
     let mut genesis = build_test_genesis();
+    // Empty calldata returns slot 1 (`SLOAD`); non-empty calldata executes
     // `SSTORE(calldataload(0), calldataload(32))`, over one genesis slot.
     genesis.alloc.insert(
         passer,
         GenesisAccount::default()
-            .with_code(Some(bytes!("60203560003555")))
+            .with_code(Some(bytes!("3615600d5760203560003555005b60015460005260206000f3")))
             .with_storage(Some(BTreeMap::from([(slot(1), slot(0xaa))]))),
     );
     // A one-block proof window lets the report's replay on the parent of a canonical write
@@ -323,12 +324,17 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
         )
         .await?;
         assert_eq!(roots, vec![written_root.clone(), written_root.clone(), genesis_root.clone()]);
-        // Clearing code, nonce and balance makes the override a new account, so the EVM no longer
-        // reads genesis slot 1 and the root covers only the override's zero slot: the empty root.
-        let fresh =
-            json!({ (passer.to_string()): { "code": "0x", "stateDiff": slots(&[(2, 0)]) } });
-        let roots = simulate(mode, json!("latest"), json!([{ "stateOverrides": fresh }])).await?;
+        // Clearing code, nonce, and balance removes the account under EIP-161 and wipes its
+        // storage, producing the empty root. Adding a `stateDiff` keeps the account and its
+        // untouched genesis slot 1 while zeroing slot 2.
+        let cleared = json!({ (passer.to_string()): { "code": "0x" } });
+        let roots = simulate(mode, json!("latest"), json!([{ "stateOverrides": cleared }])).await?;
         assert_eq!(roots, vec![json!(keccak256([0x80]))]);
+        let diff_empty =
+            json!({ (passer.to_string()): { "code": "0x", "stateDiff": slots(&[(2, 0)]) } });
+        let roots =
+            simulate(mode, json!("latest"), json!([{ "stateOverrides": diff_empty }])).await?;
+        assert_eq!(roots, vec![genesis_root.clone()]);
     }
 
     // Each block after a passer override counts its slots against a 1,000,000-slot budget:
@@ -348,10 +354,16 @@ async fn simulation_reports_post_isthmus_withdrawals_root() -> eyre::Result<()> 
     let error = simulate(modes[0], json!("latest"), large(4_000)).await.unwrap_err();
     assert!(error.to_string().contains("Client adjustable limit reached"), "{error}");
 
-    // Two blocks below the head, an untouched passer still reuses genesis's root, but a write
-    // needs the historical trie beyond the proof window, so the request fails.
+    // Two blocks below the head, an untouched passer or a read-only SLOAD still reuses
+    // genesis's root, but a write needs the historical trie beyond the proof window, so the
+    // request fails.
     harness.build_block_from_transactions(vec![]).await?;
-    assert_eq!(simulate(modes[0], json!("0x0"), json!([{}])).await?, vec![genesis_root]);
+    assert_eq!(simulate(modes[0], json!("0x0"), json!([{}])).await?, vec![genesis_root.clone()]);
+    let read = json!({ "from": Account::Alice.address(), "to": passer, "input": "0x" });
+    assert_eq!(
+        simulate(modes[0], json!("0x0"), json!([{ "calls": [read] }])).await?,
+        vec![genesis_root],
+    );
     let error = simulate(modes[0], json!("0x0"), json!([{ "calls": [write] }])).await.unwrap_err();
     assert!(error.to_string().contains("proof window"), "{error}");
     Ok(())

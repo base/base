@@ -131,6 +131,8 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
             }
 
             ChallengerMetrics::pending_proofs().set(self.proof_manager.pending_proofs_len() as f64);
+            ChallengerMetrics::backed_off_games()
+                .set(self.proof_manager.backed_off_games_len() as f64);
             ChallengerMetrics::ignored_games().set(self.proof_manager.ignored_games_len() as f64);
 
             select! {
@@ -151,6 +153,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
         let scanned_games: HashSet<Address> =
             candidates.iter().map(|candidate| candidate.factory.proxy).collect();
         self.valid_games.retain(|game| scanned_games.contains(game));
+        self.proof_manager.prune_backed_off_games(&scanned_games);
 
         // Read before any validation so a cached verdict only covers blocks that were already
         // finalized when their roots were checked, never ones finalized on a fork mid-validation.
@@ -203,6 +206,11 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
 
         if self.proof_manager.has_pending_proof(game_address) {
             debug!(game = %game_address, "skipping game with pending proof session");
+            return Ok(());
+        }
+
+        if self.proof_manager.is_backed_off(game_address) {
+            debug!(game = %game_address, "skipping game in retry backoff");
             return Ok(());
         }
 
@@ -300,6 +308,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
 
         if result.is_valid {
             debug!(game = %game_address, "game output roots are valid");
+            self.proof_manager.clear_backoff(game_address);
             if finalized_l2_block
                 .is_some_and(|finalized| finalized >= candidate.info.l2_block_number)
             {
@@ -412,6 +421,7 @@ impl<L2: L2Provider, P: ProofRequesterProvider, T: TxManager> Driver<L2, P, T> {
                 expected = %validation.expected_root,
                 "ZK challenge is legitimate (challenged root was wrong), skipping"
             );
+            self.proof_manager.clear_backoff(game_address);
             return Ok(());
         }
 

@@ -7,9 +7,9 @@ use std::{collections::VecDeque, sync::Arc};
 
 use alloy_primitives::{Address, TxHash};
 use base_execution_txpool::{BasePooledTransaction, ValidityClock};
+use evm2::evm::TxStateChanges;
 use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::ValidPoolTransaction;
-use revm::state::EvmState;
 
 use crate::ParkablePayloadTransactions;
 
@@ -80,7 +80,7 @@ impl ParkablePayloadTransactions for RecordingCandidateSource {
         true
     }
 
-    fn wake_by_state(&mut self, _state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, _state: TxStateChanges<'_>) -> bool {
         self.woken = true;
         true
     }
