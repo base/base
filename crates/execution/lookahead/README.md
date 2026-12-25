@@ -9,19 +9,21 @@ Core types, policies, deadline enforcement, block builder adapter, session track
 - `consumer`: `LookaheadConsumer` trait invoked on the scout thread for every executed candidate.
 - `config`: `LookaheadMode`, `LookaheadConfig`, and default constants matching the lookahead execution design.
 - `deadline`: `DeadlinePolicy` implementing per-transaction wall-clock deadlines and overrun/interruption verdicts.
-- `inspector`: `DeadlineInspector` halting worker-side EVM execution when a deadline or stop signal fires. Checks run every `check_interval_steps` steps (default 64) and at call/create boundaries; a single long opcode or precompile call is not interrupted mid-operation, so there is no fixed upper time bound on overshoot.
+- `inspector`: `DeadlineInspector` halting worker-side EVM execution when a deadline or stop signal fires, and `SharedDeadlineInspector`, the handle that arms it while the EVM owns it. It steps only `JUMPDEST`, state accesses and instructions whose work grows with their operands. It checks every `check_interval_steps` of those (default 64) and at call/create boundaries; a single long opcode or precompile call is not interrupted mid-operation, so there is no fixed upper time bound on overshoot.
 - `session`: `LookaheadProgress`, `LookaheadStopHandle`, `LookaheadStopToken`, `LookaheadDrop`, `LookaheadBuildSummary`, and `LookaheadSession`.
 - `feed`: `AcceptedTx`, `FeedSendError`, `LookaheadFeed`, `LookaheadReceiver`, and `LookaheadChannel`.
-- `block_builder`: `LookaheadInspectorControl`, `LookaheadTxMeta`, `LookaheadExecOutcome`, and `LookaheadBlockBuilder`.
+- `block_builder`: `LookaheadTxMeta`, `LookaheadExecOutcome`, and `LookaheadBlockBuilder`.
 - `breaker`: `LookaheadFailureKind`, `LookaheadBreakerDecision`, and `LookaheadBreaker`.
 - `executor`: `LookaheadBuildPath`, `LookaheadWorkerFailure`, `LookaheadWorkerHandle`, and `LookaheadExecutor`.
 - `metrics`: `LookaheadTruncationCause`, `LookaheadDivergenceCause`, and `LookaheadMetrics`.
 
 ## Modes
 
-- `off` (default): direct single-threaded payload building; no worker threads or lookahead objects are created.
-- `observe`: runs candidate selection and policy evaluation on a scout thread while the build thread follows accepted transactions in order. Over-deadline candidates are recorded as would-drops and are never dropped or evicted.
-- `enforce`: interrupts and drops pool candidate transactions that exceed the configured per-transaction deadline, stops selection at `max_drops_per_build`, evicts and rejection-caches dropped or stuck transactions that ran on state the follower confirmed, and builds no-pool payloads (sequencer transactions and deposits only) when all scout slots are stuck. Sequencer transactions and deposits are not bounded by lookahead deadlines.
+Lookahead is off unless `--builder.lookahead` is set, and `--builder.lookahead-dry-run` then picks between the other two modes.
+
+- Off (default): direct single-threaded payload building; no worker threads or lookahead objects are created.
+- Dry run (`--builder.lookahead --builder.lookahead-dry-run`): runs candidate selection and policy evaluation on a scout thread while the build thread follows accepted transactions in order. Over-deadline candidates are recorded as would-drops and are never dropped or evicted.
+- Enforcing (`--builder.lookahead`): interrupts and drops pool candidate transactions that exceed the configured per-transaction deadline, stops selection at `max_drops_per_build`, evicts and rejection-caches dropped or stuck transactions that ran on state the follower confirmed, and builds no-pool payloads (sequencer transactions and deposits only) when all scout slots are stuck. Sequencer transactions and deposits are not bounded by lookahead deadlines.
 
 ## CLI Flags
 
@@ -29,13 +31,14 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--builder.lookahead-mode` | `off` | Operating mode (`off`, `observe`, `enforce`). |
+| `--builder.lookahead` | off | Turns lookahead execution on and enforces the deadline. |
+| `--builder.lookahead-dry-run` | off | Only counts transactions over the deadline and still includes them. An error without `--builder.lookahead`. |
 | `--builder.lookahead-deadline-ms` | `50` | Per-transaction execution deadline in milliseconds (`0` disables deadline checks and the stuck-scout timeout, so a build follows the scout until it finishes or the payload is sealed). |
-| `--builder.lookahead-deadline-check-interval-steps` | `64` | Interpreter steps between deadline clock checks (must be `>= 1`). |
-| `--builder.lookahead-deadline-min-gas-limit` | `0` | Minimum gas limit for interrupting execution at the deadline (`0` covers all candidates). `enforce` only. |
+| `--builder.lookahead-deadline-check-interval-steps` | `64` | Instrumented interpreter steps between deadline clock checks (must be `>= 1`). Only jump targets and instructions that touch state or have a variable cost are instrumented. A single instruction or precompile cannot be stopped partway. |
+| `--builder.lookahead-deadline-min-gas-limit` | `0` | Minimum gas limit for interrupting execution at the deadline (`0` covers all candidates). No effect in a dry run. |
 | `--builder.lookahead-stuck-grace-ms` | `10` | Grace period past the deadline before treating a scout as stuck. No effect when the deadline is `0`. |
 | `--builder.lookahead-max-stuck-workers` | `2` | Number of stuck workers at which builds stop starting scouts and omit pool transactions (must be `>= 1`). The pool has one more slot than this, and a scout already running when the threshold is reached can also get stuck, so up to `max_stuck_workers + 1` workers can be stuck at once. A stuck worker has no time limit and keeps its slot until it returns. |
-| `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting. `enforce` only (must be `>= 1`). |
+| `--builder.lookahead-max-drops-per-build` | `2` | Maximum deadline drops per build before the scout stops selecting. No effect in a dry run; otherwise must be `>= 1`. |
 | `--builder.lookahead-queue-capacity` | `32` | Bounded channel capacity between scout and follower (must be `>= 1`). |
 | `--builder.lookahead-breaker-failures` | `3` | Breaker-eligible failures (`panic`, `setup`, `execution`, `disconnected`, `divergence`) within the rolling window (`100` builds) that open the circuit breaker (must be `>= 1`). |
 | `--builder.lookahead-breaker-cooloff-builds` | `1500` | Direct-mode builds to wait before allowing a half-open probe build. |
@@ -60,4 +63,4 @@ All settings are configured at startup via CLI flags (no runtime RPC):
 
 ## Rollback
 
-To disable lookahead execution, set the mode configuration to `off` (via CLI flag / Config Service) and restart the active sequencer. Builds immediately return to the direct single-threaded path with no lookahead objects constructed.
+To disable lookahead execution, remove `--builder.lookahead` and `--builder.lookahead-dry-run` (via CLI flag / Config Service) and restart the active sequencer. Builds immediately return to the direct single-threaded path with no lookahead objects constructed.

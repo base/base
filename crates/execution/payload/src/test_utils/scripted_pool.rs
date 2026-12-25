@@ -24,6 +24,7 @@ use base_execution_txpool::{
 };
 use crossbeam_channel::{Receiver as GateReceiver, Sender as GateSender};
 use reth_eth_wire_types::HandleMempoolData;
+use reth_execution_types::StateUpdate;
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, AllTransactionsEvents, BestTransactions,
     BestTransactionsAttributes, BlockInfo, GetPooledTransactionLimit, NewBlobSidecar,
@@ -33,7 +34,6 @@ use reth_transaction_pool::{
     error::{InvalidPoolTransactionError, PoolError},
     pool::TransactionListenerKind,
 };
-use revm::database::TransitionState;
 use tokio::sync::mpsc::{self, Receiver};
 
 /// Transaction handle served by [`ScriptedLookaheadPool`].
@@ -631,7 +631,7 @@ impl ParkableTransactionPool for ScriptedLookaheadPool {
         &self,
         _parent: B256,
         _block_number: u64,
-        _pre_selection: Option<&TransitionState>,
+        _pre_selection: Option<&[StateUpdate]>,
         cutoff: Duration,
     ) -> Option<DormancyBuild> {
         let mut guard = self.lock();

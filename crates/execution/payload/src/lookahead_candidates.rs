@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, TxHash};
 use base_execution_txpool::ValidityClock;
+use evm2::evm::TxStateChanges;
 use reth_payload_util::PayloadTransactions;
 use reth_transaction_pool::ValidPoolTransaction;
-use revm::state::EvmState;
 
 use crate::ParkablePayloadTransactions;
 
@@ -96,7 +96,7 @@ where
         self.inner.discard_parked(transaction_hash)
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, state: TxStateChanges<'_>) -> bool {
         self.inner.wake_by_state(state)
     }
 
@@ -192,7 +192,7 @@ mod tests {
 
         assert!(adapter.promote(first_hash));
         assert!(adapter.discard_parked(third_hash));
-        assert!(adapter.wake_by_state(&EvmState::default()));
+        assert!(adapter.wake_by_state(TxStateChanges::empty()));
 
         let inner = adapter.into_inner();
         assert_eq!(inner.committed, 1);

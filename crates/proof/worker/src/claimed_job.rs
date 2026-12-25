@@ -65,13 +65,23 @@ pub trait ClaimedProofJobHandler: Send + Sync + 'static {
     /// Error returned while handling a claimed proof job.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Returns whether this worker should attempt to claim a job now.
-    async fn ready_to_claim(&self, _worker_id: &str) -> bool {
-        true
-    }
+    /// Capacity reservation acquired before claiming a job and consumed by [`Self::handle_claimed_job`].
+    ///
+    /// Dropping the reservation without passing it to [`Self::handle_claimed_job`] releases the
+    /// reserved capacity (for example when no job is available, claiming fails, or discovery stops).
+    type ClaimReservation: Send + 'static;
 
-    /// Handles a claimed proof job.
-    async fn handle_claimed_job(&self, job: ProofJob) -> Result<(), Self::Error>;
+    /// Attempts to reserve backend capacity for claiming one job.
+    ///
+    /// Returning `None` skips the claim poll without contacting the prover service.
+    async fn reserve_claim(&self) -> Option<Self::ClaimReservation>;
+
+    /// Handles a claimed proof job using the reservation acquired by [`Self::reserve_claim`].
+    async fn handle_claimed_job(
+        &self,
+        job: ProofJob,
+        reservation: Self::ClaimReservation,
+    ) -> Result<(), Self::Error>;
 
     /// Signals backend-specific spawned work to stop during shutdown.
     fn shutdown(&self) {}

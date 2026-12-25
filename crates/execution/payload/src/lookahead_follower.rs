@@ -12,10 +12,10 @@ use base_execution_lookahead::{
 };
 use base_execution_txpool::ValidityClock;
 use crossbeam_channel::{RecvTimeoutError, TryRecvError};
+use evm2::evm::TxStateChanges;
 use reth_payload_util::PayloadTransactions;
 use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{PoolTransaction, ValidPoolTransaction};
-use revm::state::EvmState;
 use tracing::{trace, warn};
 
 use crate::{LookaheadConsiderations, ParkablePayloadTransactions};
@@ -438,7 +438,7 @@ where
         (**self).discard_parked(transaction_hash)
     }
 
-    fn wake_by_state(&mut self, state: &EvmState) -> bool {
+    fn wake_by_state(&mut self, state: TxStateChanges<'_>) -> bool {
         (**self).wake_by_state(state)
     }
 

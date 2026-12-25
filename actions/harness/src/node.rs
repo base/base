@@ -103,7 +103,7 @@ pub enum NodeStepResult {
 /// A deterministic in-process rollup node for action tests.
 ///
 /// `TestRollupNode` composes the real 8-stage derivation pipeline with
-/// [`ActionEngineClient`] (real EVM execution via revm) and
+/// [`ActionEngineClient`] (real EVM execution via `BaseEvmConfig`) and
 /// [`TestGossipTransport`] (in-memory P2P gossip). Tests drive it step-by-step:
 ///
 /// # `SafeDB`

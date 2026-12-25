@@ -3,11 +3,17 @@
 mod error;
 pub use error::NitroHostError;
 
+mod metrics;
+pub use metrics::NitroHostMetrics;
+
+mod stats;
+pub use stats::{
+    AfterProveReport, DEFAULT_ENCLAVE_STATS_INTERVAL, EnclaveStatsReporter, EnclaveStatsTarget,
+    StatsTrigger,
+};
+
 mod config;
 pub use config::{ConfigError, NitroWorkerConfig};
-
-mod backend;
-pub use backend::NitroBackend;
 
 mod registration;
 pub use registration::{RegistrationChecker, RegistrationError, ValidSigner};
@@ -30,7 +36,8 @@ pub use host::NitroHost;
 
 mod pool;
 pub use pool::{
-    MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE, NitroEnclavePool, NitroEnclavePoolError,
+    EnclaveReservation, MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE, NitroEnclavePool,
+    NitroEnclavePoolError,
 };
 
 mod health;

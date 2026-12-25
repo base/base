@@ -6,11 +6,10 @@ use alloy_eips::BlockId;
 use alloy_primitives::Address;
 use alloy_rpc_types_eth::EIP1186AccountProofResponse;
 use alloy_serde::JsonStorageKey;
-use async_trait::async_trait;
 use base_execution_trie::{BaseProofsStorage, BaseProofsStore};
-use jsonrpsee::proc_macros::rpc;
-use jsonrpsee_core::RpcResult;
-use jsonrpsee_types::error::{ErrorCode, ErrorObject};
+use jsonrpsee_core_reth::RpcResult;
+use jsonrpsee_reth::proc_macros::rpc;
+use jsonrpsee_types_reth::error::{ErrorCode, ErrorObject};
 use reth_errors::RethError;
 use reth_provider::StateProofProvider;
 use reth_rpc_api::eth::helpers::FullEthApi;
@@ -39,8 +38,7 @@ impl ProofKeyLimit {
     }
 }
 
-#[cfg_attr(not(test), rpc(server, namespace = "eth"))]
-#[cfg_attr(test, rpc(server, client, namespace = "eth"))]
+#[rpc(server, namespace = "eth")]
 pub trait EthApiOverride {
     /// Returns the account and storage values of the specified account including the Merkle-proof.
     /// This call can be used to verify that the data you are pulling from is not tampered with.
@@ -74,7 +72,6 @@ where
     }
 }
 
-#[async_trait]
 impl<Eth, P> EthApiOverrideServer for EthApiExt<Eth, P>
 where
     Eth: FullEthApi + Send + Sync + 'static,
@@ -113,7 +110,7 @@ where
                         .state_provider(block_number)
                         .await
                         .map_err(Eth::Error::from_eth_err)?
-                        .proof(Default::default(), address, &storage_keys)
+                        .proof(address, &storage_keys)
                         .map_err(Eth::Error::from_eth_err)?;
                     Ok(proof.into_eip1186_response(keys))
                 })
@@ -149,7 +146,7 @@ mod tests {
     use base_execution_evm::BaseEvmConfig;
     use base_execution_trie::{BaseProofsInitialStateStore, InMemoryProofsStorage};
     use base_execution_txpool::BasePooledTransaction;
-    use jsonrpsee_types::error::ErrorCode;
+    use jsonrpsee_types_reth::error::ErrorCode;
     use reth_network_api::noop::NoopNetwork;
     use reth_provider::{BlockHashReader, test_utils::MockEthProvider};
     use reth_rpc::EthApi;

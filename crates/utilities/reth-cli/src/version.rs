@@ -1,15 +1,14 @@
 //! Reth version initialization utilities.
 
-use reth_node_core::version::{
-    RethCliVersionConsts, default_reth_version_metadata, try_init_version_metadata,
-};
+use reth_node_core::version::{RethCliVersionConsts, try_init_version_metadata};
 
 /// Reth version initialization for Base execution layer binaries.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct Version;
 
 impl Version {
-    /// Initializes Reth's global version metadata using the binary's package info.
+    /// Initializes Reth's global version metadata using the binary's build-stamped metadata and
+    /// package info.
     ///
     /// This sets up the client name, P2P version string, and extra data fields
     /// that Reth uses for network identification and logging.
@@ -17,8 +16,7 @@ impl Version {
     /// ### Panics
     ///
     /// Panics if unable to initialize version metadata.
-    pub fn init_reth(version: &'static str, pkg_name: &'static str) {
-        let default = default_reth_version_metadata();
+    pub fn init_reth(default: RethCliVersionConsts, version: &'static str, pkg_name: &'static str) {
         let client_version = format!("base/v{version}");
 
         try_init_version_metadata(RethCliVersionConsts {
@@ -37,10 +35,15 @@ impl Version {
 /// Use this in execution layer binaries (base-node-reth, base-builder) that need
 /// Reth's global version metadata initialized for P2P identification and logging.
 ///
-/// This macro must be called from the binary crate to capture the correct package metadata.
+/// This macro must be called from a binary crate whose `build.rs` calls
+/// `reth_node_version_build::emit_version_metadata`.
 #[macro_export]
 macro_rules! init_reth {
     () => {
-        $crate::Version::init_reth(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_NAME"))
+        $crate::Version::init_reth(
+            $crate::reth_node_core::reth_version_metadata!(),
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_NAME"),
+        )
     };
 }

@@ -22,8 +22,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info};
 
 use crate::{
-    cl_prober::{ClReachabilityProber, Libp2pProbeOutcome, Libp2pProbeStage, Libp2pProbeTarget},
-    el_prober::{ReachabilityProber, RlpxProbeOutcome, RlpxProbeStage, RlpxProbeTarget},
+    cl_prober::{ClReachabilityProber, Libp2pProbeStage, Libp2pProbeTarget},
+    el_prober::{ReachabilityProber, RlpxProbeStage, RlpxProbeTarget},
+    probe::ProbeOutcome,
 };
 
 /// HTTP path for execution-layer P2P reachability checks.
@@ -87,23 +88,6 @@ impl ElReachabilityRequest {
             IpAddr::V6(_) => false,
         }
     }
-}
-
-/// JSON response for a completed execution-layer reachability check.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ElReachabilityResponse {
-    /// Stable outcome of the probe.
-    pub outcome: RlpxProbeOutcome,
-    /// Protocol stage reached by the probe.
-    pub stage: RlpxProbeStage,
-    /// Advertised address probed by the service.
-    pub observed_address: SocketAddr,
-    /// Total probe duration in milliseconds.
-    pub elapsed_ms: u64,
-    /// Client version returned by the remote devp2p Hello.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_version: Option<String>,
 }
 
 /// JSON request for a consensus-layer reachability check.
@@ -170,19 +154,23 @@ impl ClReachabilityRequest {
     }
 }
 
-/// JSON response for a completed consensus-layer reachability check.
+/// JSON response for a completed reachability check whose protocol stages
+/// are `S`: [`RlpxProbeStage`] for the execution layer and
+/// [`Libp2pProbeStage`] for the consensus layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ClReachabilityResponse {
+pub struct ReachabilityResponse<S> {
     /// Stable outcome of the probe.
-    pub outcome: Libp2pProbeOutcome,
+    pub outcome: ProbeOutcome,
     /// Protocol stage reached by the probe.
-    pub stage: Libp2pProbeStage,
+    pub stage: S,
     /// Advertised address probed by the service.
     pub observed_address: SocketAddr,
     /// Total probe duration in milliseconds.
     pub elapsed_ms: u64,
-    /// Agent version returned by the remote libp2p identify exchange.
+    /// Client version reported by the peer: the devp2p Hello client ID for
+    /// the execution layer, or the identify agent version for the consensus
+    /// layer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_version: Option<String>,
 }
@@ -303,7 +291,7 @@ impl P2pRoutes {
     pub async fn check_el(
         State(state): State<P2pState>,
         body: Result<Json<ElReachabilityRequest>, JsonRejection>,
-    ) -> Result<Json<ElReachabilityResponse>, P2pApiError> {
+    ) -> Result<Json<ReachabilityResponse<RlpxProbeStage>>, P2pApiError> {
         let (target, _permit) =
             Self::accept_probe(&state, "el", body, ElReachabilityRequest::target)?;
         let result = state.el_prober.probe(target).await;
@@ -318,7 +306,7 @@ impl P2pRoutes {
             "reachability probe completed"
         );
 
-        Ok(Json(ElReachabilityResponse {
+        Ok(Json(ReachabilityResponse {
             outcome: result.outcome,
             stage: result.stage,
             observed_address: target.address,
@@ -331,7 +319,7 @@ impl P2pRoutes {
     pub async fn check_cl(
         State(state): State<P2pState>,
         body: Result<Json<ClReachabilityRequest>, JsonRejection>,
-    ) -> Result<Json<ClReachabilityResponse>, P2pApiError> {
+    ) -> Result<Json<ReachabilityResponse<Libp2pProbeStage>>, P2pApiError> {
         let (target, _permit) =
             Self::accept_probe(&state, "cl", body, ClReachabilityRequest::target)?;
         let result = state.cl_prober.probe(target).await;
@@ -346,7 +334,7 @@ impl P2pRoutes {
             "reachability probe completed"
         );
 
-        Ok(Json(ClReachabilityResponse {
+        Ok(Json(ReachabilityResponse {
             outcome: result.outcome,
             stage: result.stage,
             observed_address: target.address,
@@ -366,15 +354,13 @@ mod tests {
     use tokio::{net::TcpListener, sync::Semaphore, task::JoinHandle};
 
     use super::{
-        ClReachabilityRequest, ClReachabilityResponse,
-        DEFAULT_P2P_REACHABILITY_MAX_CONCURRENT_PROBES, ElReachabilityRequest,
-        ElReachabilityResponse, P2P_REACHABILITY_CL_PATH, P2P_REACHABILITY_EL_PATH, P2pRoutes,
-        TEST_NODE_ID,
+        ClReachabilityRequest, DEFAULT_P2P_REACHABILITY_MAX_CONCURRENT_PROBES,
+        ElReachabilityRequest, P2P_REACHABILITY_CL_PATH, P2P_REACHABILITY_EL_PATH, P2pRoutes,
+        ReachabilityResponse, TEST_NODE_ID,
     };
     use crate::{
-        BlockingProber, Libp2pProbeOutcome, Libp2pProbeResult, Libp2pProbeStage,
-        MockClReachabilityProber, MockReachabilityProber, RlpxProbeOutcome, RlpxProbeResult,
-        RlpxProbeStage, RlpxProbeTarget,
+        BlockingProber, Libp2pProbeStage, MockClReachabilityProber, MockReachabilityProber,
+        ProbeOutcome, ProbeResult, RlpxProbeStage, RlpxProbeTarget,
     };
 
     async fn start_test_server(router: Router) -> (SocketAddr, JoinHandle<()>) {
@@ -508,8 +494,8 @@ mod tests {
         };
         let mut prober = MockReachabilityProber::new();
         prober.expect_probe().times(1).withf(move |target| *target == expected).returning(|_| {
-            RlpxProbeResult {
-                outcome: RlpxProbeOutcome::Reachable,
+            ProbeResult {
+                outcome: ProbeOutcome::Reachable,
                 stage: RlpxProbeStage::Devp2pHello,
                 elapsed: Duration::from_millis(12),
                 client_version: Some("test-peer/1.0".to_string()),
@@ -529,8 +515,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let response = response.json::<ElReachabilityResponse>().await.unwrap();
-        assert_eq!(response.outcome, RlpxProbeOutcome::Reachable);
+        let response = response.json::<ReachabilityResponse<RlpxProbeStage>>().await.unwrap();
+        assert_eq!(response.outcome, ProbeOutcome::Reachable);
         assert_eq!(response.observed_address, SocketAddr::from(([8, 8, 8, 8], 30303)));
         assert_eq!(response.client_version.as_deref(), Some("test-peer/1.0"));
 
@@ -728,8 +714,8 @@ mod tests {
         let expected = request.target().unwrap();
         let mut prober = MockClReachabilityProber::new();
         prober.expect_probe().times(1).withf(move |target| *target == expected).returning(|_| {
-            Libp2pProbeResult {
-                outcome: Libp2pProbeOutcome::Reachable,
+            ProbeResult {
+                outcome: ProbeOutcome::Reachable,
                 stage: Libp2pProbeStage::Identify,
                 elapsed: Duration::from_millis(12),
                 client_version: Some("base".to_string()),
@@ -747,8 +733,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let response = response.json::<ClReachabilityResponse>().await.unwrap();
-        assert_eq!(response.outcome, Libp2pProbeOutcome::Reachable);
+        let response = response.json::<ReachabilityResponse<Libp2pProbeStage>>().await.unwrap();
+        assert_eq!(response.outcome, ProbeOutcome::Reachable);
         assert_eq!(response.observed_address, SocketAddr::from(([8, 8, 8, 8], 9222)));
         assert_eq!(response.client_version.as_deref(), Some("base"));
 
@@ -762,8 +748,8 @@ mod tests {
         let expected = request.target().unwrap();
         let mut prober = MockClReachabilityProber::new();
         prober.expect_probe().times(1).withf(move |target| *target == expected).returning(|_| {
-            Libp2pProbeResult {
-                outcome: Libp2pProbeOutcome::Reachable,
+            ProbeResult {
+                outcome: ProbeOutcome::Reachable,
                 stage: Libp2pProbeStage::Identify,
                 elapsed: Duration::from_millis(12),
                 client_version: Some("base".to_string()),
@@ -781,8 +767,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
-        let response = response.json::<ClReachabilityResponse>().await.unwrap();
-        assert_eq!(response.outcome, Libp2pProbeOutcome::Reachable);
+        let response = response.json::<ReachabilityResponse<Libp2pProbeStage>>().await.unwrap();
+        assert_eq!(response.outcome, ProbeOutcome::Reachable);
         assert_eq!(response.observed_address, SocketAddr::from(([8, 8, 8, 8], 9222)));
         assert_eq!(response.client_version.as_deref(), Some("base"));
 

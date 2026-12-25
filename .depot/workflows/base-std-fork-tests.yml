@@ -89,7 +89,7 @@ jobs:
     env:
       FORK_NAME: ${{ matrix.fork }}
       FORK_KEY: ${{ matrix.key }}
-      BASE_ANVIL_REF: c039bb735ab71c760a524ac5399b69c67373b96a
+      BASE_ANVIL_REF: 5c742064393c6a594d918c0dcabaf891ecf1683a
       BASE_STD_REF: ${{ matrix.base_std_ref }}
       # Consumed by base-std's fork harness to launch `anvil --base $BASE_UPGRADE`.
       BASE_UPGRADE: ${{ matrix.upgrade }}
@@ -150,6 +150,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)"
+          export RUSTUP_TOOLCHAIN
           cd "$BASE_ANVIL_DIR"
           rustup show active-toolchain
           cargo \

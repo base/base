@@ -49,7 +49,7 @@ impl NonceManagerStorage<'_> {
     /// Pinned to `NONCE_MANAGER_ADDRESS` from the EIP-8430 constant table
     /// (`0x8130…aa01`, in the `0x8130…` namespace of the Base transaction
     /// system precompiles). Sourced from the engine-neutral [`NonceManagerSlots`]
-    /// so the precompile and the revm/EVM2 engines share one address.
+    /// so the precompile and the EVM2 engine share one address.
     pub const ADDRESS: Address = NonceManagerSlots::ADDRESS;
 
     /// Base storage slot of the `nonces` mapping under this contract's
@@ -57,8 +57,8 @@ impl NonceManagerStorage<'_> {
     ///
     /// Sourced from the engine-neutral [`NonceManagerSlots`] so off-chain readers
     /// (e.g. RPC) can derive `nonces[account][nonce_key]` slots without
-    /// instantiating the precompile, and so the revm and EVM2 engines share one
-    /// slot layout. The `nonce_slot_matches_handler_chain` and
+    /// instantiating the precompile, and so the precompile and EVM2 engine share
+    /// one slot layout. The `nonce_slot_matches_handler_chain` and
     /// `expiring_nonce_seen_slot_matches_handler_chain` tests pin the
     /// macro-generated storage layout to these shared constants. Pair with
     /// [`Self::nonce_slot`].

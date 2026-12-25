@@ -296,122 +296,115 @@ base-metrics = { path = "crates/utilities/metrics", default-features = false }
 base-runtime = { path = "crates/utilities/runtime", default-features = false }
 base-upgrade-signal-types = { path = "crates/utilities/upgrade-signal-types" }
 
-# revm
-revm = { version = "43.0.3", default-features = false }
-revm-bytecode = { version = "43.0.0", default-features = false }
-revm-precompile = { version = "43.0.3", default-features = false }
-revm-primitives = { version = "43.0.0", default-features = false }
-
 # evm2
 evm2 = { version = "1.0.0", default-features = false }
+evm2-inspectors = { version = "1.0.0", default-features = false }
 
 # alloy
-alloy-signer = "2.5.0"
-alloy-pubsub = "2.3.0"
-alloy-network = "2.5.0"
-alloy-contract = "2.5.0"
-alloy-json-rpc = "2.5.0"
-alloy-transport = "2.5.0"
-alloy-rpc-types = "2.5.0"
-alloy-hardforks = "0.4.11"
+alloy-signer = "2.7.0"
+alloy-pubsub = "2.7.0"
+alloy-network = "2.7.0"
+alloy-contract = "2.7.0"
+alloy-json-rpc = "2.7.0"
+alloy-transport = "2.7.0"
+alloy-rpc-types = "2.7.0"
+alloy-hardforks = "0.4.12"
 alloy-sol-macro = "1.6.1"
-alloy-rpc-client = "2.5.0"
-alloy-signer-local = "2.5.0"
-alloy-transport-ws = "2.3.0"
-alloy-signer-ledger = "2.5.0"
-alloy-node-bindings = "2.5.0"
-alloy-rpc-types-beacon = "2.5.0"
+alloy-rpc-client = "2.7.0"
+alloy-signer-local = "2.7.0"
+alloy-transport-ws = "2.7.0"
+alloy-signer-ledger = "2.7.0"
+alloy-node-bindings = "2.7.0"
+alloy-rpc-types-beacon = "2.7.0"
 alloy-rlp = { version = "0.3.16", default-features = false }
-alloy-trie = { version = "0.9.8", default-features = false }
-alloy-eips = { version = "2.5.0", default-features = false }
-alloy-evm = { version = "0.39.0", default-features = false }
-alloy-serde = { version = "2.5.0", default-features = false }
+alloy-trie = { version = "0.9.9", default-features = false }
+alloy-eips = { version = "2.7.0", default-features = false }
+alloy-eip7928 = { version = "0.4.10", default-features = false }
+alloy-serde = { version = "2.7.0", default-features = false }
 alloy-chains = { version = "0.2.33", default-features = false }
-alloy-genesis = { version = "2.5.0", default-features = false }
-alloy-consensus = { version = "2.5.0", default-features = false }
+alloy-genesis = { version = "2.7.0", default-features = false }
+alloy-consensus = { version = "2.7.0", default-features = false }
 alloy-sol-types = { version = "1.6.1", default-features = false }
-revm-inspectors = { version = "0.44.3", default-features = false }
 alloy-primitives = { version = "1.6.1", default-features = false }
-alloy-rpc-types-eth = { version = "2.5.0", default-features = false }
-alloy-rpc-types-debug = { version = "2.5.0", default-features = false }
-alloy-transport-http = { version = "2.3.0", default-features = false }
-alloy-rpc-types-txpool = { version = "2.5.0", default-features = false }
-alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
-alloy-network-primitives = { version = "2.3.0", default-features = false }
-alloy-provider = { version = "2.5.0", default-features = false, features = ["reqwest"] }
+alloy-rpc-types-eth = { version = "2.7.0", default-features = false }
+alloy-rpc-types-debug = { version = "2.7.0", default-features = false }
+alloy-transport-http = { version = "2.7.0", default-features = false }
+alloy-rpc-types-txpool = { version = "2.7.0", default-features = false }
+alloy-rpc-types-engine = { version = "2.7.0", default-features = false }
+alloy-network-primitives = { version = "2.7.0", default-features = false }
+alloy-provider = { version = "2.7.0", default-features = false, features = ["reqwest"] }
 
 # reth
-reth-zstd-compressors = { version = "0.8.2", default-features = false }
-reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-db = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-cli = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-ipc = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-evm = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-revm = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-trie = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-exex = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-tasks = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-ecies = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-config = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-errors = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-db-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-discv4 = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-discv5 = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-trie-db = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-network = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-net-nat = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-tracing = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-eth-wire = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-provider = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-cli-util = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-node-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-db-common = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-layer = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-node-core = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-consensus = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-chainspec = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-cli-runner = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-convert = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-network-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-network-p2p = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-storage-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-eth-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-chain-state = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-trie-common = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-engine-tree = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-codecs = { version = "0.8.2", default-features = false, features = ["alloy"] }
-reth-payload-util = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-node-builder = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-node-metrics = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-cli-commands = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-evm-ethereum = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-tracing-otlp = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-testing-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-eth-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-network-peers = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-trie-parallel = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-engine-api = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-e2e-test-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-eth-wire-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-payload-builder = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-execution-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-execution-cache = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-exex-test-utils = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-rpc-server-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-transaction-pool = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-execution-errors = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-payload-validator = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-payload-primitives = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-ethereum-primitives = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-basic-payload-builder = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-payload-builder-primitives = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef" }
-reth-prune-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef", default-features = false }
-reth-stages-types = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef", default-features = false }
-reth-storage-errors = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef", default-features = false }
-reth-ethereum-forks = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef", default-features = false }
-reth-consensus-common = { git = "https://github.com/base/reth", rev = "2b20e42de9c42b51ea0fb56599fda3c2f22640ef", default-features = false }
+reth-zstd-compressors = { version = "0.9.0", default-features = false }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
+reth-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-trie = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-exex = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tasks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ecies = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-config = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-discv4 = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-discv5 = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-trie-db = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-net-nat = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tracing = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-eth-wire = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-provider = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-util = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-db-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-layer = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-core = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-consensus = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-chainspec = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-runner = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-convert = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network-p2p = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-storage-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-eth-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-chain-state = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-trie-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-engine-tree = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-codecs = { version = "0.9.0", default-features = false, features = ["alloy"] }
+reth-payload-util = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-metrics = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-cli-commands = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-evm-ethereum = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-tracing-otlp = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-testing-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-eth-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-trie-parallel = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-engine-api = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-e2e-test-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-eth-wire-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-execution-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-execution-cache = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-exex-test-utils = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-rpc-server-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-transaction-pool = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-execution-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-validator = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-node-version-build = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-basic-payload-builder = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-payload-builder-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+reth-prune-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-stages-types = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-storage-errors = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-ethereum-forks = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
+reth-consensus-common = { git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1", default-features = false }
 
 # tokio
 tokio = "1.53.1"
@@ -432,8 +425,10 @@ tonic = "0.14"
 
 # rpc
 jsonrpsee = "0.26.0"
-jsonrpsee-core = "0.26.0"
 jsonrpsee-types = "0.26.0"
+jsonrpsee-reth = { package = "jsonrpsee", git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+jsonrpsee-core-reth = { package = "jsonrpsee-core", git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
+jsonrpsee-types-reth = { package = "jsonrpsee-types", git = "https://github.com/paradigmxyz/reth", tag = "v2.12.1" }
 
 # cli
 clap = "4.6.5"
@@ -479,15 +474,16 @@ sp1-cluster-common = { git = "https://github.com/succinctlabs/sp1-cluster", tag 
 sp1-cluster-artifact = { git = "https://github.com/succinctlabs/sp1-cluster", tag = "v2.9.0" }
 
 # crypto
-sha3 = "0.10"
 k256 = "0.13"
 p384 = "0.13"
 blake3 = "1.8"
 getrandom = "0.4"
 secp256k1 = "0.30"
+secp256k1-reth = { package = "secp256k1", version = "0.33" }
 hex-literal = "1.1"
 x509-parser = "0.17"
 sha2 = { version = "0.10", default-features = false }
+p256 = { version = "0.13", default-features = false }
 c-kzg = { version = "2.1.5", default-features = false }
 kzg-rs = { version = "0.2.9", default-features = false }
 ark-ff = { version = "0.6.0", default-features = false }
@@ -508,8 +504,8 @@ axum = { version = "0.8.9", default-features = false }
 tower-http = { version = "0.6", features = ["limit", "timeout"] }
 
 # p2p
-ipnet = "2.11"
 bs58 = "0.5.1"
+ipnet = "2.11"
 discv5 = "0.12.0"
 libp2p = "0.57.1"
 multihash = "0.19"
@@ -530,7 +526,7 @@ ethereum_ssz = "0.10.4"
 ethereum_ssz_derive = "0.10.4"
 toml = { version = "1.0", default-features = false }
 serde = { version = "1.0.228", default-features = false }
-serde_json = { version = "1.0.151", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
 
 # testing
 arbtest = "0.3"
@@ -552,7 +548,7 @@ bollard = "0.19.4"
 
 # compression
 snap = "1"
-zstd = "0.13"
+zstd = "0.14.3"
 tar = "0.4.46"
 miniz_oxide = "0.9.0"
 brotli = { version = "8.0.2", default-features = false }

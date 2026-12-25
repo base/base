@@ -13,7 +13,7 @@ use base_execution_payload_builder::{
 };
 use base_node_core::{BaseEngineApiBuilder, args::RollupArgs};
 use eyre::{Result, eyre};
-use jsonrpsee::RpcModule;
+use jsonrpsee_reth::RpcModule;
 use reth_node_builder::{Node, NodeHandle, NodeHandleFor};
 use reth_provider::providers::BlockchainProvider;
 use tokio::sync::broadcast;

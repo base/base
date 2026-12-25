@@ -7,9 +7,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 
 mod cli;
-pub use cli::{
-    AdminArgs, Cli, HealthArgs, LogArgs, MetricsArgs, ProposerArgs, SignerCli, TxManagerCli,
-};
+pub use cli::{Cli, HealthArgs, LogArgs, MetricsArgs, ProposerArgs, SignerCli, TxManagerCli};
 
 mod config;
 pub use config::ProposerConfig;
@@ -44,19 +42,13 @@ mod proof_submitter;
 pub use proof_submitter::{ProofSubmitter, SubmitAction, SubmitSuccess};
 
 mod driver;
-pub use driver::{
-    DriverConfig, DriverControlError, PipelineHandle, PipelineSession, ProposerDriverControl,
-    RecoveredState,
-};
+pub use driver::{DriverConfig, RecoveredState};
 
 mod pipeline;
 pub use pipeline::{PipelinePanic, ProvingPipeline, RecoverySnapshot};
 
 mod error;
 pub use error::ProposerError;
-
-mod admin;
-pub use admin::{BoundAdminServer, ProposerAdminApiServerImpl};
 
 mod metrics;
 pub use metrics::Metrics;

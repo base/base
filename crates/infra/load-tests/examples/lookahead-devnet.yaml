@@ -1,11 +1,11 @@
 # Load Test Configuration - Lookahead Execution (Local Devnet)
 #
-# Exercises observe-mode would-drops and enforce-mode deadline drops alongside
+# Exercises dry-run would-drops and enforced deadline drops alongside
 # healthy transfer/calldata inclusion on a local devnet.
 #
 # Start the local devnet with lookahead enabled (for example):
-#   --builder.lookahead-mode observe --builder.lookahead-deadline-ms 10
-#   --builder.lookahead-mode enforce --builder.lookahead-deadline-ms 10
+#   --builder.lookahead --builder.lookahead-dry-run --builder.lookahead-deadline-ms 10
+#   --builder.lookahead --builder.lookahead-deadline-ms 10
 #
 # Requires FUNDER_KEY env var (for devnet, use Anvil Account #1):
 #   FUNDER_KEY=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d

@@ -50,6 +50,8 @@ pub struct MockGameState {
     pub zk_prover: Address,
     /// Address of the TEE prover (`Address::ZERO` if no TEE proof submitted).
     pub tee_prover: Address,
+    /// Game type ID reported by `AggregateVerifier::gameType()`.
+    pub game_type: u32,
     /// Game info (root claim, L2 block number, parent index).
     pub game_info: GameInfo,
     /// Starting block number for this game.
@@ -76,6 +78,14 @@ pub struct MockGameState {
     pub anchor_state_registry: Address,
     /// Whether the game is finalized in the `AnchorStateRegistry`.
     pub is_finalized: bool,
+    /// Whether the game is blacklisted in the `AnchorStateRegistry`.
+    pub blacklisted: bool,
+    /// Whether the game is retired in the `AnchorStateRegistry`.
+    pub retired: bool,
+    /// Whether the game matches the `AnchorStateRegistry`'s respected game type.
+    pub respected: bool,
+    /// Whether the `AnchorStateRegistry` is paused.
+    pub paused: bool,
     /// Current anchor root returned by the `AnchorStateRegistry`.
     pub anchor_root: AnchorRoot,
     /// Selector of the custom error a simulated `resolve()` reverts with (`None` succeeds).
@@ -94,6 +104,7 @@ impl Default for MockGameState {
             status: GameStatus::InProgress,
             zk_prover: Address::ZERO,
             tee_prover: Address::ZERO,
+            game_type: 1,
             game_info: GameInfo {
                 root_claim: B256::ZERO,
                 l2_block_number: 0,
@@ -111,6 +122,10 @@ impl Default for MockGameState {
             delayed_weth: Address::ZERO,
             anchor_state_registry: Address::ZERO,
             is_finalized: true,
+            blacklisted: false,
+            retired: false,
+            respected: true,
+            paused: false,
             anchor_root: AnchorRoot { root: B256::ZERO, l2_block_number: 0 },
             resolve_revert: None,
             resolve_status: GameStatus::ChallengerWins,
@@ -131,6 +146,8 @@ pub struct MockDisputeGameFactory {
     pub games: Mutex<Vec<GameAtIndex>>,
     /// Games keyed by `(game_type, root_claim, extra_data)` for UUID lookups.
     pub uuid_games: Mutex<HashMap<(u32, B256, Bytes), Address>>,
+    /// Optional per-game-type implementation overrides for `game_impls`.
+    pub game_impls: Mutex<HashMap<u32, Address>>,
     /// Number of times `game_at_index` yields to the runtime before answering, per index, so
     /// tests can make concurrent lookups complete out of index order.
     pub index_yields: Mutex<HashMap<u64, usize>>,
@@ -148,6 +165,7 @@ impl MockDisputeGameFactory {
         Self {
             games: Mutex::new(games),
             uuid_games: Mutex::new(HashMap::new()),
+            game_impls: Mutex::new(HashMap::new()),
             index_yields: Mutex::new(HashMap::new()),
             game_at_index_reads: Mutex::new(0),
             games_reads: Mutex::new(0),
@@ -185,6 +203,11 @@ impl MockDisputeGameFactory {
     ) {
         self.uuid_games.lock().unwrap().insert((game_type, root_claim, extra_data), proxy);
     }
+
+    /// Overrides the implementation address returned by `game_impls` for `game_type`.
+    pub fn set_game_impl(&self, game_type: u32, implementation: Address) {
+        self.game_impls.lock().unwrap().insert(game_type, implementation);
+    }
 }
 
 #[async_trait]
@@ -211,8 +234,14 @@ impl DisputeGameFactoryClient for MockDisputeGameFactory {
         Ok(U256::ZERO)
     }
 
-    async fn game_impls(&self, _game_type: u32) -> Result<Address, ContractError> {
-        Ok(Address::repeat_byte(0x11))
+    async fn game_impls(&self, game_type: u32) -> Result<Address, ContractError> {
+        Ok(self
+            .game_impls
+            .lock()
+            .unwrap()
+            .get(&game_type)
+            .copied()
+            .unwrap_or_else(|| Address::repeat_byte(0x11)))
     }
 
     async fn games(
@@ -319,6 +348,8 @@ pub struct MockAggregateVerifier {
     /// `(block_interval, intermediate_block_interval)` returned at or after
     /// `fast_activation_block`.
     pub fast_intervals: (u64, u64),
+    /// Addresses for which `read_intervals_for_starting_block` returns a simulated error.
+    pub failing_interval_addresses: Mutex<Vec<Address>>,
 }
 
 impl MockAggregateVerifier {
@@ -336,6 +367,7 @@ impl MockAggregateVerifier {
             intervals: (10, 5),
             fast_activation_block: u64::MAX,
             fast_intervals: (10, 5),
+            failing_interval_addresses: Mutex::new(Vec::new()),
         }
     }
 
@@ -371,6 +403,11 @@ impl MockAggregateVerifier {
     /// state changes (e.g. marking a game as resolved after proof submission).
     pub fn update_game(&self, address: Address, state: MockGameState) {
         self.games.lock().unwrap().insert(address, state);
+    }
+
+    /// Configures `read_intervals_for_starting_block` to fail for `verifier_address`.
+    pub fn fail_intervals_for(&self, verifier_address: Address) {
+        self.failing_interval_addresses.lock().unwrap().push(verifier_address);
     }
 
     /// Returns how many times `game_info` was read for a game.
@@ -424,8 +461,8 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         self.get(game_address, |s| s.game_info.parent_address)
     }
 
-    async fn game_type(&self, _game_address: Address) -> Result<u32, ContractError> {
-        Ok(1)
+    async fn game_type(&self, game_address: Address) -> Result<u32, ContractError> {
+        self.get(game_address, |s| s.game_type)
     }
 
     async fn status(&self, game_address: Address) -> Result<GameStatus, ContractError> {
@@ -480,6 +517,11 @@ impl AggregateVerifierClient for MockAggregateVerifier {
         starting_block: u64,
     ) -> Result<(u64, u64), ContractError> {
         self.intermediate_block_interval_reads.lock().unwrap().push(verifier_address);
+        if self.failing_interval_addresses.lock().unwrap().contains(&verifier_address) {
+            return Err(ContractError::Validation(format!(
+                "simulated interval read failure for {verifier_address}"
+            )));
+        }
         if starting_block < self.fast_activation_block {
             Ok(self.intervals)
         } else {
@@ -607,10 +649,10 @@ impl AggregateVerifierClient for MockAggregateVerifier {
             )));
         }
         Ok(AnchorPreflight {
-            blacklisted: false,
-            retired: false,
-            respected: true,
-            paused: false,
+            blacklisted: state.blacklisted,
+            retired: state.retired,
+            respected: state.respected,
+            paused: state.paused,
             anchor_root: state.anchor_root,
         })
     }
@@ -782,6 +824,8 @@ pub struct MockZkProofState {
     pub proof_status: ProofStatus,
     /// Proof bytes returned when status is [`ProofStatus::Succeeded`].
     pub proof: Vec<u8>,
+    /// Replacement proof bytes switched in after a successful `delete_proof_request`.
+    pub proof_after_delete: Option<Vec<u8>>,
     /// Optional full prover-service result returned when status is [`ProofStatus::Succeeded`].
     pub result: Option<ApiProofResult>,
     /// When `true`, [`get_proof`](ProofRequesterProvider::get_proof) returns `None` for
@@ -868,6 +912,7 @@ impl Default for MockZkProofState {
         Self {
             proof_status: ProofStatus::Queued,
             proof: Vec::new(),
+            proof_after_delete: None,
             result: None,
             omit_result_on_success: false,
             error_message: None,
@@ -947,6 +992,10 @@ impl ProofRequesterProvider for MockZkProofProvider {
         state.delete_requests.push(request);
         if let Some(code) = state.delete_error_codes.pop_front() {
             return Err(MockZkProofState::rpc_error(code));
+        }
+        if let Some(proof) = state.proof_after_delete.take() {
+            state.proof = proof;
+            state.omit_result_on_success = false;
         }
         Ok(())
     }

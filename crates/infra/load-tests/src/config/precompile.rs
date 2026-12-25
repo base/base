@@ -1,4 +1,4 @@
-use revm::precompile::PrecompileId;
+use evm2::precompiles::PrecompileId;
 use serde::{Deserialize, Serialize};
 
 /// Typed precompile target for load test configuration.
@@ -36,7 +36,7 @@ pub enum PrecompileTarget {
 }
 
 impl PrecompileTarget {
-    /// Converts to the corresponding `revm` [`PrecompileId`].
+    /// Converts to the corresponding `evm2` [`PrecompileId`].
     pub const fn to_precompile_id(&self) -> PrecompileId {
         match self {
             Self::Ecrecover => PrecompileId::EcRec,

@@ -301,7 +301,7 @@ fn resolve_start_hash(
         Some(unsafe_head) => Ok((parse_unsafe_head(unsafe_head)?, UnsafeHeadSource::Explicit)),
         None => {
             let hash = snapshot_node_status(snapshot, &node.name)
-                .and_then(|status| status.unsafe_l2_hash)
+                .and_then(|status| status.chain.unsafe_l2_hash)
                 .filter(|hash| *hash != B256::ZERO)
                 .ok_or_else(|| SequencerCommandError::MissingUnsafeHead {
                     node: node.name.clone(),
@@ -381,7 +381,7 @@ fn ensure_start_request_matches_observed_head(
         UnsafeHeadSource::Explicit => {}
     }
 
-    let Some(observed_head) = status.and_then(|status| status.unsafe_l2_hash) else {
+    let Some(observed_head) = status.and_then(|status| status.chain.unsafe_l2_hash) else {
         return Ok(());
     };
     if observed_head == B256::ZERO {
@@ -858,7 +858,7 @@ mod tests {
     };
     use crate::{
         ConductorClusterSnapshot, ConductorNodeConfig, ConductorNodeStatus, ConsensusClient,
-        NodeLookupError, SequencerCommandError,
+        NodeChainStatus, NodeLookupError, SequencerCommandError,
     };
 
     fn node(name: &str) -> ConductorNodeConfig {
@@ -884,17 +884,19 @@ mod tests {
             conductor_stopped: Some(false),
             sequencer_healthy: Some(true),
             sequencer_active: Some(active),
-            unsafe_l2_block: Some(10),
-            unsafe_l2_hash: Some(B256::with_last_byte(1)),
-            safe_l2_block: Some(8),
-            safe_l2_hash: Some(B256::with_last_byte(2)),
-            finalized_l2_block: Some(6),
-            current_l1_block: Some(100),
-            head_l1_block: Some(101),
-            cl_peer_count: Some(3),
-            el_block: Some(10),
-            el_syncing: Some(false),
-            el_peer_count: Some(4),
+            chain: NodeChainStatus {
+                unsafe_l2_block: Some(10),
+                unsafe_l2_hash: Some(B256::with_last_byte(1)),
+                safe_l2_block: Some(8),
+                safe_l2_hash: Some(B256::with_last_byte(2)),
+                finalized_l2_block: Some(6),
+                current_l1_block: Some(100),
+                head_l1_block: Some(101),
+                cl_peer_count: Some(3),
+                el_block: Some(10),
+                el_syncing: Some(false),
+                el_peer_count: Some(4),
+            },
             suffrage: None,
             discovered: false,
         }
@@ -946,7 +948,7 @@ mod tests {
     #[test]
     fn explicit_start_hash_rejects_uninitialized_observed_head() {
         let mut observed = status("op-conductor-0", true, false);
-        observed.unsafe_l2_hash = Some(B256::ZERO);
+        observed.chain.unsafe_l2_hash = Some(B256::ZERO);
 
         let err = ensure_start_request_matches_observed_head(
             Some(&observed),
@@ -961,7 +963,7 @@ mod tests {
     #[test]
     fn resolve_start_hash_errors_when_observed_head_is_missing() {
         let mut observed = status("op-conductor-0", true, false);
-        observed.unsafe_l2_hash = None;
+        observed.chain.unsafe_l2_hash = None;
         let snapshot = ConductorClusterSnapshot {
             nodes: vec![node("op-conductor-0")],
             statuses: vec![observed],
