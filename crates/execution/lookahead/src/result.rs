@@ -116,9 +116,11 @@ pub struct LookaheadResult {
     pub gas_limit: u64,
     /// Gas used by the transaction.
     pub gas_used: u64,
-    /// Cumulative block gas used after this transaction if accepted.
+    /// Cumulative gas used relative to the builder's configured baseline after this transaction
+    /// if accepted (`(0, 0)` baseline tracks pool-only totals).
     pub cumulative_gas_used: u64,
-    /// Cumulative block DA bytes after this transaction if accepted.
+    /// Cumulative DA bytes relative to the builder's configured baseline after this transaction
+    /// if accepted (`(0, 0)` baseline tracks pool-only totals).
     pub cumulative_da_bytes: u64,
     /// High-level execution status.
     pub status: LookaheadTxStatus,

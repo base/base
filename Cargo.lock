@@ -4461,9 +4461,11 @@ dependencies = [
  "base-execution-chainspec",
  "base-execution-evm",
  "criterion",
+ "crossbeam-channel",
  "evm2",
  "mockall",
  "reth-evm",
+ "reth-primitives-traits",
  "thiserror 2.0.21",
 ]
 
