@@ -55,7 +55,7 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
-    HeaderTy, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
+    HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
 };
 use reth_storage_api::{BlockReader, StateProvider, StateProviderFactory};
 use reth_tasks::CancelOnDrop;
