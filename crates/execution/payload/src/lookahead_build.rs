@@ -1412,7 +1412,7 @@ mod tests {
     /// Recorder whose metrics cannot be used. `Recorder` belongs to the `metrics` crate, so
     /// `automock` cannot derive it here.
     #[derive(Debug)]
-    pub struct PanickingRecorder;
+    struct PanickingRecorder;
 
     impl metrics::Recorder for PanickingRecorder {
         fn describe_counter(
@@ -1488,7 +1488,7 @@ mod tests {
 
     /// Ways a scout can fail while it holds the dormancy index.
     #[derive(Debug, Clone, Copy)]
-    pub enum ScoutFailure {
+    enum ScoutFailure {
         Setup,
         Execution,
         Panic,
@@ -1834,7 +1834,7 @@ mod tests {
     }
 
     /// Dropped transactions, each with whether it was evicted.
-    pub type DropReports = crossbeam_channel::Receiver<(TxHash, bool)>;
+    type DropReports = crossbeam_channel::Receiver<(TxHash, bool)>;
 
     /// An enforced run whose worker runs `scout` with the run, and the eviction's rejection cache,
     /// removed hashes, and reported drops.
@@ -1886,7 +1886,7 @@ mod tests {
 
     /// Ways a scout can end after it dropped candidates.
     #[derive(Debug, Clone, Copy)]
-    pub enum ScoutEnd {
+    enum ScoutEnd {
         Publishes,
         Fails,
         Panics,
