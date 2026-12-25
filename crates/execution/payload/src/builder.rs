@@ -596,9 +596,7 @@ where
                 };
                 let pre_block_changes = pre_block_changes.finish();
                 scout_builder.executor_mut().clear_state_hook();
-                if let Some(updates) = pre_block_changes.as_deref() {
-                    scout_info.account_deltas.record_state_updates(updates);
-                }
+                scout_info.account_deltas.record_state_updates(&pre_block_changes);
                 // A stopped scout must not take the index away from the next build.
                 if stop_token_for_check.is_stopped() {
                     return Ok(LookaheadScoutOutput::cancelled(scout_start.elapsed()));
@@ -609,7 +607,7 @@ where
                             scout_pool.begin_dormancy_build(
                                 scout_ctx.parent().hash(),
                                 scout_ctx.parent().number().saturating_add(1),
-                                pre_block_changes.as_deref(),
+                                Some(pre_block_changes.as_slice()),
                                 scout_ctx.builder_config.predicate_eval_hard_cutoff,
                             )
                         })
