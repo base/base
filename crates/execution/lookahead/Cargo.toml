@@ -11,22 +11,26 @@ description = "Core types, deadline policy, inspector, block builder adapter, se
 workspace = true
 
 [dependencies]
-revm.workspace = true
-reth-evm.workspace = true
-alloy-evm.workspace = true
-thiserror.workspace = true
+# ethereum
+evm2 = { workspace = true, features = ["std"] }
 alloy-primitives.workspace = true
+
+# reth
+reth-evm.workspace = true
+
+# misc
+thiserror.workspace = true
 crossbeam-channel.workspace = true
 
 [dev-dependencies]
 mockall.workspace = true
 criterion.workspace = true
-reth-storage-api.workspace = true
-reth-trie-common.workspace = true
-alloy-consensus.workspace = true
+base-common-evm.workspace = true
+base-execution-evm.workspace = true
+base-common-consensus.workspace = true
 reth-primitives-traits.workspace = true
-reth-ethereum-primitives.workspace = true
-revm = { workspace = true, features = ["std"] }
+base-execution-chainspec.workspace = true
+alloy-consensus = { workspace = true, features = ["std"] }
 
 [[bench]]
 name = "deadline_inspector"

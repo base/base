@@ -1,9 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod block_builder;
-pub use block_builder::{
-    LookaheadBlockBuilder, LookaheadExecOutcome, LookaheadInspectorControl, LookaheadTxMeta,
-};
+pub use block_builder::{LookaheadBlockBuilder, LookaheadExecOutcome, LookaheadTxMeta};
 
 mod config;
 pub use config::{
@@ -24,7 +22,7 @@ mod feed;
 pub use feed::{AcceptedTx, FeedSendError, LookaheadChannel, LookaheadFeed, LookaheadReceiver};
 
 mod inspector;
-pub use inspector::DeadlineInspector;
+pub use inspector::{DeadlineInspector, SharedDeadlineInspector};
 
 mod policy;
 pub use policy::{AcceptAllPolicy, LookaheadLimits, LookaheadPolicy, LookaheadVerdict};

@@ -1,7 +1,7 @@
 //! ERC-8168 `PAYER_REJECTED` errors the node answers with itself.
 
 use base_execution_rpc::SequencerClientError;
-use jsonrpsee::types::{ErrorCode, ErrorObjectOwned};
+use jsonrpsee_reth::types::{ErrorCode, ErrorObjectOwned};
 use serde_json::{Value, json};
 
 /// Builds the `PAYER_REJECTED` errors a payer returns, for payer requests the node answers

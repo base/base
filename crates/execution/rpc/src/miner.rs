@@ -2,13 +2,12 @@
 
 use alloy_primitives::U64;
 use base_execution_payload_builder::config::{BaseDAConfig, GasLimitConfig};
-use jsonrpsee::proc_macros::rpc;
-use jsonrpsee_core::{RpcResult, async_trait};
+use jsonrpsee_core_reth::RpcResult;
+use jsonrpsee_reth::proc_macros::rpc;
 use tracing::debug;
 
 /// Base API extension for controlling the miner.
-#[cfg_attr(not(feature = "client"), rpc(server, namespace = "miner"))]
-#[cfg_attr(feature = "client", rpc(server, client, namespace = "miner"))]
+#[rpc(server, namespace = "miner")]
 pub trait MinerApiExt {
     /// Sets the maximum data availability size of any transaction allowed in a block, and the
     /// total maximum L1
@@ -53,7 +52,6 @@ impl BaseMinerExtApi {
     }
 }
 
-#[async_trait]
 impl MinerApiExtServer for BaseMinerExtApi {
     /// Handler for `miner_setMaxDASize` RPC method.
     async fn set_max_da_size(&self, max_tx_size: U64, max_block_size: U64) -> RpcResult<bool> {

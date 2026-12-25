@@ -22,7 +22,7 @@ use base_txpool_rpc::{
     SendRawTransactionValidityOptions,
 };
 use eyre::{Result, WrapErr};
-use jsonrpsee::{
+use jsonrpsee_reth::{
     RpcModule,
     core::TEN_MB_SIZE_BYTES,
     server::{ServerBuilder, ServerHandle},
@@ -71,19 +71,19 @@ impl MockBuilder {
         let mut module = RpcModule::new((received, entered, release, gate));
         module.register_async_method(
             "base_insertValidatedTransaction",
-            |params, context, _| async move {
+            |params, context| async move {
                 let transaction: ValidatedTransaction<TransactionValidity> = params.one()?;
                 Self::accept(&context, vec![transaction]).await;
-                Ok::<(), jsonrpsee::types::ErrorObjectOwned>(())
+                Ok::<(), jsonrpsee_reth::types::ErrorObjectOwned>(())
             },
         )?;
         module.register_async_method(
             "base_insertValidatedTransactions",
-            |params, context, _| async move {
+            |params, context| async move {
                 let transactions: Vec<ValidatedTransaction<TransactionValidity>> = params.one()?;
                 let accepted = vec![None::<()>; transactions.len()];
                 Self::accept(&context, transactions).await;
-                Ok::<_, jsonrpsee::types::ErrorObjectOwned>(accepted)
+                Ok::<_, jsonrpsee_reth::types::ErrorObjectOwned>(accepted)
             },
         )?;
         let handle = server.start(module);

@@ -1,6 +1,6 @@
 //! Configuration types and validation for the challenger.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use alloy_primitives::Address;
 use base_cli_utils::MetricsConfig;
@@ -21,8 +21,8 @@ pub struct ChallengerConfig {
     pub dispute_game_factory_addr: Address,
     /// Address of the `AnchorStateRegistry` contract on L1.
     pub anchor_state_registry_addr: Address,
-    /// Game type ID for `AggregateVerifier` dispute games.
-    pub game_type: u32,
+    /// Game type IDs for `AggregateVerifier` dispute games.
+    pub game_types: Vec<u32>,
     /// Polling interval for new dispute games.
     pub poll_interval: Duration,
     /// URL of the ZK RPC endpoint.
@@ -73,6 +73,14 @@ impl ChallengerConfig {
             "anchor-state-registry-addr must be non-zero"
         );
 
+        let mut seen_game_types = HashSet::new();
+        let game_types: Vec<u32> = challenger
+            .game_types
+            .into_iter()
+            .filter(|game_type| seen_game_types.insert(*game_type))
+            .collect();
+        ensure!(!game_types.is_empty(), "game-type must contain at least one game type");
+
         for (duration, message) in [
             (challenger.poll_interval, "poll-interval must be greater than 0"),
             (challenger.zk_request_timeout, "zk-request-timeout must be greater than 0"),
@@ -98,7 +106,7 @@ impl ChallengerConfig {
             l2_eth_rpc: challenger.l2_eth_rpc,
             dispute_game_factory_addr: challenger.dispute_game_factory_addr,
             anchor_state_registry_addr: challenger.anchor_state_registry_addr,
-            game_type: challenger.game_type,
+            game_types,
             poll_interval: challenger.poll_interval,
             zk_rpc_url: challenger.zk_rpc_url,
             zk_request_timeout: challenger.zk_request_timeout,
@@ -161,13 +169,49 @@ mod tests {
         let mut cli = minimal_cli();
         cli.metrics.port = 0;
         let config = ChallengerConfig::from_cli(cli).unwrap();
-        assert_eq!(config.game_type, 1);
+        assert_eq!(config.game_types, vec![1]);
         assert_eq!(config.metrics.port, 0);
         assert!(matches!(config.signing, SignerConfig::Local { .. }));
         assert_eq!(
             config.tx_manager,
             TxManagerConfig { tx_send_timeout: Duration::from_secs(600), ..Default::default() }
         );
+    }
+
+    #[test]
+    fn test_multiple_game_types_parsed_and_deduplicated() {
+        let base_args = [
+            "challenger",
+            "--l1-eth-rpc",
+            "http://localhost:8545",
+            "--l2-eth-rpc",
+            "http://localhost:9545",
+            "--dispute-game-factory-addr",
+            "0x1234567890123456789012345678901234567890",
+            "--anchor-state-registry-addr",
+            "0x2234567890123456789012345678901234567890",
+            "--zk-rpc-url",
+            "http://localhost:5000",
+            "--private-key",
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+        ];
+
+        let comma =
+            Cli::try_parse_from(base_args.iter().chain(&["--game-type", "621,622,621"])).unwrap();
+        assert_eq!(ChallengerConfig::from_cli(comma).unwrap().game_types, vec![621, 622]);
+
+        let repeated = Cli::try_parse_from(base_args.iter().chain(&[
+            "--game-type",
+            "621",
+            "--game-type",
+            "622",
+        ]))
+        .unwrap();
+        assert_eq!(ChallengerConfig::from_cli(repeated).unwrap().game_types, vec![621, 622]);
+
+        let alias =
+            Cli::try_parse_from(base_args.iter().chain(&["--game-types", "622,621"])).unwrap();
+        assert_eq!(ChallengerConfig::from_cli(alias).unwrap().game_types, vec![622, 621]);
     }
 
     #[test]
@@ -189,7 +233,11 @@ mod tests {
 
     #[test]
     fn test_invalid_config_rejected() {
-        let cases: [InvalidConfigCase; 10] = [
+        let cases: [InvalidConfigCase; 11] = [
+            (
+                |cli| cli.challenger.game_types.clear(),
+                "game-type must contain at least one game type",
+            ),
             (
                 |cli| cli.challenger.poll_interval = Duration::ZERO,
                 "poll-interval must be greater than 0",

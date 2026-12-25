@@ -13,6 +13,7 @@
 
 use std::{net::SocketAddr, num::NonZeroU64, time::Duration};
 
+use alloy_primitives::B256;
 use base_prover_service::{
     ProverServiceServer, ServerConfig, WORKER_CLAIMS_AGE_EXCEEDED, WorkerApiConfig,
     WorkerQueueConfig,
@@ -33,6 +34,7 @@ use jsonrpsee::{
     core::client::Error as ClientError,
     http_client::{HttpClient, HttpClientBuilder},
     server::{Server, ServerHandle},
+    types::ErrorCode,
 };
 use metrics_util::{
     MetricKind,
@@ -53,7 +55,7 @@ const ERROR_NOT_FOUND: i32 = -32004;
 /// max lock duration so the config stays valid.
 const SHORT_MAX_ZK_CLAIM_AGE_SECONDS: u32 = 3600;
 
-/// Assert that a worker RPC error carries the expected non-retryable code.
+/// Assert that a worker RPC error carries the expected JSON-RPC error code.
 #[track_caller]
 fn assert_rpc_error_code(err: &ClientError, expected_code: i32) {
     match err {
@@ -228,6 +230,7 @@ async fn worker_claim_heartbeat_submit_round_trip() {
             session_type: SessionType::Stark,
             backend_session_id: "backend-e2e".to_owned(),
             state: BackendSessionState::Running,
+            expected_journal_digest: None,
         })
         .await
         .expect("recording an active backend session should succeed");
@@ -473,6 +476,110 @@ async fn prove_block_range_backfill_is_claimed_after_newer_normal_request() {
             .expect("a claimable compressed job should be returned");
         assert_eq!(claimed.session_id, expected);
     }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL)"]
+async fn worker_session_expected_journal_digest_round_trip_and_malformed_metadata() {
+    let pool = test_pool().await;
+    let repo = ProofRequestRepo::new(pool.clone());
+    drain_claimable_compressed_jobs(&repo).await;
+
+    let session_id = Uuid::new_v4().to_string();
+    repo.create_for_worker_queue(compressed_request(&session_id, 30), TEST_MAX_PROOF_RETRIES, true)
+        .await
+        .expect("seeding the worker queue should succeed");
+
+    let server = RunningServer::spawn(repo).await;
+
+    let claimed = server
+        .client
+        .get_next_proof(worker_claim("worker-e2e-digest"))
+        .await
+        .expect("get_next_proof should succeed")
+        .job
+        .expect("a claimable compressed job should be returned");
+    let lock_id = claimed.lock_id.expect("a claimed job carries a lock id");
+    let expected_digest = B256::repeat_byte(0xab);
+
+    let recorded = server
+        .client
+        .record_proof_session(RecordProofSessionRequest {
+            session_id: session_id.clone(),
+            lock_id: lock_id.clone(),
+            worker_id: "worker-e2e-digest".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: "backend-e2e-snark".to_owned(),
+            state: BackendSessionState::Running,
+            expected_journal_digest: Some(expected_digest),
+        })
+        .await
+        .expect("recording a backend session with a digest should succeed");
+    assert_eq!(recorded.session.expected_journal_digest, Some(expected_digest));
+
+    let fetched = server
+        .client
+        .get_proof_session(GetProofSessionRequest {
+            session_id: session_id.clone(),
+            session_type: SessionType::Snark,
+        })
+        .await
+        .expect("get_proof_session should succeed")
+        .session
+        .expect("active session should be present");
+    assert_eq!(fetched.expected_journal_digest, Some(expected_digest));
+
+    let cleared = server
+        .client
+        .record_proof_session(RecordProofSessionRequest {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "worker-e2e-digest".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: "backend-e2e-snark".to_owned(),
+            state: BackendSessionState::Submitting,
+            expected_journal_digest: None,
+        })
+        .await
+        .expect("clearing expected_journal_digest should succeed");
+    assert_eq!(cleared.session.expected_journal_digest, None);
+
+    let after_clear = server
+        .client
+        .get_proof_session(GetProofSessionRequest {
+            session_id: session_id.clone(),
+            session_type: SessionType::Snark,
+        })
+        .await
+        .expect("get_proof_session after clear should succeed")
+        .session
+        .expect("active session should remain present");
+    assert_eq!(after_clear.expected_journal_digest, None);
+
+    sqlx::query(
+        "UPDATE proof_sessions ps \
+         SET metadata = '{\"expected_journal_digest\": \"0x1234\"}'::jsonb \
+         FROM proof_requests pr \
+         WHERE ps.proof_request_id = pr.id \
+           AND COALESCE(pr.session_id, pr.id::text) = $1 \
+           AND ps.session_type = 'SNARK'",
+    )
+    .bind(&session_id)
+    .execute(&pool)
+    .await
+    .expect("corrupting stored session metadata should succeed");
+
+    let err = server
+        .client
+        .get_proof_session(GetProofSessionRequest {
+            session_id: session_id.clone(),
+            session_type: SessionType::Snark,
+        })
+        .await
+        .expect_err("malformed expected_journal_digest must return an internal RPC error");
+    assert_rpc_error_code(&err, ErrorCode::InternalError.code());
 
     server.shutdown().await;
 }

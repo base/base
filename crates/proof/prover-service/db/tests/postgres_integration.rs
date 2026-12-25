@@ -1043,6 +1043,7 @@ async fn test_cancel_proof_request_blocks_replay_and_worker_session_writes() {
             backend_session_id: "backend-after-cancel".to_owned(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -1923,6 +1924,7 @@ async fn test_abandon_proof_job_requeues_then_terminally_fails_with_fencing() {
         backend_session_id: "abandon-backend-session".to_owned(),
         status: SessionStatus::Running,
         error_message: None,
+        expected_journal_digest: None,
     })
     .await
     .unwrap();
@@ -2520,6 +2522,7 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
             backend_session_id: backend_id.clone(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2546,6 +2549,7 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
             backend_session_id: updated_backend_id.clone(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2561,6 +2565,7 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
                 backend_session_id: format!("cluster-proof-{}", Uuid::new_v4()),
                 status,
                 error_message: Some("terminal status should not be written".to_owned()),
+                expected_journal_digest: None,
             })
             .await
             .unwrap();
@@ -2584,6 +2589,172 @@ async fn test_record_worker_proof_session_records_resumes_and_updates() {
     assert_eq!(stored.status, SessionStatus::Running);
     assert!(stored.error_message.is_none());
     assert_eq!(stored.proof_request_id, id);
+}
+
+#[tokio::test]
+#[ignore = "requires a running Postgres with the prover schema (set DATABASE_URL); run with `cargo nextest run --run-ignored all -p base-prover-service-db --test postgres_integration --test-threads=1`"]
+async fn test_record_worker_proof_session_updates_expected_journal_digest_without_clobbering_metadata()
+ {
+    let pool = test_pool().await;
+    let repo = test_repo(pool.clone());
+
+    drain_claimable_compressed_jobs(&repo).await;
+    let id = enqueue(&repo, compressed_request()).await;
+    let claimed = repo
+        .claim_next_proof_job(compressed_claim("session-metadata-worker", 3))
+        .await
+        .unwrap()
+        .expect("compressed job should be claimed");
+    assert_eq!(claimed.id, id);
+    let session_id = claimed.session_id.clone();
+    let lock_id = claimed.lock_id.expect("claimed job has lock");
+    let digest = alloy_primitives::B256::repeat_byte(0x42);
+    let updated_digest = alloy_primitives::B256::repeat_byte(0x99);
+    let backend_id = format!("cluster-proof-{}", Uuid::new_v4());
+
+    let recorded = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-metadata-worker".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: backend_id.clone(),
+            status: SessionStatus::Running,
+            error_message: None,
+            expected_journal_digest: Some(digest),
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(session) = recorded else {
+        panic!("record should succeed");
+    };
+    assert_eq!(session.expected_journal_digest().unwrap(), Some(digest));
+
+    let active = repo
+        .get_active_session(&session_id, SessionType::Snark)
+        .await
+        .unwrap()
+        .expect("active session should be readable");
+    assert_eq!(active.expected_journal_digest().unwrap(), Some(digest));
+
+    // Clearing the only metadata key collapses `{}` back to SQL NULL.
+    let collapsed = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-metadata-worker".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: backend_id.clone(),
+            status: SessionStatus::Submitting,
+            error_message: None,
+            expected_journal_digest: None,
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(collapsed) = collapsed else {
+        panic!("clear to NULL should succeed");
+    };
+    assert_eq!(collapsed.expected_journal_digest().unwrap(), None);
+    assert_eq!(collapsed.metadata, None);
+
+    // Seed an unrelated metadata key and verify setting, updating, and clearing preserve it.
+    sqlx::query("UPDATE proof_sessions SET metadata = '{\"other\": 7}'::jsonb WHERE id = $1")
+        .bind(session.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let updated = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-metadata-worker".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: backend_id.clone(),
+            status: SessionStatus::Running,
+            error_message: None,
+            expected_journal_digest: Some(updated_digest),
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(updated) = updated else {
+        panic!("update with digest should succeed");
+    };
+    assert_eq!(updated.expected_journal_digest().unwrap(), Some(updated_digest));
+    assert_eq!(
+        updated.metadata,
+        Some(serde_json::json!({
+            "other": 7,
+            "expected_journal_digest": updated_digest,
+        }))
+    );
+
+    let cleared = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-metadata-worker".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: backend_id.clone(),
+            status: SessionStatus::Submitting,
+            error_message: None,
+            expected_journal_digest: None,
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(cleared) = cleared else {
+        panic!("clear record should succeed");
+    };
+    assert_eq!(cleared.expected_journal_digest().unwrap(), None);
+    assert_eq!(cleared.metadata, Some(serde_json::json!({ "other": 7 })));
+
+    // Non-object JSONB metadata (e.g. JSON null) must neither error on clear nor turn into an array.
+    sqlx::query("UPDATE proof_sessions SET metadata = 'null'::jsonb WHERE id = $1")
+        .bind(session.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let non_obj_clear = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-metadata-worker".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: backend_id.clone(),
+            status: SessionStatus::Submitting,
+            error_message: None,
+            expected_journal_digest: None,
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(non_obj_clear) = non_obj_clear else {
+        panic!("clear over non-object metadata should succeed");
+    };
+    assert_eq!(non_obj_clear.expected_journal_digest().unwrap(), None);
+    assert_eq!(non_obj_clear.metadata, Some(serde_json::Value::Null));
+
+    let non_obj_set = repo
+        .record_worker_proof_session(WorkerSessionUpsert {
+            session_id: session_id.clone(),
+            lock_id,
+            worker_id: "session-metadata-worker".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: backend_id,
+            status: SessionStatus::Running,
+            error_message: None,
+            expected_journal_digest: Some(digest),
+        })
+        .await
+        .unwrap();
+    let RecordSessionOutcome::Recorded(non_obj_set) = non_obj_set else {
+        panic!("set over non-object metadata should succeed");
+    };
+    assert_eq!(non_obj_set.expected_journal_digest().unwrap(), Some(digest));
+    assert_eq!(
+        non_obj_set.metadata,
+        Some(serde_json::json!({ "expected_journal_digest": digest }))
+    );
 }
 
 #[tokio::test]
@@ -2614,6 +2785,7 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
             backend_session_id: terminal_backend_id.clone(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2638,6 +2810,7 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
             backend_session_id: terminal_backend_id.clone(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2657,6 +2830,7 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
             backend_session_id: active_backend_id.clone(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2671,6 +2845,7 @@ async fn test_record_worker_proof_session_preserves_terminal_backend_sessions() 
             backend_session_id: terminal_backend_id.clone(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2716,6 +2891,7 @@ async fn test_record_worker_proof_session_guards_ownership() {
             backend_session_id: "x".to_owned(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2730,6 +2906,7 @@ async fn test_record_worker_proof_session_guards_ownership() {
             backend_session_id: "x".to_owned(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2745,6 +2922,7 @@ async fn test_record_worker_proof_session_guards_ownership() {
             backend_session_id: "x".to_owned(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2790,6 +2968,7 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
             backend_session_id: "x".to_owned(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();
@@ -2827,6 +3006,7 @@ async fn test_record_worker_proof_session_rejects_not_claimed_and_terminal() {
             backend_session_id: "x".to_owned(),
             status: SessionStatus::Running,
             error_message: None,
+            expected_journal_digest: None,
         })
         .await
         .unwrap();

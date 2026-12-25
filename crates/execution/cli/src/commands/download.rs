@@ -13,6 +13,7 @@ use eyre::Result;
 use reth_chainspec::EthChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::download::DownloadCommand;
+use reth_node_builder::NodeTypes;
 use tracing::{info, warn};
 
 mod proofs;
@@ -46,7 +47,7 @@ pub struct BaseDownloadCommand<C: ChainSpecParser> {
 
 impl<C: ChainSpecParser<ChainSpec = BaseChainSpec>> BaseDownloadCommand<C> {
     /// Executes the download command.
-    pub async fn execute<N>(self) -> Result<()> {
+    pub async fn execute<N: NodeTypes>(self) -> Result<()> {
         let Self { inner, proofs } = self;
 
         let chain = inner

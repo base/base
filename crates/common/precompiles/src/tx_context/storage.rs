@@ -75,7 +75,7 @@ impl<'a> TxContextStorage<'a> {
     /// Writes the resolved transaction context into transient storage.
     ///
     /// Intended for the Base transaction execution layer to call once at the start of
-    /// transaction processing through the gas-free `JournalStorageProvider`.
+    /// transaction processing through the gas-free `Evm2JournalStorageProvider`.
     /// These publication writes are covered by the protocol's intrinsic gas
     /// schedule and must not expose TSTORE opcode charges. The values are
     /// cleared automatically when the transaction's transient storage is reset.

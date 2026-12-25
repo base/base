@@ -1,77 +1,20 @@
 //! Block builder adapter that applies lookahead policies and notifies consumers on the scout.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
-use alloy_evm::{
-    Evm,
-    block::{BlockExecutionError, BlockExecutor, CommitChanges, GasOutput, TxResult},
-};
 use alloy_primitives::{Address, TxHash};
-use reth_evm::execute::{BlockBuilder, ExecutorTx};
-use revm::{context_interface::result::ExecutionResult, inspector::NoOpInspector};
+use evm2::{TxStateChanges, interpreter::InstrStop};
+use reth_evm::{
+    BlockExecutionError, BlockExecutor, CommitChanges, Evm, ExecutorTx, GasOutput,
+    execute::BlockBuilder,
+};
 
 use crate::{
     AcceptedTx, DeadlineInspector, LookaheadAccessStats, LookaheadConfig, LookaheadConsumer,
-    LookaheadDisposition, LookaheadDrop, LookaheadDropReason, LookaheadFeed, LookaheadLimits,
-    LookaheadMode, LookaheadPolicy, LookaheadProgress, LookaheadProgressGuard, LookaheadResult,
-    LookaheadStopToken, LookaheadTxStatus, LookaheadVerdict,
+    LookaheadDisposition, LookaheadDrop, LookaheadDropReason, LookaheadFeed, LookaheadMode,
+    LookaheadPolicy, LookaheadProgress, LookaheadProgressGuard, LookaheadResult,
+    LookaheadStopToken, LookaheadTxStatus, LookaheadVerdict, SharedDeadlineInspector,
 };
-
-/// Hook allowing [`LookaheadBlockBuilder`] to arm and observe the worker EVM's inspector.
-pub trait LookaheadInspectorControl {
-    /// Arms the inspector with `limits` before executing a candidate transaction.
-    fn arm(&mut self, limits: LookaheadLimits);
-
-    /// Disarms the inspector after executing a candidate transaction.
-    fn disarm(&mut self);
-
-    /// Returns a shared handle that turns `true` if execution was interrupted.
-    fn interrupted_handle(&self) -> Option<Arc<AtomicBool>>;
-}
-
-impl LookaheadInspectorControl for DeadlineInspector {
-    fn arm(&mut self, limits: LookaheadLimits) {
-        Self::arm(self, limits);
-    }
-
-    fn disarm(&mut self) {
-        Self::disarm(self);
-    }
-
-    fn interrupted_handle(&self) -> Option<Arc<AtomicBool>> {
-        Some(Self::interrupted_handle(self))
-    }
-}
-
-impl LookaheadInspectorControl for NoOpInspector {
-    fn arm(&mut self, _limits: LookaheadLimits) {}
-
-    fn disarm(&mut self) {}
-
-    fn interrupted_handle(&self) -> Option<Arc<AtomicBool>> {
-        None
-    }
-}
-
-impl<T: LookaheadInspectorControl + ?Sized> LookaheadInspectorControl for &mut T {
-    fn arm(&mut self, limits: LookaheadLimits) {
-        (**self).arm(limits);
-    }
-
-    fn disarm(&mut self) {
-        (**self).disarm();
-    }
-
-    fn interrupted_handle(&self) -> Option<Arc<AtomicBool>> {
-        (**self).interrupted_handle()
-    }
-}
 
 /// Metadata supplied for each candidate executed through [`LookaheadBlockBuilder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +47,7 @@ pub enum LookaheadExecOutcome {
 #[derive(Debug)]
 pub struct LookaheadBlockBuilder<B, P, T> {
     inner: B,
+    inspector: Option<SharedDeadlineInspector>,
     policy: P,
     consumers: Vec<Arc<dyn LookaheadConsumer>>,
     feed: Option<(LookaheadFeed<T>, LookaheadStopToken)>,
@@ -138,6 +82,7 @@ where
             || consumers.iter().any(|consumer| consumer.wants_storage_slot_stats());
         Self {
             inner,
+            inspector: None,
             policy,
             consumers,
             feed,
@@ -151,6 +96,19 @@ where
             cumulative_gas_used: 0,
             cumulative_da_bytes: 0,
         }
+    }
+
+    /// Installs `inspector` on the inner builder's EVM. It is armed for each candidate with the
+    /// policy's limits. Without it, candidates run uninterrupted.
+    #[must_use]
+    pub fn with_inspector(mut self, inspector: DeadlineInspector) -> Self
+    where
+        B: BlockBuilder,
+    {
+        let inspector = SharedDeadlineInspector::new(inspector);
+        self.inner.evm_mut().set_inspector(inspector.clone());
+        self.inspector = Some(inspector);
+        self
     }
 
     /// Sets cumulative gas and DA byte baselines from pre-pool transactions executed before the
@@ -180,9 +138,11 @@ where
     ) -> Result<LookaheadExecOutcome, BlockExecutionError>
     where
         B: BlockBuilder,
-        <B::Executor as BlockExecutor>::Evm: Evm<Inspector: LookaheadInspectorControl>,
         X: ExecutorTx<B::Executor>,
-        F: FnOnce(&<B::Executor as BlockExecutor>::Result) -> CommitChanges,
+        F: FnOnce(
+            &evm2::TxResult<<<B::Executor as BlockExecutor>::Evm as Evm>::EvmTypes>,
+            TxStateChanges<'_>,
+        ) -> CommitChanges,
     {
         let mut limits = self.policy.before_execute(meta.tx_hash, meta.sender, meta.gas_limit);
         if !self.mode.is_enforce() {
@@ -193,11 +153,10 @@ where
         // commit condition (which may take pool locks), feed delivery, or consumer callbacks.
         let progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
         let progress = &self.progress;
-        let interrupted_handle = {
-            let inspector = self.inner.evm_mut().components_mut().1;
-            inspector.arm(limits);
-            inspector.interrupted_handle()
-        };
+        if let Some(inspector) = &self.inspector {
+            inspector.0.borrow_mut().arm(limits);
+        }
+        let inspector = &self.inspector;
 
         let tx_start = Instant::now();
         let policy = &self.policy;
@@ -211,25 +170,25 @@ where
         let mut drop_reason: Option<LookaheadDropReason> = None;
         let mut would_drop = false;
 
-        let exec_result = self.inner.execute_transaction_with_commit_condition(tx, |res| {
+        let exec_result = self.inner.execute_transaction_with_commit_condition(tx, |res, state| {
             let evm_duration = tx_start.elapsed();
             // Clear immediately when EVM execution returns so post-execution work cannot trigger
             // false stuck-scout detection. `progress_guard` remains alive only to clear on panic
             // or early error before this closure runs.
             progress.clear();
-            let result_and_state = res.result();
             let interrupted =
-                interrupted_handle.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+                inspector.as_ref().is_some_and(|inspector| inspector.0.borrow().was_interrupted());
 
-            let status = match &result_and_state.result {
-                ExecutionResult::Success { .. } => LookaheadTxStatus::Success,
-                ExecutionResult::Revert { .. } => LookaheadTxStatus::Revert,
-                ExecutionResult::Halt { .. } => LookaheadTxStatus::Halt,
+            let status = if res.status {
+                LookaheadTxStatus::Success
+            } else if res.stop == InstrStop::Revert {
+                LookaheadTxStatus::Revert
+            } else {
+                LookaheadTxStatus::Halt
             };
-            let gas_used = result_and_state.result.tx_gas_used();
-            let log_count = result_and_state.result.logs().len() as u64;
-            let access_stats =
-                Self::collect_access_stats(&result_and_state.state, wants_storage_slot_stats);
+            let gas_used = res.tx_gas_used();
+            let log_count = res.logs.len() as u64;
+            let access_stats = Self::collect_access_stats(state, wants_storage_slot_stats);
 
             let mut candidate = LookaheadResult {
                 tx_hash: meta.tx_hash,
@@ -261,7 +220,7 @@ where
                 _ => false,
             };
 
-            let commit = commit_condition(res);
+            let commit = commit_condition(res, state);
             if commit.should_commit() {
                 would_drop = pending_would_drop;
                 candidate.position = Some(next_position);
@@ -270,7 +229,9 @@ where
             commit
         });
 
-        self.inner.evm_mut().components_mut().1.disarm();
+        if let Some(inspector) = &self.inspector {
+            inspector.0.borrow_mut().disarm();
+        }
         drop(progress_guard);
 
         let outcome = exec_result?;
@@ -386,62 +347,47 @@ where
     }
 
     fn collect_access_stats(
-        state: &revm::state::EvmState,
+        state: TxStateChanges<'_>,
         wants_storage_slot_stats: bool,
     ) -> LookaheadAccessStats {
-        let accounts_touched = state.len() as u64;
-        if !wants_storage_slot_stats {
-            return LookaheadAccessStats {
-                accounts_touched,
-                storage_slots_read: None,
-                storage_slots_written: None,
-            };
-        }
-
+        let mut accounts_touched = 0u64;
         let mut slots_read = 0u64;
         let mut slots_written = 0u64;
-        for account in state.values() {
-            slots_read = slots_read.saturating_add(account.storage.len() as u64);
-            slots_written = slots_written.saturating_add(
-                account.storage.values().filter(|slot| slot.is_changed()).count() as u64,
-            );
+        for account in state.account_changes() {
+            accounts_touched = accounts_touched.saturating_add(1);
+            if wants_storage_slot_stats {
+                slots_read = slots_read.saturating_add(account.storage.slots.len() as u64);
+                slots_written =
+                    slots_written.saturating_add(account.storage.changed_slots().count() as u64);
+            }
         }
 
         LookaheadAccessStats {
             accounts_touched,
-            storage_slots_read: Some(slots_read),
-            storage_slots_written: Some(slots_written),
+            storage_slots_read: wants_storage_slot_stats.then_some(slots_read),
+            storage_slots_written: wants_storage_slot_stats.then_some(slots_written),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Mutex, time::Duration};
+    use std::{
+        sync::{LazyLock, Mutex},
+        time::Duration,
+    };
 
-    use alloy_consensus::{Signed, TxLegacy};
-    use alloy_evm::{
-        EvmEnv,
-        block::BlockExecutor,
-        eth::{
-            EthBlockExecutionCtx, EthBlockExecutor, EthEvm, EthEvmBuilder,
-            receipt_builder::{ReceiptBuilder, ReceiptBuilderCtx},
-            spec::EthSpec,
-        },
-    };
+    use alloy_consensus::{Header, Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{B256, Bytes, Signature, TxKind, U256, address};
-    use reth_ethereum_primitives::{EthPrimitives, Receipt, TransactionSigned, TxType};
-    use reth_evm::execute::BlockBuilderOutcome;
-    use reth_primitives_traits::Recovered;
-    use reth_storage_api::StateProvider;
-    use reth_trie_common::updates::TrieUpdates;
-    use revm::{
-        Database,
+    use base_common_consensus::BaseTransactionSigned;
+    use base_execution_chainspec::BaseChainSpecBuilder;
+    use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
+    use evm2::{
         bytecode::Bytecode,
-        context::{BlockEnv, CfgEnv},
-        database::{InMemoryDB, State},
-        state::AccountInfo,
+        evm::{AccountInfo, InMemoryDB},
     };
+    use reth_evm::{BlockExecutorFor, ConfigureEvm};
+    use reth_primitives_traits::SealedHeader;
 
     use super::*;
     use crate::{AcceptAllPolicy, DeadlinePolicy, LookaheadChannel, LookaheadStopHandle};
@@ -449,86 +395,23 @@ mod tests {
     const SENDER: Address = address!("0000000000000000000000000000000000000010");
     const TARGET: Address = address!("0000000000000000000000000000000000000020");
 
-    // PUSH1 0x01, PUSH1 0x00, SSTORE, JUMPDEST, PUSH1 0x03, JUMP
-    const STORE_THEN_LOOP: [u8; 8] = [0x60, 0x01, 0x60, 0x00, 0x55, 0x5b, 0x60, 0x03];
+    // PUSH1 0x01, PUSH1 0x00, SSTORE, JUMPDEST, PUSH1 0x05, JUMP
+    const STORE_THEN_LOOP: [u8; 9] = [0x60, 0x01, 0x60, 0x00, 0x55, 0x5b, 0x60, 0x05, 0x56];
     // PUSH1 0x01, PUSH1 0x00, SSTORE, STOP
     const STORE_ONCE: [u8; 6] = [0x60, 0x01, 0x60, 0x00, 0x55, 0x00];
 
-    #[derive(Debug, Default)]
-    struct TestReceiptBuilder;
-
-    impl ReceiptBuilder for TestReceiptBuilder {
-        type Transaction = TransactionSigned;
-        type Receipt = Receipt;
-
-        fn build_receipt<E: Evm>(&self, ctx: ReceiptBuilderCtx<'_, TxType, E>) -> Self::Receipt {
-            Receipt {
-                tx_type: ctx.tx_type,
-                success: ctx.result.is_success(),
-                cumulative_gas_used: ctx.cumulative_gas_used,
-                logs: ctx.result.into_logs(),
-            }
-        }
-    }
-
-    // Thin BlockBuilder adapter over EthBlockExecutor (not a mockable trait).
-    struct TestBlockBuilder {
-        executor: EthBlockExecutor<
-            'static,
-            EthEvm<State<InMemoryDB>, DeadlineInspector, alloy_evm::precompiles::PrecompilesMap>,
-            EthSpec,
-            TestReceiptBuilder,
-        >,
-        transactions: Vec<Recovered<TransactionSigned>>,
-    }
-
-    impl BlockBuilder for TestBlockBuilder {
-        type Primitives = EthPrimitives;
-        type Executor = EthBlockExecutor<
-            'static,
-            EthEvm<State<InMemoryDB>, DeadlineInspector, alloy_evm::precompiles::PrecompilesMap>,
-            EthSpec,
-            TestReceiptBuilder,
-        >;
-
-        fn apply_pre_execution_changes(&mut self) -> Result<(), BlockExecutionError> {
-            self.executor.apply_pre_execution_changes()
-        }
-
-        fn execute_transaction_with_commit_condition(
-            &mut self,
-            tx: impl ExecutorTx<Self::Executor>,
-            f: impl FnOnce(&<Self::Executor as BlockExecutor>::Result) -> CommitChanges,
-        ) -> Result<Option<GasOutput>, BlockExecutionError> {
-            let (tx_env, recovered) = tx.into_parts();
-            let result =
-                self.executor.execute_transaction_with_commit_condition((tx_env, &recovered), f)?;
-            if result.is_some() {
-                self.transactions.push(recovered);
-            }
-            Ok(result)
-        }
-
-        fn finish(
-            self,
-            _state_provider: impl StateProvider,
-            _state_root_precomputed: Option<(B256, TrieUpdates)>,
-        ) -> Result<BlockBuilderOutcome<Self::Primitives>, BlockExecutionError> {
-            unimplemented!("not used in LookaheadBlockBuilder unit tests")
-        }
-
-        fn executor_mut(&mut self) -> &mut Self::Executor {
-            &mut self.executor
-        }
-
-        fn executor(&self) -> &Self::Executor {
-            &self.executor
-        }
-
-        fn into_executor(self) -> Self::Executor {
-            unimplemented!("not used in LookaheadBlockBuilder unit tests")
-        }
-    }
+    static CONFIG: LazyLock<BaseEvmConfig> = LazyLock::new(|| {
+        BaseEvmConfig::base(Arc::new(BaseChainSpecBuilder::base_mainnet().build()))
+    });
+    static PARENT: LazyLock<SealedHeader> = LazyLock::new(|| {
+        SealedHeader::seal_slow(Header {
+            number: 1,
+            timestamp: 1,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: Some(1),
+            ..Default::default()
+        })
+    });
 
     #[derive(Debug, Default)]
     struct RecordingConsumer {
@@ -551,57 +434,47 @@ mod tests {
         }
     }
 
-    fn make_builder(code: &[u8]) -> TestBlockBuilder {
+    fn make_builder(
+        code: &[u8],
+    ) -> impl BlockBuilder<Executor = BlockExecutorFor<'static, BaseEvmConfig>> {
         let mut db = InMemoryDB::default();
         db.insert_account_info(
-            SENDER,
-            AccountInfo {
-                balance: U256::from(10_000_000_000_000_000_000u128),
-                ..Default::default()
-            },
+            &SENDER,
+            AccountInfo::default().with_balance(U256::from(10_000_000_000_000_000_000u128)),
         );
-        let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(code));
         db.insert_account_info(
-            TARGET,
-            AccountInfo {
-                code_hash: bytecode.hash_slow(),
-                code: Some(bytecode),
-                ..Default::default()
-            },
+            &TARGET,
+            AccountInfo::default()
+                .with_nonce(1)
+                .with_code(Bytecode::new_raw(Bytes::copy_from_slice(code))),
         );
-        let state = State::builder().with_database(db).with_bundle_update().build();
-        let env = EvmEnv::new(CfgEnv::default(), BlockEnv::default());
-        let evm =
-            EthEvmBuilder::new(state, env).activate_inspector(DeadlineInspector::new(16)).build();
-        let ctx = EthBlockExecutionCtx {
-            parent_hash: B256::ZERO,
-            parent_beacon_block_root: None,
-            ommers: &[],
-            withdrawals: None,
-            extra_data: Bytes::new(),
-            tx_count_hint: None,
-            slot_number: None,
+        let attributes = BaseNextBlockEnvAttributes {
+            timestamp: 3,
+            suggested_fee_recipient: Address::repeat_byte(0x33),
+            prev_randao: B256::repeat_byte(0x77),
+            gas_limit: 30_000_000,
+            parent_beacon_block_root: Some(B256::ZERO),
+            extra_data: Default::default(),
         };
-        let executor = EthBlockExecutor::new(evm, ctx, EthSpec::mainnet(), TestReceiptBuilder);
-        TestBlockBuilder { executor, transactions: Vec::new() }
+        CONFIG.builder_for_next_block(db, &PARENT, attributes).expect("block builder")
     }
 
-    fn make_tx(nonce: u64, gas_limit: u64) -> (Recovered<TransactionSigned>, LookaheadTxMeta) {
+    fn make_tx(nonce: u64, gas_limit: u64) -> (Recovered<BaseTransactionSigned>, LookaheadTxMeta) {
         let legacy = TxLegacy {
             nonce,
-            gas_price: 1,
+            gas_price: 1_000_000_000,
             gas_limit,
             to: TxKind::Call(TARGET),
             value: U256::ZERO,
             input: Bytes::new(),
-            chain_id: Some(1),
+            chain_id: Some(8453),
         };
-        let signed = TransactionSigned::Legacy(Signed::new_unchecked(
+        let signed = BaseTransactionSigned::Legacy(Signed::new_unchecked(
             legacy,
-            Signature::new(U256::ONE, U256::ONE, false),
+            Signature::test_signature(),
             B256::repeat_byte(nonce as u8 + 1),
         ));
-        let tx_hash = *signed.hash();
+        let tx_hash = B256::repeat_byte(nonce as u8 + 1);
         let recovered = Recovered::new_unchecked(signed, SENDER);
         let meta = LookaheadTxMeta { tx_hash, sender: SENDER, nonce, gas_limit, da_bytes: 120 };
         (recovered, meta)
@@ -610,10 +483,7 @@ mod tests {
     #[test]
     fn dropped_tx_leaves_scout_state_and_nonce_unchanged() {
         // SSTORE(0, 1) followed by infinite loop (pc=5 -> JUMP pc=5)
-        let mut code = STORE_THEN_LOOP.to_vec();
-        code[7] = 0x05;
-        code.push(0x56);
-        let inner = make_builder(&code);
+        let inner = make_builder(&STORE_THEN_LOOP);
 
         let config = LookaheadConfig {
             mode: LookaheadMode::Enforce,
@@ -633,11 +503,12 @@ mod tests {
             Some((feed, stop_token)),
             Arc::clone(&progress),
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
 
         let (tx, meta) = make_tx(0, 10_000_000);
         let outcome = adapter
-            .execute_candidate(tx, meta, Some(42), |_| CommitChanges::Yes)
+            .execute_candidate(tx, meta, Some(42), |_, _| CommitChanges::Yes)
             .expect("execution completes");
 
         assert_eq!(outcome, LookaheadExecOutcome::Dropped(LookaheadDropReason::Interrupted));
@@ -646,20 +517,11 @@ mod tests {
         assert!(rx.is_empty());
         assert_eq!(progress.current(), None);
 
-        let slot = adapter
-            .inner_mut()
-            .evm_mut()
-            .db_mut()
-            .storage(TARGET, U256::ZERO)
-            .expect("storage lookup");
-        assert_eq!(slot, U256::ZERO);
-        let sender = adapter
-            .inner_mut()
-            .evm_mut()
-            .db_mut()
-            .basic(SENDER)
-            .expect("sender lookup")
-            .expect("sender exists");
+        let state = adapter.inner_mut().evm_mut().state_mut();
+        let slot = state.storage(&TARGET).expect("storage").into_slot(U256::ZERO).expect("slot");
+        assert_eq!(slot.current(), U256::ZERO);
+        let sender =
+            state.account_info_untracked(&SENDER).expect("sender lookup").expect("sender exists");
         assert_eq!(sender.nonce, 0);
 
         let seen = consumer.seen.lock().unwrap();
@@ -692,11 +554,12 @@ mod tests {
             Some((feed, stop_token)),
             Arc::clone(&progress),
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
 
         let (tx, meta) = make_tx(0, 100_000);
         let outcome = adapter
-            .execute_candidate(tx, meta, Some(7), |_| CommitChanges::Yes)
+            .execute_candidate(tx, meta, Some(7), |_, _| CommitChanges::Yes)
             .expect("execution completes");
 
         let LookaheadExecOutcome::Committed(gas_output) = outcome else {
@@ -721,10 +584,7 @@ mod tests {
 
     #[test]
     fn observe_mode_commits_would_drop_tx_and_counts_it() {
-        let mut code = STORE_THEN_LOOP.to_vec();
-        code[7] = 0x05;
-        code.push(0x56);
-        let inner = make_builder(&code);
+        let inner = make_builder(&STORE_THEN_LOOP);
 
         let config = LookaheadConfig {
             mode: LookaheadMode::Observe,
@@ -744,11 +604,12 @@ mod tests {
             Some((feed, stop_token)),
             progress,
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
 
         let (tx, meta) = make_tx(0, 10_000_000);
         let outcome = adapter
-            .execute_candidate(tx, meta, Some(99), |_| CommitChanges::Yes)
+            .execute_candidate(tx, meta, Some(99), |_, _| CommitChanges::Yes)
             .expect("execution completes");
 
         assert!(matches!(outcome, LookaheadExecOutcome::Committed(_)));
@@ -783,11 +644,12 @@ mod tests {
             Some((feed, stop_token)),
             progress,
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
 
         let (tx, meta) = make_tx(0, 100_000);
         let outcome = adapter
-            .execute_candidate(tx, meta, Some(1), |_| CommitChanges::No)
+            .execute_candidate(tx, meta, Some(1), |_, _| CommitChanges::No)
             .expect("execution completes");
 
         assert_eq!(outcome, LookaheadExecOutcome::RejectedByCommitCondition);
@@ -820,11 +682,12 @@ mod tests {
             progress,
             &config,
         )
+        .with_inspector(DeadlineInspector::new(16))
         .with_initial_totals(50_000, 200);
 
         let (tx, meta) = make_tx(0, 100_000);
         let outcome = adapter
-            .execute_candidate(tx, meta, Some(7), |_| CommitChanges::Yes)
+            .execute_candidate(tx, meta, Some(7), |_, _| CommitChanges::Yes)
             .expect("execution completes");
 
         let LookaheadExecOutcome::Committed(gas_output) = outcome else {
@@ -871,11 +734,12 @@ mod tests {
             Some((feed, stop_token)),
             Arc::new(LookaheadProgress::new()),
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
 
         let (tx, meta) = make_tx(0, 100_000);
         let err = adapter
-            .execute_candidate(tx, meta, Some(1), |_| CommitChanges::Yes)
+            .execute_candidate(tx, meta, Some(1), |_, _| CommitChanges::Yes)
             .expect_err("stop token aborts full-feed send");
         assert!(err.to_string().contains("closed or stopped"));
     }
@@ -892,11 +756,12 @@ mod tests {
             None,
             Arc::clone(&progress),
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
         let (tx, meta) = make_tx(0, 100_000);
         let mut saw_in_flight = true;
         adapter
-            .execute_candidate(tx, meta, Some(1), |_| {
+            .execute_candidate(tx, meta, Some(1), |_, _| {
                 saw_in_flight = progress.current().is_some();
                 CommitChanges::Yes
             })
@@ -918,7 +783,8 @@ mod tests {
             None,
             Arc::new(LookaheadProgress::new()),
             &config,
-        );
+        )
+        .with_inspector(DeadlineInspector::new(16));
         assert!(!adapter.drop_cap_reached());
     }
 }

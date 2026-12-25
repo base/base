@@ -80,37 +80,37 @@ impl WorkerApiConfig {
             max_tee_claim_age_seconds,
             max_zk_claim_age_seconds,
         };
-        config.validate();
+        if let Err(msg) = config.validate() {
+            panic!("{}", msg);
+        }
         config
     }
 
-    /// Checks the tuning invariants.
+    /// Validates the tuning invariants without panicking.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the default lock duration is zero (an initial claim would already be
-    /// expired), if the default lock duration exceeds the max lock duration, if either
-    /// max claim age is zero, or if the max lock duration exceeds either max claim age
-    /// (an initial lease would then outlive the claim-age bound).
-    pub const fn validate(&self) {
-        assert!(
-            self.default_lock_duration_seconds > 0,
-            "default lock duration must be greater than zero"
-        );
-        assert!(
-            self.default_lock_duration_seconds <= self.max_lock_duration_seconds,
-            "default lock duration must not exceed max lock duration"
-        );
-        assert!(self.max_tee_claim_age_seconds > 0, "max TEE claim age must be greater than zero");
-        assert!(self.max_zk_claim_age_seconds > 0, "max ZK claim age must be greater than zero");
-        assert!(
-            self.max_lock_duration_seconds <= self.max_tee_claim_age_seconds,
-            "max lock duration must not exceed max TEE claim age"
-        );
-        assert!(
-            self.max_lock_duration_seconds <= self.max_zk_claim_age_seconds,
-            "max lock duration must not exceed max ZK claim age"
-        );
+    /// Returns a static message describing the violated bound.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        if self.default_lock_duration_seconds == 0 {
+            return Err("default lock duration must be greater than zero");
+        }
+        if self.default_lock_duration_seconds > self.max_lock_duration_seconds {
+            return Err("default lock duration must not exceed max lock duration");
+        }
+        if self.max_tee_claim_age_seconds == 0 {
+            return Err("max TEE claim age must be greater than zero");
+        }
+        if self.max_zk_claim_age_seconds == 0 {
+            return Err("max ZK claim age must be greater than zero");
+        }
+        if self.max_lock_duration_seconds > self.max_tee_claim_age_seconds {
+            return Err("max lock duration must not exceed max TEE claim age");
+        }
+        if self.max_lock_duration_seconds > self.max_zk_claim_age_seconds {
+            return Err("max lock duration must not exceed max ZK claim age");
+        }
+        Ok(())
     }
 }
 
@@ -136,6 +136,23 @@ pub struct ServerConfig {
     pub worker_queue: WorkerQueueConfig,
 }
 
+impl ServerConfig {
+    /// Validates server and worker-queue invariants without panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static message describing the violated bound.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        if self.max_proof_retries < 0 {
+            return Err("max_proof_retries must be non-negative");
+        }
+        if let Err(msg) = self.worker.validate() {
+            return Err(msg);
+        }
+        self.worker_queue.validate()
+    }
+}
+
 /// JSON-RPC server implementing the requester and worker API traits.
 #[derive(Clone)]
 pub struct ProverServiceServer {
@@ -151,8 +168,14 @@ impl fmt::Debug for ProverServiceServer {
 
 impl ProverServiceServer {
     /// Create a new prover service server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `config` violates any invariant checked by [`ServerConfig::validate`].
     pub const fn new(repo: ProofRequestRepo, config: ServerConfig) -> Self {
-        config.worker.validate();
+        if let Err(msg) = config.validate() {
+            panic!("{}", msg);
+        }
         Self { repo, config }
     }
 }
@@ -265,7 +288,9 @@ fn record_worker_rpc_result<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::WorkerApiConfig;
+    use base_prover_service_db::ClaimProofJob;
+
+    use super::{ServerConfig, WorkerApiConfig, WorkerQueueConfig};
 
     const VALID: WorkerApiConfig = WorkerApiConfig {
         default_lock_duration_seconds: 300,
@@ -283,7 +308,7 @@ mod tests {
     fn worker_api_config_default_is_valid() {
         let config = WorkerApiConfig::default();
 
-        config.validate();
+        config.validate().expect("default worker API config should be valid");
         assert_eq!(
             config.max_tee_claim_age_seconds,
             WorkerApiConfig::DEFAULT_MAX_TEE_CLAIM_AGE_SECONDS
@@ -302,48 +327,77 @@ mod tests {
             max_tee_claim_age_seconds: 3600,
             max_zk_claim_age_seconds: 3600,
         }
-        .validate();
+        .validate()
+        .expect("equal bounds should be valid");
     }
 
     #[test]
-    #[should_panic(expected = "default lock duration must not exceed max lock duration")]
-    fn worker_api_config_validate_rejects_default_greater_than_max() {
-        WorkerApiConfig { default_lock_duration_seconds: 3601, ..VALID }.validate();
-    }
-
-    #[test]
-    #[should_panic(expected = "default lock duration must be greater than zero")]
-    fn worker_api_config_validate_rejects_zero_default_lock_duration() {
-        WorkerApiConfig { default_lock_duration_seconds: 0, ..VALID }.validate();
-    }
-
-    #[test]
-    #[should_panic(expected = "max TEE claim age must be greater than zero")]
-    fn worker_api_config_validate_rejects_zero_tee_claim_age() {
-        WorkerApiConfig { max_tee_claim_age_seconds: 0, ..VALID }.validate();
-    }
-
-    #[test]
-    #[should_panic(expected = "max ZK claim age must be greater than zero")]
-    fn worker_api_config_validate_rejects_zero_zk_claim_age() {
-        WorkerApiConfig { max_zk_claim_age_seconds: 0, ..VALID }.validate();
-    }
-
-    #[test]
-    #[should_panic(expected = "max lock duration must not exceed max TEE claim age")]
-    fn worker_api_config_validate_rejects_max_lock_greater_than_tee_claim_age() {
-        WorkerApiConfig { max_tee_claim_age_seconds: 3599, ..VALID }.validate();
-    }
-
-    #[test]
-    #[should_panic(expected = "max lock duration must not exceed max ZK claim age")]
-    fn worker_api_config_validate_rejects_max_lock_greater_than_zk_claim_age() {
-        WorkerApiConfig { max_zk_claim_age_seconds: 3599, ..VALID }.validate();
+    fn worker_api_config_validate_rejects_invalid_bounds() {
+        let cases = [
+            (
+                WorkerApiConfig { default_lock_duration_seconds: 3601, ..VALID },
+                "default lock duration must not exceed max lock duration",
+            ),
+            (
+                WorkerApiConfig { default_lock_duration_seconds: 0, ..VALID },
+                "default lock duration must be greater than zero",
+            ),
+            (
+                WorkerApiConfig { max_tee_claim_age_seconds: 0, ..VALID },
+                "max TEE claim age must be greater than zero",
+            ),
+            (
+                WorkerApiConfig { max_zk_claim_age_seconds: 0, ..VALID },
+                "max ZK claim age must be greater than zero",
+            ),
+            (
+                WorkerApiConfig { max_tee_claim_age_seconds: 3599, ..VALID },
+                "max lock duration must not exceed max TEE claim age",
+            ),
+            (
+                WorkerApiConfig { max_zk_claim_age_seconds: 3599, ..VALID },
+                "max lock duration must not exceed max ZK claim age",
+            ),
+        ];
+        for (config, expected) in cases {
+            assert_eq!(config.validate(), Err(expected));
+        }
     }
 
     #[test]
     #[should_panic(expected = "max lock duration must not exceed max ZK claim age")]
     fn worker_api_config_new_validates() {
         let _ = WorkerApiConfig::new(300, 3600, 7200, 1800);
+    }
+
+    #[test]
+    fn server_config_validate_accepts_defaults_and_rejects_invalid_fields() {
+        let valid = ServerConfig {
+            max_proof_retries: 0,
+            worker: WorkerApiConfig::default(),
+            worker_queue: WorkerQueueConfig::default(),
+        };
+        valid.validate().expect("default server config should be valid");
+
+        let mut negative_retries = valid;
+        negative_retries.max_proof_retries = -1;
+        assert!(negative_retries.validate().is_err());
+
+        let mut invalid_worker = valid;
+        invalid_worker.worker.default_lock_duration_seconds = 0;
+        assert!(invalid_worker.validate().is_err());
+
+        let mut zero_reclaim = valid;
+        zero_reclaim.worker_queue.reclaim_attempts = 0;
+        assert!(zero_reclaim.validate().is_err());
+
+        let mut zero_batch = valid;
+        zero_batch.worker_queue.reaper_batch_size = 0;
+        assert!(zero_batch.validate().is_err());
+
+        let mut excessive_cooldown = valid;
+        excessive_cooldown.worker_queue.abandon_cooldown_base_seconds =
+            ClaimProofJob::MAX_ABANDON_COOLDOWN_SECONDS + 1;
+        assert!(excessive_cooldown.validate().is_err());
     }
 }

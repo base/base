@@ -9,10 +9,16 @@ use k256::ecdsa::SigningKey;
 use crate::{CertManagerResolver, InstanceHealthStatus, ProverClient, ProverInstance, Result};
 
 mod crl_server;
-pub use crl_server::CrlTestServer;
+pub use crl_server::{CrlGate, CrlTestResponse, CrlTestServer};
 
 mod nitro_pki;
-pub use nitro_pki::TestNitroPki;
+pub use nitro_pki::{TestCrlOptions, TestCrlSigAlg, TestNitroPki};
+
+mod nitro_fixtures;
+pub use nitro_fixtures::{
+    INTER1_EXPECTED_CRL_URL, INTER1_HEX, INTER2_EXPECTED_CRL_URL, INTER2_HEX, INTER3_HEX, LEAF_HEX,
+    REAL_AWS_NITRO_ROOT_CRL_HEX, REAL_AWS_NITRO_ROOT_CRL_NEWER_HEX, ROOT_HEX, real_nitro_chain,
+};
 
 /// Well-known Hardhat / Anvil account #0 private key.
 pub const HARDHAT_KEY_0: [u8; 32] =

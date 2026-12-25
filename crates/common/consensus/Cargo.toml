@@ -39,10 +39,6 @@ serde_with = { workspace = true, optional = true }
 alloy-serde = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 
-# evm
-revm = { workspace = true, optional = true }
-alloy-evm = { workspace = true, optional = true }
-
 # reth
 bytes = { workspace = true, optional = true }
 reth-codecs = { workspace = true, optional = true }
@@ -67,7 +63,6 @@ default = [ "std" ]
 std = [
 	"alloy-consensus/std",
 	"alloy-eips/std",
-	"alloy-evm?/std",
 	"alloy-genesis/std",
 	"alloy-primitives/std",
 	"alloy-rlp/std",
@@ -77,7 +72,6 @@ std = [
 	"reth-codecs?/std",
 	"reth-primitives-traits?/std",
 	"reth-zstd-compressors?/std",
-	"revm?/std",
 	"serde?/std",
 	"thiserror/std",
 ]
@@ -96,7 +90,6 @@ arbitrary = [
 	"reth-codecs?/arbitrary",
 	"reth-db-api?/arbitrary",
 	"reth-primitives-traits?/arbitrary",
-	"revm?/arbitrary",
 	"std",
 ]
 serde = [
@@ -110,10 +103,8 @@ serde = [
 	"dep:serde",
 	"reth-codecs?/serde",
 	"reth-primitives-traits?/serde",
-	"revm?/serde",
 ]
 serde-bincode-compat = [ "alloy-consensus/serde-bincode-compat", "serde_with" ]
-evm = [ "dep:alloy-evm", "dep:revm" ]
 reth = [
 	"dep:bytes",
 	"dep:modular-bitfield",

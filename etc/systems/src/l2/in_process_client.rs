@@ -69,9 +69,6 @@ pub struct InProcessClientConfig {
     pub persistence_threshold: Option<u64>,
     /// Optional number of unpersisted blocks allowed before Engine API intake is stalled.
     pub persistence_backpressure_threshold: Option<u64>,
-    /// Check the state root task's trie updates against a serial computation on every block,
-    /// logging any difference.
-    pub state_root_task_compare_updates: bool,
     /// Optional transaction forwarding configuration.
     /// When set, the client will forward transactions to builder RPC endpoints.
     pub tx_forwarding_config: Option<TxForwardingConfig>,
@@ -157,13 +154,12 @@ impl InProcessClient {
         let node_config = &mut launch.node_config;
         node_config.network.trusted_peers = vec![config.builder_p2p_enode.parse()?];
         node_config.rpc.auth_ipc = true;
-        node_config.rpc.auth_ipc_path = format!(
+        node_config.rpc.auth_ipc_path = Some(format!(
             "/tmp/reth_client_api_{}_{}_{:?}.ipc",
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
             std::process::id(),
             std::thread::current().id()
-        );
-        node_config.engine.state_root_task_compare_updates = config.state_root_task_compare_updates;
+        ));
 
         let db = launch.open_database(
             DatabaseArguments::new(ClientVersion::default())

@@ -35,7 +35,7 @@ account changes, calls, `nonce_key`, `valid_after`/`valid_before`, and metadata)
 It builds an unsigned simulation transaction — the caller's `sender_auth` blob
 (`K1_AUTHENTICATOR || r || s || v` for a named sender, a bare signature for the
 default EOA, or a stub when absent) — and runs a single read-only
-`base_common_evm::TxBaseExecutor::simulate` against the block state.
+`base_common_evm::TxBaseHandler` simulation against the block state.
 
 Because the Base transaction pipeline charges a deterministic, signature-independent
 amount (intrinsic + phased-call gas, less the EIP-3529-capped refund, plus payer
