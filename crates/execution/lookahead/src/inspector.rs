@@ -415,15 +415,20 @@ mod tests {
     }
 
     #[test]
-    fn halts_a_loop_past_its_deadline() {
+    fn halts_execution_past_its_deadline() {
+        // Ends on its own well within the gas limit, so only the deadline can fail it.
+        let mut code = [op::JUMPDEST].repeat(200);
+        code.push(op::STOP);
+
         let mut inspector = DeadlineInspector::new(64);
         inspector.arm_at(Instant::now());
-        let mut evm = evm(&[(TARGET, &INFINITE_LOOP)]);
+        let mut evm = evm(&[(TARGET, &code)]);
         let result =
             evm.transact_with_inspector(&tx(), &mut inspector).expect("executes").discard();
 
         assert!(inspector.was_interrupted());
         assert!(!result.status);
+        assert_eq!(result.tx_gas_used(), GAS_LIMIT);
     }
 
     #[test]
