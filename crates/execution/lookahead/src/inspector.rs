@@ -12,7 +12,7 @@ use std::{
 
 use evm2::{
     EvmTypesHost, Inspector, InspectorConfig, OpcodeSet,
-    interpreter::{Interpreter, Message, MessageResult, op},
+    interpreter::{GasTracker, InstrStop, Interpreter, Message, MessageResult, op},
 };
 
 use crate::LookaheadLimits;
@@ -153,13 +153,41 @@ impl DeadlineInspector {
     }
 }
 
+impl DeadlineInspector {
+    /// Returns the result that stands in for a message that is not run because of an interruption.
+    pub fn interrupted_result<T: EvmTypesHost>(message: &Message<T>) -> MessageResult<T> {
+        MessageResult::<T> {
+            stop: InstrStop::OutOfGas,
+            gas: GasTracker::new_spent_with_reservoir(message.gas_limit, message.reservoir),
+            ..Default::default()
+        }
+    }
+
+    /// Halts `interp`'s frame if execution was interrupted.
+    #[inline]
+    pub const fn halt_if_interrupted<T: EvmTypesHost>(&self, interp: &mut Interpreter<'_, '_, T>) {
+        if self.interrupted {
+            interp.set_stop(InstrStop::OutOfGas);
+        }
+    }
+}
+
 impl<T: EvmTypesHost> Inspector<T> for DeadlineInspector {
     fn inspector_config(&self) -> InspectorConfig {
         InspectorConfig::new().with_steps(Self::HOOKED_OPCODES)
     }
 
     #[inline]
-    fn step(&mut self, _interp: &mut Interpreter<'_, '_, T>) {
+    fn initialize_interp(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        self.halt_if_interrupted(interp);
+    }
+
+    #[inline]
+    fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
+        if self.interrupted {
+            interp.set_stop(InstrStop::OutOfGas);
+            return;
+        }
         if !self.is_armed() {
             return;
         }
@@ -168,7 +196,53 @@ impl<T: EvmTypesHost> Inspector<T> for DeadlineInspector {
             return;
         }
         self.steps_until_check = self.check_interval_steps - 1;
-        self.should_interrupt();
+        if self.should_interrupt() {
+            interp.set_stop(InstrStop::OutOfGas);
+        }
+    }
+
+    #[inline]
+    fn call(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        if !self.interrupted && !self.is_armed() {
+            return None;
+        }
+        self.should_interrupt().then(|| Self::interrupted_result::<T>(message))
+    }
+
+    #[inline]
+    fn call_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        _message: &Message<T>,
+        _result: &mut MessageResult<T>,
+    ) {
+        self.halt_if_interrupted(interp);
+    }
+
+    #[inline]
+    fn create(
+        &mut self,
+        _interp: &mut Interpreter<'_, '_, T>,
+        message: &mut Message<T>,
+    ) -> Option<MessageResult<T>> {
+        if !self.interrupted && !self.is_armed() {
+            return None;
+        }
+        self.should_interrupt().then(|| Self::interrupted_result::<T>(message))
+    }
+
+    #[inline]
+    fn create_end(
+        &mut self,
+        interp: &mut Interpreter<'_, '_, T>,
+        _message: &Message<T>,
+        _result: &mut MessageResult<T>,
+    ) {
+        self.halt_if_interrupted(interp);
     }
 }
 
@@ -415,15 +489,20 @@ mod tests {
     }
 
     #[test]
-    fn halts_a_loop_past_its_deadline() {
+    fn halts_execution_past_its_deadline() {
+        // Ends on its own well within the gas limit, so only the deadline can fail it.
+        let mut code = [op::JUMPDEST].repeat(200);
+        code.push(op::STOP);
+
         let mut inspector = DeadlineInspector::new(64);
         inspector.arm_at(Instant::now());
-        let mut evm = evm(&[(TARGET, &INFINITE_LOOP)]);
+        let mut evm = evm(&[(TARGET, &code)]);
         let result =
             evm.transact_with_inspector(&tx(), &mut inspector).expect("executes").discard();
 
         assert!(inspector.was_interrupted());
         assert!(!result.status);
+        assert_eq!(result.tx_gas_used(), GAS_LIMIT);
     }
 
     #[test]
