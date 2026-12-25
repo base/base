@@ -1834,7 +1834,7 @@ mod tests {
     }
 
     /// Dropped transactions, each with whether it was evicted.
-    type DropReports = crossbeam_channel::Receiver<(TxHash, bool)>;
+    pub type DropReports = crossbeam_channel::Receiver<(TxHash, bool)>;
 
     /// An enforced run whose worker runs `scout` with the run, and the eviction's rejection cache,
     /// removed hashes, and reported drops.
@@ -1886,7 +1886,7 @@ mod tests {
 
     /// Ways a scout can end after it dropped candidates.
     #[derive(Debug, Clone, Copy)]
-    enum ScoutEnd {
+    pub enum ScoutEnd {
         Publishes,
         Fails,
         Panics,
