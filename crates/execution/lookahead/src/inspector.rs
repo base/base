@@ -399,7 +399,7 @@ mod tests {
 
     /// Where a [`TriggerInspector`] makes the interruption due.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Trigger {
+    enum Trigger {
         /// Once the first frame has started.
         FirstFrame,
         /// At the first hooked instruction of a child frame.
@@ -410,7 +410,7 @@ mod tests {
 
     /// Makes `inner` due partway through execution, then forwards every hook to it.
     #[derive(Debug)]
-    pub struct TriggerInspector {
+    struct TriggerInspector {
         inner: DeadlineInspector,
         trigger: Trigger,
         stop: Arc<AtomicBool>,
