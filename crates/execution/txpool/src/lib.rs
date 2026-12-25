@@ -53,7 +53,7 @@ pub use validity::{
 };
 
 mod predicate_index;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub use predicate_index::test_utils;
 pub use predicate_index::{
     DEFAULT_PREDICATE_BUCKET_ORDERED_THRESHOLD, MAX_ORDERED_BUCKET_MASKS, ParkedPredicateIndex,

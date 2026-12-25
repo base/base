@@ -54,8 +54,8 @@ alloy-consensus = { version = "2.0.5", default-features = false }
 alloy-sol-types = { version = "1.6.0", default-features = false }
 alloy-primitives = { version = "1.6.0", default-features = false, features = ["map-foldhash", "tiny-keccak"] }
 
-# revm (must match root Cargo.toml versions)
-revm-precompile = { version = "43.0.3", default-features = false, features = ["bn"] }
+# evm2 (must match root Cargo.toml versions)
+evm2 = { version = "1.0.0", default-features = false, features = ["bn"] }
 
 # misc (must match root Cargo.toml versions)
 rkyv = "0.8"

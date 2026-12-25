@@ -1,9 +1,6 @@
 //! Real-token chain preparation for Uniswap/Aerodrome swap workloads.
 
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::collections::BTreeSet;
 
 use alloy_network::{EthereumWallet, TransactionBuilder};
 use alloy_primitives::{Address, Bytes, Signed, U160, U256, Uint, utils::format_ether};
@@ -11,12 +8,12 @@ use alloy_provider::Provider;
 use alloy_rpc_types::{BlockNumberOrTag, TransactionRequest};
 use alloy_sol_types::{SolCall, sol};
 use futures::{StreamExt, stream};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::ProgressBar;
 use tracing::{info, instrument, trace};
 use url::Url;
 
 use crate::{
-    BaselineError, Result,
+    BaselineError, Result, SetupProgress,
     rpc::{BaseFeeExt, QueryProvider, RpcResultExt, create_wallet_provider},
     workload::{
         AccountPool,
@@ -26,17 +23,6 @@ use crate::{
         },
     },
 };
-
-fn progress_bar(total: u64, prefix: &str) -> ProgressBar {
-    let pb = ProgressBar::new(total);
-    pb.set_style(
-        ProgressStyle::with_template("{prefix} [{bar:40.cyan/blue}] {pos}/{len} ({eta})")
-            .expect("valid template")
-            .progress_chars("█▓░"),
-    );
-    pb.set_prefix(prefix.to_string());
-    pb
-}
 
 const WETH_DEPOSIT_GAS_LIMIT: u64 = 100_000;
 const WETH_WITHDRAW_GAS_LIMIT: u64 = 45_000;
@@ -134,7 +120,10 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
         ctx.accounts.accounts().iter().map(|a| (a.address, a.signer.clone())).collect();
     let client = ctx.client.clone();
     let primary_submission_rpc = ctx.primary_submission_rpc.clone();
-    let chain_id = ctx.chain_id;
+    let base_tx = TransactionRequest::default()
+        .with_chain_id(ctx.chain_id)
+        .with_max_fee_per_gas(max_fee)
+        .with_max_priority_fee_per_gas(max_priority_fee);
     let setup = setup.clone();
     let total_accounts = account_data.len();
 
@@ -153,6 +142,7 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
             let primary_submission_rpc = primary_submission_rpc.clone();
             let setup = setup.clone();
             let approval_targets = approval_targets.clone();
+            let base_tx = base_tx.clone();
             async move {
                 let weth_balance = read_erc20_balance(&client, setup.weth, sender).await?;
                 let pair_balance =
@@ -215,15 +205,13 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
                 let mut sent = 0usize;
 
                 if deposit_deficit > U256::ZERO {
-                    let tx = TransactionRequest::default()
+                    let tx = base_tx
+                        .clone()
                         .with_to(setup.weth)
                         .with_value(deposit_deficit)
                         .with_input(encode_weth_deposit())
                         .with_nonce(nonce)
-                        .with_chain_id(chain_id)
-                        .with_gas_limit(WETH_DEPOSIT_GAS_LIMIT)
-                        .with_max_fee_per_gas(max_fee)
-                        .with_max_priority_fee_per_gas(max_priority_fee);
+                        .with_gas_limit(WETH_DEPOSIT_GAS_LIMIT);
                     let pending = provider.send_transaction(tx).await.rpc("send WETH deposit")?;
                     trace!(
                         sender = %sender,
@@ -242,14 +230,12 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
                 }
 
                 for (token, router) in approvals {
-                    let tx = TransactionRequest::default()
+                    let tx = base_tx
+                        .clone()
                         .with_to(token)
                         .with_input(encode_erc20_approve(router, setup.approval_amount))
                         .with_nonce(nonce)
-                        .with_chain_id(chain_id)
-                        .with_gas_limit(ERC20_APPROVE_GAS_LIMIT)
-                        .with_max_fee_per_gas(max_fee)
-                        .with_max_priority_fee_per_gas(max_priority_fee);
+                        .with_gas_limit(ERC20_APPROVE_GAS_LIMIT);
                     let pending = provider.send_transaction(tx).await.rpc("send ERC20 approval")?;
                     trace!(
                         sender = %sender,
@@ -276,14 +262,12 @@ pub(super) async fn prepare(ctx: &mut ChainPrepContext<'_>, setup: &RealTokenSet
                         setup.pair_token.acquisition.amount_in(),
                         setup.pair_token.acquisition.min_amount_out(),
                     )?;
-                    let tx = TransactionRequest::default()
+                    let tx = base_tx
+                        .clone()
                         .with_to(router)
                         .with_input(data)
                         .with_nonce(nonce)
-                        .with_chain_id(chain_id)
-                        .with_gas_limit(SETUP_SWAP_GAS_LIMIT)
-                        .with_max_fee_per_gas(max_fee)
-                        .with_max_priority_fee_per_gas(max_priority_fee);
+                        .with_gas_limit(SETUP_SWAP_GAS_LIMIT);
                     let pending = provider.send_transaction(tx).await.rpc("send setup swap")?;
                     trace!(
                         sender = %sender,
@@ -381,7 +365,12 @@ pub async fn recover_real_tokens(
     let account_data: Vec<_> =
         accounts.accounts().iter().map(|a| (a.address, a.signer.clone())).collect();
     let total_accounts = account_data.len();
-    let pb_recover = progress_bar(total_accounts as u64, "Recovering real tokens");
+    let pb_recover =
+        SetupProgress::styled(ProgressBar::new(total_accounts as u64), "Recovering real tokens");
+    let base_tx = TransactionRequest::default()
+        .with_chain_id(chain_id)
+        .with_max_fee_per_gas(max_fee)
+        .with_max_priority_fee_per_gas(max_priority_fee);
 
     let recover_futs: Vec<_> = account_data
         .into_iter()
@@ -389,6 +378,7 @@ pub async fn recover_real_tokens(
             let client = client.clone();
             let primary_submission_rpc = primary_submission_rpc.clone();
             let setup = setup.clone();
+            let base_tx = base_tx.clone();
             async move {
                 let mut summary = RealTokenRecoverySummary::default();
                 let wallet = EthereumWallet::from(signer);
@@ -413,14 +403,12 @@ pub async fn recover_real_tokens(
 
                     if allowance < pair_balance {
                         let approval_amount = setup.approval_amount.max(pair_balance);
-                        let tx = TransactionRequest::default()
+                        let tx = base_tx
+                            .clone()
                             .with_to(setup.pair_token.token)
                             .with_input(encode_erc20_approve(recovery_router, approval_amount))
                             .with_nonce(nonce)
-                            .with_chain_id(chain_id)
-                            .with_gas_limit(ERC20_APPROVE_GAS_LIMIT)
-                            .with_max_fee_per_gas(max_fee)
-                            .with_max_priority_fee_per_gas(max_priority_fee);
+                            .with_gas_limit(ERC20_APPROVE_GAS_LIMIT);
                         let pending =
                             provider.send_transaction(tx).await.rpc("send pair approval")?;
                         trace!(
@@ -446,14 +434,12 @@ pub async fn recover_real_tokens(
                         pair_balance,
                         U256::ZERO,
                     )?;
-                    let tx = TransactionRequest::default()
+                    let tx = base_tx
+                        .clone()
                         .with_to(router)
                         .with_input(data)
                         .with_nonce(nonce)
-                        .with_chain_id(chain_id)
-                        .with_gas_limit(SETUP_SWAP_GAS_LIMIT)
-                        .with_max_fee_per_gas(max_fee)
-                        .with_max_priority_fee_per_gas(max_priority_fee);
+                        .with_gas_limit(SETUP_SWAP_GAS_LIMIT);
                     let pending =
                         provider.send_transaction(tx).await.rpc("send pair-token recovery swap")?;
                     trace!(
@@ -477,14 +463,12 @@ pub async fn recover_real_tokens(
 
                 let weth_balance = read_erc20_balance(&client, setup.weth, sender).await?;
                 if weth_balance > U256::ZERO {
-                    let tx = TransactionRequest::default()
+                    let tx = base_tx
+                        .clone()
                         .with_to(setup.weth)
                         .with_input(encode_weth_withdraw(weth_balance))
                         .with_nonce(nonce)
-                        .with_chain_id(chain_id)
-                        .with_gas_limit(WETH_WITHDRAW_GAS_LIMIT)
-                        .with_max_fee_per_gas(max_fee)
-                        .with_max_priority_fee_per_gas(max_priority_fee);
+                        .with_gas_limit(WETH_WITHDRAW_GAS_LIMIT);
                     let pending = provider.send_transaction(tx).await.rpc("send WETH withdraw")?;
                     trace!(
                         sender = %sender,
@@ -644,26 +628,18 @@ async fn await_erc20_allowances(
     pending_allowances: &mut Vec<(Address, Address, Address)>,
     target_allowance: U256,
     pb: &ProgressBar,
-) -> Result<usize> {
-    let timeout = Duration::from_secs(60);
-    let poll_interval = Duration::from_millis(500);
-    let start = Instant::now();
-    let mut settled = 0usize;
-
-    while !pending_allowances.is_empty() && start.elapsed() < timeout {
-        tokio::time::sleep(poll_interval).await;
-
-        let mut still_pending = Vec::new();
-        for (token, owner, spender) in pending_allowances.drain(..) {
+) -> Result<()> {
+    SetupProgress::await_settled(
+        pending_allowances,
+        pb,
+        "allowances did not reach target",
+        |(token, owner, spender)| async move {
             match read_erc20_allowance(client, token, owner, spender).await {
                 Ok(allowance) if allowance >= target_allowance => {
                     trace!(token = %token, owner = %owner, spender = %spender, "allowance settled");
-                    settled += 1;
-                    pb.inc(1);
+                    true
                 }
-                Ok(_) => {
-                    still_pending.push((token, owner, spender));
-                }
+                Ok(_) => false,
                 Err(e) => {
                     trace!(
                         token = %token,
@@ -672,20 +648,10 @@ async fn await_erc20_allowances(
                         error = %e,
                         "failed to check allowance"
                     );
-                    still_pending.push((token, owner, spender));
+                    false
                 }
             }
-        }
-        *pending_allowances = still_pending;
-    }
-
-    if !pending_allowances.is_empty() {
-        let sample: Vec<_> = pending_allowances.iter().take(3).copied().collect();
-        return Err(BaselineError::Transaction(format!(
-            "{} allowances did not reach target within timeout; sample: {sample:?}",
-            pending_allowances.len(),
-        )));
-    }
-
-    Ok(settled)
+        },
+    )
+    .await
 }

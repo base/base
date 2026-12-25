@@ -1,15 +1,14 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt::Debug;
 
-use alloy_evm::{EvmFactory, FromRecoveredTx, FromTxWithEncoded, revm::context::BlockEnv};
 use alloy_primitives::B256;
-use base_common_evm::{BaseSpecId, BaseTxEnv};
 use base_consensus_derive::EthereumDataSource;
 use base_proof::{
     BaseExecutor, CachingOracle, OracleBlobProvider, OracleL1ChainProvider, OracleL2ChainProvider,
     OraclePipeline,
 };
 use base_proof_driver::Driver;
+use base_proof_executor::EvmFactory;
 use base_proof_preimage::{HintWriterClient, PreimageOracleClient};
 use spin::RwLock;
 
@@ -32,7 +31,7 @@ pub struct FaultProofDriver<P, H, F>
 where
     P: PreimageOracleClient + Send + Sync + Clone + Debug + 'static,
     H: HintWriterClient + Send + Sync + Clone + Debug + 'static,
-    F: EvmFactory<Spec = BaseSpecId, BlockEnv = BlockEnv> + Send + Sync + Clone + 'static,
+    F: EvmFactory + Send + Sync + Clone + 'static,
 {
     rollup_config: Arc<base_common_genesis::RollupConfig>,
     claimed_l2_block_number: u64,
@@ -47,10 +46,7 @@ impl<P, H, F> FaultProofDriver<P, H, F>
 where
     P: PreimageOracleClient + Send + Sync + Clone + Debug + 'static,
     H: HintWriterClient + Send + Sync + Clone + Debug + 'static,
-    F: EvmFactory<Spec = BaseSpecId, BlockEnv = BlockEnv> + Send + Sync + Clone + Debug + 'static,
-    F::Tx: FromTxWithEncoded<base_common_consensus::BaseTxEnvelope>
-        + FromRecoveredTx<base_common_consensus::BaseTxEnvelope>
-        + BaseTxEnv,
+    F: EvmFactory + Send + Sync + Clone + Debug + 'static,
 {
     /// Creates a new driver.
     pub const fn new(

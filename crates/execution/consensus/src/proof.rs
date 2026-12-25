@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use alloy_consensus::ReceiptWithBloom;
 use alloy_eips::eip2718::Encodable2718;
-use alloy_primitives::B256;
+use alloy_primitives::{B256, Bloom};
 use alloy_trie::root::ordered_trie_root_with_encoder;
 use base_common_chains::{BaseFeature, Upgrades};
 use base_common_consensus::DepositReceiptExt;
@@ -40,14 +40,19 @@ pub fn calculate_receipt_root<R: DepositReceiptExt>(
     ordered_trie_root_with_encoder(receipts, |r, buf| r.encode_2718(buf))
 }
 
-/// Calculates the receipt root for a header for the reference type of a Base receipt.
+/// Calculates the receipt root and header logs bloom in a single pass.
 ///
-/// NOTE: Prefer [`calculate_receipt_root`] if you have log blooms memoized.
-pub fn calculate_receipt_root_no_memo<R: DepositReceiptExt>(
+/// Each receipt's bloom is computed once during trie encoding and accrued into the header bloom,
+/// avoiding a second pass over the logs or an intermediate `Vec<ReceiptWithBloom<_>>` allocation.
+///
+/// NOTE: Prefer [`calculate_receipt_root`] if you already have log blooms memoized.
+pub fn calculate_receipt_root_and_logs_bloom<R: DepositReceiptExt>(
     receipts: &[R],
     chain_spec: impl Upgrades,
     timestamp: u64,
-) -> B256 {
+) -> (B256, Bloom) {
+    let mut header_bloom = Bloom::ZERO;
+
     // There is a minor bug in op-geth and op-erigon where in the Regolith upgrade,
     // the receipt root calculation does not include the deposit nonce in the receipt
     // encoding. In the Regolith Upgrade, we must strip the deposit nonce from the
@@ -67,20 +72,26 @@ pub fn calculate_receipt_root_no_memo<R: DepositReceiptExt>(
             })
             .collect::<Vec<_>>();
 
-        return ordered_trie_root_with_encoder(&receipts, |r, buf| {
-            r.with_bloom_ref().encode_2718(buf);
+        let root = ordered_trie_root_with_encoder(&receipts, |r, buf| {
+            let with_bloom = r.with_bloom_ref();
+            header_bloom.accrue_bloom(with_bloom.bloom_ref());
+            with_bloom.encode_2718(buf);
         });
+        return (root, header_bloom);
     }
 
-    ordered_trie_root_with_encoder(receipts, |r, buf| {
-        r.with_bloom_ref().encode_2718(buf);
-    })
+    let root = ordered_trie_root_with_encoder(receipts, |r, buf| {
+        let with_bloom = r.with_bloom_ref();
+        header_bloom.accrue_bloom(with_bloom.bloom_ref());
+        with_bloom.encode_2718(buf);
+    });
+    (root, header_bloom)
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_consensus::{Receipt, ReceiptWithBloom, TxReceipt};
-    use alloy_primitives::{Address, Bytes, Log, LogData, b256, bloom, hex};
+    use alloy_primitives::{Address, Bytes, Log, LogData, b256, bloom, hex, logs_bloom};
     use base_common_consensus::{BaseReceipt, DepositReceipt};
     use base_common_genesis::BaseUpgrade;
     use base_execution_chainspec::BaseChainSpec;
@@ -477,6 +488,10 @@ mod tests {
                 case.1,
             );
             assert_eq!(root, case.2);
+            let (single_pass_root, single_pass_bloom) =
+                calculate_receipt_root_and_logs_bloom(&receipts, &chain_spec, case.1);
+            assert_eq!(single_pass_root, case.2);
+            assert_eq!(single_pass_bloom, logs_bloom(receipts.iter().flat_map(|r| r.logs())),);
         }
     }
 

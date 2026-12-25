@@ -6,11 +6,11 @@ use base_prover_service_db::{
     canonical_session_id,
 };
 use base_prover_service_protocol::{
-    AbandonProofRequest, AbandonProofResponse, GetNextProofRequest, GetNextProofResponse,
-    GetProofSessionRequest, GetProofSessionResponse, HeartbeatRequest, HeartbeatResponse,
-    PROOF_REQUEST_CANCELLED_MESSAGE, ProofJob as ProtocolProofJob, ProverWorkerApiServer,
-    RecordProofSessionRequest, RecordProofSessionResponse, WorkerSubmitProofRequest,
-    WorkerSubmitProofResponse,
+    AbandonProofRequest, AbandonProofResponse, BackendSession as ProtocolBackendSession,
+    GetNextProofRequest, GetNextProofResponse, GetProofSessionRequest, GetProofSessionResponse,
+    HeartbeatRequest, HeartbeatResponse, PROOF_REQUEST_CANCELLED_MESSAGE,
+    ProofJob as ProtocolProofJob, ProverWorkerApiServer, RecordProofSessionRequest,
+    RecordProofSessionResponse, WorkerSubmitProofRequest, WorkerSubmitProofResponse,
 };
 use jsonrpsee::{
     core::{RpcResult, async_trait},
@@ -446,7 +446,7 @@ impl ProverServiceServer {
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
 
-        Ok(GetProofSessionResponse { session: session.map(Into::into) })
+        Ok(GetProofSessionResponse { session: session.map(into_protocol_session).transpose()? })
     }
 
     /// Records (inserts or updates) the backend session for a claimed proof job.
@@ -488,6 +488,7 @@ impl ProverServiceServer {
                 backend_session_id: request.backend_session_id,
                 status: request.state,
                 error_message: None,
+                expected_journal_digest: request.expected_journal_digest,
             })
             .await
             .map_err(|e| internal(format!("Database error: {e}")))?;
@@ -500,7 +501,7 @@ impl ProverServiceServer {
                     backend_session_id = %session.backend_session_id,
                     "recorded backend session for worker"
                 );
-                Ok(RecordProofSessionResponse { session: session.into() })
+                Ok(RecordProofSessionResponse { session: into_protocol_session(session)? })
             }
             RecordSessionOutcome::TerminalBackendSession(session) => {
                 info!(
@@ -509,7 +510,7 @@ impl ProverServiceServer {
                     backend_session_id = %session.backend_session_id,
                     "backend session was already terminal"
                 );
-                Ok(RecordProofSessionResponse { session: session.into() })
+                Ok(RecordProofSessionResponse { session: into_protocol_session(session)? })
             }
             RecordSessionOutcome::NotFound => {
                 Err(not_found(format!("proof job not found for session_id {}", request.session_id)))
@@ -567,6 +568,12 @@ fn parse_lock_id(lock_id: &str) -> RpcResult<Uuid> {
 
 fn into_protocol_job(job: base_prover_service_db::ProofJob) -> RpcResult<ProtocolProofJob> {
     ProtocolProofJob::try_from(job).map_err(|e| internal(e.to_string()))
+}
+
+fn into_protocol_session(
+    session: base_prover_service_db::ProofSession,
+) -> RpcResult<ProtocolBackendSession> {
+    ProtocolBackendSession::try_from(session).map_err(|e| internal(e.to_string()))
 }
 
 /// Build a non-retryable ownership rejection and log it for diagnostics.

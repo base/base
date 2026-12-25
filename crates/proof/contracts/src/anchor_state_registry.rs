@@ -85,7 +85,7 @@ pub struct AnchorSnapshot {
 /// preparing a `setAnchorState()` call. Callers must already know the game
 /// is finalized; this batch only covers the eligibility flags and the
 /// current anchor root.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnchorPreflight {
     /// Whether the game is blacklisted (permanent failure).
     pub blacklisted: bool,
@@ -177,17 +177,13 @@ impl AnchorStateRegistryClient for AnchorStateRegistryContractClient {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use alloy_primitives::{U256, address, b256, hex};
-    use alloy_provider::{
-        MULTICALL3_ADDRESS,
-        bindings::IMulticall3::{self, Result as Call3Result},
-    };
-    use httpmock::{HttpMockRequest, HttpMockResponse, Method::POST, Mock, MockServer};
+    use alloy_primitives::{U256, address, b256};
+    use alloy_provider::bindings::IMulticall3::Result as Call3Result;
+    use httpmock::MockServer;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::test_utils::{decode_aggregate3_call, encode_aggregate3_results, mock_rpc_sequence};
 
     const ANCHOR_ROOT: B256 =
         b256!("0x2222222222222222222222222222222222222222222222222222222222222222");
@@ -195,26 +191,9 @@ mod tests {
     const ANCHOR_GAME: Address = address!("0x3333333333333333333333333333333333333333");
     const REGISTRY: Address = address!("0x4444444444444444444444444444444444444444");
 
-    fn request_id(req: &HttpMockRequest) -> Value {
-        serde_json::from_slice::<Value>(&req.body_vec())
-            .ok()
-            .and_then(|body| body.get("id").cloned())
-            .unwrap_or(Value::Null)
-    }
-
-    fn json_rpc_response(req: &HttpMockRequest, payload: Value) -> HttpMockResponse {
-        let mut body = json!({ "jsonrpc": "2.0", "id": request_id(req) });
-        body.as_object_mut().unwrap().extend(payload.as_object().unwrap().clone());
-        HttpMockResponse::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .build()
-    }
-
     /// Return data of a successful `aggregate3` over `getAnchorRoot` and `anchorGame`.
     fn aggregate3_output() -> Value {
-        let results = vec![
+        encode_aggregate3_results(vec![
             Call3Result {
                 success: true,
                 returnData: IAnchorStateRegistry::getAnchorRootCall::abi_encode_returns(
@@ -230,39 +209,7 @@ mod tests {
                 returnData: IAnchorStateRegistry::anchorGameCall::abi_encode_returns(&ANCHOR_GAME)
                     .into(),
             },
-        ];
-        Value::String(hex::encode_prefixed(IMulticall3::aggregate3Call::abi_encode_returns(
-            &results,
-        )))
-    }
-
-    /// Answers every `eth_call` with `payload` and records its request body.
-    /// Every other request hits the returned catch-all mock, which answers
-    /// with an error so tests can assert it was never reached.
-    async fn mock_rpc(server: &MockServer, payload: Value) -> (Arc<Mutex<Vec<Value>>>, Mock<'_>) {
-        let eth_calls = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&eth_calls);
-        server
-            .mock_async(move |when, then| {
-                when.method(POST).json_body_includes(r#"{"method":"eth_call"}"#);
-                then.respond_with(move |req| {
-                    recorded.lock().unwrap().push(serde_json::from_slice(&req.body_vec()).unwrap());
-                    json_rpc_response(req, payload.clone())
-                });
-            })
-            .await;
-        let other_requests = server
-            .mock_async(|when, then| {
-                when.body_excludes(r#""method":"eth_call""#);
-                then.respond_with(|req| {
-                    json_rpc_response(
-                        req,
-                        json!({ "error": { "code": -32601, "message": "unexpected method" } }),
-                    )
-                });
-            })
-            .await;
-        (eth_calls, other_requests)
+        ])
     }
 
     async fn anchor_snapshot_from(server: &MockServer) -> Result<AnchorSnapshot, ContractError> {
@@ -274,7 +221,7 @@ mod tests {
     async fn anchor_snapshot_reads_both_values_in_one_multicall() {
         let server = MockServer::start_async().await;
         let (eth_calls, other_requests) =
-            mock_rpc(&server, json!({ "result": aggregate3_output() })).await;
+            mock_rpc_sequence(&server, vec![json!({ "result": aggregate3_output() })]).await;
 
         let snapshot = anchor_snapshot_from(&server).await;
 
@@ -291,14 +238,7 @@ mod tests {
         );
         let eth_calls = eth_calls.lock().unwrap();
         assert_eq!(eth_calls.len(), 1, "expected exactly one eth_call");
-        let call = &eth_calls[0];
-        assert_eq!(call["params"][1], json!("latest"));
-        let tx = &call["params"][0];
-        assert_eq!(tx["to"], json!(MULTICALL3_ADDRESS));
-        assert!(tx.get("gas").is_none(), "eth_call must not cap gas");
-        let input = tx.get("input").or_else(|| tx.get("data")).and_then(Value::as_str).unwrap();
-        let aggregate3 =
-            IMulticall3::aggregate3Call::abi_decode(&hex::decode(input).unwrap()).unwrap();
+        let aggregate3 = decode_aggregate3_call(&eth_calls[0]);
         assert_eq!(aggregate3.calls.len(), 2);
         let selectors = [
             IAnchorStateRegistry::getAnchorRootCall::SELECTOR,
@@ -314,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn anchor_snapshot_fails_when_multicall3_is_not_deployed() {
         let server = MockServer::start_async().await;
-        let (_, other_requests) = mock_rpc(&server, json!({ "result": "0x" })).await;
+        let (_, other_requests) = mock_rpc_sequence(&server, vec![json!({ "result": "0x" })]).await;
 
         let error = anchor_snapshot_from(&server).await.unwrap_err();
 
@@ -325,9 +265,9 @@ mod tests {
     #[tokio::test]
     async fn anchor_snapshot_fails_when_a_call_reverts() {
         let server = MockServer::start_async().await;
-        let (_, other_requests) = mock_rpc(
+        let (_, other_requests) = mock_rpc_sequence(
             &server,
-            json!({ "error": { "code": 3, "message": "execution reverted", "data": "0x" } }),
+            vec![json!({ "error": { "code": 3, "message": "execution reverted", "data": "0x" } })],
         )
         .await;
 

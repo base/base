@@ -106,7 +106,7 @@ pub enum RegistrarError {
     Service(String),
 
     /// CRL (Certificate Revocation List) check failed.
-    #[error("CRL error: {0}")]
+    #[error(transparent)]
     Crl(#[from] crate::crl::CrlError),
 }
 

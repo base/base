@@ -2,7 +2,7 @@
 
 use alloy_primitives::{Address, B256, U256};
 use base_common_consensus::Predeploys;
-use base_common_evm::L1BlockInfo;
+use base_common_evm::L1Block;
 use base_node_runner::test_utils::TestHarness;
 use base_test_utils::Account;
 use serde_json::{Value, json};
@@ -21,8 +21,7 @@ async fn validated_simulation_charges_the_l1_data_fee() -> eyre::Result<()> {
     let sender = Address::with_last_byte(0x5a);
     let execution_cost = U256::from(GAS * MAX_FEE_PER_GAS);
     let mut scalars = [0u8; 32];
-    scalars[L1BlockInfo::BASE_FEE_SCALAR_OFFSET..][..4]
-        .copy_from_slice(&BASE_FEE_SCALAR.to_be_bytes());
+    scalars[L1Block::BASE_FEE_SCALAR_OFFSET..][..4].copy_from_slice(&BASE_FEE_SCALAR.to_be_bytes());
 
     // Funds the sender with `balance` and sets a non-zero L1 data fee.
     let simulate = |balance: U256, validation: bool| {
@@ -30,9 +29,9 @@ async fn validated_simulation_charges_the_l1_data_fee() -> eyre::Result<()> {
             "blockStateCalls": [{
                 "stateOverrides": {
                     (Predeploys::L1_BLOCK_INFO.to_string()): { "stateDiff": {
-                        (B256::from(L1BlockInfo::L1_BASE_FEE_SLOT).to_string()):
+                        (B256::from(L1Block::L1_BASE_FEE_SLOT).to_string()):
                             B256::from(U256::from(L1_BASE_FEE)),
-                        (B256::from(L1BlockInfo::ECOTONE_L1_FEE_SCALARS_SLOT).to_string()):
+                        (B256::from(L1Block::ECOTONE_L1_FEE_SCALARS_SLOT).to_string()):
                             B256::from(scalars),
                     } },
                     (sender.to_string()): { "balance": balance },
