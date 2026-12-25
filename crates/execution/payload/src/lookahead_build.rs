@@ -1412,7 +1412,7 @@ mod tests {
     /// Recorder whose metrics cannot be used. `Recorder` belongs to the `metrics` crate, so
     /// `automock` cannot derive it here.
     #[derive(Debug)]
-    struct PanickingRecorder;
+    pub struct PanickingRecorder;
 
     impl metrics::Recorder for PanickingRecorder {
         fn describe_counter(
@@ -1488,7 +1488,7 @@ mod tests {
 
     /// Ways a scout can fail while it holds the dormancy index.
     #[derive(Debug, Clone, Copy)]
-    enum ScoutFailure {
+    pub enum ScoutFailure {
         Setup,
         Execution,
         Panic,
