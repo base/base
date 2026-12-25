@@ -11,6 +11,7 @@ use std::{
 };
 
 use alloy_primitives::{Address, U256};
+use async_trait::async_trait;
 use base_common_chains::ChainConfig;
 use base_common_consensus::BasePrimitives;
 use base_execution_chainspec::BaseChainSpec;
@@ -19,7 +20,7 @@ use base_execution_payer_rpc::{
 };
 use base_execution_rpc::SequencerClient;
 use base_test_utils::build_test_genesis_everest;
-use jsonrpsee::{core::async_trait, types::ErrorObjectOwned};
+use jsonrpsee_reth::types::ErrorObjectOwned;
 use reth_provider::test_utils::MockEthProvider;
 use serde_json::Value;
 
@@ -87,7 +88,7 @@ async fn oversized_request_rejected_before_parse() {
         let (response, _) = module.raw_json_request(&request, 1).await.unwrap();
         let allocated = ALLOCATED.with(Cell::get) - before;
 
-        let response: Value = serde_json::from_str(response.get()).unwrap();
+        let response: Value = serde_json::from_str(&response).unwrap();
         assert_eq!(response["error"]["message"], PayerRequestError::TooLarge.to_string());
         assert!(allocated < 4 * request.len(), "{method} parsed the request before rejecting it");
     }

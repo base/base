@@ -4,7 +4,7 @@ TEE-based L2 output proposer for Base. Reads L1, L2, and rollup state, requests 
 
 ## Architecture
 
-`ProposerService` wires the RPC clients (`L1Client`, `L2Client`, `RollupClient`, `ProofRequesterClient`), onchain contract clients, optional L1 transaction manager and balance monitor, health server, optional admin RPC server, and `ProvingPipeline`.
+`ProposerService` wires the RPC clients (`L1Client`, `L2Client`, `RollupClient`, `ProofRequesterClient`), onchain contract clients, optional L1 transaction manager and balance monitor, health server, and `ProvingPipeline`.
 
 ### Proving Pipeline
 
@@ -20,7 +20,6 @@ TEE-based L2 output proposer for Base. Reads L1, L2, and rollup state, requests 
 
 With `--dry-run`, `ProposerService` uses `DryRunProposer` in place of `ProposalSubmitter`: recovery, proof dispatching, and proof collection run normally with `Address::ZERO` as the proposer address (keeping dry-run proof sessions separate from live proposers) without requiring signer or transaction-manager configuration and without submitting L1 transactions.
 
-### Health Probes and Admin RPC
+### Health Probes
 
-- **Health server (`HealthServer`)**: binds eagerly at startup before starting the proposer driver and serves `GET /healthz` (liveness) and `GET /readyz` (readiness). An unexpected health server exit cancels and stops the service.
-- **Admin RPC (`ProposerAdminApiServerImpl`)**: optional JSON-RPC server (`--rpc.enable-admin`) exposing `admin_startProposer`, `admin_stopProposer`, and `admin_proposerRunning` to control the proposer driver at runtime. `admin_stopProposer` waits for any in-flight L1 transaction to settle before returning (bounded by a required non-zero `--tx-manager.tx-send-timeout`, leaving `SimpleTxManager` open for `admin_startProposer`; process shutdown closes `SimpleTxManager` to interrupt in-flight waits) and is safe to retry if a client times out.
+- **Health server (`HealthServer`)**: binds eagerly at startup before starting the proving pipeline and serves `GET /healthz` (liveness) and `GET /readyz` (readiness). An unexpected health server exit cancels and stops the service.

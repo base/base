@@ -11,6 +11,12 @@ base_metrics::define_metrics! {
     games_scanned_total: counter,
 
     #[describe(
+        "Total newly observed post-anchor non-resolved factory games skipped by the scanner because their game type is not in the configured allowlist"
+    )]
+    #[label(name = "game_type")]
+    unconfigured_games_skipped_total: counter,
+
+    #[describe(
         "Latest factory index scanned by the game scanner; absent until the first scan completes"
     )]
     #[no_zero]
@@ -61,25 +67,35 @@ base_metrics::define_metrics! {
     proof_retries_total: counter,
 
     #[describe(
-        "Total number of dispute attempts dropped after exceeding the maximum retry count"
+        "Total number of dispute attempts that exhausted their proof retries or corrupt-session reset and entered retry backoff"
     )]
     proof_retries_exhausted_total: counter,
 
     #[describe("Total number of retryable prover session failures by reason")]
     #[label(
         name = "reason",
-        default = ["timeout", "malformed", "failed", "tee_validation_failed"]
+        default = ["timeout", "malformed", "failed", "tee_validation_failed", "zk_decode_failed"]
     )]
     proof_session_failures_total: counter,
 
     #[describe("Number of active dispute attempts")]
     pending_proofs: gauge,
 
+    #[describe("Number of invalid dispute games waiting in retry backoff")]
+    backed_off_games: gauge,
+
     #[describe(
         "Total number of ZK dispute proofs the onchain verifier rejected with InvalidProof; \
          the game is ignored, so any increase needs an operator"
     )]
     zk_invalid_proof_total: counter,
+
+    #[describe(
+        "Total number of dispute attempts dropped into corrupt-proof backoff after a \
+         Succeeded ZK session still failed local decoding or omitted its result after a \
+         session reset; any increase needs an operator"
+    )]
+    zk_corrupt_proof_total: counter,
 
     #[describe("Number of games ignored after terminal proof-submission reverts")]
     ignored_games: gauge,
@@ -213,6 +229,9 @@ impl ChallengerMetrics {
     /// (e.g. signature or root mismatch) and is being retried via the ZK
     /// fallback path.
     pub const PROOF_FAILURE_TEE_VALIDATION: &str = "tee_validation_failed";
+
+    /// Label value for a `Succeeded` ZK proof whose receipt failed local decoding.
+    pub const PROOF_FAILURE_ZK_DECODE: &str = "zk_decode_failed";
 
     /// Label value when `starting_block_number >= l2_block_number`.
     pub const STRUCTURAL_ERROR_INVALID_BLOCK_RANGE: &str = "invalid_block_range";

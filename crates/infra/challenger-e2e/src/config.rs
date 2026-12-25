@@ -96,9 +96,23 @@ pub struct Config {
     #[arg(long = "dispute-game-factory-addr", env = "BASE_CHALLENGER_DISPUTE_GAME_FACTORY_ADDR")]
     pub dispute_game_factory_addr: Address,
 
-    /// Game type ID for `AggregateVerifier` dispute games.
-    #[arg(long = "game-type", env = "BASE_CHALLENGER_GAME_TYPE")]
-    pub game_type: u32,
+    /// Game type IDs for `AggregateVerifier` dispute games.
+    ///
+    /// Accepts comma-separated values (`--game-type 621,622` or `BASE_CHALLENGER_GAME_TYPE=621,622`)
+    /// or repeated flags (`--game-type 621 --game-type 622`).
+    #[arg(
+        long = "game-type",
+        alias = "game-types",
+        env = "BASE_CHALLENGER_GAME_TYPE",
+        value_delimiter = ',',
+        required = true
+    )]
+    pub game_types: Vec<u32>,
+
+    /// Optional single game type to restrict E2E candidate selection to when
+    /// `BASE_CHALLENGER_GAME_TYPE` lists multiple types. Must be one of `game_types`.
+    #[arg(long = "target-game-type", env = "CHALLENGER_E2E_GAME_TYPE")]
+    pub target_game_type: Option<u32>,
 
     /// `AnchorStateRegistry` on L1.
     ///
@@ -236,5 +250,38 @@ mod tests {
         assert_eq!(config.mock_fault, MockFault::FailFirst);
         assert_eq!(MockFault::from_str("none", false), Ok(MockFault::None));
         assert_eq!(ProverMode::from_str("real", false), Ok(ProverMode::Real));
+    }
+
+    #[test]
+    fn parses_multiple_game_types() {
+        let config = Config::try_parse_from([
+            "challenger-e2e",
+            "--l1-eth-rpc=http://l1",
+            "--l2-eth-rpc=http://l2",
+            "--zk-rpc-url=http://zk",
+            "--dispute-game-factory-addr=0x0000000000000000000000000000000000000001",
+            "--game-type=621,622",
+            "--target-game-type=622",
+            "--anchor-state-registry-addr=0x0000000000000000000000000000000000000002",
+        ])
+        .expect("parses");
+        assert_eq!(config.game_types, vec![621, 622]);
+        assert_eq!(config.target_game_type, Some(622));
+    }
+
+    #[test]
+    fn rejects_empty_game_types() {
+        assert!(
+            Config::try_parse_from([
+                "challenger-e2e",
+                "--l1-eth-rpc=http://l1",
+                "--l2-eth-rpc=http://l2",
+                "--zk-rpc-url=http://zk",
+                "--dispute-game-factory-addr=0x0000000000000000000000000000000000000001",
+                "--game-type=",
+                "--anchor-state-registry-addr=0x0000000000000000000000000000000000000002",
+            ])
+            .is_err()
+        );
     }
 }

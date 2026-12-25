@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::{
     ConductorNodeStatus, ConductorPollUpdate, ConductorSource, GateClient, GateError, GateSettings,
-    Lenient, MonitoringConfig,
+    Lenient, MonitoringConfig, NodeChainStatus,
 };
 
 /// Response of `GET /admin/conductor/cluster`.
@@ -149,20 +149,24 @@ impl ClusterResponse {
                     conductor_stopped: conductor.stopped,
                     sequencer_healthy: sequencer.healthy,
                     sequencer_active: sequencer.active,
-                    unsafe_l2_block: heads.unsafe_l2,
-                    unsafe_l2_hash: heads
-                        .unsafe_hash
-                        .as_deref()
-                        .and_then(|h| B256::from_str(h).ok()),
-                    safe_l2_block: heads.safe,
-                    safe_l2_hash: None,
-                    finalized_l2_block: heads.finalized,
-                    current_l1_block: heads.current_l1,
-                    head_l1_block: heads.head_l1,
-                    cl_peer_count: server.cl_peers.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
-                    el_block: None,
-                    el_syncing: None,
-                    el_peer_count: None,
+                    chain: NodeChainStatus {
+                        unsafe_l2_block: heads.unsafe_l2,
+                        unsafe_l2_hash: heads
+                            .unsafe_hash
+                            .as_deref()
+                            .and_then(|h| B256::from_str(h).ok()),
+                        safe_l2_block: heads.safe,
+                        safe_l2_hash: None,
+                        finalized_l2_block: heads.finalized,
+                        current_l1_block: heads.current_l1,
+                        head_l1_block: heads.head_l1,
+                        cl_peer_count: server
+                            .cl_peers
+                            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                        el_block: None,
+                        el_syncing: None,
+                        el_peer_count: None,
+                    },
                     suffrage: server.voter.map(|voter| {
                         if voter { ServerSuffrage::Voter } else { ServerSuffrage::Nonvoter }
                     }),
@@ -560,12 +564,16 @@ mod tests {
         );
         assert_eq!((status.sequencer_healthy, status.sequencer_active), (Some(true), Some(true)));
         assert_eq!(
-            (status.unsafe_l2_block, status.safe_l2_block, status.finalized_l2_block),
+            (
+                status.chain.unsafe_l2_block,
+                status.chain.safe_l2_block,
+                status.chain.finalized_l2_block
+            ),
             (Some(1_204_310), Some(1_204_250), Some(1_203_900))
         );
         assert_eq!(status.suffrage, Some(ServerSuffrage::Voter));
-        assert_eq!(status.cl_peer_count, None);
-        assert_eq!(status.el_block, None);
+        assert_eq!(status.chain.cl_peer_count, None);
+        assert_eq!(status.chain.el_block, None);
     }
 
     #[test]
@@ -580,14 +588,14 @@ mod tests {
         assert_eq!(cluster.servers[0].cl_peers, Some(12));
         let status = &cluster.statuses()[0];
         assert_eq!(
-            status.unsafe_l2_hash,
+            status.chain.unsafe_l2_hash,
             Some(B256::from_str(heads.unsafe_hash.as_deref().unwrap()).unwrap())
         );
         assert_eq!(
-            (status.current_l1_block, status.head_l1_block),
+            (status.chain.current_l1_block, status.chain.head_l1_block),
             (Some(21_000_000), Some(21_000_004))
         );
-        assert_eq!(status.cl_peer_count, Some(12));
+        assert_eq!(status.chain.cl_peer_count, Some(12));
 
         // Null.
         let heads = cluster.servers[1].heads.clone().unwrap();
@@ -603,7 +611,7 @@ mod tests {
         // A hash that isn't 32-byte hex never reaches the hash cell.
         let odd = CLUSTER_WITH_CL.replace("0xabcdef0123456789", "\\u001b[2J0123456789");
         let odd: ClusterResponse = serde_json::from_str(&odd).unwrap();
-        assert_eq!(odd.statuses()[0].unsafe_l2_hash, None);
+        assert_eq!(odd.statuses()[0].chain.unsafe_l2_hash, None);
     }
 
     #[test]
@@ -627,7 +635,7 @@ mod tests {
         assert_eq!(status.is_leader, None);
         assert_eq!(status.conductor_paused, None);
         assert_eq!(status.sequencer_healthy, None);
-        assert_eq!(status.unsafe_l2_block, None);
+        assert_eq!(status.chain.unsafe_l2_block, None);
         assert_eq!(status.suffrage, None);
     }
 

@@ -10,7 +10,7 @@ use base_bundles::MeterBundleResponse;
 use base_observability_events::{
     TransactionEventProducer, TransactionEventType, transaction_event,
 };
-use jsonrpsee::{
+use jsonrpsee_reth::{
     core::RpcResult,
     proc_macros::rpc,
     types::{ErrorCode, ErrorObjectOwned},
@@ -126,7 +126,7 @@ where
 /// RPC interface for submitting pre-validated transactions to a block builder.
 ///
 /// `E` is the wire extension payload; see [`ValidatedTransactionExtensions`].
-#[rpc(server, namespace = "base")]
+#[rpc(server, namespace = "base", server_bounds(E: jsonrpsee_reth::core::DeserializeOwned + Send + Sync + 'static))]
 pub trait BuilderApi<E> {
     /// Inserts a single pre-validated transaction into the builder's pool.
     ///
@@ -252,7 +252,6 @@ impl<P, E> BuilderApiImpl<P, E> {
     }
 }
 
-#[async_trait::async_trait]
 impl<P, E> BuilderApiServer<E> for BuilderApiImpl<P, E>
 where
     P: TransactionPool<Transaction = BasePooledTransaction> + Send + Sync + 'static,
@@ -632,14 +631,14 @@ where
 /// the `Display` of [`PoolErrorKind::AlreadyImported`], which the rejection message ends with.
 const ALREADY_IMPORTED: &str = "already imported";
 
-/// Returns `true` if `error` is a builder insert rejection for a transaction the builder's pool
+/// Returns `true` if `message` is a builder insert rejection for a transaction the builder's pool
 /// already holds, which delivered it as surely as an accepted insert.
 ///
 /// The insert RPC reports every pool rejection with the same code, so this matches the end of the
 /// message. Tests pin [`ALREADY_IMPORTED`] to the pool error's `Display` and run a real rejection
 /// through this check, so a change on either side fails them.
-pub fn is_already_imported_rejection(error: &ErrorObjectOwned) -> bool {
-    error.message().ends_with(ALREADY_IMPORTED)
+pub fn is_already_imported_rejection(message: &str) -> bool {
+    message.ends_with(ALREADY_IMPORTED)
 }
 
 impl<P, E> BuilderApiImpl<P, E> {
@@ -1296,8 +1295,8 @@ mod tests {
         };
 
         let duplicate = reject(PoolErrorKind::AlreadyImported).unwrap_err();
-        assert!(is_already_imported_rejection(&duplicate), "{duplicate:?}");
+        assert!(is_already_imported_rejection(duplicate.message()), "{duplicate:?}");
         let underpriced = reject(PoolErrorKind::ReplacementUnderpriced).unwrap_err();
-        assert!(!is_already_imported_rejection(&underpriced), "{underpriced:?}");
+        assert!(!is_already_imported_rejection(underpriced.message()), "{underpriced:?}");
     }
 }

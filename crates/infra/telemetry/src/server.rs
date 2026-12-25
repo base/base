@@ -131,15 +131,15 @@ mod tests {
     use crate::{
         BaseTelemetryServer, BlockingProber, DEFAULT_P2P_REACHABILITY_MAX_CONCURRENT_PROBES,
         ElReachabilityRequest, IpRateLimiter, MockClReachabilityProber, MockReachabilityProber,
-        P2P_REACHABILITY_EL_PATH, PerIpRateLimit, RlpxProbeOutcome, RlpxProbeResult,
-        RlpxProbeStage, TEST_NODE_ID,
+        P2P_REACHABILITY_EL_PATH, PerIpRateLimit, ProbeOutcome, ProbeResult, RlpxProbeStage,
+        TEST_NODE_ID,
     };
 
     /// Returns a mock prober that answers every probe as reachable.
     fn reachable_prober() -> Arc<MockReachabilityProber> {
         let mut prober = MockReachabilityProber::new();
-        prober.expect_probe().returning(|_| RlpxProbeResult {
-            outcome: RlpxProbeOutcome::Reachable,
+        prober.expect_probe().returning(|_| ProbeResult {
+            outcome: ProbeOutcome::Reachable,
             stage: RlpxProbeStage::Devp2pHello,
             elapsed: Duration::from_millis(1),
             client_version: None,

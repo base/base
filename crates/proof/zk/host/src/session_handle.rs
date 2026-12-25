@@ -63,6 +63,7 @@ where
                 session_type,
                 backend_session_id,
                 state,
+                expected_journal_digest: None,
             })
             .await?;
 

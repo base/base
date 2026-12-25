@@ -233,6 +233,28 @@ mod tests {
     }
 
     #[test]
+    fn oracle_empty_and_into_preimages_extracts_all_entries() {
+        let empty = Oracle::empty();
+        assert!(empty.into_preimages().unwrap().is_empty());
+
+        let oracle = Oracle::empty();
+        let key = PreimageKey::new([2u8; 32], PreimageKeyType::Local);
+        oracle.insert_preimage(key, b"hello").unwrap();
+
+        let preimages = oracle.into_preimages().unwrap();
+        assert_eq!(preimages, vec![(key, b"hello".to_vec())]);
+    }
+
+    #[test]
+    fn oracle_into_preimages_fails_with_outstanding_clone() {
+        let oracle = Oracle::empty();
+        let _clone = oracle.clone();
+
+        let err = oracle.into_preimages().unwrap_err();
+        assert!(matches!(err, NitroError::Internal(_)), "{err:?}");
+    }
+
+    #[test]
     fn run_serves_local_preimage() {
         let key = PreimageKey::new([1u8; 32], PreimageKeyType::Local);
         let value = vec![0xAB; 128];

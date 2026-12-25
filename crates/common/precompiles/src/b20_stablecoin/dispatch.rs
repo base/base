@@ -174,13 +174,17 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> B20StablecoinToken<S, A> {
                 C::SEIZE_RECEIVER_POLICY(_) => {
                     B20PolicyType::SeizeReceiver.id().abi_encode().into()
                 }
-                C::hasRole(c) => logic.has_role(self, c.role, c.account)?.abi_encode().into(),
+                C::hasRole(c) => {
+                    crate::macros::encode_abi_bool!(logic.has_role(self, c.role, c.account)?)
+                }
                 C::getRoleAdmin(c) => logic.role_admin(self, c.role)?.abi_encode().into(),
                 C::pausedFeatures(_) => logic.paused_features(self)?.abi_encode().into(),
                 C::policyId(c) => logic.policy_id(self, c.policyScope)?.abi_encode().into(),
 
                 // --- Computed reads: routed to the active version's logic ---
-                C::isPaused(c) => logic.is_paused(self, c.feature)?.abi_encode().into(),
+                C::isPaused(c) => {
+                    crate::macros::encode_abi_bool!(logic.is_paused(self, c.feature)?)
+                }
                 C::DOMAIN_SEPARATOR(_) => {
                     logic.domain_separator(self, ctx.chain_id())?.abi_encode().into()
                 }
@@ -203,29 +207,29 @@ impl<S: StablecoinAccounting, A: PolicyAccounting> B20StablecoinToken<S, A> {
                 C::transfer(c) => {
                     let caller = ctx.caller();
                     logic.transfer(self, caller, c.to, c.amount, privileged)?;
-                    true.abi_encode().into()
+                    crate::macros::encode_abi_bool!(true)
                 }
                 C::transferFrom(c) => {
                     let caller = ctx.caller();
                     logic.transfer_from(self, caller, c.from, c.to, c.amount, privileged)?;
-                    true.abi_encode().into()
+                    crate::macros::encode_abi_bool!(true)
                 }
                 C::approve(c) => {
                     let caller = ctx.caller();
                     logic.approve(self, caller, c.spender, c.amount)?;
-                    true.abi_encode().into()
+                    crate::macros::encode_abi_bool!(true)
                 }
                 C::transferWithMemo(c) => {
                     let caller = ctx.caller();
                     logic.transfer(self, caller, c.to, c.amount, privileged)?;
                     logic.emit_memo(self, caller, c.memo)?;
-                    true.abi_encode().into()
+                    crate::macros::encode_abi_bool!(true)
                 }
                 C::transferFromWithMemo(c) => {
                     let caller = ctx.caller();
                     logic.transfer_from(self, caller, c.from, c.to, c.amount, privileged)?;
                     logic.emit_memo(self, caller, c.memo)?;
-                    true.abi_encode().into()
+                    crate::macros::encode_abi_bool!(true)
                 }
 
                 C::mint(c) => {

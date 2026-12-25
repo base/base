@@ -81,10 +81,10 @@ impl PolicyRegistryStorage<'_> {
             Some(sel) if abi.valid_selector(sel) => {
                 // Validate ABI encoding before the activation gate so that malformed
                 // arguments return AbiDecodeFailed regardless of activation state.
-                abi.abi_decode_validate(calldata, sel).and_then(|()| {
+                abi.decode(calldata).and_then(|decoded| {
                     ActivationRegistryStorage::new(ctx)
                         .ensure_activated(ActivationFeature::PolicyRegistry.id())
-                        .and_then(|()| self.route(calldata, version, &observer))
+                        .and_then(|()| self.dispatch_decoded(decoded, version, &observer))
                 })
             }
             // Selectors a later fork introduced are absent from this surface, so they land here and
@@ -105,8 +105,21 @@ impl PolicyRegistryStorage<'_> {
     where
         O: PrecompileCallObserver,
     {
+        let decoded = version.abi().decode(calldata)?;
+        self.dispatch_decoded(decoded, version, observer)
+    }
+
+    fn dispatch_decoded<O>(
+        &mut self,
+        call: C,
+        version: PolicyVersion,
+        observer: &O,
+    ) -> base_precompile_storage::Result<Bytes>
+    where
+        O: PrecompileCallObserver,
+    {
         let logic = version.implementation();
-        match version.abi().decode(calldata)? {
+        match call {
             C::createPolicy(call) => {
                 let id = logic.create_policy(self, call.admin, call.policyType)?;
                 Ok(IPolicyRegistry::createPolicyCall::abi_encode_returns(&id).into())
@@ -154,7 +167,7 @@ impl PolicyRegistryStorage<'_> {
             }
             C::isAuthorized(call) => {
                 let authorized = logic.is_authorized(self, call.policyId, call.account)?;
-                Ok(IPolicyRegistry::isAuthorizedCall::abi_encode_returns(&authorized).into())
+                Ok(crate::macros::encode_abi_bool!(authorized))
             }
             // Introduced in V2 (Cobalt). Version-invariant constants, answered without going
             // through the logic trait.
@@ -172,7 +185,7 @@ impl PolicyRegistryStorage<'_> {
             }
             C::policyExists(call) => {
                 let exists = logic.policy_exists(self, call.policyId)?;
-                Ok(IPolicyRegistry::policyExistsCall::abi_encode_returns(&exists).into())
+                Ok(crate::macros::encode_abi_bool!(exists))
             }
             C::policyAdmin(call) => {
                 let admin = logic.get_policy_admin(self, call.policyId)?;

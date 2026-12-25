@@ -15,10 +15,9 @@ use crate::{
     app::{Action, GatewayClusterView, Resources, View},
     output::COLOR_BASE_BLUE,
     rpc::{
-        ConductorNodeStatus, PausedPeers, ValidatorNodeStatus, conductor_pause_all_nodes,
-        conductor_pause_node, conductor_resume_all_nodes, conductor_resume_node,
-        pause_sequencer_node, restart_conductor_node, start_sequencer_node, stop_sequencer_node,
-        transfer_conductor_leader, unpause_sequencer_node,
+        ConductorControl, ConductorFanoutAction, ConductorNodeStatus, NodeChainStatus, PausedPeers,
+        ValidatorNodeStatus, pause_sequencer_node, restart_conductor_node, start_sequencer_node,
+        stop_sequencer_node, unpause_sequencer_node,
     },
     tui::{Keybinding, Toast},
 };
@@ -411,6 +410,7 @@ impl ConductorView {
             }),
             ActionMenuItem::StartSequencer => {
                 let (input, prefilled) = node
+                    .chain
                     .unsafe_l2_hash
                     .map_or_else(|| (String::new(), false), |h| (format!("{h:x}"), true));
                 let cursor = input.len();
@@ -421,6 +421,15 @@ impl ConductorView {
         if let Some(action) = action {
             self.overlay = Overlay::Confirm { action, button: ConfirmButton::No };
         }
+    }
+
+    /// Runs a conductor operation in the background and routes its outcome to `op_rx`.
+    fn spawn_op(&mut self, op: impl Future<Output = Result<String, String>> + Send + 'static) {
+        let (tx, rx) = mpsc::channel(1);
+        self.op_rx = Some(rx);
+        tokio::spawn(async move {
+            let _ = tx.send(op.await).await;
+        });
     }
 
     /// Spawns the mutation behind a confirmed action and switches to single-flight.
@@ -441,14 +450,18 @@ impl ConductorView {
 
         match action {
             PendingAction::TransferAny => {
-                let (tx, rx) = mpsc::channel(1);
-                self.op_rx = Some(rx);
-                tokio::spawn(transfer_conductor_leader(nodes_cfg.to_vec(), None, tx));
+                let nodes = nodes_cfg.to_vec();
+                self.spawn_op(async move {
+                    ConductorControl::transfer_leader(&nodes, None).await.map_err(|e| e.to_string())
+                });
             }
             PendingAction::TransferTo(target) => {
-                let (tx, rx) = mpsc::channel(1);
-                self.op_rx = Some(rx);
-                tokio::spawn(transfer_conductor_leader(nodes_cfg.to_vec(), Some(target), tx));
+                let nodes = nodes_cfg.to_vec();
+                self.spawn_op(async move {
+                    ConductorControl::transfer_leader(&nodes, Some(&target))
+                        .await
+                        .map_err(|e| e.to_string())
+                });
             }
             PendingAction::RestartNode(name) => {
                 if let Some(node) = nodes_cfg.iter().find(|n| n.name == name).cloned() {
@@ -482,31 +495,35 @@ impl ConductorView {
             }
             PendingAction::ConductorPause(name) => {
                 if let Some(node) = nodes_cfg.iter().find(|n| n.name == name).cloned() {
-                    let (tx, rx) = mpsc::channel(1);
-                    self.op_rx = Some(rx);
-                    tokio::spawn(conductor_pause_node(node, tx));
+                    self.spawn_op(async move {
+                        ConductorControl::pause_node(&node).await.map_err(|e| e.to_string())
+                    });
                 } else {
                     self.op_pending = false;
                 }
             }
             PendingAction::ConductorResume(name) => {
                 if let Some(node) = nodes_cfg.iter().find(|n| n.name == name).cloned() {
-                    let (tx, rx) = mpsc::channel(1);
-                    self.op_rx = Some(rx);
-                    tokio::spawn(conductor_resume_node(node, tx));
+                    self.spawn_op(async move {
+                        ConductorControl::resume_node(&node).await.map_err(|e| e.to_string())
+                    });
                 } else {
                     self.op_pending = false;
                 }
             }
             PendingAction::ConductorPauseAll(_) => {
-                let (tx, rx) = mpsc::channel(1);
-                self.op_rx = Some(rx);
-                tokio::spawn(conductor_pause_all_nodes(nodes_cfg.to_vec(), tx));
+                let nodes = nodes_cfg.to_vec();
+                self.spawn_op(async move {
+                    ConductorControl::pause_all(nodes).await.to_result(ConductorFanoutAction::Pause)
+                });
             }
             PendingAction::ConductorResumeAll(_) => {
-                let (tx, rx) = mpsc::channel(1);
-                self.op_rx = Some(rx);
-                tokio::spawn(conductor_resume_all_nodes(nodes_cfg.to_vec(), tx));
+                let nodes = nodes_cfg.to_vec();
+                self.spawn_op(async move {
+                    ConductorControl::resume_all(nodes)
+                        .await
+                        .to_result(ConductorFanoutAction::Resume)
+                });
             }
             PendingAction::StartSequencer { node: name, hash } => {
                 if let Some(node) = nodes_cfg.iter().find(|n| n.name == name).cloned() {
@@ -629,7 +646,7 @@ impl View for ConductorView {
                             .nodes
                             .iter()
                             .find(|n| n.name == *target)
-                            .and_then(|n| n.unsafe_l2_hash)
+                            .and_then(|n| n.chain.unsafe_l2_hash)
                         {
                             *input = format!("{hash:x}");
                             *cursor = input.len();
@@ -1307,25 +1324,7 @@ fn render_cluster_table(
 
     debug_assert!(!nodes.is_empty(), "render_cluster_table requires at least one node");
     let node_count = nodes.len();
-    let label_pct = 15u16;
-    let node_pct = (100u16 - label_pct) / node_count.max(1) as u16;
-
-    let mut constraints = vec![Constraint::Percentage(label_pct)];
-    for _ in 0..node_count {
-        constraints.push(Constraint::Percentage(node_pct));
-    }
-
-    // ── Fork detection: find leader's unsafe and safe hashes ──────────────
-    let leader_unsafe: Option<(u64, alloy_primitives::B256)> = nodes.iter().find_map(|n| {
-        if n.is_leader == Some(true) { n.unsafe_l2_block.zip(n.unsafe_l2_hash) } else { None }
-    });
-    let leader_safe: Option<(u64, alloy_primitives::B256)> = nodes.iter().find_map(|n| {
-        if n.is_leader == Some(true) { n.safe_l2_block.zip(n.safe_l2_hash) } else { None }
-    });
-    let unsafe_l2_baseline = latest_block(nodes, |node| node.unsafe_l2_block);
-    let safe_l2_baseline = latest_block(nodes, |node| node.safe_l2_block);
-    let finalized_l2_baseline = latest_block(nodes, |node| node.finalized_l2_block);
-    let el_block_baseline = latest_block(nodes, |node| node.el_block);
+    let constraints = node_columns(node_count);
 
     // ── Header row: node names ─────────────────────────────────────────────
     let mut header_cells = vec![Cell::from("")];
@@ -1349,11 +1348,8 @@ fn render_cluster_table(
         .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
         .height(1);
 
-    let label_style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
-
-    // ── Role row ───────────────────────────────────────────────────────────
-    let mut role_cells = vec![Cell::from("  Role").style(label_style)];
-    for node in nodes {
+    // ── Conductor rows ─────────────────────────────────────────────────────
+    let role_row = node_row("  Role", nodes, |node| {
         let (label, style) = if paused_nodes.contains_key(&node.name) {
             ("⏸  isolated", Style::default().fg(Color::Cyan))
         } else {
@@ -1365,308 +1361,56 @@ fn render_cluster_table(
                 None => ("   offline", Style::default().fg(Color::Red)),
             }
         };
-        role_cells.push(Cell::from(label).style(style));
-    }
-    let role_row = Row::new(role_cells).height(1);
+        Cell::from(label).style(style)
+    });
+    let mut rows = vec![
+        role_row,
+        leader_state_row("  Active", nodes, paused_nodes, |n| n.conductor_active),
+        bool_row("  Paused", nodes, |n| n.conductor_paused, Color::Cyan, Color::Green, YES_NO),
+        bool_row("  Stopped", nodes, |n| n.conductor_stopped, Color::Red, Color::Green, YES_NO),
+        bool_row("  Healthy", nodes, |n| n.sequencer_healthy, Color::Green, Color::Red, YES_NO),
+        leader_state_row("  Seq active", nodes, paused_nodes, |n| n.sequencer_active),
+    ];
 
-    // ── Active row (conductor) ─────────────────────────────────────────────
-    let mut active_cells = vec![Cell::from("  Active").style(label_style)];
-    for node in nodes {
-        let (label, style) = if paused_nodes.contains_key(&node.name) {
-            ("   isolated", Style::default().fg(Color::Cyan))
-        } else {
-            match (node.is_leader, node.conductor_active) {
-                (Some(true), Some(true)) => ("   yes", Style::default().fg(Color::Green)),
-                (Some(true), Some(false)) => ("   no", Style::default().fg(Color::Red)),
-                (Some(false), Some(false)) => ("   no", Style::default().fg(Color::DarkGray)),
-                (Some(false), Some(true)) => ("   yes", Style::default().fg(Color::Yellow)),
-                _ => ("   ?", Style::default().fg(Color::DarkGray)),
-            }
-        };
-        active_cells.push(Cell::from(label).style(style));
-    }
-    let active_row = Row::new(active_cells).height(1);
-
-    let paused_row = bool_row(
-        "  Paused",
-        nodes,
-        |n| n.conductor_paused,
-        Color::Cyan,
-        Color::Green,
-        ("   yes", "   no"),
-    );
-
-    let stopped_row = bool_row(
-        "  Stopped",
-        nodes,
-        |n| n.conductor_stopped,
-        Color::Red,
-        Color::Green,
-        ("   yes", "   no"),
-    );
-
-    let healthy_row = bool_row(
-        "  Healthy",
-        nodes,
-        |n| n.sequencer_healthy,
-        Color::Green,
-        Color::Red,
-        ("   yes", "   no"),
-    );
-
-    // ── Seq active row (admin RPC) ─────────────────────────────────────────
-    let mut seq_active_cells = vec![Cell::from("  Seq active").style(label_style)];
-    for node in nodes {
-        let (label, style) = if paused_nodes.contains_key(&node.name) {
-            ("   isolated", Style::default().fg(Color::Cyan))
-        } else {
-            match (node.is_leader, node.sequencer_active) {
-                (Some(true), Some(true)) => ("   yes", Style::default().fg(Color::Green)),
-                (Some(true), Some(false)) => ("   no", Style::default().fg(Color::Red)),
-                (Some(false), Some(false)) => ("   no", Style::default().fg(Color::DarkGray)),
-                (Some(false), Some(true)) => ("   yes", Style::default().fg(Color::Yellow)),
-                _ => ("   ?", Style::default().fg(Color::DarkGray)),
-            }
-        };
-        seq_active_cells.push(Cell::from(label).style(style));
-    }
-    let seq_active_row = Row::new(seq_active_cells).height(1);
-
-    // ── Unsafe L2 row ──────────────────────────────────────────────────────
-    let mut l2_cells = vec![Cell::from("  Unsafe L2").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.unsafe_l2_block {
-            Some(n) if node.is_leader == Some(true) => {
-                (block_label(n, unsafe_l2_baseline), Style::default().fg(Color::Yellow))
-            }
-            Some(n) => (block_label(n, unsafe_l2_baseline), Style::default().fg(Color::White)),
-            None => (Line::from("   ?"), Style::default().fg(Color::DarkGray)),
-        };
-        l2_cells.push(Cell::from(label).style(style));
-    }
-    let l2_row = Row::new(l2_cells).height(1);
-
-    // ── Unsafe L2 hash row ────────────────────────────────────────────────
-    let mut l2_hash_cells = vec![Cell::from("  Unsafe Hash").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.unsafe_l2_hash {
-            Some(h) if node.is_leader == Some(true) => {
-                let hex = format!("{h:x}");
-                (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::Yellow))
-            }
-            Some(h) => {
-                let hex = format!("{h:x}");
-                let is_fork = leader_unsafe
-                    .is_some_and(|(lnum, lhash)| node.unsafe_l2_block == Some(lnum) && h != lhash);
-                if is_fork {
-                    (format!("   ⚠ 0x{}…", &hex[..8]), Style::default().fg(Color::Red))
-                } else {
-                    (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::White))
-                }
-            }
-            None => ("   ?".to_string(), Style::default().fg(Color::DarkGray)),
-        };
-        l2_hash_cells.push(Cell::from(label).style(style));
-    }
-    let l2_hash_row = Row::new(l2_hash_cells).height(1);
-
-    // ── Safe L2 row ────────────────────────────────────────────────────────
-    let mut safe_l2_cells = vec![Cell::from("  Safe L2").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.safe_l2_block {
-            Some(n) if node.is_leader == Some(true) => {
-                (block_label(n, safe_l2_baseline), Style::default().fg(Color::Yellow))
-            }
-            Some(n) => (block_label(n, safe_l2_baseline), Style::default().fg(Color::White)),
-            None => (Line::from("   ?"), Style::default().fg(Color::DarkGray)),
-        };
-        safe_l2_cells.push(Cell::from(label).style(style));
-    }
-    let safe_l2_row = Row::new(safe_l2_cells).height(1);
-
-    // ── Safe L2 hash row ──────────────────────────────────────────────────
-    let mut safe_hash_cells = vec![Cell::from("  Safe Hash").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.safe_l2_hash {
-            Some(h) if node.is_leader == Some(true) => {
-                let hex = format!("{h:x}");
-                (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::Yellow))
-            }
-            Some(h) => {
-                let hex = format!("{h:x}");
-                let is_fork = leader_safe
-                    .is_some_and(|(lnum, lhash)| node.safe_l2_block == Some(lnum) && h != lhash);
-                if is_fork {
-                    (format!("   ⚠ 0x{}…", &hex[..8]), Style::default().fg(Color::Red))
-                } else {
-                    (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::White))
-                }
-            }
-            None => ("   ?".to_string(), Style::default().fg(Color::DarkGray)),
-        };
-        safe_hash_cells.push(Cell::from(label).style(style));
-    }
-    let safe_hash_row = Row::new(safe_hash_cells).height(1);
-
-    // ── Finalized L2 row ───────────────────────────────────────────────────
-    let mut finalized_l2_cells = vec![Cell::from("  Finalized L2").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.finalized_l2_block {
-            Some(n) if node.is_leader == Some(true) => {
-                (block_label(n, finalized_l2_baseline), Style::default().fg(Color::Yellow))
-            }
-            Some(n) => (block_label(n, finalized_l2_baseline), Style::default().fg(Color::White)),
-            None => (Line::from("   ?"), Style::default().fg(Color::DarkGray)),
-        };
-        finalized_l2_cells.push(Cell::from(label).style(style));
-    }
-    let finalized_l2_row = Row::new(finalized_l2_cells).height(1);
-
-    // ── L1 derivation row ──────────────────────────────────────────────────
-    let mut l1_cells = vec![Cell::from("  L1 Derived").style(label_style)];
-    for node in nodes {
-        let (label, style) = match (node.current_l1_block, node.head_l1_block) {
-            (Some(cur), Some(head)) => {
-                let lag = head.saturating_sub(cur);
-                let color = if lag > 10 { Color::Yellow } else { Color::Green };
-                (format!("   {cur} / {head}"), Style::default().fg(color))
-            }
-            _ => ("   ? / ?".to_string(), Style::default().fg(Color::DarkGray)),
-        };
-        l1_cells.push(Cell::from(label).style(style));
-    }
-    let l1_row = Row::new(l1_cells).height(1);
-
-    // ── CL peer count row ──────────────────────────────────────────────────
-    let mut cl_peers_cells = vec![Cell::from("  CL Peers").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.cl_peer_count {
-            Some(0) => ("   0".to_string(), Style::default().fg(Color::Red)),
-            Some(n) => (format!("   {n}"), Style::default().fg(Color::Green)),
-            None => ("   ?".to_string(), Style::default().fg(Color::Red)),
-        };
-        cl_peers_cells.push(Cell::from(label).style(style));
-    }
-    let cl_peers_row = Row::new(cl_peers_cells).height(1);
-
-    // ── EL block row ───────────────────────────────────────────────────────
-    let mut el_block_cells = vec![Cell::from("  Block").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.el_block {
-            Some(n) if node.is_leader == Some(true) => {
-                (block_label(n, el_block_baseline), Style::default().fg(Color::Yellow))
-            }
-            Some(n) => (block_label(n, el_block_baseline), Style::default().fg(Color::White)),
-            None => (Line::from("   -"), Style::default().fg(Color::DarkGray)),
-        };
-        el_block_cells.push(Cell::from(label).style(style));
-    }
-    let el_block_row = Row::new(el_block_cells).height(1);
-
-    // ── EL syncing row ─────────────────────────────────────────────────────
-    let mut el_syncing_cells = vec![Cell::from("  Syncing").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.el_syncing {
-            Some(true) => ("   yes", Style::default().fg(Color::Yellow)),
-            Some(false) => ("   no", Style::default().fg(Color::Green)),
-            None => ("   -", Style::default().fg(Color::DarkGray)),
-        };
-        el_syncing_cells.push(Cell::from(label).style(style));
-    }
-    let el_syncing_row = Row::new(el_syncing_cells).height(1);
-
-    // ── EL peer count row ──────────────────────────────────────────────────
-    let mut el_peers_cells = vec![Cell::from("  EL Peers").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.el_peer_count {
-            Some(0) => ("   0".to_string(), Style::default().fg(Color::Red)),
-            Some(n) => (format!("   {n}"), Style::default().fg(Color::Green)),
-            None => ("   -".to_string(), Style::default().fg(Color::DarkGray)),
-        };
-        el_peers_cells.push(Cell::from(label).style(style));
-    }
-    let el_peers_row = Row::new(el_peers_cells).height(1);
-
-    let cl_section = section_row("CL", node_count);
-    let el_section = section_row("EL", node_count);
-    let spacer = Row::new(vec![Cell::from("")]).height(1);
+    let chains: Vec<_> = nodes.iter().map(|n| (&n.chain, n.is_leader == Some(true))).collect();
 
     // The gateway serves conductor state, heads, the unsafe hash, L1
     // derivation and CL peers, but not the safe hash or anything EL, so
     // those rows (which would all read `?`) are hidden; its per-node errors
     // get their own row.
-    if let Some(gateway) = gateway {
-        // Same column layout as the table's, so long errors can be ellipsized
-        // to their cell instead of being cut mid-word.
-        let columns = Layout::horizontal(constraints.clone())
-            .flex(Flex::Start)
-            .spacing(TABLE_COLUMN_SPACING)
-            .split(inner);
-        let mut error_cells = vec![Cell::from("  Error").style(label_style)];
-        for (i, node) in nodes.iter().enumerate() {
-            let error = gateway.cluster.as_ref().and_then(|cluster| cluster.error_for(&node.name));
-            let cell_width = columns.get(i + 1).map_or(0, |column| usize::from(column.width));
-            error_cells.push(error.map_or_else(
-                || Cell::from("   -").style(Style::default().fg(Color::DarkGray)),
-                |error| {
-                    let text = format!("   {}", error.escape_debug());
-                    Cell::from(ellipsize(&text, cell_width)).style(Style::default().fg(Color::Red))
-                },
-            ));
-        }
-        let rows = vec![
-            role_row,
-            active_row,
-            paused_row,
-            stopped_row,
-            healthy_row,
-            seq_active_row,
-            Row::new(error_cells).height(1),
-            spacer,
-            section_row("Heads", node_count),
-            l2_row,
-            l2_hash_row,
-            safe_l2_row,
-            finalized_l2_row,
-            l1_row,
-            cl_peers_row,
-        ];
-        let table = Table::new(rows, constraints)
-            .header(header)
-            .flex(Flex::Start)
-            .column_spacing(TABLE_COLUMN_SPACING)
-            .row_highlight_style(Style::default());
+    let Some(gateway) = gateway else {
+        rows.extend(render_cl_el_rows(&chains, false));
+        let table =
+            Table::new(rows, constraints).header(header).row_highlight_style(Style::default());
         f.render_stateful_widget(table, inner, &mut TableState::default());
         return;
+    };
+
+    // Same column layout as the table's, so long errors can be ellipsized
+    // to their cell instead of being cut mid-word.
+    let columns = Layout::horizontal(constraints.clone())
+        .flex(Flex::Start)
+        .spacing(TABLE_COLUMN_SPACING)
+        .split(inner);
+    let mut error_cells = vec![Cell::from("  Error").style(LABEL_STYLE)];
+    for (i, node) in nodes.iter().enumerate() {
+        let error = gateway.cluster.as_ref().and_then(|cluster| cluster.error_for(&node.name));
+        let cell_width = columns.get(i + 1).map_or(0, |column| usize::from(column.width));
+        error_cells.push(error.map_or_else(
+            || Cell::from("   -").style(Style::default().fg(Color::DarkGray)),
+            |error| {
+                let text = format!("   {}", error.escape_debug());
+                Cell::from(ellipsize(&text, cell_width)).style(Style::default().fg(Color::Red))
+            },
+        ));
     }
-
-    let rows = vec![
-        // ── Conductor ────────────────────────────────────────────────────
-        role_row,
-        active_row,
-        paused_row,
-        stopped_row,
-        healthy_row,
-        seq_active_row,
-        // ── CL ───────────────────────────────────────────────────────────
-        spacer.clone(),
-        cl_section,
-        l2_row,
-        l2_hash_row,
-        safe_l2_row,
-        safe_hash_row,
-        finalized_l2_row,
-        l1_row,
-        cl_peers_row,
-        // ── EL ───────────────────────────────────────────────────────────
-        spacer,
-        el_section,
-        el_block_row,
-        el_syncing_row,
-        el_peers_row,
-    ];
-    let table = Table::new(rows, constraints).header(header).row_highlight_style(Style::default());
-
+    rows.push(Row::new(error_cells).height(1));
+    rows.extend(render_cl_el_rows(&chains, true));
+    let table = Table::new(rows, constraints)
+        .header(header)
+        .flex(Flex::Start)
+        .column_spacing(TABLE_COLUMN_SPACING)
+        .row_highlight_style(Style::default());
     f.render_stateful_widget(table, inner, &mut TableState::default());
 }
 
@@ -1765,30 +1509,200 @@ fn render_pause_all_banner(
     f.render_widget(Paragraph::new(Line::from(spans)).alignment(Alignment::Center), area);
 }
 
+/// Style of every row label in the cluster and validator tables.
+const LABEL_STYLE: Style = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
+
+/// `bool_row` labels for `true`, `false` and unknown conductor flags.
+const YES_NO: (&str, &str, &str) = ("   yes", "   no", "   ?");
+
+/// Column constraints for a table with a label column and one column per node.
+fn node_columns(node_count: usize) -> Vec<Constraint> {
+    let label_pct = 15u16;
+    let node_pct = (100u16 - label_pct) / node_count.max(1) as u16;
+
+    let mut constraints = vec![Constraint::Percentage(label_pct)];
+    for _ in 0..node_count {
+        constraints.push(Constraint::Percentage(node_pct));
+    }
+    constraints
+}
+
+/// Builds a row with a bold `label` cell followed by one cell per node.
+fn node_row<T>(
+    label: &'static str,
+    nodes: &[T],
+    cell: impl Fn(&T) -> Cell<'static>,
+) -> Row<'static> {
+    let mut cells = vec![Cell::from(label).style(LABEL_STYLE)];
+    cells.extend(nodes.iter().map(cell));
+    Row::new(cells).height(1)
+}
+
 /// Builds a row that renders a tri-state `Option<bool>` per node.
 ///
-/// `true_color` and `false_color` style the corresponding labels;
-/// `None` always renders as a grey `?`.
-fn bool_row<'a>(
+/// `true_color` and `false_color` style the corresponding labels; `None`
+/// renders the third label in grey.
+fn bool_row<T>(
     label: &'static str,
-    nodes: &[ConductorNodeStatus],
-    extract: impl Fn(&ConductorNodeStatus) -> Option<bool>,
+    nodes: &[T],
+    extract: impl Fn(&T) -> Option<bool>,
     true_color: Color,
     false_color: Color,
-    labels: (&'static str, &'static str),
-) -> Row<'a> {
-    let mut cells = vec![
-        Cell::from(label).style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-    ];
-    for node in nodes {
+    labels: (&'static str, &'static str, &'static str),
+) -> Row<'static> {
+    node_row(label, nodes, |node| {
         let (text, style) = match extract(node) {
             Some(true) => (labels.0, Style::default().fg(true_color)),
             Some(false) => (labels.1, Style::default().fg(false_color)),
-            None => ("   ?", Style::default().fg(Color::DarkGray)),
+            None => (labels.2, Style::default().fg(Color::DarkGray)),
         };
-        cells.push(Cell::from(text).style(style));
+        Cell::from(text).style(style)
+    })
+}
+
+/// Builds a conductor flag row whose expected value depends on the node's
+/// role: `yes` is healthy on the leader and suspicious on a follower.
+fn leader_state_row(
+    label: &'static str,
+    nodes: &[ConductorNodeStatus],
+    paused_nodes: &HashMap<String, PausedPeers>,
+    extract: impl Fn(&ConductorNodeStatus) -> Option<bool>,
+) -> Row<'static> {
+    node_row(label, nodes, |node| {
+        let (text, style) = if paused_nodes.contains_key(&node.name) {
+            ("   isolated", Style::default().fg(Color::Cyan))
+        } else {
+            match (node.is_leader, extract(node)) {
+                (Some(true), Some(true)) => ("   yes", Style::default().fg(Color::Green)),
+                (Some(true), Some(false)) => ("   no", Style::default().fg(Color::Red)),
+                (Some(false), Some(false)) => ("   no", Style::default().fg(Color::DarkGray)),
+                (Some(false), Some(true)) => ("   yes", Style::default().fg(Color::Yellow)),
+                _ => ("   ?", Style::default().fg(Color::DarkGray)),
+            }
+        };
+        Cell::from(text).style(style)
+    })
+}
+
+/// Builds a block-number row with each node's delta from the highest block;
+/// the leader's cell is yellow.
+fn block_row(
+    label: &'static str,
+    chains: &[(&NodeChainStatus, bool)],
+    extract: fn(&NodeChainStatus) -> Option<u64>,
+    missing: &'static str,
+) -> Row<'static> {
+    let baseline = latest_block(chains, |(chain, _)| extract(chain));
+    node_row(label, chains, |(chain, is_leader)| match extract(chain) {
+        Some(n) if *is_leader => {
+            Cell::from(block_label(n, baseline)).style(Style::default().fg(Color::Yellow))
+        }
+        Some(n) => Cell::from(block_label(n, baseline)).style(Style::default().fg(Color::White)),
+        None => Cell::from(missing).style(Style::default().fg(Color::DarkGray)),
+    })
+}
+
+/// Builds a block-hash row; a node whose hash differs from the leader's at
+/// the same height is flagged as a fork.
+fn hash_row(
+    label: &'static str,
+    chains: &[(&NodeChainStatus, bool)],
+    hash: fn(&NodeChainStatus) -> Option<B256>,
+    block: fn(&NodeChainStatus) -> Option<u64>,
+) -> Row<'static> {
+    let leader =
+        chains.iter().find_map(
+            |(chain, is_leader)| {
+                if *is_leader { block(chain).zip(hash(chain)) } else { None }
+            },
+        );
+    node_row(label, chains, |(chain, is_leader)| {
+        let (text, style) = match hash(chain) {
+            Some(h) if *is_leader => {
+                let hex = format!("{h:x}");
+                (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::Yellow))
+            }
+            Some(h) => {
+                let hex = format!("{h:x}");
+                let is_fork =
+                    leader.is_some_and(|(lnum, lhash)| block(chain) == Some(lnum) && h != lhash);
+                if is_fork {
+                    (format!("   ⚠ 0x{}…", &hex[..8]), Style::default().fg(Color::Red))
+                } else {
+                    (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::White))
+                }
+            }
+            None => ("   ?".to_string(), Style::default().fg(Color::DarkGray)),
+        };
+        Cell::from(text).style(style)
+    })
+}
+
+/// Builds a peer-count row: zero peers is red, any peers green.
+fn peer_count_row(
+    label: &'static str,
+    chains: &[(&NodeChainStatus, bool)],
+    extract: fn(&NodeChainStatus) -> Option<u32>,
+    missing: &'static str,
+    missing_color: Color,
+) -> Row<'static> {
+    node_row(label, chains, |(chain, _)| match extract(chain) {
+        Some(0) => Cell::from("   0").style(Style::default().fg(Color::Red)),
+        Some(n) => Cell::from(format!("   {n}")).style(Style::default().fg(Color::Green)),
+        None => Cell::from(missing).style(Style::default().fg(missing_color)),
+    })
+}
+
+/// Builds the CL and EL sections shared by the cluster and validator tables,
+/// each preceded by a spacer row.
+///
+/// Each node's chain metrics come with whether it is the Raft leader, whose
+/// cells are highlighted and whose hashes are the fork-detection reference.
+/// `heads_only` (gateway mode) renders a single `Heads` section without the
+/// safe hash or any EL row, which the gateway does not serve.
+fn render_cl_el_rows(chains: &[(&NodeChainStatus, bool)], heads_only: bool) -> Vec<Row<'static>> {
+    let node_count = chains.len();
+    let spacer = || Row::new(vec![Cell::from("")]).height(1);
+
+    let mut rows = vec![
+        spacer(),
+        section_row(if heads_only { "Heads" } else { "CL" }, node_count),
+        block_row("  Unsafe L2", chains, |c| c.unsafe_l2_block, "   ?"),
+        hash_row("  Unsafe Hash", chains, |c| c.unsafe_l2_hash, |c| c.unsafe_l2_block),
+        block_row("  Safe L2", chains, |c| c.safe_l2_block, "   ?"),
+    ];
+    if !heads_only {
+        rows.push(hash_row("  Safe Hash", chains, |c| c.safe_l2_hash, |c| c.safe_l2_block));
     }
-    Row::new(cells).height(1)
+    rows.push(block_row("  Finalized L2", chains, |c| c.finalized_l2_block, "   ?"));
+    rows.push(node_row("  L1 Derived", chains, |(chain, _)| {
+        match (chain.current_l1_block, chain.head_l1_block) {
+            (Some(cur), Some(head)) => {
+                let lag = head.saturating_sub(cur);
+                let color = if lag > 10 { Color::Yellow } else { Color::Green };
+                Cell::from(format!("   {cur} / {head}")).style(Style::default().fg(color))
+            }
+            _ => Cell::from("   ? / ?").style(Style::default().fg(Color::DarkGray)),
+        }
+    }));
+    rows.push(peer_count_row("  CL Peers", chains, |c| c.cl_peer_count, "   ?", Color::Red));
+    if !heads_only {
+        rows.extend([
+            spacer(),
+            section_row("EL", node_count),
+            block_row("  Block", chains, |c| c.el_block, "   -"),
+            bool_row(
+                "  Syncing",
+                chains,
+                |(chain, _)| chain.el_syncing,
+                Color::Yellow,
+                Color::Green,
+                ("   yes", "   no", "   -"),
+            ),
+            peer_count_row("  EL Peers", chains, |c| c.el_peer_count, "   -", Color::DarkGray),
+        ]);
+    }
+    rows
 }
 
 fn render_validator_table(f: &mut Frame<'_>, area: Rect, nodes: &[ValidatorNodeStatus]) {
@@ -1801,193 +1715,27 @@ fn render_validator_table(f: &mut Frame<'_>, area: Rect, nodes: &[ValidatorNodeS
     f.render_widget(block, area);
 
     debug_assert!(!nodes.is_empty(), "render_validator_table requires at least one node");
-    let node_count = nodes.len();
-    let label_pct = 15u16;
-    let node_pct = (100u16 - label_pct) / node_count.max(1) as u16;
-
-    let mut constraints = vec![Constraint::Percentage(label_pct)];
-    for _ in 0..node_count {
-        constraints.push(Constraint::Percentage(node_pct));
-    }
-    let unsafe_l2_baseline = latest_block(nodes, |node| node.unsafe_l2_block);
-    let safe_l2_baseline = latest_block(nodes, |node| node.safe_l2_block);
-    let finalized_l2_baseline = latest_block(nodes, |node| node.finalized_l2_block);
-    let el_block_baseline = latest_block(nodes, |node| node.el_block);
 
     // ── Header row: node names ─────────────────────────────────────────────
     let mut header_cells = vec![Cell::from("")];
     for node in nodes {
-        let style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
-        header_cells.push(Cell::from(node.name.as_str()).style(style));
+        header_cells.push(Cell::from(node.name.as_str()).style(LABEL_STYLE));
     }
-    let header = Row::new(header_cells)
-        .style(Style::default().fg(Color::White).add_modifier(Modifier::BOLD))
-        .height(1);
+    let header = Row::new(header_cells).style(LABEL_STYLE).height(1);
 
-    let label_style = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
+    let binary_row = node_row("  Binary", nodes, |node| {
+        node.binary.as_ref().map_or_else(
+            || Cell::from("   ?").style(Style::default().fg(Color::DarkGray)),
+            |binary| Cell::from(format!("   {binary}")).style(Style::default().fg(Color::Cyan)),
+        )
+    });
+    let chains: Vec<_> = nodes.iter().map(|n| (&n.chain, false)).collect();
+    let mut rows = vec![binary_row];
+    rows.extend(render_cl_el_rows(&chains, false));
 
-    // ── Binary row ────────────────────────────────────────────────────────
-    let mut binary_cells = vec![Cell::from("  Binary").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.binary.as_ref().map_or_else(
-            || ("   ?".to_string(), Style::default().fg(Color::DarkGray)),
-            |binary| (format!("   {binary}"), Style::default().fg(Color::Cyan)),
-        );
-        binary_cells.push(Cell::from(label).style(style));
-    }
-    let binary_row = Row::new(binary_cells).height(1);
-
-    // ── CL section header ──────────────────────────────────────────────────
-    let cl_section = section_row("CL", node_count);
-
-    // ── Unsafe L2 row ──────────────────────────────────────────────────────
-    let mut l2_cells = vec![Cell::from("  Unsafe L2").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.unsafe_l2_block.map_or_else(
-            || (Line::from("   ?"), Style::default().fg(Color::DarkGray)),
-            |n| (block_label(n, unsafe_l2_baseline), Style::default().fg(Color::White)),
-        );
-        l2_cells.push(Cell::from(label).style(style));
-    }
-    let l2_row = Row::new(l2_cells).height(1);
-
-    // ── Unsafe L2 hash row ────────────────────────────────────────────────
-    let mut l2_hash_cells = vec![Cell::from("  Unsafe Hash").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.unsafe_l2_hash.map_or_else(
-            || ("   ?".to_string(), Style::default().fg(Color::DarkGray)),
-            |h| {
-                let hex = format!("{h:x}");
-                (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::White))
-            },
-        );
-        l2_hash_cells.push(Cell::from(label).style(style));
-    }
-    let l2_hash_row = Row::new(l2_hash_cells).height(1);
-
-    // ── Safe L2 row ────────────────────────────────────────────────────────
-    let mut safe_l2_cells = vec![Cell::from("  Safe L2").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.safe_l2_block.map_or_else(
-            || (Line::from("   ?"), Style::default().fg(Color::DarkGray)),
-            |n| (block_label(n, safe_l2_baseline), Style::default().fg(Color::White)),
-        );
-        safe_l2_cells.push(Cell::from(label).style(style));
-    }
-    let safe_l2_row = Row::new(safe_l2_cells).height(1);
-
-    // ── Safe L2 hash row ──────────────────────────────────────────────────
-    let mut safe_hash_cells = vec![Cell::from("  Safe Hash").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.safe_l2_hash.map_or_else(
-            || ("   ?".to_string(), Style::default().fg(Color::DarkGray)),
-            |h| {
-                let hex = format!("{h:x}");
-                (format!("   0x{}…", &hex[..8]), Style::default().fg(Color::White))
-            },
-        );
-        safe_hash_cells.push(Cell::from(label).style(style));
-    }
-    let safe_hash_row = Row::new(safe_hash_cells).height(1);
-
-    // ── Finalized L2 row ───────────────────────────────────────────────────
-    let mut finalized_l2_cells = vec![Cell::from("  Finalized L2").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.finalized_l2_block.map_or_else(
-            || (Line::from("   ?"), Style::default().fg(Color::DarkGray)),
-            |n| (block_label(n, finalized_l2_baseline), Style::default().fg(Color::White)),
-        );
-        finalized_l2_cells.push(Cell::from(label).style(style));
-    }
-    let finalized_l2_row = Row::new(finalized_l2_cells).height(1);
-
-    // ── L1 derivation row ──────────────────────────────────────────────────
-    let mut l1_cells = vec![Cell::from("  L1 Derived").style(label_style)];
-    for node in nodes {
-        let (label, style) = match (node.current_l1_block, node.head_l1_block) {
-            (Some(cur), Some(head)) => {
-                let lag = head.saturating_sub(cur);
-                let color = if lag > 10 { Color::Yellow } else { Color::Green };
-                (format!("   {cur} / {head}"), Style::default().fg(color))
-            }
-            _ => ("   ? / ?".to_string(), Style::default().fg(Color::DarkGray)),
-        };
-        l1_cells.push(Cell::from(label).style(style));
-    }
-    let l1_row = Row::new(l1_cells).height(1);
-
-    // ── CL peer count row ──────────────────────────────────────────────────
-    let mut cl_peers_cells = vec![Cell::from("  CL Peers").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.cl_peer_count {
-            Some(0) => ("   0".to_string(), Style::default().fg(Color::Red)),
-            Some(n) => (format!("   {n}"), Style::default().fg(Color::Green)),
-            None => ("   ?".to_string(), Style::default().fg(Color::Red)),
-        };
-        cl_peers_cells.push(Cell::from(label).style(style));
-    }
-    let cl_peers_row = Row::new(cl_peers_cells).height(1);
-
-    // ── EL section header ──────────────────────────────────────────────────
-    let el_section = section_row("EL", node_count);
-
-    // ── EL block row ───────────────────────────────────────────────────────
-    let mut el_block_cells = vec![Cell::from("  Block").style(label_style)];
-    for node in nodes {
-        let (label, style) = node.el_block.map_or_else(
-            || (Line::from("   -"), Style::default().fg(Color::DarkGray)),
-            |n| (block_label(n, el_block_baseline), Style::default().fg(Color::White)),
-        );
-        el_block_cells.push(Cell::from(label).style(style));
-    }
-    let el_block_row = Row::new(el_block_cells).height(1);
-
-    // ── EL syncing row ─────────────────────────────────────────────────────
-    let mut el_syncing_cells = vec![Cell::from("  Syncing").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.el_syncing {
-            Some(true) => ("   yes", Style::default().fg(Color::Yellow)),
-            Some(false) => ("   no", Style::default().fg(Color::Green)),
-            None => ("   -", Style::default().fg(Color::DarkGray)),
-        };
-        el_syncing_cells.push(Cell::from(label).style(style));
-    }
-    let el_syncing_row = Row::new(el_syncing_cells).height(1);
-
-    // ── EL peer count row ──────────────────────────────────────────────────
-    let mut el_peers_cells = vec![Cell::from("  EL Peers").style(label_style)];
-    for node in nodes {
-        let (label, style) = match node.el_peer_count {
-            Some(0) => ("   0".to_string(), Style::default().fg(Color::Red)),
-            Some(n) => (format!("   {n}"), Style::default().fg(Color::Green)),
-            None => ("   -".to_string(), Style::default().fg(Color::DarkGray)),
-        };
-        el_peers_cells.push(Cell::from(label).style(style));
-    }
-    let el_peers_row = Row::new(el_peers_cells).height(1);
-
-    let spacer = Row::new(vec![Cell::from("")]).height(1);
-
-    let rows = vec![
-        binary_row,
-        // ── CL ───────────────────────────────────────────────────────────
-        spacer.clone(),
-        cl_section,
-        l2_row,
-        l2_hash_row,
-        safe_l2_row,
-        safe_hash_row,
-        finalized_l2_row,
-        l1_row,
-        cl_peers_row,
-        // ── EL ───────────────────────────────────────────────────────────
-        spacer,
-        el_section,
-        el_block_row,
-        el_syncing_row,
-        el_peers_row,
-    ];
-    let table = Table::new(rows, constraints).header(header).row_highlight_style(Style::default());
+    let table = Table::new(rows, node_columns(nodes.len()))
+        .header(header)
+        .row_highlight_style(Style::default());
 
     f.render_stateful_widget(table, inner, &mut TableState::default());
 }
@@ -2032,17 +1780,7 @@ mod tests {
             conductor_stopped: None,
             sequencer_healthy: None,
             sequencer_active: None,
-            unsafe_l2_block,
-            unsafe_l2_hash: None,
-            safe_l2_block: None,
-            safe_l2_hash: None,
-            finalized_l2_block: None,
-            current_l1_block: None,
-            head_l1_block: None,
-            cl_peer_count: None,
-            el_block: None,
-            el_syncing: None,
-            el_peer_count: None,
+            chain: NodeChainStatus { unsafe_l2_block, ..NodeChainStatus::default() },
             suffrage: None,
             discovered: true,
         }
@@ -2100,7 +1838,7 @@ mod tests {
             conductor_status("sequencer-2", Some(false), Some(12)),
         ];
 
-        let baseline = latest_block(&nodes, |node| node.unsafe_l2_block);
+        let baseline = latest_block(&nodes, |node| node.chain.unsafe_l2_block);
 
         assert_eq!(baseline, Some(12));
     }
@@ -2113,7 +1851,7 @@ mod tests {
             conductor_status("sequencer-2", None, Some(12)),
         ];
 
-        let baseline = latest_block(&nodes, |node| node.unsafe_l2_block);
+        let baseline = latest_block(&nodes, |node| node.chain.unsafe_l2_block);
 
         assert_eq!(baseline, Some(12));
     }
