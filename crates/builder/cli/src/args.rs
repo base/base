@@ -254,7 +254,8 @@ pub struct Args {
     #[arg(long = "builder.lookahead-deadline-ms", default_value_t = DEFAULT_LOOKAHEAD_DEADLINE_MS)]
     pub lookahead_deadline_ms: u64,
 
-    /// Interpreter steps between deadline clock checks on the lookahead scout EVM.
+    /// Instrumented interpreter steps (jump targets and state or variable-cost instructions)
+    /// between deadline clock checks on the lookahead scout EVM.
     #[arg(
         long = "builder.lookahead-deadline-check-interval-steps",
         default_value_t = DEFAULT_DEADLINE_CHECK_INTERVAL_STEPS,
