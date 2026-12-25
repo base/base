@@ -21,10 +21,10 @@ use crate::LookaheadLimits;
 /// fires.
 ///
 /// The inspector counts the [`Self::HOOKED_OPCODES`] that execute and reads the monotonic clock
-/// every `check_interval_steps` of them (default 64), as well as at every call and create boundary
-/// (covering precompile calls). Other instructions run without a hook. A single long opcode or
-/// precompile call is not interrupted mid-operation, so there is no fixed upper time bound on
-/// overshoot past the deadline.
+/// every `check_interval_steps` of them (default 64). The call and create entry hooks (covering
+/// precompile calls) check the clock too; the return hooks only pass on a stop that already
+/// happened. Other instructions run without a hook. A single long opcode or precompile call is not
+/// interrupted mid-operation, so there is no fixed upper time bound on overshoot past the deadline.
 ///
 /// When triggered, it halts the running frame with `OutOfGas` and latches interruption. Each
 /// enclosing frame is halted as soon as its child returns, before it runs another instruction, so
@@ -399,7 +399,7 @@ mod tests {
 
     /// Where a [`TriggerInspector`] makes the interruption due.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Trigger {
+    pub enum Trigger {
         /// Once the first frame has started.
         FirstFrame,
         /// At the first hooked instruction of a child frame.
@@ -410,7 +410,7 @@ mod tests {
 
     /// Makes `inner` due partway through execution, then forwards every hook to it.
     #[derive(Debug)]
-    struct TriggerInspector {
+    pub struct TriggerInspector {
         inner: DeadlineInspector,
         trigger: Trigger,
         stop: Arc<AtomicBool>,
