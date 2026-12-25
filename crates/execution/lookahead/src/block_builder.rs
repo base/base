@@ -379,7 +379,7 @@ mod tests {
 
     use alloy_consensus::{Header, Signed, TxLegacy, transaction::Recovered};
     use alloy_primitives::{B256, Bytes, Signature, TxKind, U256, address};
-    use base_common_consensus::BaseTransactionSigned;
+    use base_common_consensus::{BasePrimitives, BaseTransactionSigned};
     use base_execution_chainspec::BaseChainSpecBuilder;
     use base_execution_evm::{BaseEvmConfig, BaseNextBlockEnvAttributes};
     use evm2::{
@@ -436,7 +436,10 @@ mod tests {
 
     fn make_builder(
         code: &[u8],
-    ) -> impl BlockBuilder<Executor = BlockExecutorFor<'static, BaseEvmConfig>> {
+    ) -> impl BlockBuilder<
+        Primitives = BasePrimitives,
+        Executor = BlockExecutorFor<'static, BaseEvmConfig>,
+    > {
         let mut db = InMemoryDB::default();
         db.insert_account_info(
             &SENDER,
