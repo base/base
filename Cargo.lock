@@ -4455,6 +4455,7 @@ version = "0.0.0"
 dependencies = [
  "alloy-consensus 2.8.0",
  "alloy-primitives",
+ "base-common-chains",
  "base-common-consensus",
  "base-common-evm",
  "base-execution-chainspec",
