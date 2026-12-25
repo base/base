@@ -73,7 +73,7 @@ impl BuilderConfig {
     /// The rejection cache and metering provider are shared by reference so the build loop and
     /// the `meterBundle` and `insertValidatedTransaction` RPC paths observe the same state.
     ///
-    /// Fails when the lookahead configuration is invalid or its mode is unsupported.
+    /// Fails when the lookahead configuration is invalid.
     pub fn payload_builder_config(&self) -> Result<BaseBuilderConfig, LookaheadConfigError> {
         Ok(BaseBuilderConfig {
             da_config: self.da_config.clone(),
@@ -176,8 +176,12 @@ mod tests {
     fn payload_builder_config_rejects_invalid_lookahead() {
         for (lookahead, expected) in [
             (
-                LookaheadConfig { mode: LookaheadMode::Enforce, ..LookaheadConfig::default() },
-                LookaheadConfigError::EnforceUnsupported,
+                LookaheadConfig {
+                    mode: LookaheadMode::Enforce,
+                    max_drops_per_build: 0,
+                    ..LookaheadConfig::default()
+                },
+                LookaheadConfigError::ZeroMaxDropsPerBuild,
             ),
             (
                 LookaheadConfig {

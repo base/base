@@ -125,9 +125,9 @@ pub enum LookaheadConfigError {
     /// `max_stuck_workers` must be non-zero so lookahead builds can start.
     #[error("max_stuck_workers must be greater than zero")]
     ZeroMaxStuckWorkers,
-    /// Enforce mode is not wired into payload building yet.
-    #[error("lookahead enforcement is not supported yet; only a dry run is")]
-    EnforceUnsupported,
+    /// `max_drops_per_build` must be non-zero in enforce mode so selection can stop at the cap.
+    #[error("max_drops_per_build must be greater than zero in enforce mode")]
+    ZeroMaxDropsPerBuild,
 }
 
 /// Configuration for the lookahead execution stage.
@@ -203,10 +203,10 @@ impl LookaheadConfig {
         self.is_deadline_enabled() && gas_limit >= self.deadline_min_gas_limit
     }
 
-    /// Validates that the mode is supported and that fields requiring positive bounds are non-zero.
+    /// Validates that fields requiring strictly positive bounds are non-zero.
     pub const fn validate(&self) -> Result<(), LookaheadConfigError> {
-        if self.mode.is_enforce() {
-            return Err(LookaheadConfigError::EnforceUnsupported);
+        if self.mode.is_enforce() && self.max_drops_per_build == 0 {
+            return Err(LookaheadConfigError::ZeroMaxDropsPerBuild);
         }
         if self.deadline_check_interval_steps == 0 {
             return Err(LookaheadConfigError::ZeroDeadlineCheckIntervalSteps);
@@ -302,6 +302,8 @@ mod tests {
 
         let enforce =
             LookaheadConfig { mode: LookaheadMode::Enforce, ..LookaheadConfig::default() };
-        assert_eq!(enforce.validate(), Err(LookaheadConfigError::EnforceUnsupported));
+        assert_eq!(enforce.validate(), Ok(()));
+        let zero_drops = LookaheadConfig { max_drops_per_build: 0, ..enforce };
+        assert_eq!(zero_drops.validate(), Err(LookaheadConfigError::ZeroMaxDropsPerBuild));
     }
 }

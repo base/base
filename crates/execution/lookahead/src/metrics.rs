@@ -183,6 +183,12 @@ impl LookaheadMetrics {
         metrics::counter!("base_builder_lookahead_dormancy_discards_total").increment(1);
     }
 
+    /// Records `count` over-deadline drops left in the pool because the follower never confirmed the
+    /// state they ran on.
+    pub fn record_unconfirmed_drops(&self, count: u64) {
+        metrics::counter!("base_builder_lookahead_unconfirmed_drops_total").increment(count);
+    }
+
     /// Records a build that ran without the dormancy index because an earlier scout still held it.
     pub fn record_dormancy_held(&self) {
         metrics::counter!("base_builder_lookahead_dormancy_held_builds_total").increment(1);

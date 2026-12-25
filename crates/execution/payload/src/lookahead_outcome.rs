@@ -6,6 +6,7 @@
 //! therefore reach the metrics and the circuit breaker without a later build.
 
 use std::{
+    fmt,
     ops::{Deref, DerefMut},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
@@ -15,17 +16,20 @@ use std::{
     thread,
 };
 
-use alloy_primitives::B256;
+use alloy_primitives::{B256, TxHash};
 use base_execution_lookahead::{
-    LookaheadAdmission, LookaheadExecutor, LookaheadFailureKind, LookaheadFeed, LookaheadMetrics,
-    LookaheadProgress, LookaheadTruncationCause,
+    InFlightTx, LookaheadAdmission, LookaheadDrop, LookaheadExecutor, LookaheadFailureKind,
+    LookaheadFeed, LookaheadMetrics, LookaheadProgress, LookaheadTruncationCause,
 };
 use base_execution_txpool::DormancyBuild;
 use crossbeam_channel::Sender;
 use reth_evm::BundleState;
 use tracing::warn;
 
-use crate::{LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput};
+use crate::{
+    LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput, RejectionCache,
+    RejectionCacheMetrics, SharedMeteringProvider,
+};
 
 /// Result produced by one scout run.
 pub type LookaheadScoutResult = Result<LookaheadScoutOutput, LookaheadScoutError>;
@@ -200,6 +204,88 @@ impl Drop for ScoutDormancy {
     }
 }
 
+/// Evicts candidates that an enforce-mode scout dropped for exceeding the deadline.
+#[derive(Clone)]
+pub struct LookaheadDropEviction {
+    rejection_cache: RejectionCache,
+    metering: SharedMeteringProvider,
+    remove: Arc<dyn Fn(Vec<TxHash>) + Send + Sync>,
+    report: Arc<dyn Fn(TxHash, bool) + Send + Sync>,
+}
+
+impl LookaheadDropEviction {
+    /// Creates an eviction that marks hashes in `rejection_cache`, discards their `metering` data,
+    /// and takes them out of the pool with `remove`.
+    ///
+    /// `report` is called once per dropped candidate, with whether it was evicted.
+    pub fn new(
+        rejection_cache: RejectionCache,
+        metering: SharedMeteringProvider,
+        remove: impl Fn(Vec<TxHash>) + Send + Sync + 'static,
+        report: impl Fn(TxHash, bool) + Send + Sync + 'static,
+    ) -> Self {
+        Self { rejection_cache, metering, remove: Arc::new(remove), report: Arc::new(report) }
+    }
+
+    /// Evicts the drops made on state the follower confirmed, and counts the others.
+    ///
+    /// Each drop is a transaction hash with the number of transactions the scout had accepted before
+    /// it. `confirmed` is the number of those that the follower committed with matching results, or
+    /// `None` if the follower diverged or never reported. A drop made after that point ran on state
+    /// the block does not have, so its timing is no evidence against it.
+    pub fn evict_confirmed(
+        &self,
+        runtime: &LookaheadRuntime,
+        drops: impl IntoIterator<Item = (TxHash, u64)>,
+        confirmed: Option<u64>,
+    ) {
+        let mut evicted = Vec::new();
+        let mut unconfirmed = Vec::new();
+        for (tx_hash, accepted_before) in drops {
+            if confirmed.is_some_and(|confirmed| accepted_before <= confirmed) {
+                evicted.push(tx_hash);
+            } else {
+                unconfirmed.push(tx_hash);
+            }
+        }
+        self.evict(runtime, &evicted);
+        if !unconfirmed.is_empty() {
+            runtime.record_unconfirmed_drops(unconfirmed.len() as u64);
+        }
+        for tx_hash in evicted {
+            (self.report)(tx_hash, true);
+        }
+        for tx_hash in unconfirmed {
+            (self.report)(tx_hash, false);
+        }
+    }
+
+    /// Marks `hashes` as rejected at once and queues their pool removal without blocking.
+    ///
+    /// Later builds skip the hashes even if the removal is delayed or dropped.
+    pub fn evict(&self, runtime: &LookaheadRuntime, hashes: &[TxHash]) {
+        if hashes.is_empty() {
+            return;
+        }
+        let count = hashes.len();
+        self.rejection_cache.mark_rejected(hashes);
+        self.metering.remove(hashes);
+        RejectionCacheMetrics::insertions().increment(count as u64);
+        RejectionCacheMetrics::size().set(self.rejection_cache.entry_count() as f64);
+        let remove = Arc::clone(&self.remove);
+        let hashes = hashes.to_vec();
+        runtime.enqueue_eviction("enforce_drop", count, move || remove(hashes));
+    }
+}
+
+impl fmt::Debug for LookaheadDropEviction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LookaheadDropEviction")
+            .field("rejection_cache", &self.rejection_cache)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the scout had reported when its build finished.
 #[derive(Debug)]
 pub struct ScoutRunSnapshot {
@@ -207,6 +293,8 @@ pub struct ScoutRunSnapshot {
     pub outcome: Option<LookaheadScoutResult>,
     /// How the job ended, with the message of a panic. `None` while it is still running.
     pub exit: Option<Result<(), String>>,
+    /// Policy drops the scout made, whether or not it published a result.
+    pub drops: Vec<LookaheadDrop>,
 }
 
 impl ScoutRunSnapshot {
@@ -234,13 +322,21 @@ pub struct ScoutRunState {
     pub committed: Option<u64>,
     /// Whether a failure was already attributed to this run.
     pub failed: bool,
+    /// Policy drops waiting for the build.
+    pub drops: Vec<LookaheadDrop>,
+    /// Accepted transactions the follower confirmed. `None` if it diverged or never reported.
+    pub confirmed: Option<u64>,
+    /// Candidates evicted or counted after the build finished. The build marks a candidate stuck
+    /// while its worker may be dropping the same one.
+    pub handled: Vec<TxHash>,
 }
 
 /// One dispatched scout run, shared by its build and its worker.
 ///
-/// Until the build seals the run, [`Self::publish`] and [`Self::exit`] store what the scout reports
-/// for the build to take. After that, the worker accounts for it directly, before it releases its
-/// slot. The lock decides which side it is, so each item is accounted for exactly once.
+/// Until the build seals the run, [`Self::record_drop`], [`Self::publish`], and [`Self::exit`] store
+/// what the scout reports for the build to take. After that, the worker accounts for it directly,
+/// before it releases its slot. The lock decides which side it is, so each item is accounted for
+/// exactly once.
 ///
 /// The lock is a leaf: nothing is accounted for or freed while it is held. Metrics and logs come
 /// after the state they describe has been settled, so a panic in one cannot leave a run unsettled.
@@ -249,12 +345,19 @@ pub struct ScoutRun {
     runtime: Arc<LookaheadRuntime>,
     admission: LookaheadAdmission,
     state: Mutex<ScoutRunState>,
+    drop_eviction: Option<LookaheadDropEviction>,
 }
 
 impl ScoutRun {
     /// Creates a run that reports to `runtime`, for the build admitted as `admission`.
     pub fn new(runtime: Arc<LookaheadRuntime>, admission: LookaheadAdmission) -> Self {
-        Self { runtime, admission, state: Mutex::default() }
+        Self { runtime, admission, state: Mutex::default(), drop_eviction: None }
+    }
+
+    /// Evicts candidates that exceeded the deadline, whichever side accounts for them.
+    pub fn with_drop_eviction(mut self, eviction: LookaheadDropEviction) -> Self {
+        self.drop_eviction = Some(eviction);
+        self
     }
 
     /// Returns the runtime this run reports to.
@@ -273,6 +376,68 @@ impl ScoutRun {
     pub fn supervise(&self, scout: impl FnOnce()) {
         let exit = catch_unwind(AssertUnwindSafe(scout)).map_err(LookaheadExecutor::panic_message);
         self.exit(exit);
+    }
+
+    /// Reports a policy drop as soon as it happens, so that it is accounted for even if the scout
+    /// then panics and never publishes a result.
+    pub fn record_drop(&self, dropped: LookaheadDrop) {
+        let mut state = self.lock();
+        if state.committed.is_none() {
+            state.drops.push(dropped);
+            return;
+        }
+        let handled = state.handled.contains(&dropped.tx_hash);
+        if !handled {
+            state.handled.push(dropped.tx_hash);
+        }
+        let confirmed = state.confirmed;
+        drop(state);
+        if handled {
+            // The build evicted or counted it as stuck, before its final duration was known.
+            self.record_overshoot(&[dropped]);
+        } else {
+            self.settle_drops(&[dropped], confirmed);
+        }
+    }
+
+    /// Accounts for the candidate that was still executing past the stuck timeout when its build
+    /// finished, unless its worker has dropped it since.
+    pub fn record_stuck(&self, stuck: InFlightTx) {
+        let Some(eviction) = &self.drop_eviction else { return };
+        let mut state = self.lock();
+        if state.handled.contains(&stuck.tx_hash) {
+            return;
+        }
+        state.handled.push(stuck.tx_hash);
+        let confirmed = state.confirmed;
+        drop(state);
+        eviction.evict_confirmed(
+            &self.runtime,
+            [(stuck.tx_hash, stuck.accepted_before)],
+            confirmed,
+        );
+    }
+
+    /// Evicts the `drops` the follower confirmed and records how far each overshot the deadline.
+    ///
+    /// The metrics consumer already counted each drop when it happened.
+    pub fn settle_drops(&self, drops: &[LookaheadDrop], confirmed: Option<u64>) {
+        if let Some(eviction) = &self.drop_eviction {
+            let drops = drops.iter().map(|dropped| (dropped.tx_hash, dropped.accepted_before));
+            eviction.evict_confirmed(&self.runtime, drops, confirmed);
+        }
+        self.record_overshoot(drops);
+    }
+
+    /// Records how far each of `drops` ran past the deadline.
+    pub fn record_overshoot(&self, drops: &[LookaheadDrop]) {
+        let config = self.runtime.config();
+        if config.is_deadline_enabled() {
+            for dropped in drops.iter().filter(|dropped| dropped.evm_duration > config.deadline) {
+                LookaheadMetrics
+                    .record_overshoot(dropped.evm_duration.saturating_sub(config.deadline));
+            }
+        }
     }
 
     /// Reports the scout's result.
@@ -330,23 +495,31 @@ impl ScoutRun {
     /// Ends the build's part in this run without waiting, and returns what the scout has reported.
     ///
     /// `committed` is the number of transactions the build committed from the run, and `diverged`
-    /// whether the follower disagreed with the scout. The caller must record the failure if either
-    /// `diverged` or [`ScoutRunSnapshot::failure`] shows one, because the worker will not.
-    pub fn seal(&self, committed: u64, diverged: bool) -> ScoutRunSnapshot {
+    /// whether the follower disagreed with the scout. `confirmed` is how many of the scout's accepted
+    /// transactions the follower confirmed, or `None` if it diverged or never reported. The caller
+    /// must record the failure if either `diverged` or [`ScoutRunSnapshot::failure`] shows one, and
+    /// must settle the returned drops, because the worker will not.
+    pub fn seal(&self, committed: u64, diverged: bool, confirmed: Option<u64>) -> ScoutRunSnapshot {
         let mut state = self.lock();
         state.committed = Some(committed);
-        let snapshot = ScoutRunSnapshot { outcome: state.outcome.take(), exit: state.exit.take() };
+        state.confirmed = confirmed;
+        let snapshot = ScoutRunSnapshot {
+            outcome: state.outcome.take(),
+            exit: state.exit.take(),
+            drops: std::mem::take(&mut state.drops),
+        };
         state.failed = diverged || snapshot.failure().is_some();
         snapshot
     }
 
     /// Ends the build's part in this run when the build failed before following the scout.
     pub fn abandon(&self) {
-        let snapshot = self.seal(0, false);
+        let snapshot = self.seal(0, false, None);
         let failure = snapshot.failure();
         self.record_verdict(
             failure.map_or(LookaheadVerdict::Inconclusive, LookaheadVerdict::Failure),
         );
+        self.settle_drops(&snapshot.drops, None);
         if failure.is_some() {
             LookaheadMetrics.record_truncated(LookaheadTruncationCause::Failure);
         }
@@ -404,7 +577,7 @@ mod tests {
             accepted.recv_timeout(Duration::from_secs(10)).unwrap_err(),
             RecvTimeoutError::Disconnected
         );
-        let result = run.seal(0, false).outcome.expect("published before the feed closed");
+        let result = run.seal(0, false, None).outcome.expect("published before the feed closed");
         assert_eq!(result.unwrap_err(), error);
         assert!(!progress.is_finished());
         scout.join().expect("publisher thread");
@@ -425,7 +598,7 @@ mod tests {
             RecvTimeoutError::Disconnected
         );
         assert!(!progress.is_finished());
-        let snapshot = run.seal(0, false);
+        let snapshot = run.seal(0, false, None);
         assert!(snapshot.outcome.is_none());
         assert_eq!(snapshot.exit, Some(Err("intentional scout test panic".to_owned())));
     }

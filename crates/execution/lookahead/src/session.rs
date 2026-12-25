@@ -19,6 +19,8 @@ pub struct InFlightTx {
     pub tx_hash: TxHash,
     /// Monotonic instant when execution started.
     pub started_at: Instant,
+    /// Number of candidates the scout had accepted when execution started.
+    pub accepted_before: u64,
 }
 
 /// Shared progress slot written by the scout and read by the follower to detect stuck execution.
@@ -34,10 +36,10 @@ impl LookaheadProgress {
         Self { in_flight: Mutex::new(None), finished: AtomicBool::new(false) }
     }
 
-    /// Records the start of candidate execution.
-    pub fn begin(&self, tx_hash: TxHash) {
+    /// Records the start of candidate execution on top of `accepted_before` accepted candidates.
+    pub fn begin(&self, tx_hash: TxHash, accepted_before: u64) {
         let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(InFlightTx { tx_hash, started_at: Instant::now() });
+        *guard = Some(InFlightTx { tx_hash, started_at: Instant::now(), accepted_before });
     }
 
     /// Clears the in-flight candidate marker.
@@ -51,10 +53,9 @@ impl LookaheadProgress {
         *self.in_flight.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Returns the hash of the in-flight candidate if it has been running for at least `timeout`.
-    pub fn stuck_tx(&self, timeout: Duration) -> Option<TxHash> {
-        let current = self.current()?;
-        (current.started_at.elapsed() >= timeout).then_some(current.tx_hash)
+    /// Returns the in-flight candidate if it has been running for at least `timeout`.
+    pub fn stuck_tx(&self, timeout: Duration) -> Option<InFlightTx> {
+        self.current().filter(|current| current.started_at.elapsed() >= timeout)
     }
 
     /// Marks that the scout finished candidate selection cleanly before closing the feed.
@@ -76,8 +77,8 @@ pub struct LookaheadProgressGuard<'a> {
 
 impl<'a> LookaheadProgressGuard<'a> {
     /// Marks `tx_hash` as in flight and returns a guard that clears it on drop.
-    pub fn begin(progress: &'a LookaheadProgress, tx_hash: TxHash) -> Self {
-        progress.begin(tx_hash);
+    pub fn begin(progress: &'a LookaheadProgress, tx_hash: TxHash, accepted_before: u64) -> Self {
+        progress.begin(tx_hash, accepted_before);
         Self { progress }
     }
 }
@@ -151,6 +152,8 @@ pub struct LookaheadDrop {
     pub reason: LookaheadDropReason,
     /// Wall-clock duration spent inside EVM execution before dropping.
     pub evm_duration: Duration,
+    /// Number of candidates the scout had accepted when this one executed.
+    pub accepted_before: u64,
 }
 
 /// Per-build summary returned by the scout after it finishes executing candidates.
@@ -211,10 +214,11 @@ mod tests {
 
         let tx_hash = TxHash::repeat_byte(0xab);
         {
-            let _guard = LookaheadProgressGuard::begin(&progress, tx_hash);
+            let _guard = LookaheadProgressGuard::begin(&progress, tx_hash, 3);
             let current = progress.current().expect("in-flight tx recorded");
             assert_eq!(current.tx_hash, tx_hash);
-            assert_eq!(progress.stuck_tx(Duration::ZERO), Some(tx_hash));
+            assert_eq!(current.accepted_before, 3);
+            assert_eq!(progress.stuck_tx(Duration::ZERO), Some(current));
             assert_eq!(progress.stuck_tx(Duration::from_secs(60)), None);
         }
 

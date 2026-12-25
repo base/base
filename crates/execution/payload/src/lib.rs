@@ -20,7 +20,7 @@ extern crate alloc;
 mod affordability;
 pub use affordability::CoinbaseTipAffordability;
 pub mod builder;
-pub use builder::{BasePayloadBuilder, BuildRole};
+pub use builder::{BasePayloadBuilder, BuildRole, LookaheadDropReporter};
 pub mod config;
 pub use config::{BuilderStateProvider, ResourceMeteringConfig};
 mod rejection_cache;
@@ -35,7 +35,9 @@ pub use resource_metering::{
     ResourceThrottlingDecision, ResourceThrottlingLimitExceeded, ResourceThrottlingLimitScope,
 };
 mod resource_metering_metrics;
-pub use resource_metering_metrics::{RejectionCacheMetrics, ResourceMeteringMetrics};
+pub use resource_metering_metrics::{
+    LookaheadEvictionMetrics, RejectionCacheMetrics, ResourceMeteringMetrics,
+};
 pub mod payload;
 pub use payload::{BaseBuiltPayload, BasePayloadBuilderAttributes};
 
@@ -54,14 +56,16 @@ pub use lookahead_follower::{
 };
 mod lookahead_build;
 pub use lookahead_build::{
-    LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot, LookaheadDropCap,
-    LookaheadPathDecision, LookaheadRuntime, LookaheadScoutError, LookaheadScoutOutput,
-    LookaheadStitchOutcome, ScoutBlockBuilder, ScoutSummaryParts, SlotRecordingTransactions,
+    DEFAULT_EVICTION_QUEUE_CAPACITY, LookaheadBuildHandle, LookaheadConsiderations,
+    LookaheadCurrentSlot, LookaheadDropCap, LookaheadEvictionCounters, LookaheadEvictionJob,
+    LookaheadEvictionQueue, LookaheadEvictionStats, LookaheadPathDecision, LookaheadRuntime,
+    LookaheadScoutError, LookaheadScoutOutput, LookaheadStitchOutcome, ScoutBlockBuilder,
+    ScoutSummaryParts, SlotRecordingTransactions,
 };
 mod lookahead_outcome;
 pub use lookahead_outcome::{
-    DormancyDisposer, DormancyHold, LookaheadScoutResult, LookaheadVerdict, ScoutDormancy,
-    ScoutPublisher, ScoutRun, ScoutRunSnapshot, ScoutRunState,
+    DormancyDisposer, DormancyHold, LookaheadDropEviction, LookaheadScoutResult, LookaheadVerdict,
+    ScoutDormancy, ScoutPublisher, ScoutRun, ScoutRunSnapshot, ScoutRunState,
 };
 
 mod metrics;

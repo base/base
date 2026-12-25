@@ -21,7 +21,7 @@ use base_execution_base_tx::IntrinsicGas;
 use base_execution_evm::ClearStateHook;
 use base_execution_lookahead::{
     DeadlineInspector, DeadlinePolicy, LookaheadAdmission, LookaheadBuildPath, LookaheadChannel,
-    LookaheadMetrics, LookaheadProgress, LookaheadStopHandle,
+    LookaheadMetrics, LookaheadProgress, LookaheadStopHandle, LookaheadTruncationCause,
 };
 use base_execution_txpool::{
     BasePooledTx, DormancyBuild, GuardMetrics, ParkableTransactionPool, PoolStore,
@@ -55,7 +55,7 @@ use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{NoopPayloadTransactions, PayloadTransactions};
 use reth_primitives_traits::{
-    HeaderTy, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
+    HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy, WithEncoded,
 };
 use reth_storage_api::{BlockReader, StateProvider, StateProviderFactory};
 use reth_tasks::CancelOnDrop;
@@ -70,14 +70,14 @@ use tracing::{debug, debug_span, info, instrument, trace, warn};
 use crate::{
     Attributes, BasePayloadBuilderAttributes, BuilderMetrics, CoinbaseTipAffordability,
     InclusionTracker, LookaheadBuildHandle, LookaheadConsiderations, LookaheadCurrentSlot,
-    LookaheadDropCap, LookaheadFollower, LookaheadRuntime, LookaheadScoutError,
-    LookaheadScoutOutput, LookaheadScoutResult, MeteringProvider, ParkableBestPayloadTransactions,
-    ParkablePayloadTransactions, ParkedPredicateIndex, PayloadPrimitives, PredicateLoadTracker,
-    PredicateReadRecorder, RejectionCacheMetrics, ResourceMeteringConfig, ScoutBlockBuilder,
-    ScoutPublisher, ScoutRun, SlotRecordingTransactions, StateChangeEffects, StateView,
-    ValidityEvaluationCounters, ValidityEvaluationOutcome, ValidityMetrics,
-    ValidityPredicateEvaluation, config::BaseBuilderConfig, error::BasePayloadBuilderError,
-    payload::BaseBuiltPayload,
+    LookaheadDropCap, LookaheadDropEviction, LookaheadFollower, LookaheadRuntime,
+    LookaheadScoutError, LookaheadScoutOutput, LookaheadScoutResult, MeteringProvider,
+    ParkableBestPayloadTransactions, ParkablePayloadTransactions, ParkedPredicateIndex,
+    PayloadPrimitives, PredicateLoadTracker, PredicateReadRecorder, RejectionCacheMetrics,
+    ResourceMeteringConfig, ScoutBlockBuilder, ScoutPublisher, ScoutRun, SlotRecordingTransactions,
+    StateChangeEffects, StateView, ValidityEvaluationCounters, ValidityEvaluationOutcome,
+    ValidityMetrics, ValidityPredicateEvaluation, config::BaseBuilderConfig,
+    error::BasePayloadBuilderError, payload::BaseBuiltPayload,
 };
 
 macro_rules! emit_native_validity_event {
@@ -111,6 +111,48 @@ macro_rules! emit_native_validity_event {
             );
         }
     };
+}
+
+/// Journals `BUILDER_REJECTED` for validity-gated candidates that an enforce-mode scout dropped.
+///
+/// Whether such a drop is permanent is known only once its run is settled, which can be after the
+/// build has finished, so this keeps what the event needs from the build.
+#[derive(Debug)]
+pub struct LookaheadDropReporter<N: NodePrimitives> {
+    /// Parent of the block being built.
+    pub parent: Arc<SealedHeaderFor<N>>,
+    /// Payload job that ran the scout.
+    pub payload_id: PayloadId,
+    /// Consideration indexes of the build's validity-gated candidates.
+    pub considerations: LookaheadConsiderations,
+}
+
+impl<N: NodePrimitives> LookaheadDropReporter<N> {
+    /// Returns the parent of the block being built.
+    pub fn parent(&self) -> &SealedHeaderFor<N> {
+        self.parent.as_ref()
+    }
+
+    /// Returns the id of the payload job that ran the scout.
+    pub const fn payload_id(&self) -> PayloadId {
+        self.payload_id
+    }
+
+    /// Journals the drop of `tx_hash` if it is validity-gated. `permanent` is whether it was evicted.
+    pub fn report(&self, tx_hash: TxHash, permanent: bool) {
+        let Some(consideration_index) = self.considerations.get(&tx_hash) else { return };
+        emit_native_validity_event!(
+            self,
+            TransactionEventType::BuilderRejected,
+            tx_hash,
+            consideration_index,
+            {
+                "rejection_reason" => "execution_policy_dropped",
+                "rejection_detail" => "transaction was dropped by the execution policy",
+                "permanent" => permanent,
+            }
+        );
+    }
 }
 
 /// Base payload builder
@@ -518,8 +560,26 @@ where
         let slot = LookaheadCurrentSlot::<Pool::Transaction>::default();
         let considerations = LookaheadConsiderations::default();
         let scout_considerations = considerations.clone();
-        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), admission));
+        let mut run = ScoutRun::new(Arc::clone(&runtime), admission);
+        if lookahead_config.mode.is_enforce() {
+            let eviction_pool = self.pool.clone();
+            let reporter = LookaheadDropReporter::<N> {
+                parent: Arc::clone(&args.config.parent_header),
+                payload_id: args.config.payload_id(),
+                considerations: considerations.clone(),
+            };
+            run = run.with_drop_eviction(LookaheadDropEviction::new(
+                self.config.rejection_cache.clone(),
+                Arc::clone(&self.config.resource_metering.provider),
+                move |hashes| {
+                    let _ = eviction_pool.remove_transactions(hashes);
+                },
+                move |tx_hash, evicted| reporter.report(tx_hash, evicted),
+            ));
+        }
+        let run = Arc::new(run);
         let worker_run = Arc::clone(&run);
+        let scout_run = Arc::clone(&run);
         let mut publisher =
             ScoutPublisher::new(Arc::clone(&run), feed.clone(), Arc::clone(&progress));
 
@@ -571,7 +631,8 @@ where
                     Arc::clone(&scout_slot),
                 )
                 .with_inspector(inspector)
-                .with_drop_cap(Arc::clone(&drop_cap));
+                .with_drop_cap(Arc::clone(&drop_cap))
+                .with_run(scout_run);
                 // System calls and deposits feed dormancy and the parent-vs-current account
                 // deltas, as in the direct build.
                 let pre_block_changes = PreBlockChanges::default();
@@ -640,11 +701,10 @@ where
                         }
                     }
                 };
-                let summary = scout_builder.take_summary();
+                let summary = scout_builder.summary();
                 let scout_duration = scout_start.elapsed();
                 // Published before the scout's state is dropped, so the follower need not wait.
                 publisher.publish(Ok(LookaheadScoutOutput {
-                    drops: summary.drops,
                     would_drops: summary.would_drops,
                     accepted_count: summary.accepted_count,
                     cumulative_gas_used: summary.cumulative_gas_used,
@@ -672,11 +732,13 @@ where
             Err(_) => {
                 runtime.cancel_probe(admission);
                 runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                LookaheadMetrics.record_truncated(LookaheadTruncationCause::StuckCap);
                 return self.build_no_pool_payload(args);
             }
         };
 
         let stuck_timeout = lookahead_config.stuck_timeout();
+        let eviction_runtime = Arc::clone(&runtime);
         let mut handle = LookaheadBuildHandle::new(
             worker,
             run,
@@ -754,10 +816,16 @@ where
             &mut info,
             !stitched.strict_prefix,
             |hashes| {
-                let _ = pool.remove_transactions(hashes);
+                let count = hashes.len();
+                eviction_runtime.enqueue_eviction("remove", count, move || {
+                    let _ = pool.remove_transactions(hashes);
+                });
             },
             |hashes| {
-                let _ = stale_nonce_pool.prune_transactions(hashes);
+                let count = hashes.len();
+                eviction_runtime.enqueue_eviction("prune", count, move || {
+                    let _ = stale_nonce_pool.prune_transactions(hashes);
+                });
             },
         );
         if cancelled.is_some() {
@@ -864,6 +932,7 @@ where
                 }
                 LookaheadBuildPath::NoWorker => {
                     runtime.record_build_path(LookaheadBuildPath::NoWorker);
+                    LookaheadMetrics.record_truncated(LookaheadTruncationCause::StuckCap);
                     self.build_no_pool_payload(args)?
                 }
                 LookaheadBuildPath::Lookahead => {
@@ -2257,20 +2326,13 @@ where
                 Ok(Some(gas_output)) => gas_output,
                 Ok(None) => {
                     if is_scout && executed_decision.is_none() {
+                        // Its validity event is journaled when the run is settled, because only
+                        // then is it known whether the transaction is evicted.
                         trace!(
                             target: "payload_builder",
                             tx_hash = %tx_hash,
                             "skipping transaction dropped by execution policy"
                         );
-                        if has_validity_predicates {
-                            self.emit_validity_rejection(
-                                tx_hash,
-                                validity_consideration_index,
-                                "execution_policy_dropped",
-                                "transaction was dropped by the execution policy",
-                                false,
-                            );
-                        }
                     } else {
                         resource_throttled += 1;
                         let is_permanent =
@@ -5251,6 +5313,11 @@ mod tests {
     /// Its account nonce is already 1, so its nonce 0 transaction is stale.
     const STALE_SENDER: Address = Address::repeat_byte(0x43);
 
+    /// Counts down from 500,000, which takes about 13M gas and 3.5M steps.
+    const LOOP_CONTRACT_CODE: [u8; 14] =
+        [0x62, 0x07, 0xa1, 0x20, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x80, 0x60, 0x04, 0x57, 0x00];
+    const LOOP_CONTRACT: Address = Address::repeat_byte(0x98);
+
     fn lookahead_chain_spec() -> Arc<BaseChainSpec> {
         let funded = |nonce| GenesisAccount {
             balance: U256::from(10_000_000_000_000_000_000_u128),
@@ -5268,6 +5335,14 @@ mod tests {
                     GenesisAccount {
                         nonce: Some(1),
                         code: Some(Bytes::from_static(&STORE_CONTRACT_CODE)),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    LOOP_CONTRACT,
+                    GenesisAccount {
+                        nonce: Some(1),
+                        code: Some(Bytes::from_static(&LOOP_CONTRACT_CODE)),
                         ..Default::default()
                     },
                 ),
@@ -5416,7 +5491,8 @@ mod tests {
         )
     }
 
-    /// Waits until every scout worker has exited and released the dormancy index.
+    /// Waits until every scout worker has exited, the dormancy index is released, and queued
+    /// evictions have run.
     fn wait_until_settled(runtime: &LookaheadRuntime) {
         let give_up = Instant::now() + Duration::from_secs(10);
         while runtime.running_scouts() > 0 {
@@ -5425,6 +5501,10 @@ mod tests {
         }
         while runtime.scout_holds_dormancy() {
             assert!(Instant::now() < give_up, "dormancy index must be released");
+            std::thread::yield_now();
+        }
+        while runtime.eviction_stats().completed < runtime.eviction_stats().enqueued {
+            assert!(Instant::now() < give_up, "queued evictions must finish");
             std::thread::yield_now();
         }
     }
@@ -5651,6 +5731,8 @@ mod tests {
         }
         let drop_cap = Arc::new(LookaheadDropCap::new(stop_token));
 
+        let runtime = observe_runtime();
+        let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), LookaheadAdmission::default()));
         let recorder = PrometheusBuilder::new().build_recorder();
         let metrics_handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
@@ -5667,7 +5749,8 @@ mod tests {
                 Arc::clone(&slot),
             )
             .with_inspector(DeadlineInspector::new(1))
-            .with_drop_cap(Arc::clone(&drop_cap));
+            .with_drop_cap(Arc::clone(&drop_cap))
+            .with_run(Arc::clone(&run));
             builder.apply_pre_execution_changes().expect("pre-execution changes");
             builder.enable_feed();
             let mut info = ExecutionInfo::default();
@@ -5678,18 +5761,14 @@ mod tests {
                 None,
             )
             .expect("selection");
-            let summary = builder.take_summary();
+            let summary = builder.summary();
             assert_eq!(calls.lock().unwrap().pulled, vec![first], "selection stops at the cap");
-            assert_eq!(summary.drops.len(), 1);
             assert_eq!(summary.accepted_count, 0);
             assert_eq!(summary.stopped_at_drop_cap, !stopped);
 
-            // Stitching the published drops must not count them again.
-            let runtime = observe_runtime();
-            let run = Arc::new(ScoutRun::new(Arc::clone(&runtime), LookaheadAdmission::default()));
+            // Stitching the reported drops must not count them again.
             let worker = runtime.try_spawn(|| ()).ok().expect("spawn scout");
             run.publish(Ok(LookaheadScoutOutput {
-                drops: summary.drops,
                 stopped_at_drop_cap: summary.stopped_at_drop_cap,
                 cancelled: false,
                 ..LookaheadScoutOutput::cancelled(Duration::ZERO)
@@ -5868,6 +5947,7 @@ mod tests {
         txs.push(rejected);
 
         let build = |lookahead: Option<Arc<LookaheadRuntime>>| {
+            let runtime = lookahead.clone();
             let lookups = Arc::new(AtomicUsize::new(0));
             let counted = Arc::clone(&lookups);
             let mut provider = MockMeteringProvider::new();
@@ -5891,14 +5971,15 @@ mod tests {
                     .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
                     .expect("metered build"),
             );
+            if let Some(runtime) = &runtime {
+                wait_until_settled(runtime);
+            }
             assert_eq!(pool.removed(), vec![rejected_hash]);
             (payload.block().hash(), lookups.load(Ordering::Relaxed))
         };
 
         let direct = build(None);
-        let runtime = observe_runtime();
-        let observed = build(Some(Arc::clone(&runtime)));
-        wait_until_settled(&runtime);
+        let observed = build(Some(observe_runtime()));
         assert_eq!(observed, direct);
     }
 
@@ -5969,5 +6050,252 @@ mod tests {
         assert_eq!(ParkablePayloadTransactions::consideration_index(&borrowed), None);
         assert!(PayloadTransactions::next(&mut borrowed, ()).is_some());
         assert_eq!(ParkablePayloadTransactions::consideration_index(&borrowed), Some(7));
+    }
+
+    fn enforce_runtime(max_drops_per_build: usize) -> Arc<LookaheadRuntime> {
+        Arc::new(
+            LookaheadRuntime::new(LookaheadConfig {
+                mode: LookaheadMode::Enforce,
+                deadline: Duration::from_millis(50),
+                deadline_check_interval_steps: 1,
+                deadline_min_gas_limit: 200_000,
+                stuck_grace: Duration::from_secs(5),
+                max_drops_per_build,
+                breaker_failures: 1,
+                ..LookaheadConfig::default()
+            })
+            .expect("valid lookahead config"),
+        )
+    }
+
+    /// A transaction that always exceeds the deadline of [`enforce_runtime`].
+    fn overrunning_call(sender: Address, nonce: u64) -> PooledCandidate {
+        pooled_candidate(overrunning_transaction(sender, nonce))
+    }
+
+    fn overrunning_transaction(sender: Address, nonce: u64) -> BasePooledTransaction {
+        let envelope = BaseTxEnvelope::Eip1559(
+            TxEip1559 {
+                chain_id: 8_453,
+                nonce,
+                gas_limit: 16_000_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(LOOP_CONTRACT),
+                ..Default::default()
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let encoded_len = envelope.encode_2718_len();
+        BasePooledTransaction::new(Recovered::new_unchecked(envelope, sender), encoded_len)
+    }
+
+    #[test]
+    fn lookahead_enforce_reports_evicted_validity_drop_as_permanent() {
+        let event_capture = TransactionEventCapture::install();
+        let chain_spec = lookahead_chain_spec();
+        let runtime = enforce_runtime(4);
+        let slow = overrunning_transaction(ACTIVE_SENDER, 0)
+            .with_validity_predicates(block_one_predicate());
+        let slow_hash = *slow.hash();
+        let pool = scripted_pool(vec![pooled_candidate(slow)]);
+        let samples = Arc::new(MapProvider(Mutex::new(HashMap::from([(
+            slow_hash,
+            meter_for(slow_hash, 21_000),
+        )]))));
+        let mut config = observe_config(&runtime);
+        config.resource_metering.provider = Arc::clone(&samples) as SharedMeteringProvider;
+        let rejection_cache = config.rejection_cache.clone();
+        let builder = lookahead_builder(&chain_spec, &pool, config);
+
+        let payload = built_payload(
+            builder.try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP)).expect("enforce build"),
+        );
+        wait_until_settled(&runtime);
+
+        assert!(block_hashes(&payload).is_empty());
+        assert!(rejection_cache.is_rejected(&slow_hash));
+        assert_eq!(pool.removed(), vec![slow_hash]);
+        assert!(samples.0.lock().unwrap().is_empty(), "metering data goes with the transaction");
+        let events = event_capture
+            .events()
+            .into_iter()
+            .filter(|event| event.tx_hash == Some(slow_hash))
+            .map(|event| {
+                (
+                    event.event_type,
+                    event.data["rejection_reason"].clone(),
+                    event.data["permanent"].clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            [(
+                TransactionEventType::BuilderRejected,
+                "execution_policy_dropped".into(),
+                true.into()
+            )]
+        );
+    }
+
+    #[test]
+    fn lookahead_build_at_stuck_cap_is_counted_as_truncated() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = Arc::new(
+            LookaheadRuntime::new(LookaheadConfig {
+                mode: LookaheadMode::Observe,
+                max_stuck_workers: 1,
+                ..LookaheadConfig::default()
+            })
+            .expect("valid lookahead config"),
+        );
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let worker = runtime
+            .try_spawn(move || {
+                let _ = release_rx.recv();
+            })
+            .ok()
+            .expect("spawn scout");
+        assert!(runtime.mark_stuck(&worker));
+
+        let pool = scripted_pool(includable_candidates());
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        let payload = metrics::with_local_recorder(&recorder, || {
+            built_payload(
+                builder
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("build without a scout"),
+            )
+        });
+        assert!(block_hashes(&payload).is_empty());
+        assert_eq!(
+            rendered_counter(
+                &metrics_handle.render(),
+                "base_builder_lookahead_truncated_builds_total{cause=\"stuck_cap\"} "
+            ),
+            1
+        );
+        drop(release_tx);
+        wait_until_settled(&runtime);
+    }
+
+    #[rstest::rstest]
+    #[case::cap_reached(1, false)]
+    #[case::below_cap(2, true)]
+    fn lookahead_enforce_stops_selecting_at_drop_cap(
+        #[case] max_drops_per_build: usize,
+        #[case] includes_next: bool,
+    ) {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = enforce_runtime(max_drops_per_build);
+        let slow = overrunning_call(ACTIVE_SENDER, 0);
+        let next = pooled_candidate(pool_transaction_from(OTHER_SENDER, 0, U256::from(2)));
+        let pool = scripted_pool(vec![Arc::clone(&slow), Arc::clone(&next)]);
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let metrics_handle = recorder.handle();
+        let payload = metrics::with_local_recorder(&recorder, || {
+            let payload = built_payload(
+                builder
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("enforce build"),
+            );
+            wait_until_settled(&runtime);
+            payload
+        });
+
+        let expected = if includes_next { vec![next] } else { Vec::new() };
+        let direct = direct_payload(&chain_spec, DENIM_TIMESTAMP, expected);
+        assert_eq!(payload.block().hash(), direct.block().hash());
+        assert_eq!(pool.removed(), vec![*slow.hash()]);
+        assert_eq!(pool.dormancy_sealed(), Some(payload.block().hash()));
+        assert!(!runtime.is_breaker_open(), "a policy drop is not a worker failure");
+        let rendered = metrics_handle.render();
+        assert_eq!(
+            rendered_counter(
+                &rendered,
+                "base_builder_lookahead_truncated_builds_total{cause=\"drop_cap\"} "
+            ),
+            u64::from(!includes_next)
+        );
+        // The scout's metrics consumer already counted the drop on its own thread.
+        assert!(!rendered.contains("base_builder_lookahead_deadline_drops_total"));
+    }
+
+    #[test]
+    fn lookahead_enforce_drop_neither_blocks_seal_nor_penalizes_sender() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = enforce_runtime(4);
+        let slow = overrunning_call(ACTIVE_SENDER, 0);
+        let other = pooled_candidate(pool_transaction_from(OTHER_SENDER, 0, U256::from(2)));
+        let pool = scripted_pool(vec![Arc::clone(&slow), Arc::clone(&other)]);
+        let config = observe_config(&runtime);
+        let rejection_cache = config.rejection_cache.clone();
+        let builder = lookahead_builder(&chain_spec, &pool, config);
+        let removal = pool.gate_removal();
+        let build = || {
+            block_hashes(&built_payload(
+                builder
+                    .try_build(lookahead_args(&chain_spec, DENIM_TIMESTAMP))
+                    .expect("enforce build"),
+            ))
+        };
+
+        assert_eq!(build(), vec![*other.hash()]);
+        assert!(rejection_cache.is_rejected(slow.hash()));
+        removal.wait_started();
+        assert!(pool.removed().is_empty(), "sealed while the removal was blocked");
+
+        // The dropped transaction is still in the pool, so only the rejection cache skips it.
+        assert_eq!(build(), vec![*other.hash()]);
+
+        removal.release();
+        wait_until_settled(&runtime);
+        assert!(pool.removed().contains(slow.hash()));
+
+        let replacement = pooled_candidate(pool_transaction_from(ACTIVE_SENDER, 0, U256::from(1)));
+        pool.set_txs(vec![Arc::clone(&replacement)]);
+        assert_eq!(build(), vec![*replacement.hash()]);
+    }
+
+    #[test]
+    fn lookahead_enforce_seals_while_scout_and_eviction_are_blocked() {
+        let chain_spec = lookahead_chain_spec();
+        let runtime = enforce_runtime(4);
+        let pool = scripted_pool(includable_candidates());
+        let builder = lookahead_builder(&chain_spec, &pool, observe_config(&runtime));
+        let blocked = pool.gate_iterator(0, false);
+        let (evict_started_tx, evict_started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (evict_release_tx, evict_release_rx) = crossbeam_channel::bounded::<()>(0);
+        assert!(runtime.enqueue_eviction("enforce_drop", 1, move || {
+            let _ = evict_started_tx.send(());
+            let _ = evict_release_rx.recv();
+        }));
+        evict_started_rx.recv_timeout(Duration::from_secs(10)).expect("eviction worker blocked");
+
+        let args = lookahead_args(&chain_spec, DENIM_TIMESTAMP);
+        // Kept until the build is done, because dropping any clone cancels the job.
+        let seal = args.cancel.clone();
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                blocked.wait_started();
+                seal.request_finalization();
+            });
+            builder.try_build(args).expect("sealed build")
+        });
+        assert!(block_hashes(&built_payload(outcome)).is_empty());
+        assert_eq!(runtime.running_scouts(), 1, "sealed while the scout was blocked");
+        assert_eq!(runtime.eviction_stats().completed, 0, "sealed while the eviction was blocked");
+        drop(seal);
+
+        drop(evict_release_tx);
+        blocked.release();
+        wait_until_settled(&runtime);
+        assert!(pool.dormancy_dropped());
+        assert!(pool.dormancy_sealed().is_none());
     }
 }

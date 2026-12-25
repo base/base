@@ -153,7 +153,8 @@ where
 
         // Progress tracks EVM execution only, never access-stat collection, policy evaluation,
         // commit condition (which may take pool locks), feed delivery, or consumer callbacks.
-        let progress_guard = LookaheadProgressGuard::begin(&self.progress, meta.tx_hash);
+        let progress_guard =
+            LookaheadProgressGuard::begin(&self.progress, meta.tx_hash, self.accepted_count);
         let progress = &self.progress;
         // Taken before the deadline is armed, so an execution interrupted at the deadline always
         // measures at least that long.
@@ -264,6 +265,7 @@ where
                     nonce: meta.nonce,
                     reason,
                     evm_duration,
+                    accepted_before: self.accepted_count,
                 });
                 LookaheadExecOutcome::Dropped(reason)
             }

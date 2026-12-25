@@ -6,10 +6,12 @@
 
 use std::{
     collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -23,6 +25,7 @@ use base_execution_lookahead::{
     LookaheadWorkerHandle,
 };
 use base_execution_txpool::{BasePooledTx, DormancyBuild, ValidityClock};
+use crossbeam_channel::{Sender, TrySendError};
 use evm2::evm::TxStateChanges;
 use reth_evm::{
     BlockExecutionError, BlockExecutor, CommitChanges, Evm, ExecutorTx, GasOutput,
@@ -38,9 +41,203 @@ use reth_trie_common::updates::TrieUpdates;
 use tracing::{debug, warn};
 
 use crate::{
-    DormancyDisposer, LookaheadCandidates, LookaheadFollowerDivergence, LookaheadFollowerStats,
-    LookaheadFollowerStop, LookaheadVerdict, ParkablePayloadTransactions, ScoutDormancy, ScoutRun,
+    DormancyDisposer, LookaheadCandidates, LookaheadEvictionMetrics, LookaheadFollowerDivergence,
+    LookaheadFollowerStats, LookaheadFollowerStop, LookaheadVerdict, ParkablePayloadTransactions,
+    ScoutDormancy, ScoutRun,
 };
+
+/// Default maximum number of pending background pool-eviction jobs for lookahead builds.
+pub const DEFAULT_EVICTION_QUEUE_CAPACITY: usize = 64;
+
+/// Snapshot of background lookahead pool-eviction counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LookaheadEvictionStats {
+    /// Total transaction hashes accepted onto the eviction queue.
+    pub enqueued: u64,
+    /// Total transaction hashes whose eviction job completed without panicking.
+    pub completed: u64,
+    /// Total transaction hashes dropped because the queue was full, stopped, or spawn failed.
+    pub dropped: u64,
+    /// Total transaction hashes whose eviction job panicked.
+    pub failed: u64,
+}
+
+/// Atomic counters shared between [`LookaheadEvictionQueue`] and its worker thread.
+#[derive(Debug, Default)]
+pub struct LookaheadEvictionCounters {
+    enqueued: AtomicU64,
+    completed: AtomicU64,
+    dropped: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl LookaheadEvictionCounters {
+    /// Returns a point-in-time snapshot of all eviction counters.
+    pub fn snapshot(&self) -> LookaheadEvictionStats {
+        LookaheadEvictionStats {
+            enqueued: self.enqueued.load(Ordering::Acquire),
+            completed: self.completed.load(Ordering::Acquire),
+            dropped: self.dropped.load(Ordering::Acquire),
+            failed: self.failed.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Boxed eviction job queued on [`LookaheadEvictionQueue`].
+pub type LookaheadEvictionJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Bounded, lazily spawned single-thread queue that runs lookahead pool evictions off the build
+/// thread so sealing never blocks on a pool lock held by an abandoned scout.
+///
+/// Dropping this queue closes the channel so the worker exits after draining queued work, without
+/// joining so shutdown cannot hang on a wedged pool lock.
+#[derive(Debug)]
+pub struct LookaheadEvictionQueue {
+    capacity: usize,
+    sender: Mutex<Option<Sender<LookaheadEvictionJob>>>,
+    stopped: AtomicBool,
+    counters: Arc<LookaheadEvictionCounters>,
+}
+
+impl LookaheadEvictionQueue {
+    /// Creates a new queue bounded to at least 1 pending eviction job.
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            sender: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            counters: Arc::new(LookaheadEvictionCounters::default()),
+        }
+    }
+
+    /// Attempts to enqueue a pool eviction job without blocking the caller.
+    ///
+    /// Returns `true` if queued, or `false` if dropped because the queue is full, stopped, or
+    /// the background worker could not be spawned.
+    pub fn enqueue<F>(&self, label: &'static str, count: usize, job: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if count == 0 {
+            return true;
+        }
+        let delta = count as u64;
+        if self.stopped.load(Ordering::Acquire) {
+            self.counters.dropped.fetch_add(delta, Ordering::AcqRel);
+            LookaheadEvictionMetrics::dropped(label).increment(delta);
+            warn!(
+                target: "payload_builder",
+                kind = label,
+                count,
+                "lookahead eviction queue stopped; dropping pool eviction batch"
+            );
+            return false;
+        }
+        let mut guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            self.counters.dropped.fetch_add(delta, Ordering::AcqRel);
+            LookaheadEvictionMetrics::dropped(label).increment(delta);
+            warn!(
+                target: "payload_builder",
+                kind = label,
+                count,
+                "lookahead eviction queue stopped; dropping pool eviction batch"
+            );
+            return false;
+        }
+        if guard.is_none() {
+            let (tx, rx) =
+                crossbeam_channel::bounded::<Box<dyn FnOnce() + Send + 'static>>(self.capacity);
+            match thread::Builder::new().name("lookahead-evictor".to_owned()).spawn(move || {
+                for task in rx {
+                    task();
+                }
+            }) {
+                Ok(_) => {
+                    *guard = Some(tx);
+                }
+                Err(err) => {
+                    self.counters.dropped.fetch_add(delta, Ordering::AcqRel);
+                    LookaheadEvictionMetrics::dropped(label).increment(delta);
+                    warn!(
+                        target: "payload_builder",
+                        kind = label,
+                        count,
+                        error = %err,
+                        "failed to spawn lookahead eviction worker; dropping pool eviction batch"
+                    );
+                    return false;
+                }
+            }
+        }
+        let counters = Arc::clone(&self.counters);
+        let wrapped: Box<dyn FnOnce() + Send + 'static> =
+            Box::new(move || match catch_unwind(AssertUnwindSafe(job)) {
+                Ok(()) => {
+                    counters.completed.fetch_add(delta, Ordering::AcqRel);
+                    LookaheadEvictionMetrics::completed(label).increment(delta);
+                }
+                Err(_) => {
+                    counters.failed.fetch_add(delta, Ordering::AcqRel);
+                    LookaheadEvictionMetrics::failed(label).increment(delta);
+                    warn!(
+                        target: "payload_builder",
+                        kind = label,
+                        count,
+                        "lookahead eviction job panicked"
+                    );
+                }
+            });
+        let Some(sender) = guard.as_ref() else {
+            return false;
+        };
+        match sender.try_send(wrapped) {
+            Ok(()) => {
+                self.counters.enqueued.fetch_add(delta, Ordering::AcqRel);
+                LookaheadEvictionMetrics::enqueued(label).increment(delta);
+                true
+            }
+            Err(TrySendError::Full(_)) => {
+                self.counters.dropped.fetch_add(delta, Ordering::AcqRel);
+                LookaheadEvictionMetrics::dropped(label).increment(delta);
+                warn!(
+                    target: "payload_builder",
+                    kind = label,
+                    count,
+                    capacity = self.capacity,
+                    "lookahead eviction queue full; dropping pool eviction batch"
+                );
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.counters.dropped.fetch_add(delta, Ordering::AcqRel);
+                LookaheadEvictionMetrics::dropped(label).increment(delta);
+                warn!(
+                    target: "payload_builder",
+                    kind = label,
+                    count,
+                    "lookahead eviction worker disconnected; dropping pool eviction batch"
+                );
+                false
+            }
+        }
+    }
+
+    /// Returns a point-in-time snapshot of queue counters.
+    pub fn stats(&self) -> LookaheadEvictionStats {
+        self.counters.snapshot()
+    }
+}
+
+impl Drop for LookaheadEvictionQueue {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        // Closing the channel lets the worker exit after draining without risking a hang on a
+        // wedged pool lock.
+        let mut guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take();
+    }
+}
 
 /// Result of [`LookaheadRuntime::decide_path`], pairing the chosen path with the circuit-breaker
 /// admission to pass back when reporting the build's outcome.
@@ -61,15 +258,17 @@ pub struct LookaheadRuntime {
     executor: Arc<LookaheadExecutor>,
     breaker: Mutex<LookaheadBreaker>,
     metrics: LookaheadMetrics,
+    eviction_queue: LookaheadEvictionQueue,
     disposer: DormancyDisposer,
     dormancy_held_builds: AtomicU64,
+    unconfirmed_drops: AtomicU64,
 }
 
 impl LookaheadRuntime {
     /// Creates a new lookahead runtime and spawns its scout worker threads.
     ///
-    /// Every construction path goes through this check, so an invalid or unsupported
-    /// configuration never reaches a build.
+    /// Every construction path goes through this check, so an invalid configuration
+    /// never reaches a build.
     pub fn new(config: LookaheadConfig) -> Result<Self, LookaheadConfigError> {
         config.validate()?;
         let executor = Arc::new(LookaheadExecutor::new(config.max_stuck_workers));
@@ -82,9 +281,31 @@ impl LookaheadRuntime {
             executor,
             breaker,
             metrics: LookaheadMetrics,
+            eviction_queue: LookaheadEvictionQueue::new(DEFAULT_EVICTION_QUEUE_CAPACITY),
             disposer: DormancyDisposer::new(),
             dormancy_held_builds: AtomicU64::new(0),
+            unconfirmed_drops: AtomicU64::new(0),
         })
+    }
+
+    /// Replaces the background eviction queue capacity (minimum 1).
+    #[must_use]
+    pub fn with_eviction_queue_capacity(mut self, capacity: usize) -> Self {
+        self.eviction_queue = LookaheadEvictionQueue::new(capacity);
+        self
+    }
+
+    /// Enqueues a non-blocking background pool eviction job off the build thread.
+    pub fn enqueue_eviction<F>(&self, label: &'static str, count: usize, job: F) -> bool
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.eviction_queue.enqueue(label, count, job)
+    }
+
+    /// Returns a point-in-time snapshot of background eviction queue counters.
+    pub fn eviction_stats(&self) -> LookaheadEvictionStats {
+        self.eviction_queue.stats()
     }
 
     /// Returns the immutable lookahead configuration.
@@ -249,6 +470,18 @@ impl LookaheadRuntime {
     pub fn dormancy_held_builds(&self) -> u64 {
         self.dormancy_held_builds.load(Ordering::Relaxed)
     }
+
+    /// Counts over-deadline drops that were not evicted because the follower never confirmed the
+    /// state they ran on.
+    pub fn record_unconfirmed_drops(&self, count: u64) {
+        self.unconfirmed_drops.fetch_add(count, Ordering::Relaxed);
+        self.metrics.record_unconfirmed_drops(count);
+    }
+
+    /// Returns how many over-deadline drops were left in the pool as unconfirmed.
+    pub fn unconfirmed_drops(&self) -> u64 {
+        self.unconfirmed_drops.load(Ordering::Relaxed)
+    }
 }
 
 /// Terminal error returned by a scout job before producing a summary.
@@ -273,8 +506,6 @@ impl LookaheadScoutError {
 /// Result published by a completed scout.
 #[derive(Debug)]
 pub struct LookaheadScoutOutput {
-    /// Transactions dropped by policy during this build.
-    pub drops: Vec<LookaheadDrop>,
     /// Observe-mode count of candidates that would have been dropped.
     pub would_drops: u64,
     /// Number of accepted pool candidates committed on the scout.
@@ -303,7 +534,6 @@ impl LookaheadScoutOutput {
     /// Constructs an empty cancelled output when the scout observes a stop or cancel signal.
     pub const fn cancelled(scout_duration: Duration) -> Self {
         Self {
-            drops: Vec::new(),
             would_drops: 0,
             accepted_count: 0,
             cumulative_gas_used: 0,
@@ -351,6 +581,8 @@ pub struct LookaheadStitchOutcome {
     pub dormancy: Option<ScoutDormancy>,
     /// Policy drops recorded by the scout (retained even on strict prefix as timing evidence).
     pub drops: Vec<LookaheadDrop>,
+    /// In-flight transaction executing when the scout exceeded the stuck timeout, if any.
+    pub stuck_tx: Option<TxHash>,
     /// Whether the build committed fewer transactions than the scout accepted or diverged.
     pub strict_prefix: bool,
 }
@@ -427,7 +659,8 @@ impl LookaheadBuildHandle {
             Some(LookaheadFollowerStop::Diverged(cause)) => Some(cause),
             _ => gas_divergence,
         };
-        let snapshot = self.run.seal(follower_stats.committed, divergence.is_some());
+        let confirmed = divergence.is_none().then_some(follower_stats.committed);
+        let snapshot = self.run.seal(follower_stats.committed, divergence.is_some(), confirmed);
         self.finished = true;
         let failure =
             snapshot.failure().or_else(|| divergence.map(|_| LookaheadFailureKind::Divergence));
@@ -444,6 +677,7 @@ impl LookaheadBuildHandle {
             None if followed_to_end => LookaheadVerdict::Success,
             None => LookaheadVerdict::Inconclusive,
         });
+        self.run.settle_drops(&snapshot.drops, confirmed);
 
         let metrics = LookaheadMetrics;
         metrics.record_follower_wait(follower_stats.wait_duration);
@@ -468,7 +702,11 @@ impl LookaheadBuildHandle {
                 "lookahead scout panicked"
             );
         }
-        let mut stitched = LookaheadStitchOutcome { strict_prefix: true, ..Default::default() };
+        let mut stitched = LookaheadStitchOutcome {
+            strict_prefix: true,
+            drops: snapshot.drops,
+            ..Default::default()
+        };
         match snapshot.outcome {
             Some(Ok(output)) => {
                 output.record_metrics(follower_stats.committed);
@@ -480,7 +718,6 @@ impl LookaheadBuildHandle {
                 {
                     metrics.record_truncated(LookaheadTruncationCause::Seal);
                 }
-                stitched.drops = output.drops;
                 if truncated
                     || divergence.is_some()
                     || job_cancel.is_cancelled()
@@ -520,10 +757,14 @@ impl LookaheadBuildHandle {
                     self.run.runtime().mark_stuck(&self.worker);
                     warn!(
                         target: "payload_builder",
-                        stuck_tx = ?stuck_tx,
+                        stuck_tx = ?stuck_tx.map(|stuck| stuck.tx_hash),
                         "lookahead scout exceeded stuck timeout; marked worker stuck"
                     );
                     metrics.record_truncated(LookaheadTruncationCause::Stuck);
+                    if let Some(stuck) = stuck_tx {
+                        stitched.stuck_tx = Some(stuck.tx_hash);
+                        self.run.record_stuck(stuck);
+                    }
                 } else if follower_stats.stop_reason == Some(LookaheadFollowerStop::SealRequested) {
                     metrics.record_truncated(LookaheadTruncationCause::Seal);
                 }
@@ -738,6 +979,7 @@ where
     slot: LookaheadCurrentSlot<T>,
     feed_active: bool,
     drop_cap: Option<Arc<LookaheadDropCap>>,
+    run: Option<Arc<ScoutRun>>,
 }
 
 impl<B, P, T> ScoutBlockBuilder<B, P, T>
@@ -761,6 +1003,7 @@ where
             slot,
             feed_active: false,
             drop_cap: None,
+            run: None,
         }
     }
 
@@ -781,6 +1024,12 @@ where
         self
     }
 
+    /// Reports each policy drop to `run` as it happens.
+    pub fn with_run(mut self, run: Arc<ScoutRun>) -> Self {
+        self.run = Some(run);
+        self
+    }
+
     /// Enables policy evaluation and accepted-transaction forwarding for pool selection.
     pub const fn enable_feed(&mut self) {
         self.feed_active = true;
@@ -791,12 +1040,11 @@ where
         &self.adapter
     }
 
-    /// Takes the summary fields collected during the scout run.
+    /// Returns the summary fields collected during the scout run.
     ///
     /// Borrows the builder so the feed stays open until the scout has published its result.
-    pub fn take_summary(&mut self) -> ScoutSummaryParts {
+    pub fn summary(&self) -> ScoutSummaryParts {
         ScoutSummaryParts {
-            drops: self.adapter.take_drops(),
             would_drops: self.adapter.would_drops(),
             accepted_count: self.adapter.accepted_count(),
             cumulative_gas_used: self.adapter.cumulative_gas_used(),
@@ -809,8 +1057,6 @@ where
 /// Summary fields extracted from [`ScoutBlockBuilder`] once pool selection completes.
 #[derive(Debug, Default)]
 pub struct ScoutSummaryParts {
-    /// Policy drops recorded during the scout run.
-    pub drops: Vec<LookaheadDrop>,
     /// Observe-mode count of would-drop candidates.
     pub would_drops: u64,
     /// Number of accepted pool candidates committed on the scout.
@@ -871,6 +1117,9 @@ where
                 Ok(Some(gas_output))
             }
             base_execution_lookahead::LookaheadExecOutcome::Dropped(_) => {
+                if let (Some(run), Some(dropped)) = (&self.run, self.adapter.drops().last()) {
+                    run.record_drop(*dropped);
+                }
                 if let Some(drop_cap) = &self.drop_cap
                     && self.adapter.drop_cap_reached()
                 {
@@ -922,11 +1171,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use base_execution_lookahead::LookaheadMode;
+    use base_execution_lookahead::{LookaheadDropReason, LookaheadMode, LookaheadProgressGuard};
     use metrics_exporter_prometheus::PrometheusBuilder;
 
     use super::*;
-    use crate::LookaheadScoutResult;
+    use crate::{
+        LookaheadDropEviction, LookaheadScoutResult, NoopMeteringProvider, RejectionCache,
+    };
 
     fn read_counter(rendered: &str, name: &str) -> u64 {
         rendered
@@ -939,13 +1190,13 @@ mod tests {
     }
 
     #[test]
-    fn runtime_rejects_invalid_and_unsupported_configs() {
+    fn runtime_rejects_invalid_configs() {
         let observe =
             LookaheadConfig { mode: LookaheadMode::Observe, ..LookaheadConfig::default() };
         for (config, expected) in [
             (
-                LookaheadConfig { mode: LookaheadMode::Enforce, ..observe },
-                LookaheadConfigError::EnforceUnsupported,
+                LookaheadConfig { mode: LookaheadMode::Enforce, max_drops_per_build: 0, ..observe },
+                LookaheadConfigError::ZeroMaxDropsPerBuild,
             ),
             (
                 LookaheadConfig { deadline_check_interval_steps: 0, ..observe },
@@ -1031,15 +1282,17 @@ mod tests {
         (runtime.guard_dormancy(|| Some(index)).expect("index taken"), discard_rx)
     }
 
-    /// Admits a build and dispatches `scout` as its run.
-    fn spawn_run(
+    /// Dispatches `scout` as the worker's side of `run`.
+    fn spawn_scout(
         runtime: &Arc<LookaheadRuntime>,
-        scout: impl FnOnce() + Send + 'static,
+        run: Arc<ScoutRun>,
+        scout: impl FnOnce(&ScoutRun) + Send + 'static,
     ) -> LookaheadBuildHandle {
-        let run = Arc::new(ScoutRun::new(Arc::clone(runtime), runtime.decide_path().admission));
         let worker_run = Arc::clone(&run);
-        let worker =
-            runtime.try_spawn(move || worker_run.supervise(scout)).ok().expect("spawn scout");
+        let worker = runtime
+            .try_spawn(move || worker_run.supervise(|| scout(&worker_run)))
+            .ok()
+            .expect("spawn scout");
         let (stop_handle, _stop_token) = LookaheadStopHandle::new();
         LookaheadBuildHandle::new(
             worker,
@@ -1050,6 +1303,15 @@ mod tests {
             None,
             Instant::now(),
         )
+    }
+
+    /// Admits a build and dispatches `scout` as its run.
+    fn spawn_run(
+        runtime: &Arc<LookaheadRuntime>,
+        scout: impl FnOnce() + Send + 'static,
+    ) -> LookaheadBuildHandle {
+        let run = Arc::new(ScoutRun::new(Arc::clone(runtime), runtime.decide_path().admission));
+        spawn_scout(runtime, run, move |_| scout())
     }
 
     /// Starts a run that has published `published` but whose worker returns, or panics, only once
@@ -1569,5 +1831,341 @@ mod tests {
         let discarded_on =
             discarded.recv_timeout(Duration::from_secs(10)).expect("index discarded");
         assert_eq!(discarded_on.as_deref(), Some("lookahead-disposer"));
+    }
+
+    /// Dropped transactions, each with whether it was evicted.
+    type DropReports = crossbeam_channel::Receiver<(TxHash, bool)>;
+
+    /// An enforced run whose worker runs `scout` with the run, and the eviction's rejection cache,
+    /// removed hashes, and reported drops.
+    fn enforced_run(
+        runtime: &Arc<LookaheadRuntime>,
+        scout: impl FnOnce(&ScoutRun) + Send + 'static,
+    ) -> (LookaheadBuildHandle, RejectionCache, crossbeam_channel::Receiver<Vec<TxHash>>, DropReports)
+    {
+        let rejection_cache = RejectionCache::default();
+        let (removed_tx, removed_rx) = crossbeam_channel::unbounded();
+        let (reported_tx, reported_rx) = crossbeam_channel::unbounded();
+        let eviction = LookaheadDropEviction::new(
+            rejection_cache.clone(),
+            Arc::new(NoopMeteringProvider),
+            move |hashes| {
+                let _ = removed_tx.send(hashes);
+            },
+            move |tx_hash, evicted| {
+                let _ = reported_tx.send((tx_hash, evicted));
+            },
+        );
+        let run = ScoutRun::new(Arc::clone(runtime), runtime.decide_path().admission)
+            .with_drop_eviction(eviction);
+        (spawn_scout(runtime, Arc::new(run), scout), rejection_cache, removed_rx, reported_rx)
+    }
+
+    fn enforce_runtime(max_stuck_workers: usize) -> Arc<LookaheadRuntime> {
+        let config = LookaheadConfig {
+            mode: LookaheadMode::Enforce,
+            deadline: Duration::from_millis(50),
+            stuck_grace: Duration::ZERO,
+            max_stuck_workers,
+            breaker_failures: 1,
+            ..LookaheadConfig::default()
+        };
+        Arc::new(LookaheadRuntime::new(config).expect("valid lookahead config"))
+    }
+
+    fn dropped(byte: u8, millis: u64, accepted_before: u64) -> LookaheadDrop {
+        LookaheadDrop {
+            tx_hash: TxHash::with_last_byte(byte),
+            sender: Address::ZERO,
+            nonce: 0,
+            reason: LookaheadDropReason::Interrupted,
+            evm_duration: Duration::from_millis(millis),
+            accepted_before,
+        }
+    }
+
+    /// Ways a scout can end after it dropped candidates.
+    #[derive(Debug, Clone, Copy)]
+    enum ScoutEnd {
+        Publishes,
+        Fails,
+        Panics,
+    }
+
+    /// Each drop is evicted or counted once, whether it was made before or after the build sealed,
+    /// and even if the scout then panics.
+    #[rstest::rstest]
+    fn drops_are_accounted_for_once_however_the_scout_ends(
+        #[values(ScoutEnd::Publishes, ScoutEnd::Fails, ScoutEnd::Panics)] end: ScoutEnd,
+        #[values(None, Some(LookaheadFollowerDivergence::GasMismatch))] divergence: Option<
+            LookaheadFollowerDivergence,
+        >,
+    ) {
+        let runtime = enforce_runtime(2);
+        // The follower stops after two transactions. A drop right after the second ran on state the
+        // follower confirmed. A drop after the third did not.
+        let known = dropped(1, 60, 2);
+        let known_unconfirmed = dropped(4, 60, 3);
+        let late = dropped(2, 60, 2);
+        let late_unconfirmed = dropped(5, 60, 3);
+        let (known_tx, known_rx) = crossbeam_channel::bounded::<()>(1);
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
+        let (mut handle, rejection_cache, removed, reported) = enforced_run(&runtime, move |run| {
+            run.record_drop(known);
+            run.record_drop(known_unconfirmed);
+            let _ = known_tx.send(());
+            let _ = gate_rx.recv();
+            for dropped in [late, late_unconfirmed] {
+                run.record_drop(dropped);
+            }
+            match end {
+                ScoutEnd::Publishes => {
+                    run.publish(Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(70))));
+                }
+                ScoutEnd::Fails => {
+                    run.publish(Err(LookaheadScoutError::Execution("evm error".to_owned())));
+                }
+                ScoutEnd::Panics => panic!("intentional scout test panic"),
+            }
+        });
+        known_rx.recv_timeout(Duration::from_secs(10)).expect("scout made its first drops");
+        let stitched = handle.finish_and_stitch(
+            &LookaheadFollowerStats { committed: 2, ..Default::default() },
+            divergence,
+            &CancelOnDrop::default(),
+        );
+        assert_eq!(stitched.drops, vec![known, known_unconfirmed]);
+        let evicts = divergence.is_none();
+        assert_eq!(rejection_cache.is_rejected(&known.tx_hash), evicts);
+        assert!(!rejection_cache.is_rejected(&late.tx_hash));
+
+        drop(gate_tx);
+        settle(&runtime);
+        assert_eq!(rejection_cache.is_rejected(&late.tx_hash), evicts);
+        for kept in [known_unconfirmed, late_unconfirmed] {
+            assert!(!rejection_cache.is_rejected(&kept.tx_hash));
+        }
+        assert_eq!(runtime.unconfirmed_drops(), if evicts { 2 } else { 4 });
+        let expected =
+            if evicts { vec![vec![known.tx_hash], vec![late.tx_hash]] } else { Vec::new() };
+        for hashes in expected {
+            assert_eq!(removed.recv_timeout(Duration::from_secs(10)), Ok(hashes));
+        }
+        assert_eq!(runtime.eviction_stats().enqueued, if evicts { 2 } else { 0 });
+        assert_eq!(
+            reported.try_iter().collect::<Vec<_>>(),
+            [
+                (known.tx_hash, evicts),
+                (known_unconfirmed.tx_hash, false),
+                (late.tx_hash, evicts),
+                (late_unconfirmed.tx_hash, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn drops_before_a_panic_are_evicted_when_the_scout_ends_first() {
+        let runtime = enforce_runtime(2);
+        let confirmed = dropped(1, 60, 1);
+        let unconfirmed = dropped(2, 60, 2);
+        let (mut handle, rejection_cache, _removed, _reported) =
+            enforced_run(&runtime, move |run| {
+                run.record_drop(confirmed);
+                run.record_drop(unconfirmed);
+                panic!("intentional scout test panic");
+            });
+        settle(&runtime);
+        let stitched = finish(&mut handle, 1, LookaheadFollowerStop::ScoutDisconnected);
+        assert_eq!(stitched.drops, vec![confirmed, unconfirmed]);
+        assert!(rejection_cache.is_rejected(&confirmed.tx_hash));
+        assert!(!rejection_cache.is_rejected(&unconfirmed.tx_hash));
+        assert_eq!(runtime.unconfirmed_drops(), 1);
+        assert!(runtime.is_breaker_open());
+    }
+
+    /// The scout makes drops while its build seals. Whichever side the run's lock assigns each drop
+    /// to, it is evicted or counted exactly once.
+    #[test]
+    fn drops_racing_the_seal_are_accounted_for_once() {
+        let runtime = enforce_runtime(2);
+        for round in 1..=40 {
+            // The follower stops after one transaction, so it confirms every other drop.
+            let drops = [(1, 1), (2, 2), (3, 1), (4, 2), (5, 1), (6, 2), (7, 1), (8, 2)]
+                .map(|(byte, accepted_before)| dropped(byte, 60, accepted_before));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let scout_barrier = Arc::clone(&barrier);
+            let (mut handle, _rejection_cache, removed, reported) =
+                enforced_run(&runtime, move |run| {
+                    scout_barrier.wait();
+                    for dropped in drops {
+                        run.record_drop(dropped);
+                    }
+                    run.publish(Ok(LookaheadScoutOutput::cancelled(Duration::ZERO)));
+                });
+            barrier.wait();
+            finish(&mut handle, 1, LookaheadFollowerStop::SealRequested);
+            settle(&runtime);
+
+            let mut evicted = Vec::new();
+            while evicted.len() < 4 {
+                evicted.extend(
+                    removed.recv_timeout(Duration::from_secs(10)).expect("confirmed drop evicted"),
+                );
+            }
+            evicted.sort_unstable();
+            assert_eq!(evicted, [1, 3, 5, 7].map(TxHash::with_last_byte));
+            assert_eq!(runtime.eviction_stats().enqueued, round * 4);
+            assert_eq!(runtime.unconfirmed_drops(), round * 4);
+            assert_eq!(reported.try_iter().count(), drops.len());
+        }
+    }
+
+    #[test]
+    fn abandoned_build_leaves_drops_unconfirmed() {
+        let runtime = enforce_runtime(2);
+        let early = dropped(1, 60, 0);
+        let late = dropped(2, 60, 0);
+        let (early_tx, early_rx) = crossbeam_channel::bounded::<()>(1);
+        let (gate_tx, gate_rx) = crossbeam_channel::bounded::<()>(0);
+        let (handle, rejection_cache, _removed, _reported) = enforced_run(&runtime, move |run| {
+            run.record_drop(early);
+            let _ = early_tx.send(());
+            let _ = gate_rx.recv();
+            run.record_drop(late);
+        });
+        early_rx.recv_timeout(Duration::from_secs(10)).expect("scout made its first drop");
+        drop(handle);
+        assert_eq!(runtime.unconfirmed_drops(), 1);
+        drop(gate_tx);
+        settle(&runtime);
+        assert_eq!(runtime.unconfirmed_drops(), 2);
+        assert!(!rejection_cache.is_rejected(&early.tx_hash));
+        assert!(!rejection_cache.is_rejected(&late.tx_hash));
+    }
+
+    /// A stuck candidate is accounted for at seal, and not again when its worker finally drops it.
+    #[rstest::rstest]
+    #[case::stuck_on_confirmed_state(0)]
+    #[case::stuck_past_confirmed_state(1)]
+    fn stuck_candidate_is_accounted_for_once_and_keeps_the_breaker_closed(
+        #[case] stuck_after: u64,
+    ) {
+        let runtime = enforce_runtime(1);
+        let earlier = dropped(0x42, 60, 0);
+        let stuck = dropped(0x99, 200, stuck_after);
+        let progress = Arc::new(LookaheadProgress::new());
+        let worker_progress = Arc::clone(&progress);
+        let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let (mut handle, rejection_cache, _removed, reported) =
+            enforced_run(&runtime, move |run| {
+                run.record_drop(earlier);
+                let _guard =
+                    LookaheadProgressGuard::begin(&worker_progress, stuck.tx_hash, stuck_after);
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                run.record_drop(stuck);
+                run.publish(Ok(LookaheadScoutOutput::cancelled(Duration::from_millis(200))));
+            });
+        started_rx.recv_timeout(Duration::from_secs(10)).expect("scout started");
+        handle.progress = progress;
+        // Any candidate still in flight counts as stuck.
+        handle.stuck_timeout = Some(Duration::ZERO);
+
+        let stitched = finish(&mut handle, 0, LookaheadFollowerStop::ScoutStuck);
+        assert!(stitched.strict_prefix);
+        assert_eq!(stitched.drops, vec![earlier]);
+        assert_eq!(stitched.stuck_tx, Some(stuck.tx_hash));
+        assert_eq!(runtime.stuck_workers(), 1);
+
+        drop(release_tx);
+        settle(&runtime);
+        assert!(rejection_cache.is_rejected(&earlier.tx_hash));
+        assert_eq!(rejection_cache.is_rejected(&stuck.tx_hash), stuck_after == 0);
+        assert_eq!(runtime.unconfirmed_drops(), stuck_after);
+        assert_eq!(runtime.eviction_stats().enqueued, 2 - stuck_after);
+        assert_eq!(
+            reported.try_iter().collect::<Vec<_>>(),
+            [(earlier.tx_hash, true), (stuck.tx_hash, stuck_after == 0)]
+        );
+        assert!(!runtime.is_breaker_open());
+    }
+
+    #[test]
+    fn eviction_queue_runs_off_thread_and_tracks_completed() {
+        let queue = LookaheadEvictionQueue::new(4);
+        let caller_thread = thread::current().id();
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<thread::ThreadId>(1);
+        assert!(queue.enqueue("enforce_drop", 2, move || {
+            let _ = done_tx.send(thread::current().id());
+        }));
+        let worker_thread = done_rx.recv_timeout(Duration::from_secs(2)).expect("worker ran");
+        assert_ne!(worker_thread, caller_thread);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.stats().completed < 2 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            queue.stats(),
+            LookaheadEvictionStats { enqueued: 2, completed: 2, dropped: 0, failed: 0 }
+        );
+    }
+
+    #[test]
+    fn eviction_queue_drops_when_full_without_blocking() {
+        let queue = LookaheadEvictionQueue::new(1);
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        assert!(queue.enqueue("enforce_drop", 1, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("first job started");
+        assert!(queue.enqueue("enforce_drop", 1, || {}));
+        assert!(!queue.enqueue("enforce_drop", 3, || {}));
+        assert_eq!(queue.stats().dropped, 3);
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queue.stats().completed < 2 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            queue.stats(),
+            LookaheadEvictionStats { enqueued: 2, completed: 2, dropped: 3, failed: 0 }
+        );
+    }
+
+    #[test]
+    fn eviction_queue_catches_panic_and_continues() {
+        let queue = LookaheadEvictionQueue::new(4);
+        assert!(queue.enqueue("enforce_drop", 2, || panic!("simulated eviction panic")));
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        assert!(queue.enqueue("remove", 1, move || {
+            let _ = done_tx.send(());
+        }));
+        done_rx.recv_timeout(Duration::from_secs(2)).expect("subsequent job ran");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (queue.stats().failed < 2 || queue.stats().completed < 1) && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        assert_eq!(
+            queue.stats(),
+            LookaheadEvictionStats { enqueued: 3, completed: 1, dropped: 0, failed: 2 }
+        );
+    }
+
+    #[test]
+    fn eviction_queue_drop_does_not_block_on_wedged_job() {
+        let queue = LookaheadEvictionQueue::new(1);
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        assert!(queue.enqueue("enforce_drop", 1, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }));
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("job started");
+        drop(queue);
+        let _ = release_tx.send(());
     }
 }

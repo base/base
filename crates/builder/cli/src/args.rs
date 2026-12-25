@@ -725,15 +725,37 @@ mod tests {
     }
 
     #[test]
-    fn lookahead_without_dry_run_is_rejected_until_supported() {
-        let parsed = CommandParser::try_parse_from(["builder", "--builder.lookahead"]).unwrap();
-        let err = parsed
+    fn lookahead_without_dry_run_requires_nonzero_max_drops() {
+        let ok = CommandParser::try_parse_from([
+            "builder",
+            "--builder.lookahead",
+            "--builder.lookahead-max-drops-per-build",
+            "1",
+        ])
+        .unwrap();
+        let cfg = ok
             .args
             .into_builder_config(Arc::new(NoopMeteringProvider))
-            .expect_err("enforcement is not supported yet");
+            .unwrap()
+            .lookahead
+            .expect("enforce config enabled");
+        assert_eq!(cfg.mode, LookaheadMode::Enforce);
+        assert_eq!(cfg.max_drops_per_build, 1);
+
+        let bad = CommandParser::try_parse_from([
+            "builder",
+            "--builder.lookahead",
+            "--builder.lookahead-max-drops-per-build",
+            "0",
+        ])
+        .unwrap();
+        let err = bad
+            .args
+            .into_builder_config(Arc::new(NoopMeteringProvider))
+            .expect_err("enforce mode with zero max drops must be rejected");
         assert_eq!(
             err.downcast_ref::<LookaheadConfigError>(),
-            Some(&LookaheadConfigError::EnforceUnsupported)
+            Some(&LookaheadConfigError::ZeroMaxDropsPerBuild)
         );
     }
 
