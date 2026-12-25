@@ -213,6 +213,7 @@ base-tx-forwarding = { path = "crates/execution/tx-forwarding" }
 base-shadow-indexer = { path = "crates/execution/shadow-indexer" }
 base-execution-chainspec = { path = "crates/execution/chainspec" }
 base-execution-consensus = { path = "crates/execution/consensus" }
+base-execution-lookahead = { path = "crates/execution/lookahead" }
 base-txpool-tracing = { path = "crates/execution/txpool-tracing" }
 base-execution-payload-builder = { path = "crates/execution/payload" }
 base-execution-payer-rpc = { path = "crates/execution/payer-rpc" }

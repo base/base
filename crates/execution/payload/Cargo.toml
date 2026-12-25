@@ -37,6 +37,7 @@ base-common-flz.workspace = true
 base-execution-evm.workspace = true
 base-execution-txpool.workspace = true
 base-execution-base-tx.workspace = true
+base-execution-lookahead.workspace = true
 base-observability-events.workspace = true
 
 # evm2
@@ -61,6 +62,7 @@ tracing.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
 derive_more.workspace = true
+crossbeam-channel.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 metrics = { workspace = true, optional = true }
@@ -71,7 +73,6 @@ rstest.workspace = true
 base-test-utils.workspace = true
 base-execution-txpool = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
-crossbeam-channel.workspace = true
 reth-ethereum-forks.workspace = true
 base-execution-chainspec.workspace = true
 metrics-exporter-prometheus.workspace = true

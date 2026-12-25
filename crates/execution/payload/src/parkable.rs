@@ -47,6 +47,13 @@ pub trait ParkablePayloadTransactions:
     /// Commits and clears the current transaction, if any.
     fn mark_current_committed(&mut self);
 
+    /// Clears the current transaction after skipping it without invalidating the sender's nonce
+    /// lane (for example when a replay-independent transaction is skipped). Defaults to
+    /// [`Self::mark_current_committed`] for direct-mode iterators.
+    fn mark_current_skipped(&mut self) {
+        self.mark_current_committed();
+    }
+
     /// Promotes a predicate-parked transaction back into priority competition.
     fn promote(&mut self, transaction_hash: TxHash) -> bool;
 
