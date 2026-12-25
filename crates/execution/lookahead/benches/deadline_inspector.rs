@@ -18,7 +18,7 @@ const INTERVALS: [u32; 4] = [16, 64, 256, 1024];
 
 /// An installed inspector that observes no instruction.
 #[derive(Debug)]
-struct NoStepsInspector;
+pub struct NoStepsInspector;
 
 impl Inspector<BaseEvmTypes> for NoStepsInspector {
     fn inspector_config(&self) -> InspectorConfig {
