@@ -37,7 +37,7 @@ bincode = { workspace = true, features = ["serde"] }
 
 # async
 async-trait.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "io-util"] }
 
 # misc
 tracing.workspace = true
