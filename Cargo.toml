@@ -480,7 +480,7 @@ getrandom = "0.4"
 secp256k1 = "0.30"
 secp256k1-reth = { package = "secp256k1", version = "0.33" }
 hex-literal = "1.1"
-x509-parser = "0.17"
+x509-parser = "0.18"
 sha2 = { version = "0.10", default-features = false }
 p256 = { version = "0.13", default-features = false }
 c-kzg = { version = "2.1.5", default-features = false }
