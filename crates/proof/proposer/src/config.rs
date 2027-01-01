@@ -45,8 +45,6 @@ pub struct ProposerConfig {
     pub metrics: MetricsConfig,
     /// Health server socket address.
     pub health_addr: SocketAddr,
-    /// Admin RPC server socket address. `None` when admin is disabled.
-    pub admin_addr: Option<SocketAddr>,
     /// RPC retry configuration.
     pub retry: RetryConfig,
     /// Signing configuration for L1 transaction submission.
@@ -64,7 +62,7 @@ pub struct ProposerConfig {
 impl ProposerConfig {
     /// Create a validated configuration from CLI arguments.
     pub fn from_cli(cli: Cli) -> Result<Self> {
-        let Cli { proposer, logging, metrics, health, admin } = cli;
+        let Cli { proposer, logging, metrics, health } = cli;
 
         for (url, flag) in [
             (&proposer.prover_rpc, "prover-rpc"),
@@ -113,10 +111,6 @@ impl ProposerConfig {
             eyre::bail!("health-port must be non-zero");
         }
 
-        if admin.admin_enabled && admin.admin_port == 0 {
-            eyre::bail!("admin-port must be non-zero when admin is enabled");
-        }
-
         let (signing, tx_manager) = if proposer.dry_run {
             (None, None)
         } else {
@@ -145,9 +139,6 @@ impl ProposerConfig {
             log: LogConfig::from(logging),
             metrics: metrics.into(),
             health_addr: health.socket_addr(),
-            admin_addr: admin
-                .admin_enabled
-                .then_some(SocketAddr::new(admin.admin_addr, admin.admin_port)),
             retry: RetryConfig::new(
                 proposer.rpc_max_retries,
                 proposer.rpc_retry_initial_delay,
@@ -205,7 +196,6 @@ mod tests {
         cli.proposer.rpc_max_retries = 7;
         cli.proposer.recovery_scan_concurrency = 4.try_into().unwrap();
         cli.proposer.max_in_flight_proofs = NonZeroUsize::new(3).unwrap();
-        cli.admin.admin_enabled = true;
 
         let config = ProposerConfig::from_cli(cli).unwrap();
 
@@ -214,14 +204,13 @@ mod tests {
         assert_eq!(config.retry.max_attempts, Some(7));
         assert_eq!(config.recovery_scan_concurrency.get(), 4);
         assert_eq!(config.max_in_flight_proofs.get(), 3);
-        assert_eq!(config.admin_addr.unwrap().port(), 8545);
         assert!(matches!(config.signing, Some(base_tx_manager::SignerConfig::Local { .. })));
         assert!(config.tx_manager.is_some());
     }
 
     #[test]
     fn test_invalid_values() {
-        let cases: [InvalidCase; 13] = [
+        let cases: [InvalidCase; 12] = [
             (
                 |cli| cli.proposer.poll_interval = Duration::ZERO,
                 "poll-interval must be greater than 0",
@@ -246,13 +235,6 @@ mod tests {
                 "metrics-port must be non-zero when metrics are enabled",
             ),
             (|cli| cli.health.port = 0, "health-port must be non-zero"),
-            (
-                |cli| {
-                    cli.admin.admin_enabled = true;
-                    cli.admin.admin_port = 0;
-                },
-                "admin-port must be non-zero when admin is enabled",
-            ),
             (
                 |cli| cli.proposer.anchor_state_registry_addr = Address::ZERO,
                 "anchor-state-registry-addr must be non-zero address",
@@ -289,8 +271,6 @@ mod tests {
         let mut cli = minimal_cli();
         cli.metrics.enabled = false;
         cli.metrics.port = 0;
-        cli.admin.admin_enabled = false;
-        cli.admin.admin_port = 0;
         assert!(ProposerConfig::from_cli(cli).is_ok());
     }
 

@@ -35,6 +35,11 @@ impl ProofRequestRepo {
         Self { pool }
     }
 
+    /// Closes the underlying database connection pool.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
     /// Atomically create or replay a proof request, requeueing a failed row
     /// only when `retry_failed` explicitly allows it.
     pub async fn create_for_worker_queue(
@@ -1236,13 +1241,25 @@ impl ProofRequestRepo {
         .await?
         .map(|r| r.get("id"));
 
+        let digest_metadata =
+            ProofSession::metadata_with_expected_journal_digest(req.expected_journal_digest);
         let row = if let Some(active_id) = active_id {
             sqlx::query(
                 r#"
                 UPDATE proof_sessions
                 SET backend_session_id = $1,
                     status = $2,
-                    error_message = $4
+                    error_message = $4,
+                    metadata = CASE
+                        WHEN $5::jsonb IS NOT NULL THEN
+                            CASE
+                                WHEN jsonb_typeof(metadata) = 'object' THEN metadata || $5::jsonb
+                                ELSE $5::jsonb
+                            END
+                        WHEN jsonb_typeof(metadata) = 'object' THEN
+                            NULLIF(metadata - $6::text, '{}'::jsonb)
+                        ELSE metadata
+                    END
                 WHERE id = $3
                   AND status IN ('SUBMITTING', 'RUNNING')
                 RETURNING id, proof_request_id, session_type, backend_session_id,
@@ -1253,6 +1270,8 @@ impl ProofRequestRepo {
             .bind(req.status)
             .bind(active_id)
             .bind(&req.error_message)
+            .bind(&digest_metadata)
+            .bind(ProofSession::EXPECTED_JOURNAL_DIGEST_METADATA_KEY)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -1269,7 +1288,7 @@ impl ProofRequestRepo {
                     metadata, completed_at
                 )
                 VALUES (
-                    $1, $2, $3, $4, $5, NULL, NULL
+                    $1, $2, $3, $4, $5, $6, NULL
                 )
                 RETURNING id, proof_request_id, session_type, backend_session_id,
                           status, error_message, metadata, created_at, completed_at
@@ -1280,6 +1299,7 @@ impl ProofRequestRepo {
             .bind(&req.backend_session_id)
             .bind(req.status)
             .bind(&req.error_message)
+            .bind(&digest_metadata)
             .fetch_one(&mut *tx)
             .await?
         };

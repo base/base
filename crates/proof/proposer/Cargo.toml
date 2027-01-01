@@ -35,9 +35,6 @@ base-proof-submission.workspace = true
 base-prover-service-client.workspace = true
 base-prover-service-protocol.workspace = true
 
-# JSON-RPC
-jsonrpsee = { workspace = true, features = ["server"] }
-
 # Async
 tokio.workspace = true
 futures.workspace = true
@@ -80,6 +77,7 @@ serde_json.workspace = true
 alloy-consensus.workspace = true
 alloy-rpc-types-eth.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+jsonrpsee = { workspace = true, features = ["client-core"] }
 metrics-util = { workspace = true, features = ["debugging"] }
 base-tx-manager = { workspace = true, features = ["test-utils"] }
 base-proof-contracts = { workspace = true, features = ["test-utils"] }

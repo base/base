@@ -262,6 +262,8 @@ pub struct JobDiscovery<Client, Generator> {
 pub enum JobDiscoveryPollOutcome {
     /// No matching proof job was available.
     Empty,
+    /// The proof generator had no capacity available to reserve for a claim.
+    NoCapacity,
     /// A proof job was claimed and its proof generator task is ready to spawn.
     Claimed {
         /// Future for the proof generator task.
@@ -273,6 +275,7 @@ impl std::fmt::Debug for JobDiscoveryPollOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => f.debug_tuple("Empty").finish(),
+            Self::NoCapacity => f.debug_tuple("NoCapacity").finish(),
             Self::Claimed { .. } => f.debug_struct("Claimed").finish_non_exhaustive(),
         }
     }
@@ -342,6 +345,9 @@ where
                 Ok(JobDiscoveryPollOutcome::Empty) => {
                     self.sleep_until_next_poll(&cancel).await;
                 }
+                Ok(JobDiscoveryPollOutcome::NoCapacity) => {
+                    self.wait_for_capacity_or_next_poll(&cancel, &mut proof_tasks).await;
+                }
                 Err(error) => {
                     warn!(
                         worker_id = %self.config.worker_id,
@@ -386,10 +392,10 @@ where
             return Ok(JobDiscoveryPollOutcome::Empty);
         };
 
-        if !self.proof_generator.ready_to_claim(&self.config.worker_id).await {
+        let Some(reservation) = self.proof_generator.reserve_claim().await else {
             drop(permit);
-            return Ok(JobDiscoveryPollOutcome::Empty);
-        }
+            return Ok(JobDiscoveryPollOutcome::NoCapacity);
+        };
 
         let proof_type_offset = self.claim_offset.fetch_add(1, Ordering::Relaxed);
         for request in self.config.get_next_proof_requests_starting_at(proof_type_offset) {
@@ -410,12 +416,11 @@ where
             };
 
             if let Some(job) = response.job {
-                let task = self.proof_generator_task(job, permit);
+                let task = self.proof_generator_task(job, permit, reservation);
                 return Ok(JobDiscoveryPollOutcome::Claimed { task });
             }
         }
 
-        drop(permit);
         debug!(
             worker_id = %self.config.worker_id,
             worker_kind = self.config.claim_filter.log_label(),
@@ -429,6 +434,7 @@ where
         &self,
         job: ProofJob,
         permit: OwnedSemaphorePermit,
+        reservation: Generator::ClaimReservation,
     ) -> JobDiscoveryTask {
         let session_id = job.session_id.clone();
         let proof_generator = Arc::clone(&self.proof_generator);
@@ -438,7 +444,7 @@ where
             // Keep this permit until generation hands off to the submitter. This prevents the
             // worker from over-claiming jobs that would only wait behind the proof backend.
             let _permit = permit;
-            if let Err(error) = proof_generator.handle_claimed_job(job).await {
+            if let Err(error) = proof_generator.handle_claimed_job(job, reservation).await {
                 warn!(
                     session_id = %session_id,
                     worker_kind = worker_kind,
@@ -456,6 +462,30 @@ where
         tokio::select! {
             () = cancel.cancelled() => {}
             () = sleep_until(deadline) => {}
+        }
+    }
+
+    /// Waits for an in-flight proof task to finish, the next poll interval, or cancellation.
+    ///
+    /// When no proof tasks are running, this falls back to [`Self::sleep_until_next_poll`].
+    async fn wait_for_capacity_or_next_poll(
+        &self,
+        cancel: &CancellationToken,
+        proof_tasks: &mut JoinSet<()>,
+    ) {
+        if proof_tasks.is_empty() {
+            self.sleep_until_next_poll(cancel).await;
+            return;
+        }
+
+        let deadline = Instant::now() + self.config.normalized_poll_interval();
+
+        tokio::select! {
+            () = cancel.cancelled() => {}
+            () = sleep_until(deadline) => {}
+            Some(result) = proof_tasks.join_next() => {
+                Self::log_proof_task_join_result(result);
+            }
         }
     }
 
@@ -479,7 +509,7 @@ where
 mod tests {
     use std::{
         num::NonZeroU64,
-        sync::{Arc, Mutex},
+        sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize},
     };
 
     use async_trait::async_trait;
@@ -488,7 +518,10 @@ mod tests {
         ZkProofRequest,
     };
     use chrono::Utc;
-    use tokio::time::timeout;
+    use tokio::{
+        sync::Notify,
+        time::{advance, timeout},
+    };
 
     use super::*;
     use crate::test_utils::MockDiscoveryClient;
@@ -502,12 +535,17 @@ mod tests {
     #[async_trait]
     impl ClaimedProofJobHandler for MockGenerator {
         type Error = std::convert::Infallible;
+        type ClaimReservation = ();
 
-        async fn ready_to_claim(&self, _worker_id: &str) -> bool {
-            self.can_claim
+        async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+            self.can_claim.then_some(())
         }
 
-        async fn handle_claimed_job(&self, job: ProofJob) -> Result<(), Self::Error> {
+        async fn handle_claimed_job(
+            &self,
+            job: ProofJob,
+            (): Self::ClaimReservation,
+        ) -> Result<(), Self::Error> {
             self.generated
                 .lock()
                 .expect("generated jobs lock should not be poisoned")
@@ -634,7 +672,7 @@ mod tests {
 
         let outcome = discovery.claim_once().await.expect("claim should succeed");
 
-        assert!(matches!(outcome, JobDiscoveryPollOutcome::Empty));
+        assert!(matches!(outcome, JobDiscoveryPollOutcome::NoCapacity));
         assert!(client.get_next_requests().is_empty());
     }
 
@@ -726,5 +764,272 @@ mod tests {
             *generated.lock().expect("generated jobs lock should not be poisoned"),
             Vec::<String>::new()
         );
+    }
+
+    struct PermitBackedGenerator {
+        capacity: Arc<Semaphore>,
+        generated: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ClaimedProofJobHandler for PermitBackedGenerator {
+        type Error = std::convert::Infallible;
+        type ClaimReservation = OwnedSemaphorePermit;
+
+        async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+            Arc::clone(&self.capacity).try_acquire_owned().ok()
+        }
+
+        async fn handle_claimed_job(
+            &self,
+            job: ProofJob,
+            _reservation: Self::ClaimReservation,
+        ) -> Result<(), Self::Error> {
+            self.generated
+                .lock()
+                .expect("generated jobs lock should not be poisoned")
+                .push(job.session_id);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_once_holds_reservation_across_back_to_back_claims_and_releases_on_empty() {
+        let capacity = Arc::new(Semaphore::new(1));
+        let generator = Arc::new(PermitBackedGenerator {
+            capacity: Arc::clone(&capacity),
+            generated: Arc::new(Mutex::new(Vec::new())),
+        });
+        let client = MockDiscoveryClient::new(Some(compressed_job()), vec![]);
+        let discovery = JobDiscovery::new(
+            client.clone(),
+            Arc::clone(&generator),
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster])
+                .with_max_concurrent_jobs(2),
+        );
+
+        // First claim acquires the only backend reservation and transfers it into the unpolled task.
+        let first = discovery.claim_once().await.expect("first claim should succeed");
+        let JobDiscoveryPollOutcome::Claimed { task } = first else {
+            panic!("expected first claim to succeed");
+        };
+        assert_eq!(capacity.available_permits(), 0);
+
+        // A back-to-back claim before the spawned task runs must observe zero backend capacity
+        // and return NoCapacity without contacting the prover service.
+        let second = discovery.claim_once().await.expect("second claim should succeed");
+        assert!(matches!(second, JobDiscoveryPollOutcome::NoCapacity));
+        assert_eq!(client.get_next_requests().len(), 1);
+
+        // Once the task completes, the reservation is released and a subsequent empty poll also
+        // releases the reservation it briefly held across get_next_proof.
+        timeout(Duration::from_secs(1), task).await.expect("task should finish");
+        assert_eq!(capacity.available_permits(), 1);
+
+        let empty_discovery = JobDiscovery::new(
+            MockDiscoveryClient::new(None, vec![]),
+            generator,
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster]),
+        );
+        let third = empty_discovery.claim_once().await.expect("empty claim should succeed");
+        assert!(matches!(third, JobDiscoveryPollOutcome::Empty));
+        assert_eq!(capacity.available_permits(), 1);
+    }
+
+    struct GatedCapacityGenerator {
+        capacity: Arc<Semaphore>,
+        reserve_attempts: Arc<AtomicUsize>,
+        reserved: Arc<Notify>,
+        no_capacity: Arc<Notify>,
+        job_started: Arc<Notify>,
+        release_first_job: Mutex<Option<Arc<Notify>>>,
+    }
+
+    #[async_trait]
+    impl ClaimedProofJobHandler for GatedCapacityGenerator {
+        type Error = std::convert::Infallible;
+        type ClaimReservation = OwnedSemaphorePermit;
+
+        async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+            self.reserve_attempts.fetch_add(1, Ordering::Relaxed);
+            Arc::clone(&self.capacity).try_acquire_owned().map_or_else(
+                |_| {
+                    self.no_capacity.notify_one();
+                    None
+                },
+                |permit| {
+                    self.reserved.notify_one();
+                    Some(permit)
+                },
+            )
+        }
+
+        async fn handle_claimed_job(
+            &self,
+            _job: ProofJob,
+            _reservation: Self::ClaimReservation,
+        ) -> Result<(), Self::Error> {
+            self.job_started.notify_one();
+            let release = self
+                .release_first_job
+                .lock()
+                .expect("release gate lock should not be poisoned")
+                .take();
+            if let Some(release) = release {
+                release.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_cancelled_wakes_on_task_completion_after_no_capacity() {
+        let poll_interval = Duration::from_secs(30);
+        let reserved = Arc::new(Notify::new());
+        let reserve_attempts = Arc::new(AtomicUsize::new(0));
+        let first_started = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let no_capacity = Arc::new(Notify::new());
+        let generator = Arc::new(GatedCapacityGenerator {
+            capacity: Arc::new(Semaphore::new(1)),
+            reserve_attempts: Arc::clone(&reserve_attempts),
+            reserved: Arc::clone(&reserved),
+            no_capacity: Arc::clone(&no_capacity),
+            job_started: Arc::clone(&first_started),
+            release_first_job: Mutex::new(Some(Arc::clone(&release_first))),
+        });
+        let discovery = JobDiscovery::new(
+            MockDiscoveryClient::new(Some(compressed_job()), vec![]),
+            generator,
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster])
+                .with_max_concurrent_jobs(2)
+                .with_poll_interval(poll_interval),
+        );
+
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let loop_task = tokio::spawn(discovery.run_until_cancelled(cancel.clone()));
+
+        reserved.notified().await;
+        first_started.notified().await;
+        no_capacity.notified().await;
+        advance(Duration::from_secs(1)).await;
+
+        release_first.notify_one();
+        reserved.notified().await;
+        let elapsed_at_second_reserve = start.elapsed();
+
+        cancel.cancel();
+        loop_task.await.expect("discovery loop should shut down cleanly");
+
+        assert!(
+            elapsed_at_second_reserve < poll_interval,
+            "expected discovery to reclaim freed capacity before poll_interval ({poll_interval:?}), \
+             elapsed={elapsed_at_second_reserve:?}"
+        );
+        assert!(reserve_attempts.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_until_cancelled_backs_off_when_no_capacity_and_no_running_tasks() {
+        let poll_interval = Duration::from_secs(30);
+        let reserve_attempts = Arc::new(AtomicUsize::new(0));
+        let no_capacity = Arc::new(Notify::new());
+        let generator = Arc::new(GatedCapacityGenerator {
+            capacity: Arc::new(Semaphore::new(0)),
+            reserve_attempts: Arc::clone(&reserve_attempts),
+            reserved: Arc::new(Notify::new()),
+            no_capacity: Arc::clone(&no_capacity),
+            job_started: Arc::new(Notify::new()),
+            release_first_job: Mutex::new(None),
+        });
+        let discovery = JobDiscovery::new(
+            MockDiscoveryClient::new(Some(compressed_job()), vec![]),
+            generator,
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster])
+                .with_poll_interval(poll_interval),
+        );
+
+        let cancel = CancellationToken::new();
+        let loop_task = tokio::spawn(discovery.run_until_cancelled(cancel.clone()));
+
+        no_capacity.notified().await;
+        assert_eq!(reserve_attempts.load(Ordering::Relaxed), 1);
+
+        advance(poll_interval - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(reserve_attempts.load(Ordering::Relaxed), 1);
+
+        advance(Duration::from_secs(1)).await;
+        no_capacity.notified().await;
+        assert_eq!(reserve_attempts.load(Ordering::Relaxed), 2);
+
+        cancel.cancel();
+        loop_task.await.expect("discovery loop should shut down cleanly");
+    }
+
+    struct DropOrderReservation {
+        generator_permits: Arc<Semaphore>,
+        permits_observed_on_drop: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropOrderReservation {
+        fn drop(&mut self) {
+            self.permits_observed_on_drop
+                .store(self.generator_permits.available_permits(), Ordering::SeqCst);
+        }
+    }
+
+    struct DropOrderGenerator {
+        generator_permits: OnceLock<Arc<Semaphore>>,
+        permits_observed_on_drop: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ClaimedProofJobHandler for DropOrderGenerator {
+        type Error = std::convert::Infallible;
+        type ClaimReservation = DropOrderReservation;
+
+        async fn reserve_claim(&self) -> Option<Self::ClaimReservation> {
+            Some(DropOrderReservation {
+                generator_permits: Arc::clone(
+                    self.generator_permits.get().expect("generator permits should be initialized"),
+                ),
+                permits_observed_on_drop: Arc::clone(&self.permits_observed_on_drop),
+            })
+        }
+
+        async fn handle_claimed_job(
+            &self,
+            _job: ProofJob,
+            _reservation: Self::ClaimReservation,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn claim_once_drops_reservation_before_generator_permit_on_empty() {
+        let permits_observed_on_drop = Arc::new(AtomicUsize::new(usize::MAX));
+        let generator = Arc::new(DropOrderGenerator {
+            generator_permits: OnceLock::new(),
+            permits_observed_on_drop: Arc::clone(&permits_observed_on_drop),
+        });
+        let discovery = JobDiscovery::new(
+            MockDiscoveryClient::new(None, vec![]),
+            Arc::clone(&generator),
+            JobDiscoveryConfig::zk("worker-a", vec![ZkVm::Sp1], vec![ZkBackend::Cluster])
+                .with_max_concurrent_jobs(1),
+        );
+        generator
+            .generator_permits
+            .set(Arc::clone(&discovery.generator_permits))
+            .expect("generator permits should be set once");
+
+        let outcome = discovery.claim_once().await.expect("empty claim should succeed");
+
+        assert!(matches!(outcome, JobDiscoveryPollOutcome::Empty));
+        assert_eq!(permits_observed_on_drop.load(Ordering::SeqCst), 0);
+        assert_eq!(discovery.generator_permits.available_permits(), 1);
     }
 }

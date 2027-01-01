@@ -763,6 +763,9 @@ pub struct BackendSession {
     pub backend_session_id: String,
     /// Current backend session lifecycle state.
     pub state: BackendSessionState,
+    /// Expected 32-byte journal digest committed by this session's proof, when known at submission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_journal_digest: Option<B256>,
 }
 
 /// Request to look up the active backend session for a proof job.
@@ -797,6 +800,12 @@ pub struct RecordProofSessionRequest {
     pub backend_session_id: String,
     /// Backend session lifecycle state to persist.
     pub state: BackendSessionState,
+    /// Expected 32-byte journal digest committed by this session's proof, when known at submission.
+    ///
+    /// When updating an existing active session, `Some(digest)` sets or replaces the stored digest
+    /// and `None` clears any previously recorded digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_journal_digest: Option<B256>,
 }
 
 /// Response returned after recording a backend session.
@@ -1454,6 +1463,73 @@ mod tests {
         let decoded: GetProofResponse = serde_json::from_value(with_generation_json)
             .expect("response with generation should deserialize");
         assert_eq!(decoded, with_generation);
+    }
+
+    #[test]
+    fn backend_session_and_record_request_serde_optional_expected_journal_digest() {
+        let digest = B256::repeat_byte(0xcd);
+
+        let without_digest = BackendSession {
+            backend_session_id: "backend-1".to_owned(),
+            state: BackendSessionState::Running,
+            expected_journal_digest: None,
+        };
+        let without_digest_json =
+            serde_json::to_value(&without_digest).expect("backend session should serialize");
+        assert_eq!(
+            without_digest_json,
+            json!({
+                "backend_session_id": "backend-1",
+                "state": "running",
+            })
+        );
+        let decoded_legacy: BackendSession = serde_json::from_value(without_digest_json)
+            .expect("legacy backend session without digest should deserialize");
+        assert_eq!(decoded_legacy, without_digest);
+
+        let with_digest =
+            BackendSession { expected_journal_digest: Some(digest), ..without_digest };
+        let with_digest_json = serde_json::to_value(&with_digest)
+            .expect("backend session with digest should serialize");
+        assert_eq!(
+            with_digest_json,
+            json!({
+                "backend_session_id": "backend-1",
+                "state": "running",
+                "expected_journal_digest": format!("{digest:#x}"),
+            })
+        );
+        let decoded_with_digest: BackendSession = serde_json::from_value(with_digest_json)
+            .expect("backend session with digest should deserialize");
+        assert_eq!(decoded_with_digest, with_digest);
+
+        let req_without_digest = RecordProofSessionRequest {
+            session_id: "session-1".to_owned(),
+            lock_id: "lock-1".to_owned(),
+            worker_id: "worker-1".to_owned(),
+            session_type: SessionType::Snark,
+            backend_session_id: "backend-1".to_owned(),
+            state: BackendSessionState::Running,
+            expected_journal_digest: None,
+        };
+        let req_without_json =
+            serde_json::to_value(&req_without_digest).expect("record request should serialize");
+        assert!(req_without_json.get("expected_journal_digest").is_none());
+        let decoded_req_legacy: RecordProofSessionRequest =
+            serde_json::from_value(req_without_json)
+                .expect("legacy record request without digest should deserialize");
+        assert_eq!(decoded_req_legacy, req_without_digest);
+
+        let req_with_digest = RecordProofSessionRequest {
+            expected_journal_digest: Some(digest),
+            ..req_without_digest
+        };
+        let req_with_json = serde_json::to_value(&req_with_digest)
+            .expect("record request with digest should serialize");
+        assert_eq!(req_with_json["expected_journal_digest"], json!(format!("{digest:#x}")));
+        let decoded_req_with: RecordProofSessionRequest = serde_json::from_value(req_with_json)
+            .expect("record request with digest should deserialize");
+        assert_eq!(decoded_req_with, req_with_digest);
     }
 
     fn tee_proposal(byte: u8, l2_block_number: u64) -> Proposal {

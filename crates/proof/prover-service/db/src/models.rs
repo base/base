@@ -1,3 +1,4 @@
+use alloy_primitives::B256;
 use base_prover_service_protocol::{
     ClaimPriority, ProofRequest as ProtocolProofRequest,
     ProofRequestKind as ProtocolProofRequestKind, ProofResult as ProtocolProofResult, ZkBackend,
@@ -456,6 +457,31 @@ pub struct ProofSession {
     pub completed_at: Option<DateTime<Utc>>,
 }
 
+impl ProofSession {
+    /// JSONB metadata key storing the expected 32-byte journal digest for a backend session.
+    pub const EXPECTED_JOURNAL_DIGEST_METADATA_KEY: &'static str = "expected_journal_digest";
+
+    /// Builds the JSONB metadata payload carrying `expected_journal_digest`, if present.
+    pub fn metadata_with_expected_journal_digest(
+        expected_journal_digest: Option<B256>,
+    ) -> Option<serde_json::Value> {
+        expected_journal_digest
+            .map(|digest| serde_json::json!({ Self::EXPECTED_JOURNAL_DIGEST_METADATA_KEY: digest }))
+    }
+
+    /// Extracts the persisted expected 32-byte journal digest from `self.metadata`, if present.
+    ///
+    /// Returns an error if the `expected_journal_digest` key is present with a malformed value.
+    pub fn expected_journal_digest(&self) -> Result<Option<B256>, serde_json::Error> {
+        let Some(value) =
+            self.metadata.as_ref().and_then(|m| m.get(Self::EXPECTED_JOURNAL_DIGEST_METADATA_KEY))
+        else {
+            return Ok(None);
+        };
+        B256::deserialize(value).map(Some)
+    }
+}
+
 /// Parameters for creating a new proof request.
 #[derive(Debug, Clone)]
 pub struct CreateProofRequest {
@@ -859,6 +885,8 @@ pub struct WorkerSessionUpsert {
     pub status: SessionStatus,
     /// Failure reason to persist, typically set alongside a `Failed` status.
     pub error_message: Option<String>,
+    /// Expected 32-byte journal digest to set or clear in the active session's JSONB metadata.
+    pub expected_journal_digest: Option<B256>,
 }
 
 /// Outcome of attempting to record a backend session for a worker job.

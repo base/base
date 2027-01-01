@@ -12,5 +12,5 @@ Concrete proving backends live behind worker hosts. ZK hosts own SP1
 cluster/network/dry-run integration, while TEE hosts own enclave
 integration.
 
-Enable `rpc-server` to generate the server trait. Use
-`base-prover-service-client` for requester and worker JSON-RPC clients.
+Enable `rpc-server` (enabled by default) for `ProverServiceServer`, `ProverService`, and the HTTP
+health server. Use `base-prover-service-client` for requester and worker JSON-RPC clients.

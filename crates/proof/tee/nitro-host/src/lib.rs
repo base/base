@@ -36,7 +36,8 @@ pub use host::NitroHost;
 
 mod pool;
 pub use pool::{
-    MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE, NitroEnclavePool, NitroEnclavePoolError,
+    EnclaveReservation, MAX_CONCURRENT_PROOF_REQUESTS_PER_ENCLAVE, NitroEnclavePool,
+    NitroEnclavePoolError,
 };
 
 mod health;

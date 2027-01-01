@@ -33,6 +33,15 @@ pub enum ConversionError {
         #[source]
         source: serde_json::Error,
     },
+    /// The stored `metadata` on a proof session contained an invalid field value.
+    #[error("stored metadata for proof session {proof_session_id} is invalid: {source}")]
+    InvalidSessionMetadata {
+        /// Primary key of the affected `proof_sessions` row.
+        proof_session_id: i64,
+        /// Underlying deserialization error.
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 impl From<ProofStatus> for ProtocolProofStatus {
@@ -59,9 +68,18 @@ impl ProofStatus {
     }
 }
 
-impl From<ProofSession> for ProtocolBackendSession {
-    fn from(session: ProofSession) -> Self {
-        Self { backend_session_id: session.backend_session_id, state: session.status }
+impl TryFrom<ProofSession> for ProtocolBackendSession {
+    type Error = ConversionError;
+
+    fn try_from(session: ProofSession) -> Result<Self, Self::Error> {
+        let expected_journal_digest = session.expected_journal_digest().map_err(|source| {
+            ConversionError::InvalidSessionMetadata { proof_session_id: session.id, source }
+        })?;
+        Ok(Self {
+            backend_session_id: session.backend_session_id,
+            state: session.status,
+            expected_journal_digest,
+        })
     }
 }
 
@@ -359,5 +377,56 @@ mod tests {
     fn stored_proof_result_is_none_without_data() {
         let req = proof_request(None);
         assert_eq!(req.stored_proof_result().unwrap(), None);
+    }
+
+    #[test]
+    fn proof_session_round_trips_expected_journal_digest() {
+        let digest = alloy_primitives::B256::repeat_byte(0xab);
+        let session = ProofSession {
+            id: 1,
+            proof_request_id: Uuid::new_v4(),
+            session_type: crate::SessionType::Snark,
+            backend_session_id: "snark-1".to_owned(),
+            status: crate::SessionStatus::Running,
+            error_message: None,
+            metadata: Some(serde_json::json!({
+                "unrelated_key": "keep-me",
+                ProofSession::EXPECTED_JOURNAL_DIGEST_METADATA_KEY: digest,
+            })),
+            created_at: Utc::now(),
+            completed_at: None,
+        };
+        let protocol = ProtocolBackendSession::try_from(session)
+            .expect("valid expected_journal_digest should convert");
+        assert_eq!(protocol.backend_session_id, "snark-1");
+        assert_eq!(protocol.state, crate::SessionStatus::Running);
+        assert_eq!(protocol.expected_journal_digest, Some(digest));
+    }
+
+    #[test]
+    fn proof_session_rejects_malformed_expected_journal_digest() {
+        for bad_value in
+            [serde_json::json!("0x1234"), serde_json::json!(42), serde_json::Value::Null]
+        {
+            let session = ProofSession {
+                id: 7,
+                proof_request_id: Uuid::new_v4(),
+                session_type: crate::SessionType::Snark,
+                backend_session_id: "snark-bad".to_owned(),
+                status: crate::SessionStatus::Running,
+                error_message: None,
+                metadata: Some(serde_json::json!({
+                    ProofSession::EXPECTED_JOURNAL_DIGEST_METADATA_KEY: bad_value,
+                })),
+                created_at: Utc::now(),
+                completed_at: None,
+            };
+            let err = ProtocolBackendSession::try_from(session)
+                .expect_err("malformed expected_journal_digest must return ConversionError");
+            assert!(matches!(
+                err,
+                ConversionError::InvalidSessionMetadata { proof_session_id: 7, .. }
+            ));
+        }
     }
 }

@@ -160,19 +160,6 @@ pub struct PanicOnDemandRollup {
 }
 
 impl PanicOnDemandRollup {
-    /// Creates a fake that panics immediately on every `sync_status()` call.
-    pub fn always(panic_message: &'static str) -> Self {
-        Self {
-            inner: MockRollupClient {
-                sync_status: test_sync_status(200, B256::ZERO),
-                output_roots: HashMap::new(),
-                max_safe_block: None,
-            },
-            should_panic: AtomicBool::new(true),
-            panic_message,
-        }
-    }
-
     /// Creates a fake backed by `inner` that starts disarmed and panics once `should_panic` is set.
     pub const fn toggleable(inner: MockRollupClient, panic_message: &'static str) -> Self {
         Self { inner, should_panic: AtomicBool::new(false), panic_message }
