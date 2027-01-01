@@ -1,12 +1,9 @@
-use alloy_primitives::U256;
-use base_execution_txpool::{DEFAULT_MAX_VALIDITY_PREDICATES, ValidityOperator};
+use base_execution_txpool::DEFAULT_MAX_VALIDITY_PREDICATES;
 use serde::{Deserialize, Serialize};
 
-use super::{TxTypeConfig, parsing::parse_address};
+use super::{TxTypeConfig, ensure_ratio};
 use crate::{
-    runner::{
-        BlockNumberBound, PredicateAddress, PredicateValue, SlotTemplate, ValidityPredicateTemplate,
-    },
+    runner::ValidityPredicateTemplate,
     utils::{BaselineError, Result},
 };
 
@@ -61,7 +58,7 @@ pub struct ValidityConfig {
     ///
     /// Must be non-empty when `ratio > 0`, and must contain at most
     /// [`DEFAULT_MAX_VALIDITY_PREDICATES`] entries.
-    pub predicates: Vec<ValidityPredicateConfig>,
+    pub predicates: Vec<ValidityPredicateTemplate>,
 }
 
 impl Default for ValidityConfig {
@@ -78,186 +75,51 @@ impl Default for ValidityConfig {
     }
 }
 
-/// A configured validity predicate template.
-///
-/// Numeric values, slots, and masks deserialize directly into [`U256`], which
-/// accepts hex (`0x`-prefixed), decimal, and other radix-prefixed forms.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ValidityPredicateConfig {
-    /// Compares an account balance with a value.
-    Balance {
-        /// Account whose balance is read, resolved per transaction.
-        #[serde(default)]
-        address: PredicateAddressConfig,
-        /// Comparison operator (`<`, `<=`, `=`, `!=`, `>`, `>=`).
-        op: String,
-        /// Right-hand comparison value.
-        value: U256,
-    },
-    /// Compares an account's protocol nonce with a value.
-    Nonce {
-        /// Account whose protocol nonce is read, resolved per transaction.
-        #[serde(default)]
-        address: PredicateAddressConfig,
-        /// Comparison operator (`<`, `<=`, `=`, `!=`, `>`, `>=`).
-        op: String,
-        /// Right-hand comparison value.
-        value: U256,
-    },
-    /// Compares a masked storage value with a value.
-    Storage {
-        /// Contract whose storage is read, resolved per transaction.
-        #[serde(default)]
-        address: PredicateAddressConfig,
-        /// Storage slot to read.
-        slot: PredicateSlotConfig,
-        /// Optional bit mask; defaults to all ones server-side.
-        #[serde(default)]
-        mask: Option<U256>,
-        /// Comparison operator (`<`, `<=`, `=`, `!=`, `>`, `>=`).
-        op: String,
-        /// Right-hand comparison value or the string `sender_parity`.
-        value: PredicateValueConfig,
-    },
-    /// Compares the number of the block being built with a bound.
-    ///
-    /// Exactly one of `value` (a fixed absolute block number) or `offset` (a
-    /// runtime offset resolved to `current_block + offset` at prepare time)
-    /// must be set; setting zero or both is a configuration error.
-    BlockNumber {
-        /// Comparison operator (`<`, `<=`, `=`, `!=`, `>`, `>=`).
-        op: String,
-        /// Fixed absolute block number. Mutually exclusive with `offset`.
-        #[serde(default)]
-        value: Option<U256>,
-        /// Runtime offset resolved to `current_block + offset` at prepare time.
-        /// Mutually exclusive with `value`.
-        #[serde(default)]
-        offset: Option<U256>,
-    },
-}
-
-/// Configured source for a storage predicate's comparison value.
-///
-/// Fixed values retain the existing YAML representation (`"0x1"`, `"42"`).
-/// The string `sender_parity` derives zero or one from each sender address.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum PredicateValueConfig {
-    /// A fixed comparison value.
-    Fixed(U256),
-    /// A named per-transaction value source.
-    Source(String),
-}
-
-impl PredicateValueConfig {
-    /// Converts this configured value source into its runtime template.
-    pub fn to_template(&self) -> Result<PredicateValue> {
-        match self {
-            Self::Fixed(value) => Ok(PredicateValue::Fixed(*value)),
-            Self::Source(source) if source == "sender_parity" => Ok(PredicateValue::SenderParity),
-            Self::Source(source) => Err(BaselineError::Config(format!(
-                "invalid storage predicate value source '{source}', expected 'sender_parity'"
-            ))),
-        }
-    }
-}
-
-/// Source for a predicate's address, resolved per transaction at prepare time.
-///
-/// Written in YAML as a bare string: the keywords `sender` or `recipient`, or
-/// an explicit `0x` address literal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum PredicateAddressConfig {
-    /// The transaction's sender (`from`).
-    #[default]
-    Sender,
-    /// The transaction's recipient (`to`).
-    Recipient,
-    /// An explicit `0x` address.
-    Fixed(String),
-}
-
-impl Serialize for PredicateAddressConfig {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let s = match self {
-            Self::Sender => "sender",
-            Self::Recipient => "recipient",
-            Self::Fixed(addr) => addr.as_str(),
-        };
-        serializer.serialize_str(s)
-    }
-}
-
-impl<'de> Deserialize<'de> for PredicateAddressConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Ok(match raw.as_str() {
-            "sender" => Self::Sender,
-            "recipient" => Self::Recipient,
-            _ => Self::Fixed(raw),
-        })
-    }
-}
-
-/// Source for a storage slot, resolved per transaction at prepare time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PredicateSlotConfig {
-    /// A static storage slot.
-    Fixed {
-        /// Slot index.
-        value: U256,
-    },
-    /// A Solidity mapping slot `keccak256(key ++ mapping_slot)`, e.g. the
-    /// `balanceOf` slot for a given key address.
-    Mapping {
-        /// Declared position of the mapping in contract storage.
-        mapping_slot: U256,
-        /// Mapping key address, resolved per transaction.
-        #[serde(default)]
-        key: PredicateAddressConfig,
-    },
-}
-
 impl ValidityConfig {
     /// Validates the validity configuration.
     pub fn validate(&self) -> Result<()> {
-        if self.priority_fee_divisor < 1 {
+        Self::check(
+            self.ratio,
+            self.priority_lead_ratio,
+            self.priority_lead_multiplier,
+            self.priority_fee_divisor,
+            self.priority_lead_payload.as_ref(),
+            self.predicates.len(),
+        )
+    }
+
+    /// Validates validity settings wherever they live, so [`ValidityConfig::validate`] and
+    /// [`LoadConfig::validate`](crate::LoadConfig::validate) share one implementation.
+    pub fn check(
+        ratio: f64,
+        priority_lead_ratio: f64,
+        priority_lead_multiplier: u128,
+        priority_fee_divisor: u128,
+        priority_lead_payload: Option<&TxTypeConfig>,
+        predicate_count: usize,
+    ) -> Result<()> {
+        if priority_fee_divisor < 1 {
             return Err(BaselineError::Config("validity.priority_fee_divisor must be >= 1".into()));
         }
-        if self.priority_lead_multiplier < 1 {
+        if priority_lead_multiplier < 1 {
             return Err(BaselineError::Config(
                 "validity.priority_lead_multiplier must be >= 1".into(),
             ));
         }
-        if !(0.0..=1.0).contains(&self.ratio) {
-            return Err(BaselineError::Config("validity.ratio must be between 0.0 and 1.0".into()));
-        }
-        if !(0.0..=1.0).contains(&self.priority_lead_ratio) {
-            return Err(BaselineError::Config(
-                "validity.priority_lead_ratio must be between 0.0 and 1.0".into(),
-            ));
-        }
-        if self.predicates.len() > DEFAULT_MAX_VALIDITY_PREDICATES {
+        ensure_ratio(ratio, "validity.ratio")?;
+        ensure_ratio(priority_lead_ratio, "validity.priority_lead_ratio")?;
+        if predicate_count > DEFAULT_MAX_VALIDITY_PREDICATES {
             return Err(BaselineError::Config(format!(
-                "validity.predicates has {} entries, exceeding the maximum of {DEFAULT_MAX_VALIDITY_PREDICATES}",
-                self.predicates.len()
+                "validity.predicates has {predicate_count} entries, exceeding the maximum of {DEFAULT_MAX_VALIDITY_PREDICATES}"
             )));
         }
-        if self.ratio > 0.0 && self.predicates.is_empty() {
+        if ratio > 0.0 && predicate_count == 0 {
             return Err(BaselineError::Config(
                 "validity.predicates must be non-empty when validity.ratio > 0".into(),
             ));
         }
-        if let Some(payload) = &self.priority_lead_payload {
-            if self.ratio <= 0.0 || self.priority_lead_ratio <= 0.0 {
+        if let Some(payload) = priority_lead_payload {
+            if ratio <= 0.0 || priority_lead_ratio <= 0.0 {
                 return Err(BaselineError::Config(
                     "validity.priority_lead_payload requires validity.ratio > 0 and validity.priority_lead_ratio > 0"
                         .into(),
@@ -276,127 +138,52 @@ impl ValidityConfig {
                 ));
             }
         }
-        // Surface parse errors (operators, addresses, values) eagerly.
-        for predicate in &self.predicates {
-            predicate.to_template()?;
-        }
         Ok(())
-    }
-
-    /// Converts the configured predicate templates into runtime templates.
-    pub fn to_templates(&self) -> Result<Vec<ValidityPredicateTemplate>> {
-        self.predicates.iter().map(ValidityPredicateConfig::to_template).collect()
-    }
-}
-
-impl ValidityPredicateConfig {
-    /// Converts this configured predicate into a runtime template, parsing all
-    /// literal values and pre-resolving fixed addresses.
-    pub fn to_template(&self) -> Result<ValidityPredicateTemplate> {
-        match self {
-            Self::Balance { address, op, value } => Ok(ValidityPredicateTemplate::Balance {
-                address: address.to_template()?,
-                op: parse_operator(op)?,
-                value: *value,
-            }),
-            Self::Nonce { address, op, value } => Ok(ValidityPredicateTemplate::Nonce {
-                address: address.to_template()?,
-                op: parse_operator(op)?,
-                value: *value,
-            }),
-            Self::Storage { address, slot, mask, op, value } => {
-                Ok(ValidityPredicateTemplate::Storage {
-                    address: address.to_template()?,
-                    slot: slot.to_template()?,
-                    mask: *mask,
-                    op: parse_operator(op)?,
-                    value: value.to_template()?,
-                })
-            }
-            Self::BlockNumber { op, value, offset } => {
-                let bound = match (value, offset) {
-                    (Some(value), None) => BlockNumberBound::Absolute(*value),
-                    (None, Some(offset)) => BlockNumberBound::Offset(*offset),
-                    _ => {
-                        return Err(BaselineError::Config(
-                            "block_number predicate requires exactly one of 'value' or 'offset'"
-                                .into(),
-                        ));
-                    }
-                };
-                Ok(ValidityPredicateTemplate::BlockNumber { op: parse_operator(op)?, bound })
-            }
-        }
-    }
-}
-
-impl PredicateAddressConfig {
-    /// Resolves this configured address source into a runtime template.
-    pub fn to_template(&self) -> Result<PredicateAddress> {
-        match self {
-            Self::Sender => Ok(PredicateAddress::Sender),
-            Self::Recipient => Ok(PredicateAddress::Recipient),
-            Self::Fixed(addr) => {
-                Ok(PredicateAddress::Fixed(parse_address(addr, "validity predicate")?))
-            }
-        }
-    }
-}
-
-impl PredicateSlotConfig {
-    /// Resolves this configured slot source into a runtime template.
-    pub fn to_template(&self) -> Result<SlotTemplate> {
-        match self {
-            Self::Fixed { value } => Ok(SlotTemplate::Fixed(*value)),
-            Self::Mapping { mapping_slot, key } => {
-                Ok(SlotTemplate::Mapping { mapping_slot: *mapping_slot, key: key.to_template()? })
-            }
-        }
-    }
-}
-
-/// Parses a comparison operator symbol into a [`ValidityOperator`].
-pub(super) fn parse_operator(s: &str) -> Result<ValidityOperator> {
-    match s.trim() {
-        "<" => Ok(ValidityOperator::LessThan),
-        "<=" => Ok(ValidityOperator::LessThanOrEqual),
-        "=" => Ok(ValidityOperator::Equal),
-        "!=" => Ok(ValidityOperator::NotEqual),
-        ">" => Ok(ValidityOperator::GreaterThan),
-        ">=" => Ok(ValidityOperator::GreaterThanOrEqual),
-        other => Err(BaselineError::Config(format!(
-            "invalid validity operator '{other}', expected one of <, <=, =, !=, >, >="
-        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, U256};
+    use base_execution_txpool::ValidityOperator;
 
     use super::*;
+    use crate::runner::{BlockNumberBound, PredicateAddress, PredicateValue, SlotTemplate};
 
-    #[test]
-    fn parse_operator_accepts_all_symbols() {
-        assert_eq!(parse_operator("<").unwrap(), ValidityOperator::LessThan);
-        assert_eq!(parse_operator("<=").unwrap(), ValidityOperator::LessThanOrEqual);
-        assert_eq!(parse_operator("=").unwrap(), ValidityOperator::Equal);
-        assert_eq!(parse_operator("!=").unwrap(), ValidityOperator::NotEqual);
-        assert_eq!(parse_operator(">").unwrap(), ValidityOperator::GreaterThan);
-        assert_eq!(parse_operator(">=").unwrap(), ValidityOperator::GreaterThanOrEqual);
+    fn parse(yaml: &str) -> std::result::Result<ValidityPredicateTemplate, serde_yaml::Error> {
+        serde_yaml::from_str(yaml)
+    }
+
+    fn balance_predicate() -> ValidityPredicateTemplate {
+        ValidityPredicateTemplate::Balance {
+            address: PredicateAddress::Sender,
+            op: ValidityOperator::GreaterThanOrEqual,
+            value: U256::ZERO,
+        }
     }
 
     #[test]
-    fn parse_operator_rejects_unknown() {
-        assert!(parse_operator("==").is_err());
+    fn operator_symbols_deserialize() {
+        for (symbol, expected) in [
+            ("<", ValidityOperator::LessThan),
+            ("<=", ValidityOperator::LessThanOrEqual),
+            ("=", ValidityOperator::Equal),
+            ("!=", ValidityOperator::NotEqual),
+            (">", ValidityOperator::GreaterThan),
+            (">=", ValidityOperator::GreaterThanOrEqual),
+        ] {
+            let template = parse(&format!("type: balance\nop: '{symbol}'\nvalue: '0'")).unwrap();
+            assert!(
+                matches!(template, ValidityPredicateTemplate::Balance { op, .. } if op == expected),
+                "{symbol}"
+            );
+        }
+        assert!(parse("type: balance\nop: '=='\nvalue: '0'").is_err());
     }
 
     #[test]
-    fn nonce_predicate_deserializes_to_template() {
-        let config: ValidityPredicateConfig =
-            serde_yaml::from_str("type: nonce\naddress: recipient\nop: '>='\nvalue: '0x2'")
-                .unwrap();
-        match config.to_template().unwrap() {
+    fn nonce_predicate_deserializes_recipient_and_hex_value() {
+        match parse("type: nonce\naddress: recipient\nop: '>='\nvalue: '0x2'").unwrap() {
             ValidityPredicateTemplate::Nonce { address, op, value } => {
                 assert!(matches!(address, PredicateAddress::Recipient));
                 assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
@@ -407,144 +194,31 @@ mod tests {
     }
 
     #[test]
-    fn balance_predicate_to_template() {
-        let config = ValidityPredicateConfig::Balance {
-            address: PredicateAddressConfig::Sender,
-            op: ">=".into(),
-            value: U256::ZERO,
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::Balance { address, op, value } => {
-                assert!(matches!(address, PredicateAddress::Sender));
-                assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
-                assert_eq!(value, U256::ZERO);
-            }
-            other => panic!("expected balance template, got {other:?}"),
-        }
+    fn predicate_address_defaults_to_sender_and_rejects_bad_literals() {
+        let template = parse("type: balance\nop: '>='\nvalue: '0'").unwrap();
+        assert!(matches!(
+            template,
+            ValidityPredicateTemplate::Balance { address: PredicateAddress::Sender, .. }
+        ));
+        let error = parse("type: balance\naddress: '0x12'\nop: '>='\nvalue: '0'").unwrap_err();
+        assert!(error.to_string().contains("invalid validity predicate address '0x12'"), "{error}");
     }
 
     #[test]
-    fn storage_predicate_with_hex_slot_and_mask() {
-        let config = ValidityPredicateConfig::Storage {
-            address: PredicateAddressConfig::Fixed(
-                "0x1234567890123456789012345678901234567890".into(),
-            ),
-            slot: PredicateSlotConfig::Fixed { value: U256::from(1u64) },
-            mask: Some(U256::from(0xffu64)),
-            op: "=".into(),
-            value: PredicateValueConfig::Fixed(U256::ZERO),
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::Storage { address, slot, mask, op, value } => {
-                assert!(matches!(address, PredicateAddress::Fixed(_)));
-                assert!(matches!(slot, SlotTemplate::Fixed(s) if s == U256::from(1u64)));
-                assert_eq!(mask, Some(U256::from(0xffu64)));
-                assert_eq!(op, ValidityOperator::Equal);
-                assert_eq!(value, PredicateValue::Fixed(U256::ZERO));
-            }
-            other => panic!("expected storage template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn mapping_slot_to_template() {
-        let config = PredicateSlotConfig::Mapping {
-            mapping_slot: U256::ZERO,
-            key: PredicateAddressConfig::Sender,
-        };
-        match config.to_template().unwrap() {
-            SlotTemplate::Mapping { mapping_slot, key } => {
-                assert_eq!(mapping_slot, U256::ZERO);
-                assert!(matches!(key, PredicateAddress::Sender));
-            }
-            other => panic!("expected mapping template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn block_number_predicate_to_template() {
-        let config = ValidityPredicateConfig::BlockNumber {
-            op: ">=".into(),
-            value: Some(U256::from(0x100)),
-            offset: None,
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::BlockNumber { op, bound } => {
-                assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
-                assert_eq!(bound, BlockNumberBound::Absolute(U256::from(0x100)));
-            }
-            other => panic!("expected block_number template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn block_number_predicate_offset_to_template() {
-        let config = ValidityPredicateConfig::BlockNumber {
-            op: ">=".into(),
-            value: None,
-            offset: Some(U256::from(10)),
-        };
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::BlockNumber { op, bound } => {
-                assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
-                assert_eq!(bound, BlockNumberBound::Offset(U256::from(10)));
-            }
-            other => panic!("expected block_number template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn block_number_predicate_rejects_both_value_and_offset() {
-        let config = ValidityPredicateConfig::BlockNumber {
-            op: ">=".into(),
-            value: Some(U256::from(1)),
-            offset: Some(U256::from(10)),
-        };
-        let err = config.to_template().unwrap_err();
-        assert!(err.to_string().contains("exactly one of 'value' or 'offset'"));
-    }
-
-    #[test]
-    fn block_number_predicate_rejects_neither_value_nor_offset() {
-        let config =
-            ValidityPredicateConfig::BlockNumber { op: ">=".into(), value: None, offset: None };
-        let err = config.to_template().unwrap_err();
-        assert!(err.to_string().contains("exactly one of 'value' or 'offset'"));
-    }
-
-    #[test]
-    fn block_number_predicate_parses_from_yaml_offset_form() {
-        let config: ValidityPredicateConfig =
-            serde_yaml::from_str("type: block_number\nop: \">=\"\noffset: \"10\"\n").unwrap();
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::BlockNumber { bound, .. } => {
-                assert_eq!(bound, BlockNumberBound::Offset(U256::from(10)));
-            }
-            other => panic!("expected block_number template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn block_number_predicate_parses_from_yaml_value_form() {
-        let config: ValidityPredicateConfig =
-            serde_yaml::from_str("type: block_number\nop: \">=\"\nvalue: \"12345\"\n").unwrap();
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::BlockNumber { bound, .. } => {
-                assert_eq!(bound, BlockNumberBound::Absolute(U256::from(12345)));
-            }
-            other => panic!("expected block_number template, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn storage_predicate_parses_from_yaml_hex_form() {
-        let config: ValidityPredicateConfig = serde_yaml::from_str(
+    fn storage_predicate_parses_hex_slot_mask_and_fixed_address() {
+        let template = parse(
             "type: storage\naddress: \"0x1234567890123456789012345678901234567890\"\nslot:\n  kind: fixed\n  value: \"0x100\"\nmask: \"0xff\"\nop: \"=\"\nvalue: \"0x1\"\n",
         )
         .unwrap();
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::Storage { slot, mask, op, value, .. } => {
-                assert!(matches!(slot, SlotTemplate::Fixed(s) if s == U256::from(0x100)));
+        match template {
+            ValidityPredicateTemplate::Storage { address, slot, mask, op, value } => {
+                assert!(matches!(
+                    address,
+                    PredicateAddress::Fixed(a) if a == "0x1234567890123456789012345678901234567890".parse::<Address>().unwrap()
+                ));
+                assert!(
+                    matches!(slot, SlotTemplate::Fixed { value } if value == U256::from(0x100))
+                );
                 assert_eq!(mask, Some(U256::from(0xffu64)));
                 assert_eq!(op, ValidityOperator::Equal);
                 assert_eq!(value, PredicateValue::Fixed(U256::from(1u64)));
@@ -554,39 +228,59 @@ mod tests {
     }
 
     #[test]
-    fn storage_predicate_parses_sender_parity_value() {
-        let config: ValidityPredicateConfig = serde_yaml::from_str(
-            "type: storage\naddress: sender\nslot:\n  kind: fixed\n  value: \"0x0\"\nmask: \"0x1\"\nop: \"=\"\nvalue: sender_parity\n",
+    fn mapping_slot_key_defaults_to_sender() {
+        let template = parse(
+            "type: storage\nslot:\n  kind: mapping\n  mapping_slot: \"0x3\"\nop: \"=\"\nvalue: \"0\"\n",
         )
         .unwrap();
+        let ValidityPredicateTemplate::Storage { slot, .. } = template else {
+            panic!("expected storage template");
+        };
+        assert!(matches!(
+            slot,
+            SlotTemplate::Mapping { mapping_slot, key: PredicateAddress::Sender }
+                if mapping_slot == U256::from(3)
+        ));
+    }
 
-        match config.to_template().unwrap() {
-            ValidityPredicateTemplate::Storage { value, .. } => {
-                assert_eq!(value, PredicateValue::SenderParity);
+    #[test]
+    fn storage_value_accepts_sender_parity_and_rejects_other_sources() {
+        let yaml = "type: storage\naddress: sender\nslot:\n  kind: fixed\n  value: \"0x0\"\nmask: \"0x1\"\nop: \"=\"\nvalue: sender_parity\n";
+        assert!(matches!(
+            parse(yaml).unwrap(),
+            ValidityPredicateTemplate::Storage { value: PredicateValue::SenderParity, .. }
+        ));
+        let error = parse(&yaml.replace("sender_parity", "sender_hash")).unwrap_err();
+        assert!(error.to_string().contains("expected 'sender_parity'"), "{error}");
+    }
+
+    #[test]
+    fn block_number_predicate_requires_exactly_one_bound() {
+        for (fields, expected) in [
+            ("offset: \"10\"", BlockNumberBound::Offset(U256::from(10))),
+            ("value: \"12345\"", BlockNumberBound::Absolute(U256::from(12345))),
+        ] {
+            match parse(&format!("type: block_number\nop: \">=\"\n{fields}\n")).unwrap() {
+                ValidityPredicateTemplate::BlockNumber { op, bound } => {
+                    assert_eq!(op, ValidityOperator::GreaterThanOrEqual);
+                    assert_eq!(bound, expected);
+                }
+                other => panic!("expected block_number template, got {other:?}"),
             }
-            other => panic!("expected storage template, got {other:?}"),
+        }
+        for fields in ["value: \"1\"\noffset: \"10\"", ""] {
+            let error = parse(&format!("type: block_number\nop: \">=\"\n{fields}\n")).unwrap_err();
+            assert!(error.to_string().contains("exactly one of 'value' or 'offset'"), "{error}");
         }
     }
 
     #[test]
-    fn storage_predicate_rejects_unknown_value_source() {
-        let config: ValidityPredicateConfig = serde_yaml::from_str(
-            "type: storage\naddress: sender\nslot:\n  kind: fixed\n  value: \"0x0\"\nop: \"=\"\nvalue: sender_hash\n",
-        )
-        .unwrap();
-
-        let error = config.to_template().unwrap_err();
-        assert!(error.to_string().contains("expected 'sender_parity'"));
-    }
-
-    #[test]
-    fn position_predicate_surfaces_bad_operator() {
-        let config = ValidityPredicateConfig::BlockNumber {
-            op: "==".into(),
-            value: Some(U256::from(1)),
-            offset: None,
-        };
-        assert!(config.to_template().is_err());
+    fn predicates_round_trip_through_serialization() {
+        let yaml = "- type: storage\n  address: \"0x1234567890123456789012345678901234567890\"\n  slot: {kind: mapping, mapping_slot: \"0x3\", key: recipient}\n  mask: \"0xff\"\n  op: \"!=\"\n  value: sender_parity\n- type: block_number\n  op: \"<\"\n  offset: \"30\"\n";
+        let parsed: Vec<ValidityPredicateTemplate> = serde_yaml::from_str(yaml).unwrap();
+        let reparsed: Vec<ValidityPredicateTemplate> =
+            serde_yaml::from_str(&serde_yaml::to_string(&parsed).unwrap()).unwrap();
+        assert_eq!(parsed, reparsed);
     }
 
     #[test]
@@ -610,19 +304,10 @@ mod tests {
 
     #[test]
     fn validate_rejects_too_many_predicates() {
-        let predicate = ValidityPredicateConfig::Balance {
-            address: PredicateAddressConfig::Sender,
-            op: ">=".into(),
-            value: U256::ZERO,
-        };
         let config = ValidityConfig {
-            signing: ValiditySigningMode::Adaptive,
             ratio: 1.0,
-            priority_lead_ratio: 0.0,
-            priority_lead_multiplier: 1,
-            priority_fee_divisor: 1,
-            priority_lead_payload: None,
-            predicates: vec![predicate; DEFAULT_MAX_VALIDITY_PREDICATES + 1],
+            predicates: vec![balance_predicate(); DEFAULT_MAX_VALIDITY_PREDICATES + 1],
+            ..Default::default()
         };
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("exceeding the maximum"));
@@ -630,15 +315,10 @@ mod tests {
 
     #[test]
     fn validate_rejects_lead_payload_without_lead_ratio() {
-        let predicate = ValidityPredicateConfig::Balance {
-            address: PredicateAddressConfig::Sender,
-            op: ">=".into(),
-            value: U256::ZERO,
-        };
         let mut config = ValidityConfig {
             ratio: 1.0,
             priority_lead_payload: Some(TxTypeConfig::Transfer),
-            predicates: vec![predicate],
+            predicates: vec![balance_predicate()],
             ..Default::default()
         };
         let err = config.validate().unwrap_err();
@@ -650,20 +330,15 @@ mod tests {
 
     #[test]
     fn validate_rejects_lead_payload_that_needs_chain_preparation() {
-        let predicate = ValidityPredicateConfig::Balance {
-            address: PredicateAddressConfig::Sender,
-            op: ">=".into(),
-            value: U256::ZERO,
-        };
         let mut config = ValidityConfig {
             ratio: 1.0,
             priority_lead_ratio: 0.25,
-            predicates: vec![predicate],
+            predicates: vec![balance_predicate()],
             ..Default::default()
         };
         for payload in [
             TxTypeConfig::B20,
-            TxTypeConfig::X402,
+            TxTypeConfig::X402 { context: Default::default() },
             TxTypeConfig::AaBundle { ops_per_bundle: 1, padding_bytes: 0 },
             TxTypeConfig::Storage { contract: None, slots_per_tx: 4, new_slot_ratio: 1.0 },
         ] {
@@ -682,23 +357,5 @@ mod tests {
         config.priority_lead_payload = Some(TxTypeConfig::Eip8430Transfer);
         let err = config.validate().unwrap_err();
         assert!(err.to_string().contains("cannot be eip8430_transfer"), "{err}");
-    }
-
-    #[test]
-    fn validate_surfaces_bad_operator() {
-        let config = ValidityConfig {
-            signing: ValiditySigningMode::Adaptive,
-            ratio: 1.0,
-            priority_lead_ratio: 0.0,
-            priority_lead_multiplier: 1,
-            priority_fee_divisor: 1,
-            priority_lead_payload: None,
-            predicates: vec![ValidityPredicateConfig::Balance {
-                address: PredicateAddressConfig::Sender,
-                op: "==".into(),
-                value: U256::ZERO,
-            }],
-        };
-        assert!(config.validate().is_err());
     }
 }

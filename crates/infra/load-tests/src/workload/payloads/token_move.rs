@@ -131,14 +131,14 @@ mod tests {
             let mut config = config.clone();
             config.transactions.push(WeightedTxType {
                 weight: 1,
-                tx_type: TxTypeConfig::TokenMove { transfers_per_tx },
+                tx_type: TxTypeConfig::TokenMove { transfers_per_tx, context: Default::default() },
             });
             assert_eq!(config.to_load_config(None).is_ok(), accepted, "{transfers_per_tx}");
         }
         config.real_token_setup = None;
         config.transactions = vec![WeightedTxType {
             weight: 1,
-            tx_type: TxTypeConfig::TokenMove { transfers_per_tx: 20 },
+            tx_type: TxTypeConfig::TokenMove { transfers_per_tx: 20, context: Default::default() },
         }];
         let error = config.to_load_config(None).expect_err("token_move must require token setup");
         assert!(error.to_string().contains("token_move requires enabled real_token_setup"));

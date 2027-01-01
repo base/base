@@ -28,8 +28,7 @@ use super::{
     BlockPulse, BlockWatcher, CanonicalHeadWatcher, DisplaySnapshot, GasEstimate, GasPricer,
     InclusionPulse, InclusionSource, LoadRunner, LoadTestDisplay, LoadTestStage,
     PipelineStartConfig, PreparedTransaction, PresignBuffer, QueuedSubmitFailures, ResultsTracker,
-    SignedBatch, SignedTransaction, SubmissionPipeline, SubmitCohort, SubmitEvent, TxType,
-    ValidityRouter,
+    SignedBatch, SignedTransaction, SubmissionPipeline, SubmitCohort, SubmitEvent, ValidityRouter,
 };
 use crate::{
     BaselineError, Result,
@@ -493,9 +492,7 @@ impl LoadRunner {
         if self.stop.is_cancelled() {
             return Err(BaselineError::Transaction("stopped before the load test started".into()));
         }
-        if self.b20_run_salt.is_none()
-            && self.config.transactions.iter().any(|t| matches!(t.tx_type, TxType::B20))
-        {
+        if self.b20_run_salt.is_none() && self.needs_b20_setup() {
             return Err(BaselineError::Config(
                 "b20 run salt not set; call prepare_payloads before run".into(),
             ));
@@ -683,7 +680,8 @@ impl LoadRunner {
             .config
             .validity_priority_lead_payload
             .as_ref()
-            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, self.b20_run_salt));
+            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, self.b20_run_salt))
+            .transpose()?;
         let producer_recipient_keys = self.recipient_keys.take();
         let producer_recipient_rng = std::mem::take(&mut self.recipient_rng);
 
@@ -2220,9 +2218,9 @@ mod tests {
         let config = crate::runner::LoadConfig {
             account_count: 2,
             fresh_recipient_ratio: 1.0,
-            transactions: vec![crate::runner::TxConfig {
+            transactions: vec![crate::config::WeightedTxType {
                 weight: 100,
-                tx_type: crate::runner::TxType::Eip8430Transfer,
+                tx_type: crate::config::TxTypeConfig::Eip8430Transfer,
             }],
             ..crate::runner::LoadConfig::devnet()
         };
@@ -2302,9 +2300,9 @@ mod tests {
         let counter = Address::repeat_byte(0xcc);
         let config = crate::runner::LoadConfig {
             account_count: 32,
-            transactions: vec![crate::runner::TxConfig {
+            transactions: vec![crate::config::WeightedTxType {
                 weight: 100,
-                tx_type: crate::runner::TxType::DoubleCounter { contract: counter },
+                tx_type: crate::config::TxTypeConfig::DoubleCounter { contract: counter },
             }],
             validity_ratio: 1.0,
             validity_predicates: vec![crate::runner::ValidityPredicateTemplate::BlockNumber {
@@ -2312,7 +2310,7 @@ mod tests {
                 bound: crate::runner::BlockNumberBound::Absolute(U256::ZERO),
             }],
             validity_priority_lead_ratio: 0.5,
-            validity_priority_lead_payload: Some(crate::runner::TxType::RevertArb {
+            validity_priority_lead_payload: Some(crate::config::TxTypeConfig::RevertArb {
                 contract: counter,
                 gas_limit: 2_000_000,
             }),
@@ -2344,7 +2342,7 @@ mod tests {
         let lead_payload = config
             .validity_priority_lead_payload
             .as_ref()
-            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, None));
+            .map(|tx_type| SelectedPayload::from_tx_type(tx_type, None).unwrap());
         let mut generator = runner.generator;
         let mut keys = runner.recipient_keys;
         let mut rng = crate::workload::SeededRng::new(42);

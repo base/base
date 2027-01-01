@@ -366,10 +366,13 @@ All EVM precompiles are supported for load testing:
   iterations: 50
 
 # When using iterations > 1, specify looper contract address:
-looper_contract: "0x..."  # Deployed PrecompileLooper contract
+looper_contract: "0x..."  # Deployed looper contract
 ```
 
-The `PrecompileLooper` contract enables batch testing by calling a precompile multiple times in a single transaction, useful for scenarios like multi-signature verification or repeated hash operations.
+With `iterations > 1`, each transaction calls `loopCall(precompile, data, iterations)` on
+`looper_contract`, which must call the precompile `iterations` times in one transaction, useful for
+scenarios like multi-signature verification or repeated hash operations. The load tester does not
+deploy this contract.
 
 #### B-20 Token Testing
 

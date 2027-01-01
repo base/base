@@ -3,7 +3,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     parsing::require_address,
-    test_config::{TxTypeConfig, WeightedTxType},
+    test_config::{
+        TxTypeConfig, WeightedTxType, default_aerodrome_tick_spacing, default_uniswap_v3_fee,
+    },
 };
 use crate::{
     utils::{BaselineError, Result},
@@ -191,7 +193,7 @@ fn validate_real_token_pair_matches_swaps(
             TxTypeConfig::Transfer
             | TxTypeConfig::Eip8430Transfer
             | TxTypeConfig::Calldata { .. }
-            | TxTypeConfig::X402
+            | TxTypeConfig::X402 { .. }
             | TxTypeConfig::TokenMove { .. }
             | TxTypeConfig::Erc20 { .. }
             | TxTypeConfig::B20
@@ -277,14 +279,6 @@ fn parse_real_token_acquisition(
             })
         }
     }
-}
-
-const fn default_uniswap_v3_fee() -> u32 {
-    3000
-}
-
-const fn default_aerodrome_tick_spacing() -> i32 {
-    100
 }
 
 #[cfg(test)]
