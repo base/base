@@ -441,6 +441,43 @@ async fn bump_refused_for_a_mined_replacement_still_delivers_its_receipt() {
     assert_eq!(receipt.transaction_hash, *replacement.inner.tx_hash());
 }
 
+/// Runtime code that succeeds only once: `require(sload(0) == 0); sstore(0, 1)`.
+const RUNS_ONCE: Bytes = Bytes::from_static(&[
+    0x60, 0x00, 0x54, 0x60, 0x0c, 0x57, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00, 0x5b, 0x60, 0x00, 0x60,
+    0x00, 0xfd,
+]);
+
+/// A call that can succeed only once is still replaced while it is pending. The pending block
+/// already holds the version to replace, so estimating the replacement's gas there reverts.
+#[tokio::test]
+async fn fees_of_a_pending_call_that_succeeds_only_once_are_bumped() {
+    let (manager, _anvil) = setup_without_automine(bump_before_next_poll_config()).await;
+    manager
+        .provider()
+        .raw_request::<_, ()>("anvil_setCode".into(), (TEST_RECIPIENT, RUNS_ONCE))
+        .await
+        .expect("anvil_setCode should succeed");
+
+    let handle =
+        manager.send_async(TxCandidate { to: Some(TEST_RECIPIENT), ..Default::default() }).await;
+    wait_for_publication(manager.provider(), manager.sender_address()).await;
+    let original = pending_transaction(manager.provider()).await;
+    tokio::time::sleep(BUMP_INTERVAL + BUMP_INTERVAL / 2).await;
+    let replacement = pending_transaction(manager.provider()).await;
+    assert!(
+        replacement.inner.max_priority_fee_per_gas() > original.inner.max_priority_fee_per_gas(),
+        "the pending transaction was not replaced"
+    );
+    mine_block(manager.provider()).await;
+
+    let receipt = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("send_async should complete within 10 s")
+        .expect("the replacement should be mined");
+    assert_eq!(receipt.transaction_hash, *replacement.inner.tx_hash());
+    assert!(receipt.status());
+}
+
 /// A send whose nonce is taken by a transaction it did not publish fails, but only after
 /// `safe_abort_nonce_too_low_count` refused bumps.
 #[tokio::test]
